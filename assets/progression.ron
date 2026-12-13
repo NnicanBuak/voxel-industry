@@ -24,6 +24,10 @@
         (kind: Container, credits: 100.0),
         (kind: Platform, credits: 10.0),
         (kind: Drill, credits: 1000.0),
+        (kind: Excavator, credits: 1200.0),
+        (kind: TunnelDrill, credits: 1500.0),
+        (kind: Crusher, credits: 1000.0),
+        (kind: Collector, credits: 300.0),
         (kind: Compressor, credits: 500.0),
     ],
     meteors: (

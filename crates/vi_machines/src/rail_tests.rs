@@ -162,7 +162,7 @@ fn cart_limit_is_seven_per_line_and_depots_hold_four() {
     let mut placed = 0;
     let mut last = Ok(());
     for i in 0..20 {
-        last = l.place_cart(if i % 2 == 0 { RailLane::Lower } else { RailLane::Upper }, (i / 2) as f32 * 0.8);
+        last = l.place_cart(if i % 2 == 0 { RailLane::Lower } else { RailLane::Upper }, (i / 2) as f32 * (crate::rail::CART_SPACING_M + 0.05));
         if last.is_err() { break; }
         placed += 1;
     }
@@ -173,19 +173,38 @@ fn cart_limit_is_seven_per_line_and_depots_hold_four() {
 }
 
 #[test]
-fn machine_with_a_line_and_a_line_with_carts_cannot_be_removed() {
+fn empty_container_detaches_line_and_empty_depot_without_dangling_endpoints() {
     let mut l = line();
-    let cell = l.cell(l.a);
-    assert!(!l.machines.remove_at(&mut l.world, cell), "machine with a connected rail stays");
     l.place_cart(RailLane::Lower, 0.0).unwrap();
-    assert_eq!(l.machines.remove_rail(l.section), Err(RailBuildError::InUse));
-    let id = l.machines.rails().carts()[0].id;
     l.tick(900);
-    // Empty cart removed by `F`.
-    l.machines.remove_rail_cart(id).unwrap();
+    let cell = l.cell(l.a);
+    assert!(l.machines.remove_at(&mut l.world, cell));
     assert!(l.machines.rails().carts().is_empty());
+    assert!(matches!(l.machines.rails().sections()[0].from, RailEndpoint::Ground { .. }));
+    l.machines.restore_rails(l.machines.rails_save()).unwrap();
     l.machines.remove_rail(l.section).unwrap();
-    assert!(l.machines.remove_at(&mut l.world, cell), "free machine can be removed");
+}
+
+#[test]
+fn section_demolition_retires_empty_carts_but_protects_cargo() {
+    let mut l = line();
+    l.place_cart(RailLane::Lower, 0.0).unwrap();
+    l.machines.remove_rail(l.section).unwrap();
+    assert!(l.machines.rails().carts().is_empty());
+    let mut l = line();
+    let materials = l.world.materials().clone();
+    l.machines.inventory_add(l.a, l.regolith, 5, &materials);
+    l.place_cart(RailLane::Lower, 0.0).unwrap();
+    for _ in 0..900 {
+        l.tick(1);
+        if l.in_carts() > 0 { break; }
+    }
+    assert_eq!(l.in_carts(), 5);
+    assert_eq!(l.machines.remove_rail(l.section), Err(RailBuildError::InUse));
+    let cell = l.cell(l.a);
+    assert!(!l.machines.remove_at(&mut l.world, cell));
+    assert_eq!(l.in_carts(), 5);
+    assert_eq!(l.machines.rails().sections().len(), 1);
 }
 
 #[test]

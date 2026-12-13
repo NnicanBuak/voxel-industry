@@ -663,7 +663,7 @@ impl<'a> WorldLight<'a> {
     pub fn new(world: &'a VoxelWorld, top_radius: f32) -> Self {
         let mut glowing = [false; 256];
         for m in world.materials().iter() {
-            glowing[m.id as usize] = m.look == vi_core::SurfaceLook::GlowOre;
+            glowing[m.id as usize] = m.look == vi_core::SurfaceLook::GlowOre || m.name == "light_cube_green";
         }
         let has_glow_ore = glowing.iter().any(|&g| g);
         Self { world, glowing, has_glow_ore, center: world.center(), top_radius_sq: top_radius * top_radius }

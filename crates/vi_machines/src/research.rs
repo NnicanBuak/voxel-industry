@@ -74,7 +74,8 @@ impl CampaignProgress {
             ResearchProject::DroneStorage => 2,
             _ => 0,
         };
-        let material = ["regolith", "breccia_rubble", "anorthosite_sand", "ilmenite_ore_grit"][(level as usize).max(branch)];
+        let tiers = ["regolith", "breccia_rubble", "anorthosite_sand", "ilmenite_ore_grit"];
+        let material = tiers[(level as usize).max(branch).min(tiers.len() - 1)];
         let base = match project {
             ResearchProject::Building(_) => 100,
             ResearchProject::Drone => 150,
@@ -113,6 +114,15 @@ mod tests {
 
     fn materials() -> MaterialRegistry {
         MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap()
+    }
+
+    #[test]
+    fn all_buildings_have_research_costs() {
+        let mut campaign = CampaignProgress::default();
+        for kind in BUILDING_ORDER {
+            assert!(campaign.research_cost(ResearchProject::Building(kind)).is_ok());
+            campaign.grant(Reward::Building(kind));
+        }
     }
 
     #[test]

@@ -1,22 +1,22 @@
-# Эталон детерминизма перед переносом на Bevy
+# Р­С‚Р°Р»РѕРЅ РґРµС‚РµСЂРјРёРЅРёР·РјР° РїРµСЂРµРґ РїРµСЂРµРЅРѕСЃРѕРј РЅР° Bevy
 
-Снят на коммите `de6164f` (ветка `Bevy`, до любых правок зависимостей и имён), rustc 1.99.1, glam 0.30.
+РЎРЅСЏС‚ РЅР° РєРѕРјРјРёС‚Рµ `de6164f` (РІРµС‚РєР° `Bevy`, РґРѕ Р»СЋР±С‹С… РїСЂР°РІРѕРє Р·Р°РІРёСЃРёРјРѕСЃС‚РµР№ Рё РёРјС‘РЅ), rustc 1.99.1, glam 0.30.
 
-## Как устроена проверка
+## РљР°Рє СѓСЃС‚СЂРѕРµРЅР° РїСЂРѕРІРµСЂРєР°
 
-- Записи (`--replay`) хешей не содержат у синтетических прогонов, а живых записей в репозитории нет (они лежат в папке данных игры) — эталон по записям снять нечем.
-- Тест `bevy_replays_match_the_reference_ticks` в `crates/vi_game/src/replay_tests.rs` сравнивает 13 контрольных точек с разделом для `e2c3e70`. Другие тесты сравнивают прогоны при разном числе потоков, порядке работы и загрузке мира.
-- Поэтому добавлен ignored-тест `print_baseline_hashes`: печатает абсолютные `StateHashes` на фиксированных сценариях (4 потока rayon; результат от числа потоков не зависит — это проверяют соседние тесты).
+- Р—Р°РїРёСЃРё (`--replay`) С…РµС€РµР№ РЅРµ СЃРѕРґРµСЂР¶Р°С‚ Сѓ СЃРёРЅС‚РµС‚РёС‡РµСЃРєРёС… РїСЂРѕРіРѕРЅРѕРІ, Р° Р¶РёРІС‹С… Р·Р°РїРёСЃРµР№ РІ СЂРµРїРѕР·РёС‚РѕСЂРёРё РЅРµС‚ (РѕРЅРё Р»РµР¶Р°С‚ РІ РїР°РїРєРµ РґР°РЅРЅС‹С… РёРіСЂС‹) вЂ” СЌС‚Р°Р»РѕРЅ РїРѕ Р·Р°РїРёСЃСЏРј СЃРЅСЏС‚СЊ РЅРµС‡РµРј.
+- РўРµСЃС‚ `bevy_replays_match_the_reference_ticks` РІ `crates/vi_game/src/replay_tests.rs` СЃСЂР°РІРЅРёРІР°РµС‚ 13 РєРѕРЅС‚СЂРѕР»СЊРЅС‹С… С‚РѕС‡РµРє СЃ СЂР°Р·РґРµР»РѕРј РґР»СЏ `e2c3e70`. Р”СЂСѓРіРёРµ С‚РµСЃС‚С‹ СЃСЂР°РІРЅРёРІР°СЋС‚ РїСЂРѕРіРѕРЅС‹ РїСЂРё СЂР°Р·РЅРѕРј С‡РёСЃР»Рµ РїРѕС‚РѕРєРѕРІ, РїРѕСЂСЏРґРєРµ СЂР°Р±РѕС‚С‹ Рё Р·Р°РіСЂСѓР·РєРµ РјРёСЂР°.
+- РџРѕСЌС‚РѕРјСѓ РґРѕР±Р°РІР»РµРЅ ignored-С‚РµСЃС‚ `print_baseline_hashes`: РїРµС‡Р°С‚Р°РµС‚ Р°Р±СЃРѕР»СЋС‚РЅС‹Рµ `StateHashes` РЅР° С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹С… СЃС†РµРЅР°СЂРёСЏС… (4 РїРѕС‚РѕРєР° rayon; СЂРµР·СѓР»СЊС‚Р°С‚ РѕС‚ С‡РёСЃР»Р° РїРѕС‚РѕРєРѕРІ РЅРµ Р·Р°РІРёСЃРёС‚ вЂ” СЌС‚Рѕ РїСЂРѕРІРµСЂСЏСЋС‚ СЃРѕСЃРµРґРЅРёРµ С‚РµСЃС‚С‹).
 
-## Команда
+## РљРѕРјР°РЅРґР°
 
 ```powershell
 cargo test -p vi_game print_baseline_hashes -- --ignored --nocapture 2>&1 | Select-String '^HASH'
 ```
 
-Дважды подряд — одинаковый вывод. Хеши — hex, `StateHashes` по подсистемам.
+Р”РІР°Р¶РґС‹ РїРѕРґСЂСЏРґ вЂ” РѕРґРёРЅР°РєРѕРІС‹Р№ РІС‹РІРѕРґ. РҐРµС€Рё вЂ” hex, `StateHashes` РїРѕ РїРѕРґСЃРёСЃС‚РµРјР°Рј.
 
-## Значения
+## Р—РЅР°С‡РµРЅРёСЏ
 
 ```
 HASH scenario_90 tick=30 voxels=17d746875aa6b48d granular=77b4066d19f17f96 grains=1eeddb94483008b6 body=341dcee7d17e1dd7 machines=4e737b7d2f4717cd tools=54e861855a274d14 meteors=8ab10b85cd895005 total=7473648b3855cc19
@@ -34,15 +34,15 @@ HASH rail_200 tick=150 voxels=60090d44ba12ab91 granular=9f821f59dca4b9ef grains=
 HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=dfe94d7dafabf334 body=bdcfbb59607d9498 machines=36e088aa57a837ea tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=bbef185ef6db92a4
 ```
 
-## Эталон для Bevy (glam 0.33)
+## Р­С‚Р°Р»РѕРЅ РґР»СЏ Bevy (glam 0.33)
 
-Снят на glam 0.33.12 (`Cargo.lock`), rust-version 1.97.1. **С этого момента сверка идёт с ним**; эталон `de6164f` (glam 0.30) выше остаётся для истории.
+РЎРЅСЏС‚ РЅР° glam 0.33.12 (`Cargo.lock`), rust-version 1.97.1. **РЎ СЌС‚РѕРіРѕ РјРѕРјРµРЅС‚Р° СЃРІРµСЂРєР° РёРґС‘С‚ СЃ РЅРёРј**; СЌС‚Р°Р»РѕРЅ `de6164f` (glam 0.30) РІС‹С€Рµ РѕСЃС‚Р°С‘С‚СЃСЏ РґР»СЏ РёСЃС‚РѕСЂРёРё.
 
-Расхождение со старым эталоном — только подсистема `body` (и зависящий от неё `total`); `voxels`, `granular`, `grains`, `machines`, `tools`, `meteors` совпали бит-в-бит.
+Р Р°СЃС…РѕР¶РґРµРЅРёРµ СЃРѕ СЃС‚Р°СЂС‹Рј СЌС‚Р°Р»РѕРЅРѕРј вЂ” С‚РѕР»СЊРєРѕ РїРѕРґСЃРёСЃС‚РµРјР° `body` (Рё Р·Р°РІРёСЃСЏС‰РёР№ РѕС‚ РЅРµС‘ `total`); `voxels`, `granular`, `grains`, `machines`, `tools`, `meteors` СЃРѕРІРїР°Р»Рё Р±РёС‚-РІ-Р±РёС‚.
 
-Причина: `DMat3::determinant` (glam 0.33.8, PR #828/#836, выравнивание с `Mat4`). Раньше `z_axis.dot(x_axis.cross(y_axis))`, теперь `x_axis.dot(y_axis.cross(z_axis))`; `inverse` переписан через `inverse_checked`. Математически то же, но порядок сложений в f64 другой, и последний бит меняется. Вызывается в `vi_moon::spin::step` (`inertia.determinant()` и `inertia.inverse()`), шаг вращения тела. Бисекция: glam 0.31.1, 0.32.1, 0.33.0, 0.33.7 дают старые хеши, 0.33.8 и 0.33.12 — новые. Код под старое поведение не подгонялся.
+РџСЂРёС‡РёРЅР°: `DMat3::determinant` (glam 0.33.8, PR #828/#836, РІС‹СЂР°РІРЅРёРІР°РЅРёРµ СЃ `Mat4`). Р Р°РЅСЊС€Рµ `z_axis.dot(x_axis.cross(y_axis))`, С‚РµРїРµСЂСЊ `x_axis.dot(y_axis.cross(z_axis))`; `inverse` РїРµСЂРµРїРёСЃР°РЅ С‡РµСЂРµР· `inverse_checked`. РњР°С‚РµРјР°С‚РёС‡РµСЃРєРё С‚Рѕ Р¶Рµ, РЅРѕ РїРѕСЂСЏРґРѕРє СЃР»РѕР¶РµРЅРёР№ РІ f64 РґСЂСѓРіРѕР№, Рё РїРѕСЃР»РµРґРЅРёР№ Р±РёС‚ РјРµРЅСЏРµС‚СЃСЏ. Р’С‹Р·С‹РІР°РµС‚СЃСЏ РІ `vi_moon::spin::step` (`inertia.determinant()` Рё `inertia.inverse()`), С€Р°Рі РІСЂР°С‰РµРЅРёСЏ С‚РµР»Р°. Р‘РёСЃРµРєС†РёСЏ: glam 0.31.1, 0.32.1, 0.33.0, 0.33.7 РґР°СЋС‚ СЃС‚Р°СЂС‹Рµ С…РµС€Рё, 0.33.8 Рё 0.33.12 вЂ” РЅРѕРІС‹Рµ. РљРѕРґ РїРѕРґ СЃС‚Р°СЂРѕРµ РїРѕРІРµРґРµРЅРёРµ РЅРµ РїРѕРґРіРѕРЅСЏР»СЃСЏ.
 
-Детерминизм на glam 0.33.12: два прогона подряд, `RAYON_NUM_THREADS=1` и `=8` дают одинаковый вывод (тест сам строит пул из 4 потоков; независимость от числа потоков отдельно проверяют тесты `thread_count_does_not_change_any_tick` и др.).
+Р”РµС‚РµСЂРјРёРЅРёР·Рј РЅР° glam 0.33.12: РґРІР° РїСЂРѕРіРѕРЅР° РїРѕРґСЂСЏРґ, `RAYON_NUM_THREADS=1` Рё `=8` РґР°СЋС‚ РѕРґРёРЅР°РєРѕРІС‹Р№ РІС‹РІРѕРґ (С‚РµСЃС‚ СЃР°Рј СЃС‚СЂРѕРёС‚ РїСѓР» РёР· 4 РїРѕС‚РѕРєРѕРІ; РЅРµР·Р°РІРёСЃРёРјРѕСЃС‚СЊ РѕС‚ С‡РёСЃР»Р° РїРѕС‚РѕРєРѕРІ РѕС‚РґРµР»СЊРЅРѕ РїСЂРѕРІРµСЂСЏСЋС‚ С‚РµСЃС‚С‹ `thread_count_does_not_change_any_tick` Рё РґСЂ.).
 
 ```
 HASH scenario_90 tick=30 voxels=17d746875aa6b48d granular=77b4066d19f17f96 grains=1eeddb94483008b6 body=332a2d63d3097f35 machines=4e737b7d2f4717cd tools=54e861855a274d14 meteors=8ab10b85cd895005 total=b18f87d549271e78
@@ -60,9 +60,9 @@ HASH rail_200 tick=150 voxels=60090d44ba12ab91 granular=9f821f59dca4b9ef grains=
 HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=dfe94d7dafabf334 body=fe09b5623bfe64e3 machines=36e088aa57a837ea tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=f32897e61b0ddd7a
 ```
 
-## Эталон для Bevy после обновления из main (`e2c3e70`)
+## Р­С‚Р°Р»РѕРЅ РґР»СЏ Bevy РїРѕСЃР»Рµ РѕР±РЅРѕРІР»РµРЅРёСЏ РёР· main (`e2c3e70`)
 
-Ветка `Bevy` перенесена на `main` `e2c3e70`. **Сверка идёт с этим блоком.** От предыдущего блока отличается только `machines` (и `total`): в `main` появилась задержка стройки зданий (`68e8856`, таймер `build_ticks` входит в состояние машин). Остальные подсистемы совпали бит-в-бит.
+Р’РµС‚РєР° `Bevy` РїРµСЂРµРЅРµСЃРµРЅР° РЅР° `main` `e2c3e70`. **РЎРІРµСЂРєР° РёРґС‘С‚ СЃ СЌС‚РёРј Р±Р»РѕРєРѕРј.** РћС‚ РїСЂРµРґС‹РґСѓС‰РµРіРѕ Р±Р»РѕРєР° РѕС‚Р»РёС‡Р°РµС‚СЃСЏ С‚РѕР»СЊРєРѕ `machines` (Рё `total`): РІ `main` РїРѕСЏРІРёР»Р°СЃСЊ Р·Р°РґРµСЂР¶РєР° СЃС‚СЂРѕР№РєРё Р·РґР°РЅРёР№ (`68e8856`, С‚Р°Р№РјРµСЂ `build_ticks` РІС…РѕРґРёС‚ РІ СЃРѕСЃС‚РѕСЏРЅРёРµ РјР°С€РёРЅ). РћСЃС‚Р°Р»СЊРЅС‹Рµ РїРѕРґСЃРёСЃС‚РµРјС‹ СЃРѕРІРїР°Р»Рё Р±РёС‚-РІ-Р±РёС‚.
 
 ```
 HASH scenario_90 tick=30 voxels=17d746875aa6b48d granular=77b4066d19f17f96 grains=1eeddb94483008b6 body=332a2d63d3097f35 machines=e2ee5f7fc4fc3f6a tools=54e861855a274d14 meteors=8ab10b85cd895005 total=3988dc26504d398f
@@ -78,4 +78,24 @@ HASH rail_200 tick=50 voxels=f61e6a90de4b508a granular=6fc3e63add33e693 grains=1
 HASH rail_200 tick=100 voxels=8f858bc90e7e5a67 granular=256e19cf83a20360 grains=1eeddb94483008b6 body=b72179c2bdcf46a2 machines=9476b4774ec1e10c tools=00e12fdfd223eb70 meteors=7606f7af841484ae total=370b7ddd5558c903
 HASH rail_200 tick=150 voxels=60090d44ba12ab91 granular=9f821f59dca4b9ef grains=1eeddb94483008b6 body=79525b49cc6c09d2 machines=0498440132b9ad6f tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=2fcd20b50104d8b1
 HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=dfe94d7dafabf334 body=fe09b5623bfe64e3 machines=a75ab6a263f2ffbf tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=dc5a666b507b58d0
+```
+
+## Эталон для правил версии 3
+
+Обновлены размеры буровой, рельсов и портов. Во всех четырёх сценариях есть буровая, поэтому изменились хеши машин и результаты добычи. В rail_200 центры контейнеров разнесены с 12,8 до 19,2 м, чтобы между увеличенными депо осталось место для пути. Старые значения сохранены выше.
+
+```
+HASH scenario_90 tick=30 voxels=17d746875aa6b48d granular=77b4066d19f17f96 grains=1eeddb94483008b6 body=332a2d63d3097f35 machines=db8ee64becaafeb9 tools=54e861855a274d14 meteors=8ab10b85cd895005 total=b91e96f102dff545
+HASH scenario_90 tick=60 voxels=f1c5a16a8fa2dc62 granular=aae7f975bc32006a grains=1eeddb94483008b6 body=9957f8010772d3e9 machines=98b85b9a1592e5fa tools=2b23c647a4662cd5 meteors=cdce56bdac710cf5 total=6018c91c5c1fbdc6
+HASH scenario_90 tick=90 voxels=f77e5cf60a05b3f5 granular=d165124fae5533a1 grains=1eeddb94483008b6 body=f9f2c314b1465590 machines=4f01e1b854f181e5 tools=38eaa3195d2fb34c meteors=72a4ded2195365bb total=4ad7808f2cd1fc75
+HASH scenario_budget7_60 tick=20 voxels=15f0191bfa96bef6 granular=cfeb4d7c27825779 grains=1eeddb94483008b6 body=12bb22dda7259adc machines=c05aa7dd52afb71e tools=e686cede7df6d9c0 meteors=a68829a8a2d2ca72 total=e222cf1b7c6cfadc
+HASH scenario_budget7_60 tick=40 voxels=a848d2a4a7929161 granular=d5cd220e302e67a1 grains=1eeddb94483008b6 body=4997338809583203 machines=268529db1619501d tools=e63178456c201f0b meteors=1f80a543d4dfda57 total=8ebc99e149c4da66
+HASH scenario_budget7_60 tick=60 voxels=a9fe30ccc59e0439 granular=e17838a1b29bd7b3 grains=1eeddb94483008b6 body=6813b07737b51e08 machines=b148a18bac1e5f52 tools=3d2890db59ae5cf1 meteors=cdce56bdac710cf5 total=0736d85d2fbcb4e6
+HASH throw_45 tick=15 voxels=83d31077d95db5f1 granular=a253ca46c9bd47c7 grains=1eeddb94483008b6 body=e1161b973bf68af2 machines=830b6ad677d96642 tools=f24f25be07f45c7f meteors=c96b246aec10dfd7 total=fdf0b17d1348fc95
+HASH throw_45 tick=30 voxels=17d746875aa6b48d granular=77b4066d19f17f96 grains=1eeddb94483008b6 body=332a2d63d3097f35 machines=db8ee64becaafeb9 tools=54e861855a274d14 meteors=8ab10b85cd895005 total=b91e96f102dff545
+HASH throw_45 tick=45 voxels=77e6ebbdd77ae19d granular=3bf3f7f2c8affa10 grains=1eeddb94483008b6 body=1da2bc19039a0dcf machines=88cee0ecbcb741a5 tools=5fad2b1ad7e25bc2 meteors=b5edba8ab8c057e9 total=43210d75db7f3e1b
+HASH rail_200 tick=50 voxels=8b88378e69458dce granular=e6203acc31edb956 grains=1eeddb94483008b6 body=5b2647596b39c6a7 machines=101deb93e9326de1 tools=297eb5b37041d01c meteors=ebc7a95d4d7cbe1a total=c0c11dadb4575da0
+HASH rail_200 tick=100 voxels=caa976aadfe97096 granular=5f29f5bb98223780 grains=1eeddb94483008b6 body=dfb2b033dc69cd2b machines=79e1c4343196b72d tools=d916d640d0f78358 meteors=7606f7af841484ae total=46dcd705ae3c253d
+HASH rail_200 tick=150 voxels=80ba795096ef9e54 granular=d31a5edfe93ce139 grains=1eeddb94483008b6 body=30b1b88f1b5db641 machines=2cb5f3fd51166259 tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=09f8b43cae40cec5
+HASH rail_200 tick=200 voxels=be69969c730717d8 granular=a22e6e10b51ae742 grains=d4c7c29120f55c71 body=ed1fc0bbbfc9b5bd machines=c0ca90c00e338f34 tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=b82bcab72b4f777a
 ```

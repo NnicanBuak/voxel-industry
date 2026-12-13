@@ -235,15 +235,15 @@ fn rail_scenario() -> (AuthoritativeSim, Vec3) {
     let mut y = state.world.size_voxels() - 1;
     while y > 0 && state.world.get(IVec3::new(centre.x, y, centre.z)) == vi_core::AIR { y -= 1; }
     let rock = state.world.get(IVec3::new(centre.x, y - 3, centre.z));
-    // Flat 6 m x 18 m pad of rock under open sky, away from the drill and the sand pile.
+    // Flat 6 m x 26 m pad of rock under open sky, away from the drill and the sand pile.
     let pad = IVec3::new(centre.x, y, centre.z + 400);
-    for z in -90..90 { for x in -30..30 {
+    for z in -130..130 { for x in -30..30 {
         for dy in -6..0 { state.world.set(pad + IVec3::new(x, dy, z), rock); }
         for dy in 0..40 { state.world.set(pad + IVec3::new(x, dy, z), vi_core::AIR); }
     } }
-    let origin = Vec3::new(pad.x as f32 + 0.5, pad.y as f32 + 10.0, pad.z as f32 - 63.5);
+    let origin = Vec3::new(pad.x as f32 + 0.5, pad.y as f32 + 10.0, pad.z as f32 - 95.5);
     let a = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
-    let b = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin + Vec3::Z * 128.0, Quat::IDENTITY)).unwrap();
+    let b = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin + Vec3::Z * 192.0, Quat::IDENTITY)).unwrap();
     state.machines.inventory_add(a, regolith, 60, &materials);
     let from = RailEndpoint::Port { machine: a, kind: PortKind::Output };
     let to = RailEndpoint::Port { machine: b, kind: PortKind::Input };
@@ -275,7 +275,7 @@ fn a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count() {
 #[test]
 fn bevy_replays_match_the_reference_ticks() {
     let reference = include_str!("../../../docs/bevy-migration/baseline-hashes.md")
-        .split_once("## Эталон для Bevy после обновления из main (`e2c3e70`)")
+        .split_once("## Эталон для правил версии 3")
         .expect("Bevy reference section").1;
     let expected: Vec<_> = reference.lines().take_while(|line| !line.starts_with("## "))
         .filter(|line| line.starts_with("HASH ")).collect();

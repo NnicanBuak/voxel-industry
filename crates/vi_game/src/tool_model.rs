@@ -637,6 +637,20 @@ impl ToolPalette {
         }
     }
 
+    pub fn append_beacon(&self, out: &mut Vec<ObjectInstance>, position: Vec3, up: Vec3, seconds: f32) {
+        let rotation = Quat::from_rotation_arc(Vec3::Y, up.normalize_or(Vec3::Y));
+        let scale = 0.30 * vi_core::units::VOXELS_PER_METRE / 6.0;
+        let basis = Basis { origin: position - rotation * Vec3::Y * (3.0 * scale),
+            right: rotation * Vec3::X, up: rotation * Vec3::Y, forward: rotation * -Vec3::Z };
+        for mut piece in beacon_parts(-seconds, seconds <= 15.0) {
+            for axis in 0..3 {
+                piece.min[axis] *= scale;
+                piece.max[axis] *= scale;
+            }
+            self.push(out, &basis, &piece, 0.0, 0);
+        }
+    }
+
     pub fn append_rock(&self, out: &mut Vec<ObjectInstance>, position: Vec3, radius_m: f32) {
         let r = radius_m * vi_core::units::VOXELS_PER_METRE;
         for (offset, half, material) in [
@@ -678,6 +692,30 @@ impl ToolPalette {
     }
 }
 
+/// Three illuminated bands chase upward. Keep the world light steady between
+/// warning flashes so the light field does not need rebuilding every frame.
+pub fn beacon_dim(seconds: f32) -> bool {
+    seconds <= 15.0 && seconds.rem_euclid(1.0) < 0.25
+}
+
+fn beacon_parts(time: f32, warning: bool) -> [Part; 7] {
+    let band = |i: usize| {
+        let y = 0.95 + i as f32 * 1.44;
+        let phase = (time * 0.75 - i as f32 / 3.0).rem_euclid(1.0);
+        let paint = if warning && beacon_dim(-time) { Paint::Dark }
+            else if phase < 0.33 { if warning { Paint::Spark } else { Paint::Glow } }
+            else { Paint::Green };
+        part([-2.47, y, -2.47], [2.47, y + 1.14, 2.47], paint)
+    };
+    [
+        part([-3.0, 0.0, -3.0], [3.0, 0.76, 3.0], Paint::Frame),
+        part([-2.27, 0.76, -2.27], [2.27, 5.24, 2.27], Paint::Dark),
+        band(0), band(1), band(2),
+        part([-3.0, 5.24, -3.0], [3.0, 5.84, 3.0], Paint::Metal),
+        part([-1.45, 5.84, -1.45], [1.45, 6.0, 1.45], if warning { Paint::Spark } else { Paint::Green }),
+    ]
+}
+
 /// Parts of the held tool in model voxels, including the ones that show its state.
 fn held_parts(held: HeldTool) -> Vec<Part> {
     let level = held.level.clamp(1, 4);
@@ -715,7 +753,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             }
             parts
         }
-        Tool::LightCube => vec![part([-3.0, 0.0, -3.0], [3.0, 6.0, 3.0], Paint::Green)],
+        Tool::LightCube => beacon_parts(held.time, false).to_vec(),
         Tool::Build(_) | Tool::Rail(_) => {
             let (stripe, lens) = match held.tool {
                 _ => (Paint::Frame, Paint::Glow),
@@ -779,6 +817,17 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn beacon_chases_and_only_flashes_during_the_last_fifteen_seconds() {
+        assert!(!beacon_dim(16.1));
+        assert!(beacon_dim(14.1));
+        assert!(!beacon_dim(14.6));
+        let a = beacon_parts(0.0, false);
+        let b = beacon_parts(0.5, false);
+        assert!(a.iter().zip(b).any(|(x, y)| x.paint != y.paint));
+        assert!(beacon_parts(-14.1, true)[2..5].iter().all(|p| p.paint == Paint::Dark));
     }
 
     #[test]

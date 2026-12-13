@@ -1,0 +1,262 @@
+use super::*;
+use vi_world::test_util::small_world;
+
+fn scene(kind: MachineKind) -> (VoxelWorld, MachineSystem, Vec3, u32) {
+    let mut world = small_world(96);
+    let mut machines = MachineSystem::new(world.materials()).unwrap();
+    let origin = world.center() + Vec3::Y * 140.0;
+    let p = Placement::new(kind, origin, Quat::IDENTITY);
+    let id = machines.place(&mut world, p).unwrap();
+    assert_eq!(machines.place(&mut world, p), Err(PlaceError::Overlap));
+    assert!(machines
+        .model_colliders()
+        .any(|b| b.center == machines.bounds(&p).center));
+    assert!(machines
+        .rail_ports()
+        .iter()
+        .any(|port| port.machine == id && port.kind == PortKind::Output));
+    (world, machines, origin, id)
+}
+
+fn support(world: &mut VoxelWorld, origin: Vec3, z_range: std::ops::RangeInclusive<i32>) {
+    let rock = world.materials().id("breccia").unwrap();
+    for z in z_range {
+        world.set(origin.as_ivec3() + IVec3::new(0, -1, z), rock);
+    }
+}
+
+#[test]
+fn excavator_yields_to_driver_then_resumes_and_preserves_cargo() {
+    let (mut world, mut m, origin, id) = scene(MachineKind::Excavator);
+    let cell = origin.as_ivec3() + IVec3::new(0, -1, -78);
+    let rock = world.materials().id("breccia").unwrap();
+    let rubble = world.materials().id("breccia_rubble").unwrap();
+    world.set(cell, rock);
+    assert_eq!(
+        m.rig_at_ray(origin + Vec3::Y * 15.0 + Vec3::Z * 40.0, Vec3::NEG_Z, 30.0),
+        Some(id)
+    );
+    assert!(m.control_rig(
+        id,
+        RigControl {
+            turn: 1,
+            ..Default::default()
+        }
+    ));
+    m.tick(&mut world);
+    assert_eq!(world.get(cell), rock);
+    assert!(m.rig_pose(id).unwrap().yaw > 0.0);
+    m.tick(&mut world);
+    assert_eq!(world.get(cell), AIR);
+    assert_eq!(m.cargo(world.materials()).len(), 1);
+    let pose = m.rig_pose(id);
+    m.restore_state(&mut world, m.save_state());
+    assert_eq!(m.rig_pose(id), pose);
+    assert_eq!(m.inventory_take(id, rubble, 2), 1);
+    assert!(m.cargo(world.materials()).is_empty());
+}
+
+#[test]
+fn excavator_finishes_each_layer_and_preserves_compressed_mass() {
+    let (mut world, mut m, origin, id) = scene(MachineKind::Excavator);
+    let top = origin.as_ivec3() + IVec3::new(0, -1, -78);
+    let bottom = top - IVec3::Y;
+    let compressed = world.materials().id("compressed_regolith").unwrap();
+    let loose = world.materials().id("regolith").unwrap();
+    world.set(top, compressed);
+    world.set(bottom, compressed);
+
+    let State::Rig(rig) = &mut m.machines[0].state else {
+        unreachable!()
+    };
+    rig.items.insert(loose, CAPACITY - 2);
+    m.tick(&mut world);
+    assert_eq!(world.get(top), compressed);
+    assert_eq!(m.inventory_take(id, loose, CAPACITY), CAPACITY - 2);
+
+    m.tick(&mut world);
+    assert_eq!(world.get(top), AIR);
+    assert_eq!(world.get(bottom), compressed);
+    assert_eq!(m.inventory_take(id, loose, 10), 3);
+
+    // Taking the controls changes the tool pose without advancing the automatic sweep.
+    for _ in 0..15 {
+        m.control_rig(
+            id,
+            RigControl {
+                turn: 1,
+                drive: -1,
+                dig: true,
+            },
+        );
+        m.tick(&mut world);
+    }
+    assert!(m.rig_pose(id).unwrap().radius_m < OUTER);
+    m.tick(&mut world);
+    assert_eq!(m.rig_pose(id).unwrap().radius_m, OUTER);
+    for _ in 0..1_799 {
+        m.tick(&mut world);
+    }
+    assert_eq!(world.get(bottom), AIR);
+    assert_eq!(m.inventory_take(id, loose, 10), 3);
+}
+
+#[test]
+fn tunnel_drill_moves_ownership_only_when_face_is_clear() {
+    let (mut world, mut m, origin, id) = scene(MachineKind::TunnelDrill);
+    support(&mut world, origin, -69..=67);
+    let rock = world.materials().id("breccia").unwrap();
+    let front = origin.as_ivec3() + IVec3::new(0, 4, -68);
+    let rear = origin.as_ivec3() + IVec3::new(0, 4, 66);
+    world.set(front, rock);
+    let mut cmd = RigControl {
+        drive: 1,
+        ..Default::default()
+    };
+    m.control_rig(id, cmd);
+    m.tick(&mut world);
+    assert_eq!(m.rig_pose(id).unwrap().origin, origin);
+    assert_eq!(m.target_machine(rear).unwrap().0, id);
+    cmd.dig = true;
+    m.control_rig(id, cmd);
+    m.tick(&mut world);
+    assert_eq!(m.rig_pose(id).unwrap().origin, origin - Vec3::Z);
+    assert_eq!(world.get(front), AIR);
+    assert_eq!(m.target_machine(front).unwrap().0, id);
+    assert!(m.target_machine(rear).is_none());
+    m.tick(&mut world);
+    assert!(!m.rig_pose(id).unwrap().working);
+}
+
+#[test]
+fn tunnel_drill_stops_at_the_edge_without_mining_ahead() {
+    let (mut world, mut m, origin, id) = scene(MachineKind::TunnelDrill);
+    let solid = world.materials().id("breccia").unwrap();
+    let face = origin.as_ivec3() + IVec3::new(0, 4, -68);
+    world.set(face, solid);
+    support(&mut world, origin, -67..=67);
+
+    for _ in 0..4 {
+        m.control_rig(
+            id,
+            RigControl {
+                drive: 1,
+                dig: true,
+                ..Default::default()
+            },
+        );
+        m.tick(&mut world);
+    }
+    assert_eq!(m.rig_pose(id).unwrap().origin, origin);
+    assert!(!m.rig_pose(id).unwrap().working);
+    assert_eq!(world.get(face), solid);
+    assert!(m.cargo(world.materials()).is_empty());
+
+    support(&mut world, origin, -68..=-68);
+    m.control_rig(
+        id,
+        RigControl {
+            drive: 1,
+            dig: true,
+            ..Default::default()
+        },
+    );
+    m.tick(&mut world);
+    assert_eq!(m.rig_pose(id).unwrap().origin, origin - Vec3::Z);
+    assert_eq!(world.get(face), AIR);
+}
+
+#[test]
+fn crusher_advances_and_lights_the_roof() {
+    let (mut world, mut m, origin, id) = scene(MachineKind::Crusher);
+    support(&mut world, origin, -55..=15);
+    let start = origin.as_ivec3();
+    let rock = world.materials().id("breccia").unwrap();
+    let light = world.materials().id("light_cube_green").unwrap();
+    world.set(start + IVec3::new(0, 1, -16), rock);
+    for _ in 0..120 {
+        m.tick(&mut world);
+    }
+    assert_eq!(m.rig_pose(id).unwrap().origin, origin - Vec3::Z * 40.0);
+    assert_eq!(world.get(start + IVec3::new(0, 25, -52)), light);
+    assert_eq!(m.cargo(world.materials()).len(), 1);
+    for _ in 0..6 {
+        m.tick(&mut world);
+    }
+    assert_eq!(m.rig_pose(id).unwrap().origin, origin - Vec3::Z * 40.0);
+    assert!(!m.rig_pose(id).unwrap().working);
+}
+
+#[test]
+fn collector_picks_up_loose_material_and_unloads_into_carts() {
+    use crate::rail::{RailBuild, RailEndpoint, RailLane};
+    use crate::rail_geometry::RailMode;
+
+    let (mut world, mut m, origin, id) = scene(MachineKind::Collector);
+    let mat = world.materials().id("regolith").unwrap();
+    let receiver_origin = origin + Vec3::Z * 150.0;
+    let receiver = m
+        .place(
+            &mut world,
+            Placement::new(MachineKind::Container, receiver_origin, Quat::IDENTITY),
+        )
+        .unwrap();
+    support(&mut world, origin, 40..=90);
+    let grain = origin.as_ivec3() + IVec3::Y * 30;
+    world.set(grain, mat);
+    for _ in 0..40 {
+        m.tick(&mut world);
+    }
+    assert_eq!(world.get(grain), AIR);
+
+    let from = RailEndpoint::Port {
+        machine: id,
+        kind: PortKind::Output,
+    };
+    let to = RailEndpoint::Port {
+        machine: receiver,
+        kind: PortKind::Input,
+    };
+    let plan = m
+        .rail_plan(
+            &world,
+            RailBuild::Section {
+                from,
+                to,
+                mode: RailMode::Straight,
+            },
+        )
+        .unwrap();
+    m.rail_commit(&world, plan).unwrap();
+    let section = m.rails().sections()[0].id;
+    let plan = m
+        .rail_plan(
+            &world,
+            RailBuild::Cart {
+                section,
+                distance_m: 0.0,
+                lane: RailLane::Lower,
+            },
+        )
+        .unwrap();
+    m.rail_commit(&world, plan).unwrap();
+
+    let mut travelled = false;
+    let mut delivered = false;
+    for _ in 0..600 {
+        m.tick(&mut world);
+        travelled |= m
+            .rails()
+            .carts()
+            .iter()
+            .any(|cart| cart.cargo.get(&mat) == Some(&1));
+        delivered = m.inventory_take(receiver, mat, 1) == 1;
+        if delivered {
+            break;
+        }
+    }
+    assert!(travelled);
+    assert!(delivered);
+    assert_eq!(m.inventory_take(id, mat, 1), 0);
+    assert!(m.cargo(world.materials()).is_empty());
+}

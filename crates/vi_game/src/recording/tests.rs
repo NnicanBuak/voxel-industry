@@ -103,8 +103,9 @@ fn a_world_that_already_ran_starts_from_a_snapshot() {
     let dir = temp_dir("snapshot");
     let mut game = new_game();
     game.start_background_simulation().unwrap();
-    // Run a while before recording, so the world is no longer new.
-    for _ in 0..40 {
+    // Wait for an actual worker result even under parallel test load.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while game.completed_ticks() == 0 && std::time::Instant::now() < deadline {
         game.update(1.0 / 30.0, &PlayerFrame::default()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
     }

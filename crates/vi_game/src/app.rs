@@ -877,6 +877,18 @@ impl App {
             }
             return;
         }
+        if code == KeyCode::Escape && !self.graphics_menu_open && !self.game.menu_open() {
+            if self.game.controlled_rig().is_some() {
+                self.game.toggle_rig();
+                self.reset_frame_input();
+                return;
+            }
+            if matches!(self.game.tools.tool, Tool::Build(_) | Tool::Rail(_)) {
+                self.game.tools.select(Tool::Empty);
+                self.game.cancel_remove();
+                return;
+            }
+        }
         if code == KeyCode::Escape
             && !self.graphics_menu_open
             && self.main_menu.is_some()
@@ -891,6 +903,7 @@ impl App {
         }
         if code == KeyCode::Escape {
             if self.game.menu_open() {
+                self.game.build_menu_open = false;
                 self.game.rocket_menu_open = false;
                 self.game.research_menu_open = false;
                 self.game.drone_menu_open = false;
@@ -929,14 +942,37 @@ impl App {
             }
             return;
         }
+        if self.game.controlled_rig().is_some() && code != KeyCode::KeyE && code != KeyCode::KeyP {
+            return;
+        }
+        if code == KeyCode::Tab && !self.keys.alt_pressed() && (self.game.build_menu_open || !self.game.menu_open()) {
+            self.game.build_menu_open = !self.game.build_menu_open;
+            self.game.cancel_remove();
+            self.reset_frame_input();
+            self.set_grab(!self.game.build_menu_open && self.focused);
+            return;
+        }
+        if code == KeyCode::KeyI && self.game.machine_menu_cell.take().is_some() {
+            self.set_grab(self.focused);
+            return;
+        }
+        if code == KeyCode::KeyI && !self.game.menu_open() && self.game.toggle_machine_menu() {
+            self.set_grab(false);
+            return;
+        }
         if code == KeyCode::KeyE {
             if self.game.menu_open() {
+                self.game.build_menu_open = false;
                 self.game.rocket_menu_open = false;
                 self.game.research_menu_open = false;
                 self.game.drone_menu_open = false;
                 self.game.machine_menu_cell = None;
                 self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
+                return;
+            }
+            if !matches!(self.game.tools.tool, Tool::Build(_) | Tool::Rail(_)) && self.game.toggle_rig() {
+                self.reset_frame_input();
                 return;
             }
             if self.game.pickup_reward() { return; }
@@ -1013,15 +1049,7 @@ impl App {
             return;
         }
         match code {
-            KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
-            // Alt+Tab belongs to the window manager.
-            KeyCode::Tab if !self.keys.alt_pressed() => {
-                self.game.tools.toggle_build_menu();
-                if !self.game.tools.build_menu {
-                    self.game.cancel_remove();
-                }
-            }
-            // Demolition belongs to the build menu; with hand tools out F does nothing.
+            KeyCode::KeyX => self.game.tools.select(Tool::Empty),
             KeyCode::KeyF if self.grabbed => self.game.press_remove(),
             KeyCode::KeyB if self.grabbed => self.game.flashlight = !self.game.flashlight,
             KeyCode::F7 if debug_hotkeys() => self.game.player.noclip = !self.game.player.noclip,
@@ -1085,8 +1113,8 @@ impl App {
             scene.zoom(steps as f32);
             return;
         }
-        if self.game.menu_open() { return; }
-        if matches!(self.game.tools.tool, Tool::Build(_)) {
+        if self.game.menu_open() || self.game.controlled_rig().is_some() { return; }
+        if matches!(self.game.tools.tool, Tool::Build(_) | Tool::Rail(_)) {
             // The wheel turns the building about local gravity; Alt selects the fine step.
             let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
             let fine = self.keys.alt_pressed();
@@ -1795,7 +1823,8 @@ impl App {
             for index in actions.reward_toggles.drain(..) {
                 self.game.queue_reward_toggle(index);
             }
-            if actions.close_rocket_menu {
+            if actions.close_rocket_menu || actions.close_build_menu {
+                self.game.build_menu_open = false;
                 self.game.rocket_menu_open = false;
                 self.game.research_menu_open = false;
                 self.game.drone_menu_open = false;
@@ -1956,7 +1985,7 @@ impl ApplicationHandler for App {
                     self.game.release_remove();
                 }
                 if event.state == ElementState::Pressed && !event.repeat && !is_synthetic
-                    && (self.grabbed || !egui_response.consumed)
+                    && (self.grabbed || !egui_response.consumed || (code == KeyCode::Tab && self.game.build_menu_open))
                 {
                     self.on_key_pressed(code);
                 }

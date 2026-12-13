@@ -190,6 +190,31 @@ impl RailSystem {
         if result.carts.iter().any(|c| result.route(c.section).is_none()) { return Err(RailBuildError::IncompleteLine); }
         Ok(result)
     }
+    /// A broken route cannot host carts, including ones hidden in the depot.
+    /// Preflight the entire edit before changing endpoints or retiring empty carts.
+    pub(crate) fn clear_empty_carts(&mut self, sections: &[u32]) -> Result<(), RailBuildError> {
+        if self.carts.iter().any(|c| sections.contains(&c.section) && c.cargo.values().any(|&v| v > 0)) {
+            return Err(RailBuildError::InUse);
+        }
+        self.carts.retain(|c| !sections.contains(&c.section));
+        Ok(())
+    }
+
+    pub(crate) fn detach_machine(&mut self, id: u32) -> Result<(), RailBuildError> {
+        let owns = |e: RailEndpoint| matches!(e, RailEndpoint::Port { machine, .. } if machine == id);
+        if !self.contains_machine(id) { return Ok(()); }
+        let affected: Vec<_> = self.sections.iter().filter(|s| owns(s.from) || owns(s.to))
+            .flat_map(|s| self.component(s.id)).collect();
+        self.clear_empty_carts(&affected)?;
+        for section in &mut self.sections {
+            if owns(section.from) { section.from = RailEndpoint::Ground { anchor: section.anchors.0 }; }
+            if owns(section.to) { section.to = RailEndpoint::Ground { anchor: section.anchors.1 }; }
+        }
+        self.turnarounds.retain(|&e| !owns(e));
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
     pub(crate) fn contains_machine(&self, id: u32) -> bool {
         self.sections.iter().any(|s| [s.from, s.to].iter().any(|e| matches!(e, RailEndpoint::Port { machine, .. } if *machine == id))) ||
             self.turnarounds.iter().any(|e| matches!(e, RailEndpoint::Port { machine, .. } if *machine == id))

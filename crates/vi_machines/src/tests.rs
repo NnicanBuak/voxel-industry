@@ -206,7 +206,7 @@ fn ground_drill_uses_model_sized_hull_and_output() {
     let rotation = Quat::from_rotation_y(0.3);
     let p = Placement::new(MachineKind::Drill, origin, rotation);
     let bounds = machines.bounds(&p);
-    assert!((bounds.half_extents * 2.0 - Vec3::new(vox(6.0), vox(3.9), vox(6.1))).length() < 0.001);
+    assert!((bounds.half_extents * 2.0 - Vec3::new(vox(4.9), vox(10.5), vox(4.9))).length() < 0.001);
     let id = machines.place(&mut world, p).unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
     let inside = origin + rotation * Vec3::new(vox(0.7), vox(2.0), vox(1.1));
@@ -216,7 +216,7 @@ fn ground_drill_uses_model_sized_hull_and_output() {
     let hit = machines.raycast_model(eye, rotation * Vec3::NEG_Z, vox(10.0)).unwrap();
     assert_eq!(machines.target_machine(hit.cell).unwrap().0, id);
     let (output, _) = machines.output_block(id).unwrap();
-    assert!(output.distance(origin + rotation * Vec3::Z * vox(3.05 + DRILL_BORE_M * 0.5)) < 0.001);
+    assert!(output.distance(origin + rotation * Vec3::Z * vox(2.45 + DRILL_BORE_M * 0.5)) < 0.001);
     let state = machines.save_state();
     // Emulate the obsolete solid body in an older save.
     world.set(inside.floor().as_ivec3(), hull);
@@ -250,9 +250,9 @@ fn drill_preview_and_build_reject_a_rig_buried_past_the_limit() {
     machines.grant_everything();
     let ground = ground_point(&world, IVec3::ZERO);
     level_ground(&mut world, ground, 6.0, ground.y);
-    // A shelf of regolith over the whole footprint, 2.25 m of the rig's 3.9 m height.
+    // Cover half the height of the current model across the entire footprint.
     let regolith = world.materials().require("regolith").unwrap();
-    let shelf = vox(1.5 * vi_core::units::BUILDING_SCALE).round() as i32;
+    let shelf = vox(MachineKind::Drill.size_m(0.0).y * 0.5).round() as i32;
     for z in -38..=38 {
         for x in -38..=38 {
             for y in 0..shelf {
@@ -1284,7 +1284,7 @@ fn buildings_are_one_and_a_half_times_larger_but_the_launch_site_is_not() {
     assert!((container_bounds.half_extents * voxel_m()).abs_diff_eq(old_container * 1.5 * 0.5, 1e-3));
     let drill = Placement::new(MachineKind::Drill, floor, Quat::IDENTITY);
     let drill_bounds = machines.bounds(&drill);
-    assert!((drill_bounds.half_extents.x * voxel_m() - 3.0).abs() < 0.1, "drill footprint {:?}", drill_bounds.half_extents);
+    assert!((drill_bounds.half_extents.x * voxel_m() - 2.45).abs() < 0.01, "drill footprint {:?}", drill_bounds.half_extents);
 
     // The crater capsule and its pad are unchanged by the scale.
     let mut world = moon_world(640);

@@ -19,6 +19,7 @@ struct Pilot(Player);
 struct Prop {
     name: &'static str,
     model: ModelInstance,
+    animation_started_at: f64,
     anchor: Vec3,
     up: Vec3,
     yaw: f32,
@@ -216,6 +217,10 @@ fn extract(
     frame.models.clear();
     for prop in &props {
         let mut m = prop.model.clone();
+        if m.animation.is_some() {
+            m.time = (time.elapsed_secs_f64() - prop.animation_started_at).max(0.0) as f32;
+            m.looping = true;
+        }
         let rot = Quat::from_rotation_arc(Vec3::Y, prop.up)
             * Quat::from_rotation_y(prop.yaw.to_radians());
         m.transform = Mat4::from_scale_rotation_translation(
@@ -226,8 +231,13 @@ fn extract(
         frame.models.push(m);
     }
 }
-const MODELS: [(&str, &str, f32); 6] = [
-    ("Бур", "drill", 24.),
+const MODELS: &[(&str, &str, f32)] = &[
+    ("Буровая установка", "drill", 104.),
+    ("Тоннельная дрель", "tunnel_drill", 30.),
+    ("Экскаватор", "excavator", 77.),
+    ("Дробитель", "crusher", 15.),
+    ("Собиратель", "collector", 30.),
+    ("Транспортёр", "transporter", 30.),
     ("Дрон", "drone", 8.),
     ("Игрок", "human", 18.),
     ("Ракета", "rocket", 65.),
@@ -250,10 +260,11 @@ fn place(
         cache[index] = Some(Arc::new(ModelAsset::load(path)?));
     }
     let asset = cache[index].as_ref().unwrap().clone();
-    let (min, max) = asset
-        .bounds()
-        .ok_or_else(|| anyhow::anyhow!("Нет геометрии"))?;
-    let center = (max + min) * 0.5;
+    // The excavator's cable has a skin: its untransformed mesh sits far above the boom.
+    let mut points = asset.posed_points(None, 0.0, false, None).into_iter();
+    let first = points.next().ok_or_else(|| anyhow::anyhow!("Нет геометрии"))?;
+    let (min, max) = points.fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
+    let center = if file == "excavator" { Vec3::ZERO } else { (max + min) * 0.5 };
     let model = ModelInstance {
         asset,
         transform: Mat4::IDENTITY,
@@ -268,6 +279,7 @@ fn place(
     Ok(Prop {
         name,
         model,
+        animation_started_at: 0.0,
         anchor: hit.point,
         up: (hit.point - world.center()).normalize(),
         yaw: 0.,
@@ -314,9 +326,10 @@ fn panel(
     mut commands: Commands,
     mut selection: ResMut<Selection>,
     mut props: Query<(Entity, &mut Prop)>,
-    mut cache: Local<[Option<Arc<ModelAsset>>; 6]>,
+    mut cache: Local<[Option<Arc<ModelAsset>>; MODELS.len()]>,
     report: Res<VoxelRenderReport>,
     timing: Res<Timing>,
+    time: Res<Time>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     ctx.debug_painter().circle_stroke(
@@ -423,6 +436,22 @@ fn panel(
                     selection.0 = Some(e);
                 }
                 if selection.0 == Some(e) {
+                    let model = &mut prop.model;
+                    if !model.asset.animations.is_empty() {
+                        let previous_clip = model.animation;
+                        let label = previous_clip.map_or("Статично", |i| model.asset.animations[i].name.as_str());
+                        egui::ComboBox::from_id_salt(("clip", e))
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut model.animation, None, "Статично");
+                                for (i, clip) in model.asset.animations.iter().enumerate() {
+                                    ui.selectable_value(&mut model.animation, Some(i), &clip.name);
+                                }
+                            });
+                        if model.animation != previous_clip {
+                            prop.animation_started_at = time.elapsed_secs_f64();
+                        }
+                    }
                     ui.add(egui::Slider::new(&mut prop.yaw, -180.0..=180.).text("Поворот"));
                     ui.add(
                         egui::Slider::new(&mut prop.lift, -5.0..=60.0).text("Высота в вокселях"),
@@ -513,10 +542,19 @@ mod tests {
     fn preview_props_land_on_ground() {
         let world = vi_world::test_util::moon_world(160);
         let p = camera(&world, 28., -0.85);
-        let mut cache = default::<[Option<Arc<ModelAsset>>; 6]>();
+        let mut cache = default::<[Option<Arc<ModelAsset>>; MODELS.len()]>();
         for i in 0..MODELS.len() {
             let prop = place(&world, &p, i, &mut cache).unwrap();
             assert!(prop.height.is_finite() && prop.height > 0.);
+            let transform = Mat4::from_scale_rotation_translation(
+                Vec3::splat(prop.height),
+                Quat::from_rotation_arc(Vec3::Y, prop.up),
+                prop.anchor,
+            ) * Mat4::from_translation(-prop.offset);
+            let bottom = prop.model.asset.posed_points(None, 0.0, false, None).into_iter()
+                .map(|p| (transform.transform_point3(p) - prop.anchor).dot(prop.up))
+                .reduce(f32::min).unwrap();
+            assert!(bottom.abs() < 1e-3, "{}: {bottom}", prop.name);
         }
     }
 }

@@ -1,0 +1,534 @@
+//! Tick-driven equipment. Positions are in voxels, tool dimensions in local metres.
+//! The digging face is -Z, leaving the +Z side free for unloading.
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) const CAPACITY: u32 = 100_000;
+const OUTER: f32 = 7.8;
+const INNER: f32 = 4.75;
+const DEPTH: f32 = 3.0;
+const ANGLE: f32 = std::f32::consts::TAU / 360.0;
+const RING_STEP_M: f32 = 0.78;
+const MOVE_INTERVAL: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigControl {
+    pub turn: i8,
+    pub drive: i8,
+    pub dig: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RigPose {
+    pub id: u32,
+    pub kind: MachineKind,
+    pub origin: Vec3,
+    pub rotation: Quat,
+    pub yaw: f32,
+    pub radius_m: f32,
+    pub depth_m: f32,
+    pub working: bool,
+    pub clock: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Rig {
+    pub(super) items: BTreeMap<MaterialId, u32>,
+    // Commands expire each tick. A saved game never resumes with a key held.
+    #[serde(skip)]
+    pub(super) input: Option<RigControl>,
+    pub(super) working: bool,
+    clock: u64,
+    yaw: f32,
+    radius_m: f32,
+    #[serde(default)]
+    depth_m: f32,
+    layer: u16,
+    #[serde(default)]
+    ring: u8,
+    sweep: u16,
+    travel: u32,
+    scan: usize,
+    #[serde(default)]
+    move_cooldown: u8,
+}
+
+impl Default for Rig {
+    fn default() -> Self {
+        Self {
+            items: BTreeMap::new(),
+            input: None,
+            working: false,
+            clock: 0,
+            yaw: 0.0,
+            radius_m: OUTER,
+            depth_m: 0.0,
+            layer: 0,
+            ring: 0,
+            sweep: 0,
+            travel: 0,
+            scan: 0,
+            move_cooldown: 0,
+        }
+    }
+}
+
+impl MachineSystem {
+    /// Rig command for the next simulation step. A neutral command holds manual mode.
+    pub fn control_rig(&mut self, id: u32, input: RigControl) -> bool {
+        let Some(m) = self
+            .machines
+            .iter_mut()
+            .find(|m| m.id == id && m.build_ticks_left == 0)
+        else {
+            return false;
+        };
+        if !matches!(
+            m.placement.kind,
+            MachineKind::Excavator | MachineKind::TunnelDrill
+        ) {
+            return false;
+        }
+        let State::Rig(rig) = &mut m.state else {
+            return false;
+        };
+        rig.input = Some(input);
+        true
+    }
+
+    pub fn rig_pose(&self, id: u32) -> Option<RigPose> {
+        self.machines.iter().find(|m| m.id == id)?.rig_pose()
+    }
+
+    pub fn rig_poses(&self) -> impl Iterator<Item = RigPose> + '_ {
+        self.machines.iter().filter_map(Machine::rig_pose)
+    }
+
+    pub fn rig_at_ray(&self, eye: Vec3, look: Vec3, reach: f32) -> Option<u32> {
+        let look = look.try_normalize()?;
+        self.machines
+            .iter()
+            .filter(|m| {
+                m.build_ticks_left == 0
+                    && matches!(
+                        m.placement.kind,
+                        MachineKind::Excavator | MachineKind::TunnelDrill
+                    )
+            })
+            .filter_map(|m| {
+                Some((
+                    m.id,
+                    self.ray_box(eye, look, reach, self.bounds(&m.placement))?
+                        .distance,
+                ))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+}
+
+impl Machine {
+    pub(super) fn rig_pose(&self) -> Option<RigPose> {
+        let State::Rig(r) = &self.state else {
+            return None;
+        };
+        let p = self.placement;
+        Some(RigPose {
+            id: self.id,
+            kind: p.kind,
+            origin: p.origin,
+            rotation: p.rotation,
+            yaw: r.yaw,
+            radius_m: r.radius_m,
+            depth_m: r.depth_m,
+            working: r.working,
+            clock: r.clock,
+        })
+    }
+
+    pub(super) fn advance_rig(
+        &mut self,
+        world: &mut VoxelWorld,
+        occupied: &mut Arc<Occupancy>,
+        voxel: f32,
+        connected: bool,
+        level: u32,
+    ) {
+        let State::Rig(r) = &mut self.state else {
+            return;
+        };
+        let input = r.input.take();
+        let p = self.placement;
+        let x = Xform::new(&p, voxel);
+        let budget = (128 * level).min(r.room());
+        let was_working = std::mem::take(&mut r.working);
+        match p.kind {
+            MachineKind::Excavator => r.excavate(world, occupied, x, input, budget, voxel),
+            MachineKind::Collector => r.collect(world, occupied, x, budget, voxel),
+            MachineKind::TunnelDrill | MachineKind::Crusher => {
+                let cmd = if p.kind == MachineKind::Crusher {
+                    RigControl {
+                        turn: 0,
+                        drive: 1,
+                        dig: true,
+                    }
+                } else {
+                    input.unwrap_or_default()
+                };
+                let mut next = p;
+                let mobile = !connected && (cmd.drive != 0 || cmd.turn != 0);
+                if mobile {
+                    if cmd.turn != 0 {
+                        next.rotation = (p.rotation
+                            * Quat::from_rotation_y(cmd.turn.signum() as f32 * ANGLE))
+                        .normalize();
+                    }
+                    next.origin -= next.rotation * Vec3::Z * cmd.drive.signum() as f32;
+                }
+                let cutting = cmd.dig;
+                let supported = (mobile || cutting)
+                    && has_support(world, occupied, self.id, &p, voxel)
+                    && (!mobile || has_support(world, occupied, self.id, &next, voxel));
+                if !supported {
+                    r.move_cooldown = 0;
+                } else if r.move_cooldown > 0 {
+                    r.move_cooldown -= 1;
+                    r.working = was_working;
+                } else {
+                    // A turning drill cuts in the direction it is about to drive.
+                    // Reversing can withdraw from an obstructed face without cutting it.
+                    let face = if cmd.drive < 0 { &p } else { &next };
+                    let (clear, mined) = if cutting {
+                        r.cut_face(
+                            world,
+                            occupied,
+                            face,
+                            (128 * level) * u32::from(MOVE_INTERVAL),
+                            voxel,
+                        )
+                    } else {
+                        (true, false)
+                    };
+                    let moved = mobile
+                        && (clear || cmd.drive <= 0)
+                        && move_hull(world, occupied, self.id, p, next, voxel, &mut self.bricks);
+                    if moved {
+                        self.placement = next;
+                        if p.kind == MachineKind::Crusher {
+                            let interval = (4.0 / voxel).round().max(1.0) as u32;
+                            r.travel = r.travel.wrapping_add(1) % interval;
+                            if r.travel == 0 {
+                                install_lamp(world, occupied, x);
+                            }
+                        }
+                    }
+                    r.working = moved || mined;
+                    if r.working {
+                        r.move_cooldown = MOVE_INTERVAL - 1;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        if r.working {
+            r.clock = r.clock.wrapping_add(1);
+        }
+    }
+}
+
+impl Rig {
+    pub(super) fn room(&self) -> u32 {
+        CAPACITY.saturating_sub(self.items.values().sum())
+    }
+
+    /// Add cargo after removing the source. When the cargo won't fit, retry the cell later.
+    fn harvest(
+        &mut self,
+        world: &mut VoxelWorld,
+        occupied: &Occupancy,
+        cell: IVec3,
+        loose_only: bool,
+        room: u32,
+    ) -> Option<u32> {
+        if occupied.contains_key(&cell) {
+            return Some(0);
+        }
+        let id = world.get(cell);
+        let materials = world.materials();
+        let m = materials.get(id);
+        let (product, amount) = match m.state {
+            MaterialState::Granular => (id, 1),
+            MaterialState::Solid if !loose_only && m.hardness <= DRILL_MAX_HARDNESS => {
+                let product = m.fracture_product;
+                if !materials.is_granular(product) {
+                    return Some(0);
+                }
+                let count = if materials.compressed_from(id) == Some(product) {
+                    3
+                } else {
+                    1
+                };
+                let output_density = materials.get(product).density * count as f32;
+                if (m.density - output_density).abs() <= m.density * 1e-6 {
+                    (product, count)
+                } else {
+                    (id, 1)
+                }
+            }
+            _ => return Some(0),
+        };
+        if amount > room {
+            return None;
+        }
+        if !world.set(cell, AIR) {
+            return Some(0);
+        }
+        *self.items.entry(product).or_default() += amount;
+        Some(amount)
+    }
+
+    fn excavate(
+        &mut self,
+        world: &mut VoxelWorld,
+        occupied: &Occupancy,
+        mut x: Xform,
+        input: Option<RigControl>,
+        mut budget: u32,
+        voxel: f32,
+    ) {
+        if let Some(cmd) = input {
+            self.yaw =
+                (self.yaw + cmd.turn.signum() as f32 * ANGLE).rem_euclid(std::f32::consts::TAU);
+            self.radius_m = (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(INNER, OUTER);
+            self.working = cmd.turn != 0 || cmd.drive != 0;
+            if !cmd.dig {
+                return;
+            }
+        } else {
+            let depth = f32::from(self.layer) * voxel;
+            if depth >= DEPTH || budget == 0 {
+                return;
+            }
+            self.depth_m = depth;
+            self.yaw = f32::from(self.sweep) * ANGLE;
+            self.radius_m = (OUTER - f32::from(self.ring) * RING_STEP_M).max(INNER);
+        }
+        if budget == 0 {
+            return;
+        }
+        self.working = true;
+        x.rotation *= Quat::from_rotation_y(self.yaw);
+        let centre = Vec3::new(0.0, -self.depth_m, -self.radius_m);
+        let lo = centre - Vec3::new(0.45, voxel, 0.45);
+        let hi = centre + Vec3::new(0.45, 0.0, 0.45);
+        for c in obb_cells(&x.obb(lo, hi)) {
+            let Some(mined) = self.harvest(world, occupied, c, false, budget) else {
+                return;
+            };
+            budget -= mined;
+            if budget == 0 {
+                return;
+            }
+        }
+        if input.is_some() {
+            if self.clock % 6 == 0 {
+                self.depth_m = (self.depth_m + voxel).min(DEPTH - voxel);
+            }
+            return;
+        }
+        self.sweep += 1;
+        if self.sweep == 360 {
+            self.sweep = 0;
+            if self.radius_m <= INNER {
+                self.layer += 1;
+                self.ring = 0;
+            } else {
+                self.ring += 1;
+            }
+        }
+    }
+
+    fn collect(
+        &mut self,
+        world: &mut VoxelWorld,
+        occupied: &Occupancy,
+        x: Xform,
+        mut budget: u32,
+        voxel: f32,
+    ) {
+        if budget == 0 {
+            return;
+        }
+        let materials = world.materials().clone();
+        let caught = world.catch_grains_matching(budget as usize, |p, material| {
+            let p = x.to_local(p);
+            materials.is_granular(material)
+                && (2.6..=3.8).contains(&p.y)
+                && p.x.abs().max(p.z.abs()) <= 1.65
+        });
+        for (_, material) in caught {
+            *self.items.entry(material).or_default() += 1;
+            budget -= 1;
+            self.working = true;
+        }
+        let width = (3.3 / voxel).ceil() as usize;
+        let height = (0.8 / voxel).ceil() as usize;
+        // A rotating window bounds the work even on an empty funnel.
+        for _ in 0..256 {
+            if budget == 0 {
+                break;
+            }
+            let i = self.scan;
+            self.scan = (i + 1) % (width * width * height);
+            let local = Vec3::new(
+                (i % width) as f32,
+                (i / (width * width)) as f32,
+                ((i / width) % width) as f32,
+            );
+            let c = x
+                .to_world((local + Vec3::splat(0.5)) * voxel + Vec3::new(-1.65, 3.0, -1.65))
+                .floor()
+                .as_ivec3();
+            if self.harvest(world, occupied, c, true, budget) == Some(1) {
+                self.working = true;
+                budget -= 1;
+            }
+        }
+    }
+
+    fn cut_face(
+        &mut self,
+        world: &mut VoxelWorld,
+        occupied: &Occupancy,
+        p: &Placement,
+        budget: u32,
+        voxel: f32,
+    ) -> (bool, bool) {
+        let limit = self.room().min(budget);
+        let mut left = limit;
+        let x = Xform::new(p, voxel);
+        let (lo, hi) = MachineSystem::column(p);
+        let min = Vec3::new(lo.x - 0.2, 0.0, lo.z - voxel * 0.5);
+        let max = Vec3::new(hi.x + 0.2, (hi.y + 0.2).max(2.7), lo.z + voxel * 1.5);
+        let mut clear = true;
+        for c in obb_cells(&x.obb(min, max)) {
+            if world.get(c) == AIR {
+                continue;
+            }
+            let mined = self.harvest(world, occupied, c, false, left).unwrap_or(0);
+            clear &= mined != 0;
+            left -= mined;
+        }
+        (clear, left < limit)
+    }
+}
+
+/// Cells swept into one box but not the other. Straight motion exposes a single
+/// thin slice, so the common case is proportional to the cross-section, not length.
+fn difference(a: Placement, b: Placement, voxel: f32) -> Vec<IVec3> {
+    let (mut lo, mut hi) = MachineSystem::column(&a);
+    let x = Xform::new(&a, voxel);
+    let y = Xform::new(&b, voxel);
+    let other = y.obb(lo, hi);
+    if a.rotation == b.rotation {
+        if x.to_local(b.origin).z > 0.0 {
+            hi.z = lo.z + voxel * 1.5;
+        } else {
+            lo.z = hi.z - voxel * 1.5;
+        }
+    }
+    let inv = other.rotation.inverse();
+    obb_cells(&x.obb(lo, hi))
+        .into_iter()
+        .filter(|cell| {
+            let local = inv * (cell.as_vec3() + Vec3::splat(0.5) - other.center);
+            local
+                .abs()
+                .cmpgt(other.half_extents + Vec3::splat(SEAM_TOLERANCE))
+                .any()
+        })
+        .collect()
+}
+
+/// Sample under both ends of the chassis. The hull itself cannot count as a floor.
+fn has_support(
+    world: &VoxelWorld,
+    occupied: &Occupancy,
+    id: u32,
+    p: &Placement,
+    voxel: f32,
+) -> bool {
+    let (lo, hi) = MachineSystem::column(p);
+    let x = Xform::new(p, voxel);
+    [lo.z + voxel * 0.5, hi.z - voxel * 0.5]
+        .into_iter()
+        .all(|z| {
+            [lo.x * 0.7, 0.0, hi.x * 0.7].into_iter().any(|side| {
+                [0.5, 1.5, 2.5].into_iter().any(|depth| {
+                    let cell = x
+                        .to_world(Vec3::new(side, -depth * voxel, z))
+                        .floor()
+                        .as_ivec3();
+                    match occupied.get(&cell) {
+                        Some(&owner) => owner != id,
+                        None => world.get(cell) != AIR,
+                    }
+                })
+            })
+        })
+}
+
+fn move_hull(
+    world: &VoxelWorld,
+    occupancy: &mut Arc<Occupancy>,
+    id: u32,
+    old: Placement,
+    next: Placement,
+    voxel: f32,
+    keys: &mut Arc<[IVec3]>,
+) -> bool {
+    let entering = difference(next, old, voxel);
+    if entering
+        .iter()
+        .any(|c| !world.in_bounds(*c) || occupancy.contains_key(c) || world.get(*c) != AIR)
+    {
+        return false;
+    }
+    let owners = Arc::make_mut(occupancy);
+    let mut next_keys = keys.to_vec();
+    for cell in difference(old, next, voxel) {
+        if owners.get(&cell) == Some(&id) {
+            owners.remove(&cell);
+        }
+    }
+    for cell in entering {
+        owners.insert(cell, id);
+        next_keys.push(Occupancy::address(cell).0);
+    }
+    next_keys.sort_unstable_by_key(|k| (k.x, k.y, k.z));
+    next_keys.dedup();
+    next_keys.retain(|&key| {
+        owners.compact(key);
+        match owners.bricks.get(&key) {
+            Some(Owners::Uniform(owner)) => *owner == id,
+            Some(Owners::Dense(ids)) => ids.contains(&id),
+            None => false,
+        }
+    });
+    *keys = next_keys.into();
+    true
+}
+
+fn install_lamp(world: &mut VoxelWorld, occupied: &Occupancy, x: Xform) {
+    let Some(light) = world.materials().id("light_cube_green") else {
+        return;
+    };
+    // Inside the cleared roof, above the 1.5 m chassis. Never replace cargo or terrain.
+    for c in obb_cells(&x.obb(Vec3::new(-0.25, 2.4, -1.5), Vec3::new(0.25, 2.7, -1.0))) {
+        if !occupied.contains_key(&c) && world.get(c) == AIR {
+            world.set(c, light);
+        }
+    }
+}

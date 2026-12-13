@@ -59,7 +59,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_dimensions_are_one_and_a_half_times_the_original() {
+    fn rail_dimensions_are_three_times_the_original() {
         // Original values, before the rails were enlarged.
         const OLD_REACH: f32 = 0.90;
         const OLD_AXIS: f32 = 0.47;
@@ -67,7 +67,7 @@ mod tests {
         const OLD_SPACING: f32 = 0.35;
         const OLD_PARKING: f32 = 0.38;
         const OLD_SPEED: f32 = 2.0;
-        let k = 1.5;
+        let k = 3.0;
         assert!((RAIL_SCALE - k).abs() < 1e-6);
         assert!((PORT_REACH_M - OLD_REACH * k).abs() < 1e-6);
         assert!((PORT_AXIS_M - OLD_AXIS * k).abs() < 1e-6);
@@ -75,9 +75,9 @@ mod tests {
         assert!((crate::rail::CART_SPACING_M - OLD_SPACING * k).abs() < 1e-6);
         assert!((crate::rail::PARKING_PROGRESS_M - OLD_PARKING * k).abs() < 1e-6);
         assert!((crate::rail::CART_SPEED_M_S - OLD_SPEED * k).abs() < 1e-6);
-        // A straight segment between two ports 3.2 m apart is 4.8 m now.
+        // A straight segment between two ports 3.2 m apart is 9.6 m now.
         let a = anchor(Vec3::ZERO, Vec3::Z);
-        let b = anchor(Vec3::Z * 48.0, -Vec3::Z);
+        let b = anchor(Vec3::Z * 96.0, -Vec3::Z);
         let path = RailPath::between(a, b, RailMode::Straight, 0.1).unwrap();
         assert!((path.len_m() - 3.2 * k).abs() < 1e-4);
         // The authored quarter turn only accepts the enlarged radius.
@@ -97,7 +97,7 @@ mod tests {
             path.len_m() / 2.0
         };
         let new = {
-            let path = RailPath::between(anchor(Vec3::ZERO, Vec3::Z), anchor(Vec3::Z * 48.0, -Vec3::Z), RailMode::Straight, 0.1).unwrap();
+            let path = RailPath::between(anchor(Vec3::ZERO, Vec3::Z), anchor(Vec3::Z * 96.0, -Vec3::Z), RailMode::Straight, 0.1).unwrap();
             path.len_m() / CART_SPEED_M_S
         };
         assert!((old - new).abs() < 1e-4, "{old} s vs {new} s");
@@ -227,7 +227,8 @@ mod tests {
             .abs_diff_eq(b.position, 1e-4));
         assert!((path.sample(0.0).rotation * Vec3::Z).dot(Vec3::Z) > 0.999);
         assert!((path.sample(path.len_m()).rotation * Vec3::Z).dot(Vec3::X) > 0.999);
-        assert!(path.len_m() < 10.0 && path.len_m() > 9.8);
+        let expected = 10.0 - (2.0 - std::f32::consts::FRAC_PI_2) * CORNER_RADIUS_M;
+        assert!((path.len_m() - expected).abs() < 0.02);
     }
 
     #[test]
@@ -439,7 +440,9 @@ impl RailPath {
                 *fault = Some((RailFault::Shape, middle));
                 return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1], &mut None);
             }
-            if (radius * voxel_m - CORNER_RADIUS_M).abs() > 0.001 {
+            // Retain the radius of quarter turns stored before rails doubled in size.
+            let legacy = (radius * voxel_m - CORNER_RADIUS_M * 0.5).abs() <= 0.001;
+            if !legacy && (radius * voxel_m - CORNER_RADIUS_M).abs() > 0.001 {
                 *fault = Some((
                     RailFault::Curvature { radius_m: radius * voxel_m, required_m: CORNER_RADIUS_M },
                     a.position + f0 * radius,
@@ -457,7 +460,7 @@ impl RailPath {
             }
             let mut path = Self::from_poses(poses, voxel_m)?;
             // Left turns use segmented geometry; the source quarter turn faces right.
-            if sign > 0.0 {
+            if sign > 0.0 && !legacy {
                 path.authored_corner = Some(path.poses[0]);
             }
             return Some(path);

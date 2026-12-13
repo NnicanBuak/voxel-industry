@@ -259,12 +259,29 @@ pub struct Dynamite {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LightCube {
     pub position: Vec3,
-    pub(crate) velocity: Vec3,
+    velocity: Vec3,
     pub stuck: bool,
     pub level: u8,
+    #[serde(default = "full_light_cube_lifetime_ticks")]
+    remaining_ticks: u32,
+}
+
+impl LightCube {
+    pub(crate) fn new(position: Vec3, velocity: Vec3, level: u8) -> Self {
+        Self { position, velocity, stuck: false, level, remaining_ticks: full_light_cube_lifetime_ticks() }
+    }
+
+    pub fn remaining_seconds(&self) -> f32 {
+        self.remaining_ticks as f32 / crate::game::SIM_HZ
+    }
 }
 
 pub const LIGHT_CUBE_BRIGHTNESS: [u8; 4] = [4, 7, 10, 13];
+pub const LIGHT_CUBE_LIFETIME_SECONDS: f32 = 180.0;
+
+const fn full_light_cube_lifetime_ticks() -> u32 {
+    (LIGHT_CUBE_LIFETIME_SECONDS * crate::game::SIM_HZ) as u32
+}
 
 /// Mouse state relevant to tools for one simulation tick.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -385,11 +402,8 @@ pub struct Toolbelt {
     /// Averaged ground around the player, sampled when building turned on and kept until it turns
     /// off; the hologram is judged against it instead of the voxel grid.
     surface: Option<BuildSurface>,
-    /// Hotbar shows buildings instead of hand tools (Tab).
+    /// Legacy save/recording flag for a construction selection. Window state belongs to Game.
     pub build_menu: bool,
-    /// What each bar had selected when it was last left, restored when it comes back.
-    last_tool: Tool,
-    last_build: Tool,
     hand_drill: Miner,
     /// Work units (hardness · voxels) of one pickaxe blow.
     pickaxe_energy: f32,
@@ -515,6 +529,7 @@ pub(crate) enum InventoryAction {
     RemoveTurnaround { endpoint: vi_machines::rail::RailEndpoint },
     Machine { id: u32, material: MaterialId, count: u32, to_machine: bool, slot: CarrySlot },
     Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
+    ControlRig { id: u32, turn: i8, drive: i8, dig: bool },
 }
 
 impl Toolbelt {
@@ -580,7 +595,7 @@ impl Toolbelt {
                 *campaign.research.spent.entry(material).or_default() += 1;
                 machines.set_campaign(campaign.clone());
                 self.campaign = campaign;
-                self.message = Some(format!("Analyzed {}", materials.get(material).display_name));
+                self.message = Some(format!("Образец изучен — {}", materials.get(material).display_name));
             }
             InventoryAction::Research { project } => {
                 let mut campaign = machines.campaign().clone();
@@ -599,27 +614,40 @@ impl Toolbelt {
                         }
                         machines.set_campaign(campaign.clone());
                         self.campaign = campaign;
-                        self.message = Some("Research completed".into());
+                        self.message = Some("Исследование завершено".into());
                     }
-                    Err(error) => self.message = Some(format!("Cannot research: {error:?}")),
+                    Err(error) => {
+                        use vi_machines::research::ResearchError;
+                        let message = match error {
+                            ResearchError::Locked => "Сначала изучите предыдущий проект",
+                            ResearchError::Complete => "Уже изучено до максимального уровня",
+                            ResearchError::MissingMaterial => "Материал недоступен",
+                            ResearchError::InsufficientMaterials => "Не хватает материалов",
+                            ResearchError::Undiscovered => "Сначала изучите образец",
+                        };
+                        self.message = Some(message.into());
+                    }
                 }
+            }
+            InventoryAction::ControlRig { id, turn, drive, dig } => {
+                machines.control_rig(id, vi_machines::RigControl { turn, drive, dig });
             }
             InventoryAction::RemoveRailCart { id } => {
                 self.message = Some(match machines.remove_rail_cart(id) {
-                    Ok(()) => "Cart removed".into(),
-                    Err(error) => format!("Cannot remove cart: {error:?}"),
+                    Ok(()) => { self.rail_start = None; "Вагонетка убрана".into() }
+                    Err(error) => format!("Вагонетка не убрана. {}", crate::rail_build::error_label(error)),
                 });
             }
             InventoryAction::RemoveTurnaround { endpoint } => {
                 self.message = Some(match machines.remove_turnaround(endpoint) {
-                    Ok(()) => "Turnaround removed".into(),
-                    Err(error) => format!("Cannot remove turnaround: {error:?}"),
+                    Ok(()) => { self.rail_start = None; "Разворот убран".into() }
+                    Err(error) => format!("Разворот не убран. {}", crate::rail_build::error_label(error)),
                 });
             }
             InventoryAction::RemoveRail { id } => {
                 self.message = Some(match machines.remove_rail(id) {
-                    Ok(()) => "Rail removed".into(),
-                    Err(error) => format!("Cannot remove rail: {error:?}"),
+                    Ok(()) => { self.rail_start = None; "Рельс убран".into() }
+                    Err(error) => format!("Рельс не убран. {}", crate::rail_build::error_label(error)),
                 });
             }
             InventoryAction::Machine { id, material, count, to_machine, slot } if to_machine => {
@@ -712,15 +740,13 @@ impl Toolbelt {
 
     /// Copy current player choices without overwriting inventory or in-flight tool state.
     pub fn copy_controls_from(&mut self, source: &Self) {
-        if self.tool != source.tool { self.rail_start = None; }
-        self.tool = if source.tool == Tool::Empty || self.tool_bar().contains(&source.tool) { source.tool } else { self.tool };
+        self.select(source.tool);
         self.selected = source.selected;
         self.adjust = source.adjust;
         self.grid_align = source.grid_align;
         self.pose = source.pose;
         self.build_mode = source.build_mode;
         self.rail_mode = source.rail_mode;
-        self.build_menu = source.build_menu;
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -775,7 +801,7 @@ impl Toolbelt {
         } else { vacuum_capacity };
         self.dynamite_energy_scale = if self.campaign.dynamite > 0 { explosive_energy[tier(self.campaign.dynamite)] } else { 0.0 };
         self.shovel_capacity = shovel_capacity[tier(self.campaign.shovel)];
-        let hand = self.hand_tools();
+        let hand = self.tool_bar();
         if self.tool != Tool::Empty && !matches!(self.tool, Tool::Build(_) | Tool::Rail(_)) && !hand.contains(&self.tool) {
             self.tool = hand.first().copied().unwrap_or(Tool::Empty);
         }
@@ -788,7 +814,7 @@ impl Toolbelt {
 
     /// Hand tools the player has been given. Each is its own item: a new tool joins the bar
     /// beside the others and never replaces one.
-    fn hand_tools(&self) -> Vec<Tool> {
+    pub fn tool_bar(&self) -> Vec<Tool> {
         [
             (self.campaign.shovel > 0, Tool::Shovel),
             (self.campaign.vacuum > 0, Tool::Vacuum),
@@ -799,13 +825,9 @@ impl Toolbelt {
         ].into_iter().filter_map(|(unlocked, tool)| unlocked.then_some(tool)).collect()
     }
 
-    pub fn tool_bar(&self) -> Vec<Tool> {
-        if self.build_menu {
-            MachineKind::ALL.into_iter().filter(|&kind| vi_machines::BUILDING_ORDER.contains(&kind) && self.campaign.unlocked(kind)).map(Tool::Build)
-                .chain([RailTool::Track, RailTool::Support, RailTool::Corner, RailTool::Turnaround, RailTool::Cart].into_iter().map(Tool::Rail)).collect()
-        } else {
-            self.hand_tools()
-        }
+    pub fn build_tools(&self) -> impl Iterator<Item = Tool> + '_ {
+        vi_machines::BUILDING_ORDER.into_iter().filter(|&kind| self.campaign.unlocked(kind)).map(Tool::Build)
+            .chain([RailTool::Track, RailTool::Support, RailTool::Corner, RailTool::Turnaround, RailTool::Cart].into_iter().map(Tool::Rail))
     }
 
     pub fn new() -> Self {
@@ -831,8 +853,6 @@ impl Toolbelt {
             platform_stage: None,
             surface: None,
             build_menu: false,
-            last_tool: Tool::Shovel,
-            last_build: Tool::Build(MachineKind::Platform),
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
             pickaxe_energy: 0.0,
             held_fragment: None,
@@ -1022,38 +1042,46 @@ impl Toolbelt {
     pub fn cycle(&mut self, steps: i32) {
         let bar = self.tool_bar();
         let n = bar.len() as i32;
-        if n == 0 { self.tool = Tool::Empty; return; }
-        self.tool = match bar.iter().position(|&t| t == self.tool) {
+        if n == 0 { self.select(Tool::Empty); return; }
+        let tool = match bar.iter().position(|&t| t == self.tool) {
             Some(i) => bar[(i as i32 + steps).rem_euclid(n) as usize],
             None => bar[if steps >= 0 { 0 } else { bar.len() - 1 }],
         };
+        self.select(tool);
     }
 
-    /// Number key `slot` (0-based) of the current bar; pressing the held slot again empties
+    /// Number key `slot` (0-based) of the hand tool bar; pressing the held slot again empties
     /// the hands.
     pub fn select_slot(&mut self, slot: usize) {
         let bar = self.tool_bar();
         let Some(&tool) = bar.get(slot) else { return };
-        self.tool = if self.tool == tool { Tool::Empty } else { tool };
+        self.select(if self.tool == tool { Tool::Empty } else { tool });
     }
 
-    /// Takes `tool` and shows the bar it belongs to.
+    /// Validate both UI and replay selections against the current campaign.
     pub fn select(&mut self, tool: Tool) {
-        if tool != Tool::Empty && !self.tool_bar().contains(&tool) { return; }
-        if tool != Tool::Empty {
-            self.build_menu = matches!(tool, Tool::Build(_) | Tool::Rail(_));
+        if self.tool == tool { return; }
+        let building = matches!(tool, Tool::Build(_) | Tool::Rail(_));
+        if building {
+            if !self.build_tools().any(|entry| entry == tool) { return; }
+        } else if tool != Tool::Empty && !self.tool_bar().contains(&tool) {
+            return;
         }
+        self.rail_start = None;
+        self.line_start = None;
+        self.platform_stage = None;
+        self.pose.reset();
+        self.build_menu = building;
         self.tool = tool;
     }
 
-    /// Tab: switches the hotbar between hand tools and buildings, taking what that bar held last.
-    pub fn toggle_build_menu(&mut self) {
-        if self.tool != Tool::Empty {
-            if self.build_menu { self.last_build = self.tool } else { self.last_tool = self.tool }
+    pub(crate) fn rail_mode_label(&self) -> &'static str {
+        use vi_machines::rail_geometry::RailMode;
+        match self.rail_mode {
+            RailMode::Auto => "авто",
+            RailMode::Straight => "прямая",
+            RailMode::Corner => "поворот",
         }
-        self.build_menu = !self.build_menu;
-        let candidate = if self.build_menu { self.last_build } else { self.last_tool };
-        self.tool = if self.tool_bar().contains(&candidate) { candidate } else { self.tool_bar().first().copied().unwrap_or(Tool::Empty) };
     }
 
     /// R: one building per click, or a row between two clicks. Half-made rows are dropped.
@@ -1062,7 +1090,7 @@ impl Toolbelt {
         if self.tool == Tool::Rail(RailTool::Track) {
             use vi_machines::rail_geometry::RailMode;
             self.rail_mode = match self.rail_mode { RailMode::Auto => RailMode::Straight, RailMode::Straight | RailMode::Corner => RailMode::Auto };
-            self.message = Some(format!("Rail mode: {:?}", self.rail_mode));
+            self.message = Some(format!("Рельс · {}", self.rail_mode_label()));
             return true;
         }
         let Tool::Build(kind) = self.tool else { return false };
@@ -1371,6 +1399,7 @@ impl Toolbelt {
     }
 
     /// Applies the active tool for one simulation tick (`dt` seconds).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
@@ -1382,6 +1411,21 @@ impl Toolbelt {
         input: ToolInput,
         dt: f32,
     ) {
+        self.apply_tick(world, machines, hit, eye, look, input, dt, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_tick(
+        &mut self,
+        world: &mut VoxelWorld,
+        machines: &mut MachineSystem,
+        hit: Option<RayHit>,
+        eye: Vec3,
+        look: Vec3,
+        input: ToolInput,
+        dt: f32,
+        advance_light_cubes: bool,
+    ) {
         self.blast_events.clear();
         self.recoil_m_s = Vec3::ZERO;
         self.update_carry(world, eye, look, input.carry);
@@ -1390,7 +1434,9 @@ impl Toolbelt {
         self.shovel_eject.cooldown = self.shovel_eject.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
-        self.step_light_cubes(world, machines, dt);
+        if advance_light_cubes {
+            self.step_light_cubes(world, machines, dt);
+        }
         // After the sticks move, so a new one is not stepped on the tick it appears.
         self.step_throw(world, eye, look);
         self.advance_pending();
@@ -1400,9 +1446,9 @@ impl Toolbelt {
         if let Some(id) = input.remove {
             self.line_start = None;
             if machines.remove_by_id(world, id) {
-                self.message = Some("Machine removed".into());
+                self.message = Some("Постройка убрана".into());
             } else {
-                self.message = Some("Cannot remove: building is fixed or still holds items".into());
+                self.message = Some("Сначала выгрузите ресурсы из постройки и вагонеток".into());
             }
             return;
         }
@@ -2007,13 +2053,15 @@ impl Toolbelt {
         let hand = eye + look * self.sizes.dynamite_hand;
         let position = if world.get(hand.floor().as_ivec3()) == AIR { hand } else { eye };
         let velocity = (look + world.up_at(eye) * 0.25).normalize() * (DYNAMITE_THROW_M_S / self.voxel_m);
-        self.light_cubes.push(LightCube { position, velocity, stuck: false, level: self.campaign.light_cube.clamp(1, 4) });
+        self.light_cubes.push(LightCube::new(position, velocity, self.campaign.light_cube.clamp(1, 4)));
         self.cooldown = COOLDOWN_TICKS;
     }
 
     fn step_light_cubes(&mut self, world: &VoxelWorld, machines: &MachineSystem, dt: f32) {
         let voxel_m = self.voxel_m;
         self.light_cubes.retain_mut(|cube| {
+            cube.remaining_ticks = cube.remaining_ticks.saturating_sub(1);
+            if cube.remaining_ticks == 0 { return false; }
             if cube.stuck { return true; }
             cube.velocity += world.gravity_at(cube.position) / voxel_m * dt;
             let travel = cube.velocity * dt;
@@ -2319,13 +2367,31 @@ mod tests {
         } }
         let machines = MachineSystem::new(world.materials()).unwrap();
         let mut tools = Toolbelt::new();
-        tools.light_cubes.push(LightCube { position, velocity: Vec3::X * 20.0, stuck: false, level: 3 });
+        tools.light_cubes.push(LightCube::new(position, Vec3::X * 20.0, 3));
         for _ in 0..20 { tools.step_light_cubes(&world, &machines, 0.05); }
         assert!(tools.light_cubes[0].stuck);
         assert_eq!(tools.light_cubes[0].level, 3);
         let stuck_at = tools.light_cubes[0].position;
         tools.step_light_cubes(&world, &machines, 1.0);
         assert_eq!(tools.light_cubes[0].position, stuck_at);
+    }
+
+    #[test]
+    fn light_cube_expires_after_180_simulation_seconds() {
+        let world = vi_world::test_util::small_world(96);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        let mut cube = LightCube::new(world.center(), Vec3::ZERO, 1);
+        cube.stuck = true;
+        assert_eq!(cube.remaining_seconds(), 180.0);
+        tools.light_cubes.push(cube);
+        let dt = 1.0 / crate::game::SIM_HZ;
+        for _ in 1..full_light_cube_lifetime_ticks() {
+            tools.step_light_cubes(&world, &machines, dt);
+        }
+        assert_eq!(tools.light_cubes[0].remaining_seconds(), dt);
+        tools.step_light_cubes(&world, &machines, dt);
+        assert!(tools.light_cubes.is_empty());
     }
 
     #[test]
@@ -2340,6 +2406,7 @@ mod tests {
         for _ in 0..THROW_RELEASE_TICK { tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ); }
         assert_eq!(tools.light_cubes.len(), 1);
         assert_eq!(tools.light_cubes[0].level, 4);
+        assert_eq!(tools.light_cubes[0].remaining_seconds(), LIGHT_CUBE_LIFETIME_SECONDS);
         tools.throw = Some(0);
         tools.throw_tool = Some(Tool::LightCube);
         tools.tool = Tool::Dynamite;
@@ -3372,14 +3439,15 @@ mod tests {
     fn the_player_starts_with_shovel_hammer_and_no_buildings() {
         let tools = Toolbelt::new();
         assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Pickaxe, Tool::LightCube]);
+        assert_eq!(tools.build_tools().count(), 5, "rail tools are available before an unlock card");
+        assert!(tools.build_tools().all(|tool| matches!(tool, Tool::Rail(_))));
         let mut tools = tools;
-        tools.toggle_build_menu();
-        assert_eq!(tools.tool_bar().len(), 5, "rail tools are available before an unlock card");
-        assert_eq!(tools.tool, Tool::Rail(RailTool::Track));
+        tools.select(Tool::Build(MachineKind::Excavator));
+        assert_eq!(tools.tool, Tool::Shovel, "locked selection is ignored");
     }
 
     #[test]
-    fn wheel_and_keys_stay_on_the_open_bar_and_tab_switches_bars() {
+    fn wheel_and_keys_select_hand_tools_and_cancel_construction() {
         let mut tools = full_kit();
         let hand = tools.tool_bar();
         assert_eq!(hand, vec![Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill, Tool::Dynamite, Tool::LightCube]);
@@ -3390,16 +3458,33 @@ mod tests {
         assert_eq!(tools.tool, Tool::LightCube);
         tools.cycle(1);
         assert_eq!(tools.tool, Tool::Shovel, "the tool bar wraps without reaching buildings");
-        tools.toggle_build_menu();
-        let builds = tools.tool_bar();
-        assert!(builds.iter().all(|t| matches!(t, Tool::Build(_) | Tool::Rail(_))));
-        assert_eq!(tools.tool, builds[0]);
-        tools.cycle(builds.len() as i32);
-        assert_eq!(tools.tool, builds[0]);
-        tools.toggle_build_menu();
-        assert_eq!(tools.tool, Tool::Shovel, "each bar keeps its last pick");
+        tools.select(Tool::Rail(RailTool::Track));
+        assert_eq!(tools.tool_bar(), hand);
+        tools.cycle(1);
+        assert_eq!(tools.tool, Tool::Shovel);
+        assert!(!tools.build_menu);
         tools.select_slot(0);
         assert_eq!(tools.tool, Tool::Empty);
+    }
+
+    #[test]
+    fn new_buildings_have_prices_and_cross_the_tick_boundary_without_switching_bars() {
+        let mut ui = full_kit();
+        let mut sim = full_kit();
+        let config = ProgressionConfig::load_default().unwrap();
+        for kind in [MachineKind::Excavator, MachineKind::TunnelDrill, MachineKind::Crusher, MachineKind::Collector] {
+            let tool = Tool::Build(kind);
+            assert!(config.building_price(kind).is_some_and(|price| price.is_finite() && price > 0.0));
+            assert_eq!(ui.build_tools().filter(|&entry| entry == tool).count(), 1);
+            ui.select(tool);
+            sim.copy_controls_from(&ui);
+            assert_eq!(sim.tool, tool);
+            assert!(!sim.tool_bar().contains(&tool));
+            ui.select_slot(0);
+            sim.copy_controls_from(&ui);
+            assert_eq!(sim.tool, Tool::Shovel);
+            assert!(!sim.build_menu);
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 pub const WORLD_VOXEL_SIZE_M: f32 = 0.1;
 pub const VOXELS_PER_METRE: f32 = 1.0 / WORLD_VOXEL_SIZE_M;
 /// Size of rails, ports, depots and carts relative to their original (1.0) design.
-pub const RAIL_SCALE: f32 = 1.5;
+pub const RAIL_SCALE: f32 = 3.0;
 /// Size of player-built buildings relative to their original (1.0) design. The starting
 /// launch site (pad, rocket, capsule) keeps the original size.
 pub const BUILDING_SCALE: f32 = 1.5;

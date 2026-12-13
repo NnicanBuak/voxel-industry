@@ -1135,30 +1135,32 @@ mod tests {
     #[test]
     fn drill_uses_its_embedded_base_color_texture() {
         let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
-        let drill = asset.document.materials().find(|m| m.name() == Some("M_Drill")).unwrap();
+        let drill = asset.document.materials().find(|m| m.pbr_metallic_roughness().base_color_texture().is_some()).unwrap();
         let pbr = drill.pbr_metallic_roughness();
         let texture = pbr.base_color_texture().unwrap().texture();
         let image = &asset.images[texture.source().index()];
         assert!(image.width > 0 && image.height > 0 && !image.pixels.is_empty());
         assert!(pbr.roughness_factor() > 0.0);
+        assert!(pbr.metallic_roughness_texture().is_some());
+        assert!(drill.emissive_texture().is_some());
     }
 
     #[test]
-    fn drill_clips_play_together_and_repeat() {
+    fn drill_heads_move_and_repeat() {
         let mut asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
-        assert_eq!(asset.animations.len(), 5);
-        let combined = asset.combine_animations("drill_loop").unwrap();
-        let first = asset.pose(Some(combined), 0.1, true);
-        let later = asset.pose(Some(combined), 0.2, true);
-        let repeated = asset.pose(Some(combined), asset.animations[combined].duration + 0.1, true);
-        assert!(first.iter().zip(&later).filter(|(a, b)| !a.abs_diff_eq(**b, 1e-4)).count() >= 2);
+        let work = asset.animation_index("Бурильная_установка_work").unwrap();
+        let first = asset.pose(Some(work), 0.1, true);
+        let later = asset.pose(Some(work), 0.2, true);
+        let repeated = asset.pose(Some(work), asset.animations[work].duration + 0.1, true);
+        for head in ["Drill_kop_L", "Drill_kop_R"] {
+            let i = asset.node_index(head).unwrap();
+            assert!(!first[i].abs_diff_eq(later[i], 1e-4));
+        }
         assert!(first.iter().zip(&repeated).all(|(a, b)| a.abs_diff_eq(*b, 1e-4)));
-        let mut body = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
-        body.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"]).unwrap();
-        asset.select_roots(&["Drill_Segment"]).unwrap();
+        asset.select_roots(&["Бурильный стержень"]).unwrap();
         let (lo, hi) = asset.bounds().unwrap();
-        assert!(hi.y - lo.y < 0.4 && hi.y - lo.y > 0.3);
-        assert!(asset.select_roots(&["Drill_Down"]).is_err());
+        assert!((hi.y - lo.y - 7.19).abs() < 0.02);
+        assert!(asset.select_roots(&["Drill_kop_R"]).is_err());
     }
 
     #[test]

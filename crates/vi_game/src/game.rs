@@ -466,14 +466,38 @@ mod input_tests {
     }
 
     #[test]
-    fn ground_drill_renders_animated_body_segment_and_tip() {
+    fn operator_input_turns_excavator_without_moving_player() {
+        let mut game = flying_game();
+        let origin = game.world.center() + Vec3::Y * 140.0;
+        let id = game.machines.place(&mut game.world, vi_machines::Placement::new(
+            vi_machines::MachineKind::Excavator, origin, glam::Quat::IDENTITY)).unwrap();
+        game.camera_override = Some(Camera { position: origin + Vec3::Y * 15.0 + Vec3::Z * 42.0,
+            forward: -Vec3::Z, up: Vec3::Y, fov_y: 1.0 });
+        game.refresh_target();
+        assert_eq!(game.aimed_rig(), Some(id));
+        assert!(game.toggle_rig());
+        game.camera_override = None;
+        game.paused = false;
+        let feet = game.player.feet;
+        let mut input = FrameInput::default();
+        input.movement.right = 1.0;
+        game.update(1.0 / SIM_HZ, &input).unwrap();
+        assert_eq!(game.player.feet, feet);
+        assert!(game.controlled_rig().unwrap().yaw.abs() > 0.0);
+        assert!(game.view_camera().position.is_finite());
+        assert!(game.toggle_rig());
+        assert!(game.controlled_rig().is_none());
+    }
+
+    #[test]
+    fn idle_ground_drill_renders_one_animated_rig_and_its_depot() {
         let mut game = flying_game();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Drill, game.world.center(), glam::Quat::IDENTITY);
         game.machines.place(&mut game.world, placement).unwrap();
         let models = game.authored_model_instances();
-        assert_eq!(models.len(), 4);
+        assert_eq!(models.len(), 2);
         let animated: Vec<_> = models.iter().filter(|model| model.animation.is_some()).collect();
-        assert_eq!(animated.len(), 3);
+        assert_eq!(animated.len(), 1);
         assert!(animated.iter().all(|model| model.looping));
         let expected_scale = vi_machines::DRILL_MODEL_SCALE * vi_core::units::VOXELS_PER_METRE;
         assert!(animated.iter().all(|model| (model.transform.x_axis.truncate().length() - expected_scale).abs() < 1e-4));
@@ -531,10 +555,10 @@ mod input_tests {
         // A metre above the ground its base hangs in the air, and autolift never lowers it.
         aim_at(&mut game, surface + Vec3::Y * vi_core::units::VOXELS_PER_METRE);
         assert!(!game.preview().unwrap().valid);
-        // A 2.25 m shelf buries more than 30% of the 3.9 m rig: autolift climbs it and the climb is valid.
+        // A 4.5 m shelf buries more than 30% of the 10.5 m rig: autolift climbs it and the climb is valid.
         let centre = surface.floor().as_ivec3();
         let scale = vi_core::units::BUILDING_SCALE * vi_core::units::VOXELS_PER_METRE;
-        let (shelf, half) = ((1.5 * scale) as i32, (3.0 * scale) as i32);
+        let (shelf, half) = ((3.0 * scale) as i32, (3.0 * scale) as i32);
         for z in -half..=half {
             for x in -half..=half {
                 for y in -30..shelf {
@@ -664,6 +688,9 @@ mod input_tests {
 
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
+    pub build_menu_open: bool,
+    operator: Option<rig_control::Operator>,
+    transporter: Option<(Vec3, glam::Quat)>,
     /// Independent playthrough identity and display name, unrelated to the generation seed.
     pub save_id: crate::save::SaveId,
     pub save_name: String,
@@ -813,6 +840,9 @@ impl Game {
             machines,
             player,
             third_person: false,
+            build_menu_open: false,
+            operator: None,
+            transporter: None,
             orbit_camera: false,
             scene: crate::scene_ecs::Scene::new(player_model, spawn.frame.north),
             tool_palette,
@@ -899,7 +929,7 @@ impl Game {
         models.push(body.clone());
         models.extend(self.drone_model());
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
-        if self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
+        if self.operator.is_some() || self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
             return models;
         }
         let held = self.held_tool(self.tools.swing_phase(0.0));
@@ -992,6 +1022,16 @@ impl Game {
             pose
         });
         models.extend(self.machine_models.instances(placements, self.time));
+        if let Some((origin, rotation)) = self.transporter {
+            models.push(self.machine_models.transporter(origin, rotation));
+        }
+        if matches!(self.tools.tool, Tool::Build(_)) && self.remove_zone.is_none() {
+            if let Some(plan) = self.build_plan() {
+                for placement in self.machines.line_placements(&plan.line) {
+                    models.extend(self.machine_models.rig_preview(placement));
+                }
+            }
+        }
         for section in self.machines.rails().sections() {
             models.extend(self.rail_models.path_instances(&section.path));
         }
@@ -1074,10 +1114,12 @@ impl Game {
     /// Registers a primary click so it reaches the next simulation tick even if none runs
     /// this frame.
     pub fn press_primary(&mut self) {
+        if self.operator.is_some() { return; }
         self.primary_latched = true;
     }
 
     pub fn press_secondary(&mut self) {
+        if self.operator.is_some() { return; }
         self.secondary_latched = true;
     }
 
@@ -1120,6 +1162,8 @@ impl Game {
         let dt = dt.min(0.1);
         let locked_input = FrameInput::default();
         let input = if self.tutorial.step == crate::tutorial::Step::Descent { &locked_input } else { input };
+        let rig_action = self.rig_input(input);
+        let input = if self.operator.is_some() { &locked_input } else { input };
         if let Some((id, bounds, elapsed)) = self.remove_zone {
             let aimed = self.structure_hit().and_then(|hit| self.machines.target_machine(hit.cell)).map(|(id, _)| id);
             if aimed != Some(id) {
@@ -1176,6 +1220,10 @@ impl Game {
         // keys held earlier keep moving, while released keys never enter a catch-up queue.
         let timing = input.movement_timing.unwrap_or_default();
         let mut steps = 0;
+        if self.operator.is_some() {
+            self.physics_acc = 0.0;
+            self.player.velocity = Vec3::ZERO;
+        }
         while self.physics_acc >= physics_dt && steps < MAX_PHYSICS_STEPS_PER_FRAME {
             let end = self.physics_acc - physics_dt;
             let mut start = self.physics_acc;
@@ -1222,6 +1270,7 @@ impl Game {
             if self.sim_acc >= sim_dt && !worker.busy() {
                 let collision_shapes = self.player.collision_shapes(&self.world);
                 let foot_shapes = self.player.foot_colliders(&self.world);
+                if !self.paused { self.inventory_actions_pending.extend(rig_action); }
                 let request = TickRequest {
                     controls: self.tools.clone(),
                     input: ToolInput {
@@ -1291,6 +1340,7 @@ impl Game {
             self.primary_latched = false;
             self.secondary_latched = false;
             self.remove_latched = None;
+            if !self.paused { self.inventory_actions_pending.extend(rig_action); }
             self.tick(tool_input);
             self.sim_acc -= sim_dt;
             ticks += 1;
@@ -1591,7 +1641,7 @@ impl Game {
 
     pub(crate) fn queue_inventory_action(&mut self, action: crate::tools::InventoryAction) { self.inventory_actions_pending.push(action); }
 
-    pub fn menu_open(&self) -> bool { self.rocket_menu_open || self.research_menu_open || self.drone_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
+    pub fn menu_open(&self) -> bool { self.build_menu_open || self.rocket_menu_open || self.research_menu_open || self.drone_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
 
     pub fn drone_in_reach(&self) -> bool {
         let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0) else { return false };
@@ -1768,6 +1818,7 @@ impl Game {
     }
 
     pub fn refresh_target(&mut self) {
+        if self.operator.is_some() { self.target = None; return; }
         let camera = self.camera();
         let reach = self.aim_reach_m() * vi_core::units::VOXELS_PER_METRE;
         self.target = if matches!(self.tools.tool, Tool::Build(_) | Tool::Rail(_)) || self.remove_zone.is_some() {
@@ -1869,6 +1920,7 @@ impl Game {
         if let Some(camera) = self.camera_override {
             return camera;
         }
+        if let Some(camera) = self.rig_camera() { return camera; }
         let intro_player = self.intro_player();
         let player = intro_player.as_ref().unwrap_or(&self.player);
         let descent = if intro_player.is_none() { self.tutorial.descent_height().unwrap_or(0.0) } else { 0.0 };
@@ -2002,7 +2054,7 @@ impl Game {
     /// Third-person rig as `(aim origin, distance behind it)` in voxels; `None` in first person
     /// and whenever a scripted camera is in charge.
     fn third_person_rig(&self, player: &Player) -> Option<(Vec3, f32)> {
-        if !self.third_person || self.camera_override.is_some() || self.scenario_camera_active() {
+        if self.operator.is_some() || !self.third_person || self.camera_override.is_some() || self.scenario_camera_active() {
             return None;
         }
         let eye = player.eye(&self.world);
@@ -2085,7 +2137,9 @@ impl Game {
             valid: verdict != BuildVerdict::Forbidden,
             warning: verdict == BuildVerdict::Warning,
             kind: match spec.kind {
-                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::CargoCapsule | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
+                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::CargoCapsule | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor
+                | vi_machines::MachineKind::Excavator | vi_machines::MachineKind::TunnelDrill
+                | vi_machines::MachineKind::Crusher | vi_machines::MachineKind::Collector => PreviewKind::Block,
                 vi_machines::MachineKind::Platform => PreviewKind::Platform,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
             },
@@ -2205,7 +2259,10 @@ impl Game {
     }
 
     pub fn light_cube_emitters(&self) -> Vec<(Vec3, u8)> {
-        self.tools.light_cubes.iter().map(|cube| (cube.position, crate::tools::LIGHT_CUBE_BRIGHTNESS[(cube.level.clamp(1, 4) - 1) as usize])).collect()
+        self.tools.light_cubes.iter().map(|cube| {
+            let level = crate::tools::LIGHT_CUBE_BRIGHTNESS[(cube.level.clamp(1, 4) - 1) as usize];
+            (cube.position, if tool_model::beacon_dim(cube.remaining_seconds()) { level / 2 } else { level })
+        }).collect()
     }
 
     /// Boxes of the held tool. With a visible `body` the hand frame comes from its animation and
@@ -2275,11 +2332,8 @@ impl Game {
                 objects.push(ObjectInstance { center: position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
             }
         }
-        if let Some(material) = self.world.materials().id("light_cube_green").or_else(|| self.world.materials().id("glow")) {
-            for cube in &self.tools.light_cubes {
-                let half = 0.15 * vi_core::units::VOXELS_PER_METRE;
-                objects.push(ObjectInstance { center: cube.position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
-            }
+        for cube in &self.tools.light_cubes {
+            self.tool_palette.append_beacon(&mut objects, cube.position, self.world.up_at(cube.position), cube.remaining_seconds());
         }
         if include_held && self.camera_override.is_none() && !self.tools_hidden_in_air() {
             self.append_held_tool(&mut objects, None);
@@ -2414,7 +2468,10 @@ impl Game {
             self.machines.place_crater_launch_site(&mut self.world, floor, rotation)
         };
         match result {
-            Ok(_) => self.stand_at_rocket(),
+            Ok(_) => {
+                self.park_transporter();
+                self.stand_at_rocket()
+            },
             Err(e) => {
                 log::warn!("no room for the launch site: {e:?}");
                 false
@@ -2605,3 +2662,5 @@ impl Game {
         }
     }
 }
+
+mod rig_control;

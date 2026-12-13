@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, Color32, RichText};
 use vi_core::{MaterialId, MaterialRegistry};
-use vi_machines::{Reward, RocketPhase, RocketStatus};
+use vi_machines::research::ResearchProject;
+use vi_machines::{MachineKind, Reward, RocketPhase, RocketStatus};
 use vi_render::UploadStats;
 
 use crate::game::{Game, MoonReport};
-use crate::tools::{CarrySlot, Tool};
+use crate::tools::{CarrySlot, InventoryAction, Tool};
 
 const MESSAGE_SECONDS: f32 = 3.5;
 const FRAMETIME_GRAPH_MS: f32 = 50.0;
@@ -113,6 +114,7 @@ pub struct HudState {
 #[derive(Default)]
 pub struct HudActions {
     pub select_tool: Option<Tool>,
+    pub close_build_menu: bool,
     /// Resource selected in the backpack panel for pouring.
     pub select_resource: Option<MaterialId>,
     /// Reward card indices toggled by the player.
@@ -124,81 +126,87 @@ pub struct HudActions {
     pub(crate) inventory_actions: Vec<crate::tools::InventoryAction>,
 }
 
-fn research_node(ui: &mut egui::Ui, rect: egui::Rect, game: &Game, materials: &MaterialRegistry, project: vi_machines::research::ResearchProject, level: u8, actions: &mut HudActions) {
+fn research_node(
+    ui: &mut egui::Ui,
+    game: &Game,
+    materials: &MaterialRegistry,
+    project: ResearchProject,
+    actions: &mut HudActions,
+) {
+    use ResearchProject as R;
     let campaign = game.machines.campaign();
-    let current = campaign.research_level(project);
-    let done = current >= level;
-    let next = current + 1 == level && campaign.research_available(project);
-    let cost = if next { campaign.research_cost(project).ok() } else { None };
-    let known = cost.is_some_and(|(name, count)| count == 0 || campaign.research.analyzed.iter().any(|item| item == name));
-    // Backpack plus the shovel load: both can pay for research.
-    let have = cost.and_then(|(name, _)| materials.id(name)).map_or(0, |id| {
-        game.tools.backpack.get(&id).copied().unwrap_or(0).saturating_add(game.tools.shovel_load.get(&id).copied().unwrap_or(0))
+    let level = campaign.research_level(project);
+    let next = (level + 1).min(4);
+    let max = if project == R::Drone { 1 } else { 4 };
+    let (label, effect) = match project {
+        R::Building(kind) => (building_name(kind), machine_description(kind).to_owned()),
+        R::Drone => ("Дрон", "МУЛ следует за вами и открывает улучшения дрона.".to_owned()),
+        R::DroneSuction => ("Сбор", "МУЛ собирает разрешённые сыпучие материалы.".to_owned()),
+        R::DroneStorage => ("Инвентарь", format!("Вместимость МУЛа на ур. {next} — {} ед.", crate::drone::Drone::capacity(next))),
+        R::DroneDrill => ("Бур", format!("На ур. {next} МУЛ дробит породу твёрдостью до {}.", vi_machines::progression::MINING_HARDNESS[(next - 1) as usize])),
+    };
+    let research = if level == 0 { "Изучить" } else { "Улучшить" };
+    let purchase = Some(InventoryAction::Research { project });
+    let (button, action, caption, detail, color) = match campaign.research_cost(project) {
+        _ if level >= max => ("Готово", None, String::new(), "Максимальный уровень".to_owned(), MINT),
+        Ok((_, 0)) => (research, purchase, "Бесплатно".to_owned(), "Материалы не расходуются.".to_owned(), MINT),
+        Ok((name, count)) => {
+            let id = materials.id(name);
+            let resource = id.map_or(name, |id| materials.get(id).display_name.as_str());
+            let have = id.map_or(0, |id| {
+                [CarrySlot::Backpack, CarrySlot::Shovel].into_iter()
+                    .map(|slot| game.tools.carry_contents(slot).get(&id).copied().unwrap_or(0))
+                    .fold(0u32, u32::saturating_add)
+            });
+            let caption = format!("{resource} {have}/{count}");
+            if campaign.research.analyzed.iter().any(|item| item == name) {
+                let ready = have >= count;
+                let detail = format!("Стоимость — {count} ед. В рюкзаке и на лопате — {have} ед.");
+                (research, purchase.filter(|_| ready), caption, detail, if ready { MINT } else { Color32::LIGHT_RED })
+            } else {
+                let action = id.filter(|_| have > 0).map(|material| InventoryAction::Analyze { material });
+                let caption = format!("{caption} + образец");
+                let detail = format!("Анализ расходует 1 ед. образца. Затем на исследование потребуется {count} ед.");
+                ("Анализ 1 ед.", action, caption, detail, AMBER)
+            }
+        }
+        Err(_) => {
+            let requirement = match project {
+                R::Building(kind) => vi_machines::BUILDING_ORDER.windows(2).find(|pair| pair[1] == kind)
+                    .map_or("Предыдущая постройка", |pair| building_name(pair[0])),
+                R::DroneDrill => "Дрон и сбор",
+                _ => "Дрон",
+            };
+            let caption = format!("Нужно · {requirement}");
+            (research, None, caption, "Достаточно изучить первый уровень.".to_owned(), Color32::GRAY)
+        }
+    };
+    let tip = format!("{effect}\n{detail}");
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized([144.0, 24.0], egui::Label::new(RichText::new(format!("{label} {level}/{max}")).strong()))
+            .on_hover_text(&tip);
+        let response = ui.add_enabled(action.is_some(), egui::Button::new(button).min_size(egui::vec2(104.0, 24.0)))
+            .on_disabled_hover_text(&tip)
+            .on_hover_text(&tip);
+        if response.clicked() {
+            actions.inventory_actions.extend(action);
+        }
+        if !caption.is_empty() {
+            ui.colored_label(color, caption).on_hover_text(&tip);
+        }
     });
-    let enough = cost.is_some_and(|(_, count)| have >= count);
-    let color = if done { Color32::from_rgb(75, 130, 78) } else if next { Color32::from_rgb(155, 103, 35) } else { Color32::from_gray(45) };
-    let response = ui.put(rect, egui::Button::new(RichText::new(if next && !known { "?".to_owned() } else { level.to_string() }).size(20.0)).fill(color).sense(if next && enough && known { egui::Sense::click() } else { egui::Sense::hover() }));
-    // Cost under the cell: material and amount; green when the inventory covers it, red when not,
-    // amber while the sample still has to be analysed.
-    if let Some((name, count)) = cost.filter(|(_, count)| *count > 0) {
-        let label = materials.id(name).map(|id| materials.get(id).display_name.as_str()).unwrap_or(name);
-        let (text, text_color) = if !known { (format!("образец: {label}"), Color32::from_rgb(235, 190, 90)) }
-            else if enough { (format!("{label} {count}"), Color32::from_rgb(140, 235, 140)) }
-            else { (format!("{label} {count}"), Color32::from_rgb(245, 110, 100)) };
-        ui.painter().text(rect.center_bottom() + egui::vec2(0.0, 1.0), Align2::CENTER_TOP, text, egui::FontId::proportional(10.0), text_color);
-    }
-    let tip = if done { "Изучено".to_owned() } else if next && cost.is_some_and(|(_, count)| count == 0) { "Бесплатно".to_owned() } else if let Some((name, count)) = cost {
-        let label = materials.id(name).map(|id| materials.get(id).display_name.as_str()).unwrap_or(name);
-        if known { format!("{label}: {have} / {count}") } else { format!("Нужен образец: {label}. Проанализируйте его, затем соберите {count}") }
-    } else { "Сначала изучите предыдущий узел".to_owned() };
-    if response.on_hover_text(tip).clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::Research { project }); }
 }
 
 fn research_tree(ui: &mut egui::Ui, game: &Game, materials: &MaterialRegistry, actions: &mut HudActions) {
-    use vi_machines::research::ResearchProject as R;
-    const CELL: f32 = 44.0;
-    const STEP: f32 = 68.0;
-    const ROW: f32 = 62.0;
-    const LABEL: f32 = 135.0;
-    let width = LABEL + STEP * 6.0;
-    ui.heading("Исследование построек");
-    let (area, _) = ui.allocate_exact_size(egui::vec2(width, ROW * 4.0), egui::Sense::hover());
-    let painter = ui.painter();
-    let line = egui::Stroke::new(2.0, Color32::GRAY);
-    let x = area.left() + LABEL;
-    for row in 0..4 {
-        let y = area.top() + row as f32 * ROW + CELL * 0.5;
-        painter.text(egui::pos2(area.left(), y), Align2::LEFT_CENTER, vi_machines::BUILDING_ORDER[row].display_name(), egui::FontId::proportional(14.0), Color32::WHITE);
-        painter.line_segment([egui::pos2(x, y), egui::pos2(x + STEP * 3.0, y)], line);
-    }
-    painter.line_segment([egui::pos2(x, area.top() + CELL * 0.5), egui::pos2(x, area.top() + ROW * 3.0 + CELL * 0.5)], line);
-    for (row, &kind) in vi_machines::BUILDING_ORDER.iter().enumerate() {
-        for level in 1..=4 {
-            let min = egui::pos2(x + (level - 1) as f32 * STEP - CELL * 0.5, area.top() + row as f32 * ROW);
-            research_node(ui, egui::Rect::from_min_size(min, egui::vec2(CELL, CELL)), game, materials, R::Building(kind), level, actions);
-        }
+    use ResearchProject as R;
+    ui.strong("Постройки");
+    for kind in vi_machines::BUILDING_ORDER {
+        research_node(ui, game, materials, R::Building(kind), actions);
     }
     ui.separator();
-    ui.heading("Исследование дрона");
-    let (area, _) = ui.allocate_exact_size(egui::vec2(width, ROW * 3.0), egui::Sense::hover());
-    let x = area.left() + LABEL;
-    let center_y = area.top() + ROW + CELL * 0.5;
-    let painter = ui.painter();
-    painter.text(egui::pos2(area.left(), center_y), Align2::LEFT_CENTER, "Дрон", egui::FontId::proportional(14.0), Color32::WHITE);
-    painter.line_segment([egui::pos2(x, center_y), egui::pos2(x + STEP, center_y)], line);
-    painter.line_segment([egui::pos2(x + STEP * 0.65, area.top() + CELL * 0.5), egui::pos2(x + STEP * 0.65, area.top() + ROW * 2.0 + CELL * 0.5)], line);
-    for row in 0..3 {
-        let y = area.top() + row as f32 * ROW + CELL * 0.5;
-        painter.line_segment([egui::pos2(x + STEP * 0.65, y), egui::pos2(x + STEP * 4.0, y)], line);
-    }
-    research_node(ui, egui::Rect::from_center_size(egui::pos2(x, center_y), egui::vec2(CELL, CELL)), game, materials, R::Drone, 1, actions);
-    for (row, (project, label)) in [(R::DroneSuction, "Сбор"), (R::DroneStorage, "Инвентарь"), (R::DroneDrill, "Бур")].into_iter().enumerate() {
-        let y = area.top() + row as f32 * ROW + CELL * 0.5;
-        for level in 1..=4 {
-            let rect = egui::Rect::from_center_size(egui::pos2(x + STEP * level as f32, y), egui::vec2(CELL, CELL));
-            research_node(ui, rect, game, materials, project, level, actions);
-        }
-        ui.painter().text(egui::pos2(x + STEP * 4.0 + CELL * 0.7, y), Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), Color32::WHITE);
+    ui.strong("Дрон");
+    for project in [R::Drone, R::DroneSuction, R::DroneStorage, R::DroneDrill] {
+        research_node(ui, game, materials, project, actions);
     }
 }
 
@@ -381,81 +389,37 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
     }
 }
 
-/// One big reward card; returns true when it was clicked.
-#[allow(clippy::too_many_arguments)]
-fn reward_card(
-    ui: &mut egui::Ui,
-    info: &vi_machines::CardInfo,
-    reward: Reward,
-    selected: bool,
-    enabled: bool,
-) -> bool {
-    let size = egui::vec2(232.0, 318.0);
-    let (rect, response) = ui.allocate_exact_size(size, if enabled || selected { egui::Sense::click() } else { egui::Sense::hover() });
+fn reward_name(reward: Reward) -> &'static str {
+    match reward {
+        Reward::Shovel => "Лопата",
+        Reward::Pickaxe => "Молоток",
+        Reward::Vacuum => "Пылесос",
+        Reward::Drill => "Ручной бур",
+        Reward::Backpack => "Рюкзак",
+        Reward::Jetpack => "Ранец",
+        Reward::Dynamite => "Динамит",
+        Reward::LightCube => "Световой куб",
+        Reward::Building(kind) => building_name(kind),
+    }
+}
+
+fn reward_card(ui: &mut egui::Ui, info: &vi_machines::CardInfo, reward: Reward, width: f32) -> bool {
+    let size = egui::vec2(width, 55.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let p = ui.painter_at(rect);
     let accent = card_accent(reward);
-    let hovered = response.hovered() && (enabled || selected);
-    let fill = if selected {
-        Color32::from_rgb(24, 52, 66)
-    } else if hovered {
-        Color32::from_rgb(38, 46, 60)
-    } else if enabled {
-        Color32::from_rgb(28, 34, 46)
-    } else {
-        Color32::from_rgb(22, 25, 32)
-    };
-    p.rect_filled(rect, 12.0, fill);
-    let border = if selected { egui::Stroke::new(3.0_f32, accent) } else { egui::Stroke::new(1.5_f32, accent.gamma_multiply(if enabled { 0.55 } else { 0.2 })) };
-    p.rect_stroke(rect, 12.0, border, egui::StrokeKind::Inside);
-    let dim = if enabled || selected { 1.0 } else { 0.4 };
-    let centre = egui::pos2(rect.center().x, rect.top() + 82.0);
-    p.circle_filled(centre, 58.0, Color32::from_rgb(14, 18, 26));
-    p.circle_stroke(centre, 58.0, egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.7 * dim)));
-    paint_icon(&p, centre, 34.0, reward, accent.gamma_multiply(dim));
-    p.text(
-        egui::pos2(rect.center().x, rect.top() + 150.0),
-        Align2::CENTER_TOP,
-        &info.title,
-        egui::FontId::proportional(22.0),
-        Color32::WHITE.gamma_multiply(dim),
-    );
-    match info.level {
-        Some(level) => {
-            // Four pips: the ones up to the card's level are lit.
-            for i in 0..4u8 {
-                let x = rect.center().x + (i as f32 - 1.5) * 20.0;
-                let pip = egui::Rect::from_center_size(egui::pos2(x, rect.top() + 190.0), egui::vec2(14.0, 8.0));
-                let color = if i < level { accent } else { Color32::from_rgb(52, 58, 70) };
-                p.rect_filled(pip, 2.0, color.gamma_multiply(dim));
-            }
-        }
-        None => {
-            p.text(
-                egui::pos2(rect.center().x, rect.top() + 184.0),
-                Align2::CENTER_TOP,
-                "NEW BUILDING",
-                egui::FontId::proportional(13.0),
-                accent.gamma_multiply(dim),
-            );
-        }
+    if response.hovered() || response.has_focus() {
+        p.rect_filled(rect, 5.0, Color32::from_rgba_unmultiplied(25, 38, 51, 160));
+        p.rect_stroke(rect, 5.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     }
-    let galley = p.layout(compact_text(&info.description), egui::FontId::proportional(15.0), Color32::from_gray(205).gamma_multiply(dim), size.x - 32.0);
-    p.galley(egui::pos2(rect.left() + 16.0, rect.top() + 208.0), galley, Color32::WHITE);
-    let (badge, badge_color) = if selected {
-        ("SELECTED", accent)
-    } else if enabled {
-        ("SELECT", Color32::from_gray(150))
-    } else {
-        ("TWO CARDS CHOSEN", Color32::from_gray(90))
-    };
-    p.text(
-        egui::pos2(rect.center().x, rect.bottom() - 26.0),
-        Align2::CENTER_CENTER,
-        badge,
-        egui::FontId::proportional(14.0),
-        badge_color,
-    );
-    response.clicked()
+    paint_icon(&p, rect.left_center() + egui::vec2(25.0, 0.0), 15.0, reward, accent);
+    let origin = rect.left_top() + egui::vec2(48.0, 9.0);
+    let title = info.level.map_or_else(|| reward_name(reward).to_owned(), |level| {
+        format!("{} · ур. {level}", reward_name(reward))
+    });
+    p.text(origin, Align2::LEFT_TOP, title, egui::FontId::proportional(14.0), Color32::WHITE);
+    p.text(origin + egui::vec2(0.0, 20.0), Align2::LEFT_TOP, "Получить · 1 выбор", egui::FontId::proportional(13.0), accent);
+    response.on_hover_text(format!("{}\nУлучшение применяется сразу. Кредиты не списываются.", compact_text(&info.description))).clicked()
 }
 
 fn transfer_step_selector(ui: &mut egui::Ui, step: &mut u32) {
@@ -511,14 +475,191 @@ fn machine_accepts(kind: vi_machines::MachineKind, id: MaterialId, materials: &M
     match kind {
         vi_machines::MachineKind::Compressor => materials.compressed(id).is_some(),
         vi_machines::MachineKind::Drill => materials.is_granular(id),
-        vi_machines::MachineKind::Container => !materials.is_machine(id) && id != vi_core::AIR,
+        MachineKind::Container | MachineKind::Collector => !materials.is_machine(id) && id != vi_core::AIR,
         _ => false,
     }
 }
 
+const AMBER: Color32 = Color32::from_rgb(255, 183, 75);
+const MINT: Color32 = Color32::from_rgb(101, 225, 190);
+
+fn hud_frame() -> egui::Frame {
+    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(11, 20, 28, 192))
+        .corner_radius(5.0).inner_margin(egui::Margin::symmetric(9, 5))
+}
+
+fn panel_frame() -> egui::Frame {
+    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(16, 26, 36, 245))
+        .corner_radius(7.0).inner_margin(14.0).stroke(egui::Stroke::new(1.0, Color32::from_gray(68)))
+}
+
+fn tool_reward(tool: Tool) -> Option<Reward> {
+    Some(match tool {
+        Tool::Shovel => Reward::Shovel,
+        Tool::Pickaxe => Reward::Pickaxe,
+        Tool::HandDrill => Reward::Drill,
+        Tool::Vacuum => Reward::Vacuum,
+        Tool::Dynamite => Reward::Dynamite,
+        Tool::LightCube => Reward::LightCube,
+        _ => return None,
+    })
+}
+
+fn tool_hint(game: &Game) -> String {
+    use crate::tools::RailTool;
+    match game.tools.tool {
+        Tool::Empty => "Цифры  Выбрать инструмент".into(),
+        Tool::Shovel => "ЛКМ  Зачерпнуть    ПКМ  Высыпать".into(),
+        Tool::Pickaxe => "ЛКМ  Разбить породу".into(),
+        Tool::HandDrill => "ЛКМ  Бурить".into(),
+        Tool::Vacuum => "ЛКМ  Собрать    ПКМ  Высыпать    Alt + колесо  Ресурс".into(),
+        Tool::Dynamite => format!("ЛКМ  Бросить    Активно  {}", game.tools.dynamites.len()),
+        Tool::LightCube => "ЛКМ  Бросить световой куб".into(),
+        Tool::Build(MachineKind::Platform) if game.tools.platform_stage.is_some() => "ЛКМ  Подтвердить высоту    ПКМ  Отмена".into(),
+        Tool::Build(MachineKind::Platform) => "ЛКМ  Выбрать место    R  Ряд    Q/E  Поворот".into(),
+        Tool::Build(_) => "ЛКМ  Построить    Q/E  Поворот    Alt  Шаг 5°    G  Сброс".into(),
+        Tool::Rail(RailTool::Track) => {
+            let mode = game.tools.rail_mode_label();
+            format!("ЛКМ  Начало и конец    ПКМ  Отмена    R  Режим ({mode})")
+        }
+        Tool::Rail(RailTool::Corner) => "ЛКМ  Начало и конец поворота    ПКМ  Отмена".into(),
+        Tool::Rail(RailTool::Support) => "ЛКМ  Поставить опору".into(),
+        Tool::Rail(RailTool::Turnaround) => "ЛКМ  Разворот на свободном соединении".into(),
+        Tool::Rail(RailTool::Cart) => "ЛКМ  Поставить вагонетку".into(),
+    }
+}
+
+fn hand_toolbar(ui: &mut egui::Ui, game: &Game, actions: &mut HudActions) {
+    use crate::tools::RailTool;
+    let tools = game.tools.tool_bar();
+    let width = (ui.ctx().content_rect().width() - 24.0).clamp(210.0, 488.0);
+    let slot = (width / tools.len().max(1) as f32 - 4.0).clamp(24.0, 48.0);
+    ui.set_width(width);
+    ui.vertical_centered(|ui| {
+        if let Some(progress) = game.removal_progress() {
+            ui.add(egui::ProgressBar::new(progress).text("Демонтаж").fill(AMBER));
+        } else if let Tool::Rail(kind) = game.tools.tool {
+            let needs_start = matches!(kind, RailTool::Track | RailTool::Corner) && game.tools.rail_start.is_none();
+            if !needs_start {
+                if let Err(blocked) = crate::rail_build::preview_blocked(&game.tools, &game.world, &game.machines,
+                    game.target.as_ref(), game.player.eye(&game.world), game.player.view_dir(&game.world)) {
+                    hud_frame().show(ui, |ui| { ui.colored_label(Color32::LIGHT_RED, crate::rail_build::blocked_label(&blocked)); });
+                }
+            }
+        }
+        hud_frame().show(ui, |ui| { ui.label(RichText::new(tool_hint(game)).size(13.0).color(Color32::WHITE)); });
+        let total = slot * tools.len() as f32 + 4.0 * tools.len().saturating_sub(1) as f32;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(((width - total) * 0.5 - 4.0).max(0.0));
+            for (index, tool) in tools.iter().copied().enumerate() {
+                let Some(reward) = tool_reward(tool) else { continue };
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(slot, slot + 8.0), egui::Sense::click());
+                let selected = game.tools.tool == tool;
+                let accent = if selected { AMBER } else { Color32::from_rgb(156, 207, 220) };
+                let p = ui.painter_at(rect);
+                if selected || response.hovered() {
+                    p.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(11, 20, 28, 138));
+                    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                }
+                paint_icon(&p, rect.center(), slot * 0.32, reward, accent);
+                p.text(rect.left_top() + egui::vec2(4.0, 1.0), Align2::LEFT_TOP, (index + 1).to_string(), egui::FontId::monospace(11.0), Color32::WHITE);
+                let level = game.tools.tool_level(tool);
+                for i in 0..4 {
+                    let pip = egui::pos2(rect.left() + (i as f32 + 0.5) * slot / 4.0, rect.bottom() - 5.0);
+                    p.rect_filled(egui::Rect::from_center_size(pip, egui::vec2(slot * 0.17, 2.5)), 1.0,
+                        if i < level { accent } else { Color32::from_gray(65) });
+                }
+                if response.on_hover_text(format!("{} · {level}/4", reward_name(reward))).clicked() {
+                    actions.select_tool = Some(if selected { Tool::Empty } else { tool });
+                }
+            }
+        });
+        hud_frame().show(ui, |ui| { ui.small("Tab  Постройки    F  Удерживать для демонтажа    B  Фонарь"); });
+    });
+}
+
+fn building_name(kind: MachineKind) -> &'static str {
+    match kind {
+        MachineKind::Platform => "Фундамент",
+        MachineKind::Drill => "Буровая",
+        MachineKind::Container => "Контейнер",
+        MachineKind::Compressor => "Компрессор",
+        MachineKind::Rocket => "Грузовая ракета",
+        MachineKind::CargoCapsule => "Грузовая капсула",
+        _ => kind.display_name(),
+    }
+}
+
+fn machine_description(kind: MachineKind) -> &'static str {
+    match kind {
+        MachineKind::Excavator => "Без оператора снимает грунт вокруг себя по слоям. [E] Управлять",
+        MachineKind::TunnelDrill => "Прокладывает тоннель под управлением игрока. [E] Управлять",
+        MachineKind::Crusher => "Автоматически проходит тоннель и оставляет освещение.",
+        MachineKind::Collector => "Собирает ресурсы в воронку и передаёт их на рельсы.",
+        MachineKind::Drill => "Добывает ресурсы под установкой.",
+        MachineKind::Platform => "Выравнивает площадку для строительства.",
+        MachineKind::Container => "Хранит ресурсы и передаёт их на рельсы.",
+        MachineKind::Compressor => "Сжимает три единицы сыпучего материала в одну.",
+        MachineKind::Rocket | MachineKind::CargoCapsule => "Принимает груз для продажи.",
+    }
+}
+
+fn construction_menu(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
+    let mut open = true;
+    let available = ctx.content_rect().size();
+    egui::Window::new("Строительство").frame(panel_frame()).open(&mut open)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).resizable(false).collapsible(false)
+        .show(ctx, |ui| {
+            ui.set_width((available.x - 56.0).clamp(260.0, 600.0));
+            ui.colored_label(AMBER, format!("{} кр.", compact_number(game.machines.credits)));
+            ui.separator();
+            egui::ScrollArea::vertical().max_height((available.y - 150.0).max(100.0)).show(ui, |ui| {
+                ui.heading("Постройки");
+                for kind in vi_machines::BUILDING_ORDER {
+                    let tool = Tool::Build(kind);
+                    let unlocked = game.machines.building_unlocked(kind);
+                    let price = game.machines.progression().building_price(kind);
+                    let status = if !unlocked {
+                        "Требуется исследование".to_owned()
+                    } else if let Some(price) = price {
+                        format!("{} кр.", compact_number(price))
+                    } else {
+                        "Недоступно".to_owned()
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        let button = egui::Button::new(building_name(kind)).selected(game.tools.tool == tool)
+                            .min_size(egui::vec2(165.0, 26.0));
+                        if ui.add_enabled(unlocked && price.is_some(), button)
+                            .on_disabled_hover_text(machine_description(kind))
+                            .on_hover_text(machine_description(kind))
+                            .clicked() {
+                            actions.select_tool = Some(tool);
+                        }
+                        if unlocked && price.is_some_and(|cost| cost > game.machines.credits) {
+                            ui.colored_label(Color32::LIGHT_RED, status).on_hover_text("Не хватает кредитов.");
+                        } else {
+                            ui.label(status);
+                        }
+                    });
+                }
+                ui.separator();
+                ui.heading("Рельсы и транспорт");
+                ui.horizontal_wrapped(|ui| {
+                    for tool in game.tools.build_tools().filter(|tool| matches!(tool, Tool::Rail(_))) {
+                        if ui.selectable_label(game.tools.tool == tool, tool.label()).clicked() {
+                            actions.select_tool = Some(tool);
+                        }
+                    }
+                });
+            });
+        });
+    actions.close_build_menu = !open || actions.select_tool.is_some();
+}
+
 fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::MachineInventory, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     ui.heading(inventory.kind.display_name());
-    if inventory.kind == vi_machines::MachineKind::Compressor { ui.label("3 loose resources -> 1 compressed resource"); }
+    ui.label(machine_description(inventory.kind));
     if inventory.read_only { ui.label("Transport cargo in motion (view only)"); }
     transfer_step_selector(ui, step);
     carry_slot_selector(ui, game, slot);
@@ -559,104 +700,91 @@ fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::Machine
 
 /// Kilograms as `1.2 t` or `850 kg`.
 fn cargo_ship_name(game: &Game) -> &'static str {
-    if game.machines.cargo_capsule_placement().is_some() { "Cargo capsule" } else { "Cargo rocket" }
+    if game.machines.cargo_capsule_placement().is_some() {
+        building_name(MachineKind::CargoCapsule)
+    } else {
+        building_name(MachineKind::Rocket)
+    }
 }
 
-fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
+fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
-    let cfg = game.machines.progression();
-    ui.label(RichText::new(format!("{}  ·  ПРОДАЖА", cargo_ship_name(game).to_ascii_uppercase())).strong().size(22.0));
-    ui.add_space(4.0);
-    ui.label(RichText::new("Current equipment").strong());
-    egui::Grid::new("current_equipment_levels").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
-        let equipment = [
-            ("Hammer", campaign.pickaxe), ("Shovel", campaign.shovel),
-            ("Hand drill", campaign.drill), ("Vacuum", campaign.vacuum),
-            ("Backpack", campaign.backpack), ("Jetpack", campaign.jetpack),
-            ("Dynamite", campaign.dynamite),
-            ("Light cube", campaign.light_cube),
-        ];
-        for (index, (name, level)) in equipment.into_iter().enumerate() {
-            ui.label(name);
-            if level == 0 { ui.label(RichText::new("Not unlocked").weak()); }
-            else { ui.label(RichText::new(format!("{} / IV", ["I", "II", "III", "IV"][(level - 1).min(3) as usize])).strong().color(Color32::LIGHT_GREEN)); }
-            if index % 2 == 1 { ui.end_row(); }
-        }
-        ui.end_row();
-    });
-    ui.collapsing("Building unlocks", |ui| {
-        for kind in vi_machines::BUILDING_ORDER {
-            ui.label(format!("{}: {} / IV", kind.display_name(), campaign.building_level(kind)));
-        }
-    });
-    if !campaign.parcels.is_empty() {
-        ui.collapsing(format!("Pending delivery: {} upgrades", compact_number(campaign.parcels.len() as f64)), |ui| {
-            for parcel in &campaign.parcels { ui.label(parcel.label()); }
-        });
-    }
+    ui.heading(cargo_ship_name(game));
+    ui.colored_label(AMBER, format!("{} кр.", compact_number(game.machines.credits)));
+    let credit = &campaign.credit_progress;
+    let progress = (credit.record / credit.next_milestone.max(1.0)).clamp(0.0, 1.0) as f32;
     ui.separator();
-    ui.label(RichText::new("Ресурсы продаются сразу. Новые рекорды кредитов открывают улучшения инструментов.").weak());
-    ui.label(format!("Рекорд: {} кр. · следующий уровень: {} кр. · доступно улучшений: {}", compact_number(campaign.credit_progress.record), compact_number(campaign.credit_progress.next_milestone), campaign.credit_progress.pending));
-    ui.separator();
-    transfer_step_selector(ui, step);
-    carry_slot_selector(ui, game, slot);
-    let slot = *slot;
-    ui.label("Shift + click an arrow to transfer all of that resource.");
-    ui.columns(2, |columns| {
-        let ui = &mut columns[0];
-        inventory_column_header(ui, carry_slot_name(game, slot), player_sort);
-        for (id, held) in sorted_inventory(game.tools.carry_contents(slot), materials, *player_sort) {
-            let enabled = rocket.phase == RocketPhase::Loading;
-            if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.carry_capacity(slot), "", "Продать", enabled) {
-                if let Some(hit) = game.target { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material: id, count: if all { u32::MAX } else { *step }, slot }); }
-            }
-        }
-        let ui = &mut columns[1];
-        inventory_column_header(ui, "Цена за единицу", object_sort);
-        for (id, _) in sorted_inventory(game.tools.carry_contents(slot), materials, *player_sort) {
-            ui.label(format!("{}: {} кр.", materials.get(id).display_name, compact_number(materials.get(id).price as f64)));
-        }
-    });
-    ui.horizontal(|ui| {
-        if ui.add_enabled(rocket.phase == RocketPhase::Loading, egui::Button::new("Продать всё").min_size(egui::vec2(210.0, 32.0))).clicked() {
-            if let Some(hit) = game.target {
-                for &material in game.tools.carry_contents(slot).keys() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX, slot }); }
-            }
-        }
-    });
-    ui.add_space(8.0);
-    ui.separator();
-    let needed = rocket.offers.len().min(1);
-    if campaign.credit_progress.pending == 0 || rocket.offers.is_empty() {
-        ui.label("Следующее улучшение откроется при новом рекорде кредитов.");
-    } else {
-        ui.label(
-            RichText::new(format!("Choose {needed} of {} upgrades ({} chosen)", rocket.offers.len(), rocket.selected_offers.len()))
-                .strong()
-                .size(17.0),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
+    ui.strong("Улучшения");
+    ui.label(format!("Рекорд {} / {} кр.  ·  Доступно {}", compact_number(credit.record), compact_number(credit.next_milestone), credit.pending));
+    ui.add(egui::ProgressBar::new(progress).fill(AMBER).desired_height(5.0))
+        .on_hover_text("Каждый новый порог кредитов даёт один выбор улучшения.");
+    if credit.pending > 0 && !rocket.offers.is_empty() {
+        let width = ui.available_width().min(224.0);
+        ui.horizontal_wrapped(|ui| {
             for (index, &reward) in rocket.offers.iter().enumerate() {
-                let selected = rocket.selected_offers.contains(&index);
-                // A card shows the level it brings after the selected cards before it.
-                let earlier: Vec<usize> = rocket.selected_offers.iter().copied().filter(|&i| i < index).collect();
-                let info = campaign.card_info(reward, &earlier, cfg);
-                if reward_card(ui, &info, reward, selected, true) {
+                let info = campaign.card_info(reward, &[], game.machines.progression());
+                if reward_card(ui, &info, reward, width) {
                     actions.reward_toggles.push(index);
                 }
             }
         });
     }
-    ui.add_space(6.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Кредиты: {}", compact_number(game.machines.credits))).weak());
-        if ui.button("Close [E]").clicked() {
-            actions.close_rocket_menu = true;
-        }
+    ui.collapsing("Снаряжение и постройки", |ui| {
+        let equipment = [
+            (Reward::Pickaxe, campaign.pickaxe), (Reward::Shovel, campaign.shovel),
+            (Reward::Drill, campaign.drill), (Reward::Vacuum, campaign.vacuum),
+            (Reward::Backpack, campaign.backpack), (Reward::Jetpack, campaign.jetpack),
+            (Reward::Dynamite, campaign.dynamite), (Reward::LightCube, campaign.light_cube),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (reward, level) in equipment.into_iter().chain(vi_machines::BUILDING_ORDER.into_iter()
+                .map(|kind| (Reward::Building(kind), campaign.building_level(kind)))) {
+                ui.label(format!("{} {level}/4", reward_name(reward)));
+            }
+        });
     });
+    if !campaign.parcels.is_empty() {
+        ui.collapsing(format!("Ожидают доставки · {}", campaign.parcels.len()), |ui| {
+            for parcel in &campaign.parcels { ui.label(parcel.label()); }
+        });
+    }
+    ui.separator();
+    ui.strong("Продажа ресурсов");
+    transfer_step_selector(ui, step);
+    carry_slot_selector(ui, game, slot);
+    let slot = *slot;
+    let items = game.tools.carry_contents(slot);
+    if items.is_empty() {
+        ui.weak("Нет ресурсов для продажи.");
+    } else {
+        inventory_column_header(ui, carry_slot_name(game, slot), player_sort);
+        let cell = game.target.filter(|_| rocket.phase == RocketPhase::Loading).map(|hit| hit.cell);
+        for (id, held) in sorted_inventory(items, materials, *player_sort) {
+            let material = materials.get(id);
+            ui.horizontal_wrapped(|ui| {
+                swatch(ui, material.color);
+                ui.label(format!("{} ×{}", material.display_name, compact_number(held as f64)));
+                ui.weak(format!("{} кр./ед.", compact_number(material.price as f64)));
+                let sold = ui.add_enabled(cell.is_some(), egui::Button::new(format!("Продать {}", held.min(*step))))
+                    .on_hover_text("Shift + клик — продать весь запас этого ресурса.")
+                    .clicked();
+                if let Some(cell) = cell.filter(|_| sold) {
+                    let count = if ui.input(|input| input.modifiers.shift) { u32::MAX } else { *step };
+                    actions.inventory_actions.push(InventoryAction::Rocket { cell, material: id, count, slot });
+                }
+            });
+        }
+        let sold = ui.add_enabled(cell.is_some(), egui::Button::new("Продать все ресурсы")).clicked();
+        if let Some(cell) = cell.filter(|_| sold) {
+            for &material in items.keys() {
+                actions.inventory_actions.push(InventoryAction::Rocket { cell, material, count: u32::MAX, slot });
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("Закрыть [E]").clicked() {
+        actions.close_rocket_menu = true;
+    }
 }
 
 /// Vertical overload gauge of the jetpack, bottom right; only drawn once the jetpack is unlocked.
@@ -1614,31 +1742,42 @@ pub fn draw(
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_width(ROCKET_MENU_WIDTH);
+                    ui.set_width((ctx.content_rect().width() - 72.0).clamp(255.0, ROCKET_MENU_WIDTH));
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 52.0).max(0.0))
-                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.transfer_slot, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions));
+                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.transfer_slot, &mut hud.sort_player_by_count, &mut actions));
                 });
         }
     }
 
     if game.research_menu_open {
-        egui::Window::new("Стол исследований").collapsible(false).resizable(false)
+        egui::Window::new("Стол исследований").frame(panel_frame()).collapsible(false).resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label("Выберите доступный узел. Ресурсы берутся из рюкзака и с лопаты.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Анализ образцов (1 ед.):");
-                    let mut candidates: Vec<_> = game.tools.backpack.keys().chain(game.tools.shovel_load.keys()).copied().collect();
-                    candidates.sort_unstable();
-                    candidates.dedup();
-                    for id in candidates {
-                        let material = materials.get(id);
-                        if !game.machines.campaign().research.analyzed.contains(&material.name) && !materials.is_machine(id) {
-                            if ui.button(&material.display_name).clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::Analyze { material: id }); }
+                ui.set_width((ctx.content_rect().width() - 70.0).clamp(245.0, 525.0));
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 165.0).max(100.0))
+                    .show(ui, |ui| {
+                        research_tree(ui, game, &materials, &mut actions);
+                        let analyzed = &game.machines.campaign().research.analyzed;
+                        let mut candidates: Vec<_> = game.tools.backpack.iter().chain(game.tools.shovel_load.iter())
+                            .filter(|&(&id, &count)| count > 0 && id != vi_core::AIR && !materials.is_machine(id)
+                                && !analyzed.contains(&materials.get(id).name))
+                            .map(|(&id, _)| id)
+                            .collect();
+                        candidates.sort_unstable();
+                        candidates.dedup();
+                        if !candidates.is_empty() {
+                            ui.separator();
+                            ui.collapsing("Анализ образцов · 1 ед.", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for id in candidates {
+                                        if ui.button(&materials.get(id).display_name).clicked() {
+                                            actions.inventory_actions.push(InventoryAction::Analyze { material: id });
+                                        }
+                                    }
+                                });
+                            });
                         }
-                    }
-                });
-                research_tree(ui, game, &materials, &mut actions);
+                    });
                 if ui.button("Закрыть [E]").clicked() { actions.close_rocket_menu = true; }
             });
     }
@@ -1678,7 +1817,7 @@ pub fn draw(
         if let Some(inventory) = game.machines.inventory_at(cell) {
             egui::Window::new("Machine inventory").auto_sized().collapsible(false).resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| { ui.set_width(MACHINE_MENU_WIDTH); egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.transfer_slot, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
+                .show(ctx, |ui| { ui.set_width((ctx.content_rect().width() - 72.0).clamp(255.0, MACHINE_MENU_WIDTH)); egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.transfer_slot, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
         } else { actions.close_rocket_menu = true; }
     }
 
@@ -1704,77 +1843,35 @@ pub fn draw(
             });
     }
 
-    jetpack_gauge(ctx, game);
-    tool_fill_gauge(ctx, game, &mut actions);
-
-    egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let menu = if game.tools.build_menu { "Build [Tab]" } else { "Tools [Tab]" };
-                ui.label(RichText::new(menu).strong());
-                for (i, tool) in game.tools.tool_bar().into_iter().enumerate() {
-                    let key = (i + 1) % 10;
-                    let text = match tool {
-                        Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::LightCube =>
-                            format!("{key} {} {}", tool.label(), game.tools.tool_level(tool)),
-                        _ => format!("{key} {}", tool.label()),
-                    };
-                    if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
-                        actions.select_tool = Some(tool);
-                    }
-                }
-            });
-            let hint = match game.tools.tool {
-                Tool::Empty => "Hands are empty: press a slot key to take a tool".to_string(),
-                Tool::HandDrill => "LMB: drill rock and eject chips".to_string(),
-                Tool::Pickaxe => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
-                Tool::Shovel => "Hold LMB: scoop one portion onto the blade   RMB: pour it out   load stays on the blade when switching tools".to_string(),
-                Tool::Vacuum => "Hold LMB: suck loose matter (releasing drops what is still flying)   RMB: blow out the selected resource   Alt+wheel: choose resource".to_string(),
-                Tool::Dynamite => format!(
-                    "LMB: throw a charge of level {} (blasts rock up to basalt after the fuse)   burning: {}",
-                    game.tools.tool_level(Tool::Dynamite),
-                    game.tools.dynamites.len()
-                ),
-                Tool::LightCube => "ЛКМ: бросить светящийся куб, который прилипнет к поверхности".to_string(),
-                Tool::Build(vi_machines::MachineKind::Platform) => format!(
-                    "Aim at the ground or a foundation: its middle stacks on top, its border adds a neighbour   LMB: fix the position, move the cursor for the height (1 m steps, up to {:.0} m), LMB again to build   [R]: single / row   RMB: cancel",
-                    crate::build::PLATFORM_STAGE_MAX_RISE_M
-                ),
-
-                Tool::Build(_) => "LMB: build one object".to_string(),
-                Tool::Rail(crate::tools::RailTool::Track) => format!("LMB: choose start and end   RMB: cancel   R: mode ({:?})", game.tools.rail_mode),
-                Tool::Rail(crate::tools::RailTool::Corner) => "LMB: choose start and end of turn   RMB: cancel".to_string(),
-                Tool::Rail(crate::tools::RailTool::Support) => "LMB: place support".to_string(),
-                Tool::Rail(crate::tools::RailTool::Turnaround) => "LMB: place turnaround on a free connection".to_string(),
-                Tool::Rail(crate::tools::RailTool::Cart) => "LMB: place one cart on the highlighted side".to_string(),
-            };
-            ui.label(RichText::new(hint).weak());
-            if let Tool::Rail(kind) = game.tools.tool {
-                let needs_start = matches!(kind, crate::tools::RailTool::Track | crate::tools::RailTool::Corner) && game.tools.rail_start.is_none();
-                if !needs_start {
-                    if let Err(blocked) = crate::rail_build::preview_blocked(&game.tools, &game.world, &game.machines, game.target.as_ref(), game.player.eye(&game.world), game.player.view_dir(&game.world)) {
-                        ui.label(RichText::new(crate::rail_build::blocked_label(&blocked)).color(Color32::LIGHT_RED));
-                    }
-                }
-            }
-            ui.label(RichText::new("Hold F for 1 second: remove the targeted object   B: flashlight").weak());
-            if let Some(progress) = game.removal_progress() {
-                ui.add(egui::ProgressBar::new(progress).text("Removing"));
-            }
-            if matches!(game.tools.tool, Tool::Build(_)) {
-                let r = game.tools.adjust_degrees();
-                ui.label(
-                    RichText::new(format!(
-                        "Rotate: Q/E or Left/Right {:.0}°   Alt: 5° steps (90° beside a grid)   G: reset",
-                        r.x
-                    ))
-                    .weak(),
-                );
+    if game.build_menu_open {
+        construction_menu(ctx, game, &mut actions);
+    }
+    let controlled = game.controlled_rig();
+    if !game.menu_open() && controlled.is_none() {
+        jetpack_gauge(ctx, game);
+        tool_fill_gauge(ctx, game, &mut actions);
+    }
+    if !game.menu_open() {
+        egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
+            if let Some(rig) = controlled {
+                hud_frame().show(ui, |ui| {
+                    ui.strong(rig.kind.display_name());
+                    let drive = if rig.kind == MachineKind::Excavator { "Вылет ковша" } else { "Ход" };
+                    ui.label(format!("W/S  {drive}     A/D  Поворот     ЛКМ  Копать     E  Выйти"));
+                });
+            } else {
+                hand_toolbar(ui, game, &mut actions);
             }
         });
-    });
+    }
 
-    if !game.menu_open() && game.aimed_reward().is_some() {
+    let show_interaction = !game.menu_open() && controlled.is_none()
+        && !matches!(game.tools.tool, Tool::Build(_) | Tool::Rail(_));
+    if show_interaction && game.aimed_rig().is_some() {
+        egui::Area::new(egui::Id::new("rig_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+            hud_frame().show(ui, |ui| { ui.strong("[E] Управлять    [I] Инвентарь"); });
+        });
+    } else if show_interaction && game.aimed_reward().is_some() {
         egui::Area::new(egui::Id::new("reward_hint"))
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
             .show(ctx, |ui| {
@@ -1784,15 +1881,15 @@ pub fn draw(
                     });
                 }
             });
-    } else if !game.menu_open() && game.drone_in_reach() {
+    } else if show_interaction && game.drone_in_reach() {
         egui::Area::new(egui::Id::new("drone_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[ЛКМ] Инвентарь МУЛа").strong().color(Color32::WHITE)); });
         });
-    } else if !game.menu_open() && game.research_table_in_reach() {
+    } else if show_interaction && game.research_table_in_reach() {
         egui::Area::new(egui::Id::new("research_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[E] Стол исследований").strong().color(Color32::WHITE)); });
         });
-    } else if !game.menu_open() && game.rocket_in_reach() {
+    } else if show_interaction && game.rocket_in_reach() {
         egui::Area::new(egui::Id::new("rocket_hint"))
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
             .show(ctx, |ui| {
@@ -1802,20 +1899,20 @@ pub fn draw(
             });
     }
 
-    else if !game.menu_open() {
+    else if show_interaction {
         if game.aimed_rail_depot().is_some() {
             egui::Area::new(egui::Id::new("depot_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[E] Monorail depot").strong().color(Color32::WHITE)); });
+                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[E] Депо").strong().color(Color32::WHITE)); });
             });
         } else if let Some(inventory) = game.machine_in_reach() {
             egui::Area::new(egui::Id::new("machine_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(format!("[E] {} storage", inventory.kind.display_name())).strong().color(Color32::WHITE)); });
+                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(format!("[E] Склад · {}", inventory.kind.display_name())).strong().color(Color32::WHITE)); });
             });
         }
     }
 
     // Row readout under the crosshair while building.
-    if let Tool::Build(kind) = game.tools.tool {
+    if let (Tool::Build(kind), false, None) = (game.tools.tool, game.menu_open(), controlled) {
         let readout = game.build_plan().map(|plan| {
             let line = plan.line;
             let blocks = line.count;
