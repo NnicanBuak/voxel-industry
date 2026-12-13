@@ -60,7 +60,7 @@ pub use debris_gpu::DebrisBody;
 pub use renderer::{Camera, RangeOverrides, RangeReport, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT, DEFAULT_BLOOM_STRENGTH, DEFAULT_VIGNETTE, DEFAULT_SATURATION, DEFAULT_CONTRAST, DEFAULT_FOG_COLOR, DEFAULT_FOG_DENSITY};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
-pub use shader_cache::{set_shader_cache_profile, PrecompileProgress, ShaderCache};
+pub use shader_cache::{set_shader_cache_profile, DriverCacheState, PipelinePreparation, PrecompileDetails, PrecompileProgress, ShaderCache};
 pub use voxel_buffers::UploadStats;
 pub use wgpu;
 
@@ -167,11 +167,16 @@ fn note_pipeline_created(label: Option<&str>) {
 
 impl PipelineGate for wgpu::Device {
     fn create_render_pipeline_gated(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        let _trace = shader_cache::PipelineTrace::begin(format!("{} [render: {} / {}]",
+            desc.label.unwrap_or("unlabeled"), desc.vertex.entry_point.unwrap_or("auto"),
+            desc.fragment.as_ref().and_then(|f| f.entry_point).unwrap_or("none")), desc.cache.is_some());
         note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
         self.create_render_pipeline(desc)
     }
     fn create_compute_pipeline_gated(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
+        let _trace = shader_cache::PipelineTrace::begin(format!("{} [compute: {}]",
+            desc.label.unwrap_or("unlabeled"), desc.entry_point.unwrap_or("auto")), desc.cache.is_some());
         note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
         self.create_compute_pipeline(desc)
