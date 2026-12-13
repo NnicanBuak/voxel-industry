@@ -74,9 +74,11 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
     // temporal filter, so rough surfaces fade the reflection out instead of blurring it. The sun
     // glint above already covers the brightest reflection.
     var mirror = vec3f(0.0);
-    let reflect_weight = 1.0 - smoothstep(0.45, 0.85, roughness);
-    // Split-sum style Fresnel: grazing angles reflect more, rough ones less.
-    let fr = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0);
+    // This path is a single sharp ray, not a roughness-prefiltered environment.
+    // Fade only the sharp image out by medium roughness; the GGX direct lobe above remains.
+    let reflect_weight = 1.0 - smoothstep(0.15, 0.50, roughness);
+    // Schlick Fresnel, independent of base colour for non-metallic materials.
+    let fr = f0 + (vec3f(1.0) - f0) * pow(1.0 - clamp(nv, 0.0, 1.0), 5.0);
     // A ray costs as much as a shadow ray: skip faint reflections (face-on dielectrics).
     let threshold = REFLECTION_MIN_SHARE * select(2.0, select(1.0, 0.5, frame.helmet.z >= 3.0), frame.helmet.z >= 2.0);
     if (frame.helmet.z > 0.5 && reflect_weight * max(fr.r, max(fr.g, fr.b)) > threshold) {
