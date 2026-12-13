@@ -366,14 +366,14 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
         if (frame.params.w < 0.0) { shadow *= sun_sky_access(p + n * 0.05); }
     } else if (!EVALUATE_SHADOWS) {
         shadow = 1.0;
+    } else if (frame.params.w < 0.0) {
+        // Off uses only sky access. Skip face snapping and the terrain ray origin.
+        let surface = p + n * 0.05;
+        shadow = sun_shadow_surface(surface, surface, hit.t);
     } else {
         let setup = hit_shadow_setup(p, n, ns, footprint, natural);
         if (setup.needed) {
             shadow = sun_shadow_setup(setup, hit.t);
-        } else if (frame.params.w < 0.0) {
-            // Shadows Off: sun access is per voxel, not per face orientation.
-            let surface = p + n * 0.05;
-            shadow = sun_shadow_surface(surface, surface, hit.t);
         }
     }
     if (!terrain_sun_uses_shading_normal(natural) && frame.params.w >= 0.0) {

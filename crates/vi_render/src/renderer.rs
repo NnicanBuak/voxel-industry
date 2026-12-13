@@ -3696,11 +3696,12 @@ impl VoxelRenderer {
             let mut invalidations=edits.clone();
             invalidations.extend(changed.iter().map(|&r|(r,u64::MAX)));
             let rects=self::edit_rects(&invalidations,self.gpu_world.dims(),camera.position,view_proj,internal);
-            let boxes=if self.hvic || self.hvic_debug { crate::hvic::edit_boxes(&invalidations,self.gpu_world.dims()) } else { Vec::new() };
+            let use_hvic = (self.gi && self.hvic) || self.hvic_debug;
+            let boxes=if use_hvic { crate::hvic::edit_boxes(&invalidations,self.gpu_world.dims()) } else { Vec::new() };
             self.cached_renderer.as_mut().unwrap().indirect_quality = self.indirect_quality;
             self.cached_renderer.as_mut().unwrap().prepare(device,queue,*camera,
                 self.progressive!=1,self.gi || self.hvic_debug,&rects,self.world_revision,lighting.to_array(),self.timer.is_some(),
-                self.hvic || self.hvic_debug,&boxes);
+                use_hvic,&boxes);
         }
 
         self.normals.prepare(queue, &changed, &edits, self.gpu_world.dims());

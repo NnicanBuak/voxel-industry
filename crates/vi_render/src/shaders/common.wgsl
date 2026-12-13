@@ -1500,6 +1500,7 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
     if (frame.params.w < 0.0) {
         let fade_off = far_shadow_fade(t_base);
         if (fade_off <= 0.0) { return sun_sky_access(surface); }
+        if (fade_off >= 1.0) { return far_sun_access(surface); }
         return mix(sun_sky_access(surface), far_sun_access(surface), fade_off);
     }
     // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
