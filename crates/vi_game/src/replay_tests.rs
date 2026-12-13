@@ -271,19 +271,35 @@ fn a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count() {
     assert!(distinct.len() > 20, "the cart must move and change machine state");
 }
 
-/// Prints absolute hashes for `docs/bevy-migration/baseline-hashes.md`; other tests only compare runs.
+/// Pin the simulation across engine migrations, even if a change is repeatable.
+#[test]
+fn bevy_replays_match_the_reference_ticks() {
+    let reference = include_str!("../../../docs/bevy-migration/baseline-hashes.md")
+        .split_once("## Эталон для Bevy после обновления из main (`e2c3e70`)")
+        .expect("Bevy reference section").1;
+    let expected: Vec<_> = reference.lines().take_while(|line| !line.starts_with("## "))
+        .filter(|line| line.starts_with("HASH ")).collect();
+    assert_eq!(expected.len(), 13);
+    assert_eq!(baseline_hashes(), expected);
+}
+
 #[test]
 #[ignore = "baseline dump: cargo test -p vi_game print_baseline_hashes -- --ignored --nocapture"]
 fn print_baseline_hashes() {
-    fn dump(label: &str, hashes: &[StateHashes], every: usize) {
+    for row in baseline_hashes() { println!("{row}"); }
+}
+
+fn baseline_hashes() -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut dump = |label: &str, hashes: &[StateHashes], every: usize| {
         for (i, h) in hashes.iter().enumerate() {
             let n = i + 1;
             if n % every == 0 || n == hashes.len() {
-                println!("HASH {label} tick={} voxels={:016x} granular={:016x} grains={:016x} body={:016x} machines={:016x} tools={:016x} meteors={:016x} total={:016x}",
-                    h.tick.0, h.voxels, h.granular, h.grains, h.body, h.machines, h.tools, h.meteors, h.total);
+                rows.push(format!("HASH {label} tick={} voxels={:016x} granular={:016x} grains={:016x} body={:016x} machines={:016x} tools={:016x} meteors={:016x} total={:016x}",
+                    h.tick.0, h.voxels, h.granular, h.grains, h.body, h.machines, h.tools, h.meteors, h.total));
             }
         }
-    }
+    };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     pool.install(|| {
         dump("scenario_90", &run_inline(4, 90, None), 30);
@@ -295,4 +311,5 @@ fn print_baseline_hashes() {
         let rail: Vec<_> = (1..=200u64).map(|t| { state.tick(&command(t, focus, None), 0.0); state.state_hashes() }).collect();
         dump("rail_200", &rail, 50);
     });
+    rows
 }
