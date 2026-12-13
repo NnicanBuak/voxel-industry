@@ -1,6 +1,8 @@
 //! Experimental sun depth map of the actual posed model triangles, not collision hulls.
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::Vec3;
+#[cfg(test)]
+use glam::Mat4;
 
 /// Side of the sun depth map, texels. One size for every mode: the shadow reads it on the voxel grid
 /// (Hard) or a half-voxel grid (Smooth), so more texels than that would not show.
@@ -31,14 +33,14 @@ fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool, size: u32) -> 
     let sun = sun.normalize_or(Vec3::Y);
     let up = if sun.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
     let reach = reach.max(16.0);
-    let rotation = Mat4::look_at_rh(Vec3::ZERO, -sun, up);
+    let rotation = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, -sun, up);
     let texel = 2.0 * reach / size as f32;
     let center = rotation.transform_point3(camera);
     let snapped = Vec3::new((center.x / texel).round() * texel,
         (center.y / texel).round() * texel, center.z);
     let origin = rotation.inverse().transform_point3(snapped);
-    let view = Mat4::look_at_rh(sun * reach, Vec3::ZERO, up);
-    let matrix = Mat4::orthographic_rh(-reach, reach, -reach, reach, 0.0, 2.0 * reach) * view;
+    let view = glam::camera::rh::view::look_at_mat4(sun * reach, Vec3::ZERO, up);
+    let matrix = glam::camera::rh::proj::directx::orthographic(-reach, reach, -reach, reach, 0.0, 2.0 * reach) * view;
     // w: self-shadow margin of model and building receivers, in depth-map units.
     let margin = OBJECT_SELF_MARGIN / (2.0 * reach);
     ShadowUniform {

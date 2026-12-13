@@ -23,6 +23,7 @@ pub use model::{BIND_POSE, AnimationClip, BuildFx, ClipBlend, LowerClip, ModelAs
 mod model_tests;
 #[cfg(test)]
 mod sun_occlusion_tests;
+#[cfg(test)]
 mod far_shading;
 mod clipmaps;
 mod cached;

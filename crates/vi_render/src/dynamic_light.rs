@@ -9,6 +9,7 @@ pub const PLAYER_LIGHT_LEVEL: u8 = 6;
 /// Brick level of the flashlight: the light reaches this many bricks.
 pub const FLASHLIGHT_LEVEL: u8 = 13;
 /// Reach of the smooth (High) player glow, metres; the shader fades it to zero here.
+#[cfg(test)]
 pub const PLAYER_LIGHT_RADIUS_M: f32 = 5.0;
 /// Shader flag bit: flashlight cone at the exact camera position.
 pub const FLAG_CONE: u32 = 1;
@@ -71,9 +72,11 @@ impl DynamicLight {
 /// Angular step = cell size / cone reach = 1 voxel / (FLASHLIGHT_LEVEL * 8 voxels) = 1/104 rad
 /// = 0.55 deg, so direction precision matches the voxel snap of the position at full reach.
 /// Always below the 1 deg cap.
+#[cfg(test)]
 pub const CONE_DIR_STEPS: f32 = FLASHLIGHT_LEVEL as f32 * 8.0;
 
 /// CPU mirror of `quantize_cone_dir` in common.wgsl.
+#[cfg(test)]
 pub fn quantize_cone_dir(d: glam::Vec3) -> glam::Vec3 {
     ((d * CONE_DIR_STEPS).round() + glam::Vec3::splat(1e-4)).normalize()
 }
@@ -82,6 +85,7 @@ pub fn quantize_cone_dir(d: glam::Vec3) -> glam::Vec3 {
 /// for the surface point `p` with normal `n`; `eye`/`fwd` are the exact camera position and look
 /// direction. Eye and lit voxel snap to voxel centres and `fwd` to 1/4 steps, so the result is
 /// constant inside a voxel and for any sub-voxel camera shift that keeps the same voxel.
+#[cfg(test)]
 pub fn voxel_cone_mask(p: glam::Vec3, n: glam::Vec3, eye: glam::Vec3, fwd: glam::Vec3) -> f32 {
     let half = glam::Vec3::splat(0.5);
     let vq = (p - n * 0.5).floor() + half;

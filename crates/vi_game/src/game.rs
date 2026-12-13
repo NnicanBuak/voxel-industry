@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(any(debug_assertions, test))]
+use anyhow::Context;
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
 use vi_core::units::VOXELS_PER_METRE as VPM;
