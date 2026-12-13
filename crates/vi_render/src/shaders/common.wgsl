@@ -1834,6 +1834,10 @@ fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
     let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH * scale), i32(f32(REFLECTION_STEPS) * scale), t_base,
         hulls_hidden(), false);
     if (!hit.hit) { return sky(rd) * sky_miss_scale(ro); }
+    return reflection_voxel_radiance(ro, rd, t_base, hit);
+}
+
+fn reflection_voxel_radiance(ro: vec3f, rd: vec3f, t_base: f32, hit: Hit) -> vec3f {
     let q = ro + rd * hit.t;
     let n = secondary_normal(rd, hit.axis, q, hit.t);
     // Natural ground skips the first part of its shadow ray like the primary view, so grain-sized

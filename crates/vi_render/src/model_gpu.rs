@@ -1,5 +1,6 @@
 use crate::PipelineGate as _;
 use crate::model::{ModelAsset, ModelInstance, Vertex};
+use crate::model_reflection::{ReflectionScene, Triangle};
 use anyhow::{ensure, Result};
 use glam::{Mat4, Vec3};
 use std::{collections::HashMap, hash::{Hash, Hasher}, sync::{Arc, Weak}};
@@ -61,6 +62,19 @@ pub(crate) struct DrawUniform {
 struct CachedTexture {
     view: wgpu::TextureView,
     pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl CachedTexture {
+    // Secondary hit radiance uses the triangle centroid and the base/emission palette.
+    fn sample_linear(&self, uv: glam::Vec2) -> Vec3 {
+        let x = (uv.x.rem_euclid(1.0) * self.width as f32) as u32;
+        let y = (uv.y.rem_euclid(1.0) * self.height as f32) as u32;
+        let offset = ((y.min(self.height-1) * self.width + x.min(self.width-1))*4) as usize;
+        let srgb = |v: u8| { let c=v as f32/255.0; if c<=0.04045 { c/12.92 } else { ((c+0.055)/1.055).powf(2.4) } };
+        Vec3::new(srgb(self.pixels[offset]),srgb(self.pixels[offset+1]),srgb(self.pixels[offset+2]))
+    }
 }
 
 type TextureKey = (u32, u32, wgpu::TextureFormat, u64);
@@ -93,6 +107,7 @@ struct Draw {
     mesh: Arc<Mesh>,
     /// Per-instance vertices of skinned nodes; static nodes draw the shared mesh.
     skinned: Option<wgpu::Buffer>,
+    reflection_vertices: Option<Vec<Vertex>>,
     material: usize,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -164,6 +179,7 @@ pub(crate) struct ModelPipelines {
     shadow: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
+    reflection_layout: Option<wgpu::BindGroupLayout>,
 }
 
 pub(crate) struct ModelRenderer {
@@ -179,6 +195,9 @@ pub(crate) struct ModelRenderer {
     geometry: Vec<(Arc<ModelAsset>, Arc<HashMap<MeshKey, Arc<Mesh>>>)>,
     textures: HashMap<TextureKey, Vec<Weak<CachedTexture>>>,
     settings: crate::ModelPbrSettings,
+    reflection_scene: Option<ReflectionScene>,
+    reflection_key: Vec<(Arc<ModelAsset>, InstanceState, [[f32;4];2])>,
+    reflection_settings: Option<crate::ModelPbrSettings>,
     pub(crate) pending: Vec<ModelInstance>,
 }
 
@@ -226,16 +245,29 @@ impl ModelRenderer {
             label: Some("glTF node"),
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
+        // The shared scene layout already uses ten fragment storage buffers. On smaller
+        // devices retain direct PBR lighting without the inaccurate voxel-only mirror.
+        let reflection_layout = (device.limits().max_storage_buffers_per_shader_stage >= 11
+            && device.limits().max_bind_groups >= 4).then(|| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("model reflection BVH"),
+                entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None }],
+            }));
+        let mut layouts = vec![Some(scene_layout), Some(&material_layout), Some(&draw_layout)];
+        if let Some(reflection) = reflection_layout.as_ref() { layouts.push(Some(reflection)); }
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF PBR"),
-            bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout)],
+            bind_group_layouts: &layouts,
             immediate_size: 0,
         });
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             crate::shader_src::COMMON,
-            [include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_lighting.wgsl"), include_str!("shaders/model.wgsl")].join("\n")
+            [include_str!("shaders/model_build.wgsl"),
+                if reflection_layout.is_some() { include_str!("shaders/model_reflection.wgsl") } else {
+                    "fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f { return vec3f(0.0); }"
+                }, include_str!("shaders/model_lighting.wgsl"), include_str!("shaders/model.wgsl")].join("\n")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF PBR"),
@@ -322,6 +354,7 @@ impl ModelRenderer {
             shadow,
             material_layout,
             draw_layout,
+            reflection_layout,
         }
     }
 
@@ -333,7 +366,7 @@ impl ModelRenderer {
     ) -> Self {
         let cache = registry.and_then(|registry| registry.pipeline.as_ref());
         let compile = || Self::compile(device, scene_layout, shadow_layout, cache);
-        let ModelPipelines { opaque, blended, wire, shadow, material_layout, draw_layout } = match registry {
+        let ModelPipelines { opaque, blended, wire, shadow, material_layout, draw_layout, reflection_layout } = match registry {
             Some(registry) => registry.models.get_or_init(compile).clone(),
             None => compile(),
         };
@@ -350,6 +383,9 @@ impl ModelRenderer {
             geometry: Vec::new(),
             textures: HashMap::new(),
             settings: Default::default(),
+            reflection_scene: reflection_layout.map(|layout| ReflectionScene::new(device, layout)),
+            reflection_key: Vec::new(),
+            reflection_settings: None,
             pending: Vec::new(),
         }
     }
@@ -508,6 +544,9 @@ impl ModelRenderer {
                         bytemuck::cast_slice(&vertices),
                     );
                     crate::renderer::note_upload(std::mem::size_of_val(vertices.as_slice()));
+                    draw.reflection_vertices = Some(vertices);
+                } else {
+                    draw.reflection_vertices = None;
                 }
                 let center = world.transform_point3((local_min + local_max) * 0.5);
                 let half = (local_max - local_min) * 0.5;
@@ -612,6 +651,7 @@ impl ModelRenderer {
                         primitive: j,
                         mesh: geometry[&(mesh, j)].clone(),
                         skinned,
+                        reflection_vertices: None,
                         material: p.material,
                         uniform,
                         group,
@@ -884,9 +924,57 @@ impl ModelRenderer {
         let cached = Arc::new(CachedTexture {
             view: texture.create_view(&Default::default()),
             pixels,
+            width,
+            height,
         });
         entries.push(Arc::downgrade(&cached));
         cached
+    }
+
+    /// Rebuild only when relevant model poses or material debug switches change. Geometry is
+    /// bounded to the visible object radius plus the longest secondary ray (240 voxels).
+    pub(crate) fn prepare_reflections(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, camera: Vec3, draw_radius: f32) {
+        let Some(scene) = self.reflection_scene.as_mut() else { return; };
+        let visible = self.instances.iter().filter(|i| !i.shadow_only && i.layer != crate::ModelLayer::Viewmodel
+            && crate::renderer::within_object_radius(i.center-camera,i.radius,draw_radius+240.0)).collect::<Vec<_>>();
+        let key = visible.iter().filter_map(|i| i.state.as_ref().map(|state|
+            (i.asset.clone(),state.clone(),i.draws.first().map_or([[0.0;4];2],|d| d.build)))).collect::<Vec<_>>();
+        if self.reflection_settings == Some(self.settings) && self.reflection_key.len() == key.len()
+            && self.reflection_key.iter().zip(&key).all(|(a,b)| Arc::ptr_eq(&a.0,&b.0) && a.1==b.1 && a.2==b.2) { return; }
+        self.reflection_key = key;
+        self.reflection_settings = Some(self.settings);
+        let mut triangles = Vec::new();
+        for i in visible {
+            for d in i.draws.iter().filter(|d| !d.hidden) {
+                let Some(world) = d.uploaded_world else { continue; };
+                let p = &i.asset.meshes[i.asset.nodes[d.node].mesh.unwrap()][d.primitive];
+                let m = i.materials[d.material].as_ref().expect("visible material uploaded");
+                // Blended materials transmit light. Alpha-masked triangles conservatively occlude
+                // here; exact alpha-tested secondary texture sampling is a separate refinement.
+                if m.blend { continue; }
+                let vertices = d.reflection_vertices.as_deref().unwrap_or(&p.vertices);
+                let build = d.build[0];
+                let build_level = if build[3] < 0.5 || build[0] >= 0.9 { 1e9 }
+                    else { ((build[0]/0.9).clamp(0.0,1.0)*build[1]).floor() };
+                for ids in p.indices.chunks_exact(3) {
+                    let v = [&vertices[ids[0] as usize],&vertices[ids[1] as usize],&vertices[ids[2] as usize]];
+                    let points = v.map(|v| world.transform_point3(v.position.into()));
+                    if !points.iter().all(|p| p.is_finite()) || (points[1]-points[0]).cross(points[2]-points[0]).length_squared() <= 1e-12 { continue; }
+                    if triangles.len() == scene.max_triangles { scene.upload(device,queue,None); return; }
+                    let uv = |set| v.iter().map(|v| glam::Vec2::from_array(if set == 1 { v.uv1 } else { v.uv0 })).sum::<glam::Vec2>()/3.0;
+                    let color = v.iter().map(|v| glam::Vec4::from_array(v.color).truncate()).sum::<Vec3>()/3.0;
+                    let base = glam::Vec4::from_array(m.uniform.base).truncate()*color
+                        * if self.settings.maps[0] { m._textures[0].sample_linear(uv(m.uniform.uv[0])) } else { Vec3::ONE };
+                    let emission = if self.settings.maps[4] {
+                        glam::Vec4::from_array(m.uniform.emission).truncate()*self.settings.emission_strength
+                            * m._textures[4].sample_linear(uv(m.uniform.flags[0] as u32))
+                    } else { Vec3::ZERO };
+                    triangles.push(Triangle { points, base, emission: emission.extend(m.uniform.emission[3]).to_array(),
+                        build_level, build_plane: d.build[1] });
+                }
+            }
+        }
+        scene.upload(device,queue,Some(triangles));
     }
 
     pub fn has_viewmodels(&self) -> bool { self.instances.iter().any(|i| i.layer == crate::ModelLayer::Viewmodel && !i.shadow_only) }
@@ -971,6 +1059,9 @@ impl ModelRenderer {
         if bound.pipeline != Some(kind) {
             pass.set_pipeline(match kind { 0 => &self.wire, 1 => &self.blended, _ => &self.opaque });
             bound.pipeline = Some(kind);
+            if let Some(reflection) = &self.reflection_scene {
+                pass.set_bind_group(3, &reflection.group, &[]);
+            }
         }
         Self::bind(pass, bound, d, m, wire);
         pass.draw_indexed(0..if wire { d.mesh.edge_count } else { d.mesh.count }, 0, 0..1);

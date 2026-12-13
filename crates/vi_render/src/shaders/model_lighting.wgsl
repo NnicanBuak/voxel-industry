@@ -85,8 +85,8 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
         var dir = reflect(-view, n);
         // A normal map can bend the mirror direction into the surface: use the geometric one.
         if (dot(dir, geometric_normal) <= 0.02) { dir = reflect(-view, geometric_normal); }
-        let origin = world + geometric_normal * 0.35;
-        let env = reflection_radiance(origin, dir, length(world - frame.cam_pos.xyz));
+        let origin = world + geometric_normal * 0.02;
+        let env = model_reflection_radiance(origin, dir, length(world - frame.cam_pos.xyz));
         mirror = env * fr * reflect_weight * mix(1.0, occlusion, settings.factors.w);
     }
     // Low diffuse ambient; reflections of the world come from the mirror ray above.
