@@ -57,7 +57,7 @@ fn gltf_pbr_gpu_regression() {
         time: 0.0,
         tick_alpha: 0.0,
     };
-    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld| {
+    let draw_scene = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld, scene: &SceneParams| {
         renderer.set_focus(camera.position);
         for _ in 0..4 {
             renderer.sync(&gpu.device, &gpu.queue, world);
@@ -69,13 +69,14 @@ fn gltf_pbr_gpu_regression() {
                 &target,
                 (size, size),
                 &camera,
-                &scene,
+                scene,
             );
             gpu.queue.submit([encoder.finish()]);
             gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
         crate::read_texture_rgba8(&gpu, &texture).unwrap()
     };
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld| draw_scene(renderer, world, &scene);
     // Settle terrain feedback before comparing exact model-only changes.
     for _ in 0..16 { draw(&mut renderer, &mut world); }
     let baseline = draw(&mut renderer, &mut world);
@@ -167,6 +168,26 @@ fn gltf_pbr_gpu_regression() {
             "{label} has no visible effect"
         );
     }
+    // With no sun, both moving-light quality settings must illuminate a glTF model.
+    instance.asset = Arc::new(ModelAsset::from_slice(text.as_bytes()).unwrap());
+    renderer.set_models(&gpu.device, &gpu.queue, &[instance.clone()]).unwrap();
+    let original_mode = renderer.dynamic_light;
+    let mut dark = scene;
+    dark.sun_intensity = 0.0;
+    let model_pixels = start.chunks_exact(4).zip(baseline.chunks_exact(4))
+        .map(|(a,b)| a[..3].iter().zip(&b[..3]).any(|(&a,&b)| a.abs_diff(b)>8))
+        .collect::<Vec<_>>();
+    for mode in [crate::DynamicLight::Low, crate::DynamicLight::High] {
+        renderer.dynamic_light = mode;
+        dark.flashlight = false;
+        let off = draw_scene(&mut renderer, &mut world, &dark);
+        dark.flashlight = true;
+        let on = draw_scene(&mut renderer, &mut world, &dark);
+        let brighter = on.chunks_exact(4).zip(off.chunks_exact(4)).zip(&model_pixels)
+            .filter(|((a,b),mask)| **mask && a[..3].iter().zip(&b[..3]).any(|(&a,&b)| a > b.saturating_add(8))).count();
+        assert!(brighter > 10, "flashlight did not illuminate model in {mode:?}");
+    }
+    renderer.dynamic_light = original_mode;
     // Mirrored nodes must preserve the same visible surface instead of being culled away.
     instance.asset = Arc::new(ModelAsset::from_slice(text.as_bytes()).unwrap());
     instance.transform = transform * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));

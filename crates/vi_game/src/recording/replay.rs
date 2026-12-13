@@ -287,7 +287,7 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
             let camera = vi_render::Camera { position: recorded.pos, forward: recorded.fwd, up: recorded.up, fov_y: recorded.fov_y };
             let (cpu, frame_ms) = state.frame(game, &camera);
             if luma_dump.is_some() {
-                let png = std::env::var("VI_FRAME_PNG").ok().filter(|dir| std::env::var("VI_FRAME_PNG_AT").is_ok_and(|at| at.split(',').any(|v| v.trim() == recorded.i.to_string()))).map(|dir| std::path::PathBuf::from(dir).join(format!("frame_{}.png", recorded.i)));
+                let png = std::env::var("VI_FRAME_PNG").ok().filter(|_| std::env::var("VI_FRAME_PNG_AT").is_ok_and(|at| at.split(',').any(|v| v.trim() == recorded.i.to_string()))).map(|dir| std::path::PathBuf::from(dir).join(format!("frame_{}.png", recorded.i)));
                 if let Some((mean, bright)) = state.luma_stats(png.as_deref()) {
                     use std::io::Write;
                     if let Some(w) = luma_dump.as_mut() { let _ = writeln!(w, "{} {:.4} {:.5} {}", recorded.i, mean, bright, state.renderer.light_settled() as u8); }

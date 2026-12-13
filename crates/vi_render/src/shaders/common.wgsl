@@ -2123,6 +2123,9 @@ struct LightChannels {
     sky_visibility: f32,  // light_curve of the stable sky level, 0..1
     sky_ambient: vec3f,   // linear sky + hemispheric radiance, before AO
     artificial: vec3f,    // lamps, ore glow, flashlight, player glow (linear radiance)
+    local_fill: vec3f,    // lamps, ore glow and player glow, without the directional torch
+    flashlight_radiance: vec3f, // cone and distance falloff, before the surface cosine
+    flashlight_direction: vec3f, // direction from receiver to torch
 }
 
 // Sky level behind the ambient term. Near the camera the exact light field answers; towards the far
@@ -2180,12 +2183,16 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     let dq = eq - vq;
     let vcone = smoothstep(0.88, 0.97, dot(-normalize(dq + vec3f(1e-4)), fq));
     let vdist_m = length(dq) * 0.1;
-    let vtorch = f32((flags >> 2u) & 1u) * vcone * max(dot(n, normalize(dq + vec3f(1e-4))), 0.0)
-        / (1.0 + vdist_m * vdist_m * 0.04);
-    let torch = f32(flags & 1u) * cone * max(dot(n, to_cam), 0.0) / (1.0 + distance_m * distance_m * 0.04) + vtorch;
+    let voxel_to_cam = normalize(dq + vec3f(1e-4));
+    let low_torch = f32((flags >> 2u) & 1u) * vcone / (1.0 + vdist_m * vdist_m * 0.04);
+    let high_torch = f32(flags & 1u) * cone / (1.0 + distance_m * distance_m * 0.04);
+    let torch = high_torch * max(dot(n, to_cam), 0.0) + low_torch * max(dot(n, voxel_to_cam), 0.0);
+    c.flashlight_radiance = FLASHLIGHT_COLOR * (high_torch + low_torch);
+    c.flashlight_direction = select(to_cam, voxel_to_cam, (flags & 4u) != 0u);
     // Keep PLAYER_LIGHT_RADIUS_M in sync with dynamic_light.rs.
     let glow_fade = clamp(1.0 - distance_m / 5.0, 0.0, 1.0);
     let glow = f32((flags >> 1u) & 1u) * glow_fade * glow_fade * (0.25 + 0.75 * max(dot(n, to_cam), 0.0));
+    c.local_fill = lamps + PLAYER_GLOW_COLOR * glow;
     c.artificial = lamps + FLASHLIGHT_COLOR * torch + PLAYER_GLOW_COLOR * glow;
     return c;
 }

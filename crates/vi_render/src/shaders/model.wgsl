@@ -59,11 +59,13 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let dp1 = dpdx(v.world); let dp2 = dpdy(v.world);
     let duv1 = dpdx(model_uv(v, material.uv.z)); let duv2 = dpdy(model_uv(v, material.uv.z));
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
-    if (abs(v.tangent.w) > 0.5) {
+    // No normal texture means the geometric normal exactly (not a quantized dummy texel).
+    let has_normal_map = material.switches.z != 0u && (material.switches.x & 4u) != 0u;
+    if (has_normal_map && abs(v.tangent.w) > 0.5) {
         let t = normalize(v.tangent.xyz - n * dot(n,v.tangent.xyz));
         let b = cross(n,t) * v.tangent.w;
         n = normalize(mat3x3f(t,b,n) * vec3f(nm.xy * material.factors.z * material.controls.z, nm.z));
-    } else if (abs(det) > 1e-10) {
+    } else if (has_normal_map && abs(det) > 1e-10) {
         let raw_t = (dp1 * duv2.y - dp2 * duv1.y) / det;
         let raw_b = (-dp1 * duv2.x + dp2 * duv1.x) / det;
         let t = normalize(raw_t - n * dot(n, raw_t));
