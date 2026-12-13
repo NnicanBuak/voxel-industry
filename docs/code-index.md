@@ -8,13 +8,13 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 | Crate | Workspace dependencies (normal, dev, build, target-specific) |
 | --- | --- |
 | vi_core | None |
-| vi_game | vi_core, vi_machines, vi_moon, vi_physics, vi_render, vi_sim, vi_world |
-| vi_machines | vi_core, vi_moon, vi_physics, vi_sim, vi_world |
-| vi_moon | vi_core |
-| vi_physics | vi_core, vi_world |
-| vi_render | vi_core, vi_world |
-| vi_sim | vi_core, vi_moon, vi_world |
-| vi_world | vi_core, vi_moon |
+| vi_game | None |
+| vi_machines | None |
+| vi_moon | None |
+| vi_physics | None |
+| vi_render | None |
+| vi_sim | None |
+| vi_world | None |
 
 ## Source files
 
@@ -54,6 +54,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/drone.rs`
 - `crates/vi_game/src/exposure.rs`
 - `crates/vi_game/src/game.rs`
+- `crates/vi_game/src/game/rig_control.rs`
 - `crates/vi_game/src/graphics.rs`
 - `crates/vi_game/src/hardware.rs`
 - `crates/vi_game/src/hardware/windows.rs`
@@ -110,6 +111,8 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_machines/src/machines/displace.rs`
 - `crates/vi_machines/src/machines/flat.rs`
 - `crates/vi_machines/src/machines/ground.rs`
+- `crates/vi_machines/src/machines/rigs.rs`
+- `crates/vi_machines/src/machines/rigs/tests.rs`
 - `crates/vi_machines/src/machines/rocket.rs`
 - `crates/vi_machines/src/mining.rs`
 - `crates/vi_machines/src/placement.rs`
@@ -153,6 +156,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_render/src/meshing.rs`
 - `crates/vi_render/src/model.rs`
 - `crates/vi_render/src/model_gpu.rs`
+- `crates/vi_render/src/model_reflection.rs`
 - `crates/vi_render/src/model_tests.rs`
 - `crates/vi_render/src/post_tests.rs`
 - `crates/vi_render/src/renderer.rs`
@@ -187,6 +191,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_render/src/shaders/model.wgsl`
 - `crates/vi_render/src/shaders/model_build.wgsl`
 - `crates/vi_render/src/shaders/model_lighting.wgsl`
+- `crates/vi_render/src/shaders/model_reflection.wgsl`
 - `crates/vi_render/src/shaders/model_shadow.wgsl`
 - `crates/vi_render/src/shaders/objects.wgsl`
 - `crates/vi_render/src/shaders/particles.wgsl`
