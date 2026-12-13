@@ -1477,7 +1477,7 @@ impl App {
             let lap = timing.then(Instant::now);
             if let Err(error) = renderer.set_models(&gfx.gpu.device, &gfx.gpu.queue, &self.game.model_instances()) {
                 log::error!("glTF rendering: {error:#}");
-                self.game.imported_models.clear();
+                self.game.scene.clear_imports();
             }
             if let Some(lap) = lap {
                 frame_cpu.model_prepare_ms = elapsed_ms(lap);

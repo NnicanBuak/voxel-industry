@@ -22,6 +22,7 @@ mod diagnostics;
 mod drone;
 mod exposure;
 mod game;
+mod scene_ecs;
 mod graphics;
 mod hardware;
 #[cfg(any(debug_assertions, test))]
@@ -188,7 +189,7 @@ fn run() -> Result<()> {
         let forward = (game.player.heading - up * game.player.heading.dot(up)).normalize();
         let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(forward.cross(up), up, -forward));
         let vpm = vi_core::units::VOXELS_PER_METRE;
-        game.imported_models.push(vi_render::ModelInstance {
+        game.scene.import(vi_render::ModelInstance {
             asset,
             animation,
             time: args.model_time - game.time,

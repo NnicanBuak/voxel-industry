@@ -682,12 +682,11 @@ pub struct Game {
     /// Third-person orbit view: the camera is centred on the body and the mouse turns it round
     /// the body, which turns to face its movement instead of the view. Only with `third_person`.
     pub orbit_camera: bool,
-    player_model: PlayerModel,
+    pub scene: crate::scene_ecs::Scene,
     tool_palette: ToolPalette,
     box_models: vi_render::BoxModels,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
     arm_work: f32,
-    body_rig: crate::body_rig::BodyRig,
     hand_swing: tool_model::SwingPose,
     pub tools: Toolbelt,
     /// Voxel under the crosshair.
@@ -699,8 +698,6 @@ pub struct Game {
     pub cataclysm: Option<crate::cataclysm::Cataclysm>,
     /// Tool models drawn free-standing for captures: frame and what is held.
     pub showcase: Vec<(Basis, HeldTool)>,
-    /// Imported polygon models. Their independent animation clocks advance with game time.
-    pub imported_models: Vec<vi_render::ModelInstance>,
     machine_models: crate::machine_models::MachineModels,
     rail_models: crate::rail_models::RailModels,
     /// Seconds since start.
@@ -815,11 +812,10 @@ impl Game {
             player,
             third_person: false,
             orbit_camera: false,
-            player_model,
+            scene: crate::scene_ecs::Scene::new(player_model, spawn.frame.north),
             tool_palette,
             box_models,
             arm_work: 0.0,
-            body_rig: crate::body_rig::BodyRig::new(spawn.frame.north),
             hand_swing: tool_model::SwingPose::default(),
             tools,
             target: None,
@@ -828,7 +824,6 @@ impl Game {
             #[cfg(any(debug_assertions, test))]
             cataclysm: None,
             showcase: Vec::new(),
-            imported_models: Vec::new(),
             machine_models: crate::machine_models::MachineModels::new()?,
             rail_models: crate::rail_models::RailModels::new()?,
             time: 0.0,
@@ -887,9 +882,9 @@ impl Game {
         let pose = if intro_player.is_some() {
             crate::body_rig::BodyRig::standing(player.heading, player.pitch, player.up(&self.world))
         } else {
-            self.body_rig.pose()
+            self.scene.avatar().rig.pose()
         };
-        let mut body = self.player_model.body_instance(player, &self.world, &pose, !body_visible);
+        let mut body = self.scene.avatar().model.body_instance(player, &self.world, &pose, !body_visible);
         if let Some(height) = self.tutorial.descent_height().filter(|_| intro_player.is_none() && self.camera_override.is_none()) {
             // Legacy saves can still be in the intro with a separate cargo rocket on the pad.
             let up = self.player.up(&self.world);
@@ -910,7 +905,7 @@ impl Game {
         if body_visible {
             // The tool sits in the animated hands of the visible body.
             if PlayerModel::has_hand_model(tool) {
-                let model = self.player_model.tool_instance(&body, &pose, tool, false);
+                let model = self.scene.avatar().model.tool_instance(&body, &pose, tool, false);
                 models.extend(self.shovel_load_boxes(model.as_ref(), tool));
                 models.extend(model);
             } else {
@@ -924,14 +919,14 @@ impl Game {
                 self.tool_palette.append_aimed_hammer(&mut boxes, surface, held);
                 models.extend(self.box_models.instances(boxes));
             } else {
-                let model = self.player_model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
+                let model = self.scene.avatar().model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
                 models.extend(self.shovel_load_boxes(Some(&model), tool));
                 models.push(model);
             }
         } else {
             // In the hands the tool uses the foreground pass. The hidden body casts its shadow.
             if PlayerModel::has_hand_model(tool) {
-                if let Some(tool_model) = self.player_model.tool_instance(&body, &pose, tool, true) {
+                if let Some(tool_model) = self.scene.avatar().model.tool_instance(&body, &pose, tool, true) {
                     models.extend(self.shovel_load_boxes(Some(&tool_model), tool).into_iter().map(|mut m| { m.layer = vi_render::ModelLayer::Viewmodel; m }));
                     models.push(vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() });
                     models.push(tool_model);
@@ -972,19 +967,19 @@ impl Game {
 
     fn tools_hidden_in_air(&self) -> bool {
         let v_up = self.player.velocity.dot(self.player.up(&self.world)) / VPM;
-        self.body_rig.airborne(self.player.grounded, v_up, self.player.jetting())
+        self.scene.avatar().rig.airborne(self.player.grounded, v_up, self.player.jetting())
     }
 
     /// The portion lying on the shovel's blade, in the colour of its material.
     fn shovel_load_boxes(&self, shovel: Option<&vi_render::ModelInstance>, tool: Tool) -> Vec<vi_render::ModelInstance> {
         let heap = (tool == Tool::Shovel).then_some(()).and(shovel).zip(self.tools.shovel_payload());
-        let boxes = heap.and_then(|(shovel, (material, fill))| self.player_model.shovel_heap(shovel, u32::from(material), fill));
+        let boxes = heap.and_then(|(shovel, (material, fill))| self.scene.avatar().model.shovel_heap(shovel, u32::from(material), fill));
         self.box_models.instances(boxes)
     }
 
     /// Models that come from glTF assets and procedural meshes, without the box bridge.
     fn authored_model_instances(&self) -> Vec<vi_render::ModelInstance> {
-        let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
+        let mut models = self.scene.imported_models(self.time);
         let placements = self.machines.model_placements(self.tick_alpha()).map(|mut pose| {
             if let (Some(vi_machines::SiteModelPose::Capsule { .. }), Some(height)) = (pose.site, self.tutorial.descent_height()) {
                 pose.site = Some(vi_machines::SiteModelPose::Capsule {
@@ -1939,7 +1934,7 @@ impl Game {
             Vec3::ZERO
         };
         let pitch = look.dot(up).clamp(-1.0, 1.0).asin();
-        self.body_rig.update(&crate::body_rig::RigInput {
+        self.scene.rig_mut().update(&crate::body_rig::RigInput {
             heading: look,
             up,
             velocity: self.player.velocity / VPM,
@@ -2164,7 +2159,7 @@ impl Game {
                 return Some(basis);
             }
         }
-        let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+        let hand = self.scene.avatar().model.hand_basis(&self.player, &self.world, pose);
         let mut basis = tool_model::held_basis(hand, held.tool, held.swing);
         if held.tool == Tool::Shovel {
             // Intake and pour work at the drawn blade, not at the box model's blade.
@@ -2177,24 +2172,24 @@ impl Game {
 
     /// Centre of the animated shovel's blade, world voxels.
     fn shovel_blade_point(&self) -> Option<Vec3> {
-        let pose = self.body_rig.pose();
+        let pose = self.scene.avatar().rig.pose();
         if self.camera_override.is_none() && !self.tools_hidden_in_air() && !self.player_body_visible(&self.player) {
             if let Some(surface) = self.working_surface() {
                 let held = self.held_tool(self.tools.swing_phase(0.0));
-                let shovel = self.player_model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
-                return Some(self.player_model.shovel_blade_point(&shovel));
+                let shovel = self.scene.avatar().model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
+                return Some(self.scene.avatar().model.shovel_blade_point(&shovel));
             }
         }
-        let body = self.player_model.body_instance(&self.player, &self.world, &pose, true);
-        let shovel = self.player_model.tool_instance(&body, &pose, Tool::Shovel, true)?;
-        Some(self.player_model.shovel_blade_point(&shovel))
+        let body = self.scene.avatar().model.body_instance(&self.player, &self.world, &pose, true);
+        let shovel = self.scene.avatar().model.tool_instance(&body, &pose, Tool::Shovel, true)?;
+        Some(self.scene.avatar().model.shovel_blade_point(&shovel))
     }
 
     /// Nozzle position and direction of the vacuum in the player's hands, world voxels.
     fn vacuum_mouth(&self) -> Option<(Vec3, Vec3)> {
-        let pose = self.body_rig.pose();
-        let body = self.player_model.body_instance(&self.player, &self.world, &pose, true);
-        self.player_model.vacuum_mouth(&body, &pose)
+        let pose = self.scene.avatar().rig.pose();
+        let body = self.scene.avatar().model.body_instance(&self.player, &self.world, &pose, true);
+        self.scene.avatar().model.vacuum_mouth(&body, &pose)
     }
 
     /// Overlay boxes that stay in the object pass; every other box is drawn as a glTF model.
@@ -2222,8 +2217,8 @@ impl Game {
         let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
         let hand = match body {
             Some(_) if PlayerModel::has_hand_model(held.tool) => return,
-            Some(body) => self.player_model.body_hand_basis(body),
-            None => self.player_model.hand_basis(&self.player, &self.world, pose),
+            Some(body) => self.scene.avatar().model.body_hand_basis(body),
+            None => self.scene.avatar().model.hand_basis(&self.player, &self.world, pose),
         };
         self.tool_palette.append_held(objects, hand, held);
     }
@@ -2341,7 +2336,7 @@ impl Game {
             if held.tool == Tool::Vacuum && held.working {
                 let (mouth, axis) = self.vacuum_mouth().unwrap_or_else(|| {
                     let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
-                    tool_model::held_mouth(self.player_model.hand_basis(&self.player, &self.world, pose), held)
+                    tool_model::held_mouth(self.scene.avatar().model.hand_basis(&self.player, &self.world, pose), held)
                 });
                 let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
                 funnel.id = 1;

@@ -142,7 +142,7 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
             + frame.north * ((4.0 + row * 2.0) * vpm)
             + frame.east * ((column - columns as f32 * 0.5) * 2.0 * vpm)
             + frame.up * (0.5 * vpm);
-        game.imported_models.push(vi_render::ModelInstance {
+        game.scene.import(vi_render::ModelInstance {
             asset: asset.clone(),
             animation: (!asset.animations.is_empty()).then_some(0),
             time: 0.0,
