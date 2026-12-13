@@ -261,6 +261,7 @@ fn run_with(
         perf: PerfCollector::default(),
         publish_perf: false,
         calibration: None,
+        adaptive: Default::default(),
         save_graphics_soon: false,
         hardware_monitor: None,
         debug_view,
@@ -419,6 +420,7 @@ struct App {
     publish_perf: bool,
     /// Running GPU measurement for the automatic quality preset, if one is needed.
     calibration: Option<crate::quality::Calibration>,
+    adaptive: crate::quality::AdaptiveScale,
     save_graphics_soon: bool,
     /// Runs only while the F3 screen is open.
     hardware_monitor: Option<crate::hardware::HardwareMonitor>,
@@ -1435,7 +1437,12 @@ impl App {
         self.game.update_exposure(dt, camera.position, sky_level, scene.sun_visibility);
         scene.exposure = self.game.exposure();
         if let Some(renderer) = gfx.renderer.as_mut() {
-            renderer.set_profiling(timing || self.calibration.is_some());
+            use crate::quality::{Preset, Quality};
+            let settings = &self.game.graphics;
+            let adaptive = settings.adaptive_low && self.calibration.is_none()
+                && (settings.quality == Quality::Preset(Preset::Low)
+                    || (settings.quality == Quality::Auto && settings.auto_preset == Some(Preset::Low)));
+            renderer.set_profiling(timing || adaptive || self.calibration.is_some());
             let lap = timing.then(Instant::now);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
             self.game.graphics.apply_to_renderer(renderer);
@@ -1483,7 +1490,16 @@ impl App {
                 frame_cpu.model_prepare_ms = elapsed_ms(lap);
             }
             renderer.set_vortices(self.game.suction_funnels(), crate::suction::settings());
-            self.game.graphics.scale_in_use = self.game.graphics.effective_scale(size.1);
+            let ceiling = self.game.graphics.effective_scale(size.1);
+            self.game.graphics.scale_in_use = if adaptive {
+                let gpu = renderer.gpu_timings();
+                let active = self.focused && !self.menu_paused && !self.stand_in && self.handover.is_none()
+                    && self.debug_view == DebugView::Normal && !renderer.rt_pending();
+                self.adaptive.update(ceiling, gpu.measured, gpu.latest.filter(|_| active).map(|p| p.total()))
+            } else {
+                self.adaptive = Default::default();
+                ceiling
+            };
             renderer.render_scale = self.game.graphics.scale_in_use;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             #[cfg(any(debug_assertions, test))]

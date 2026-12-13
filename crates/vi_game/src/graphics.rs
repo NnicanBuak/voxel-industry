@@ -129,6 +129,8 @@ pub struct GraphicsSettings {
     /// Internal render height in pixels, chosen from `RESOLUTIONS`; zero renders at the window size.
     /// The width follows the window's aspect ratio. Never above the window: there is no upscaling.
     pub render_height: u32,
+    /// Allow a lower internal resolution on Low when the GPU misses its budget.
+    pub adaptive_low: bool,
     /// Fraction of the window rendered when `render_height` is zero. Set by `--render-scale` and
     /// by files saved before the resolution list existed; the menu replaces it.
     pub render_scale: f32,
@@ -231,6 +233,7 @@ impl Default for GraphicsSettings {
             fullscreen: true,
             monitor: 0,
             render_height: 0,
+            adaptive_low: true,
             render_scale: 1.0,
             scale_in_use: 1.0,
             progressive: 2,
@@ -690,6 +693,10 @@ fn display_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetti
         ui.end_row();
 
         render_resolution_row(ui, settings, env);
+        ui.label("Adaptive resolution (Low)");
+        ui.checkbox(&mut settings.adaptive_low, "Target 60 FPS")
+            .on_hover_text("On Low or Auto → Low, reduce internal resolution under GPU load. The selected resolution remains the maximum.");
+        ui.end_row();
     });
     ui.add_space(8.0);
     ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");

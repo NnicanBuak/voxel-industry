@@ -16,6 +16,59 @@ use vi_render::ShadowMode;
 /// the CPU, the interface and presentation.
 pub const BUDGET_MS: f32 = 14.0;
 
+/// GPU-only feedback. Keep the chosen resolution as a ceiling. Resizing recreates
+/// history targets, so ignore isolated spikes and require sustained spare capacity.
+#[derive(Default)]
+pub struct AdaptiveScale {
+    step: u8,
+    measured: Option<u32>,
+    samples: u32,
+    slow: u32,
+    fast: u32,
+    spare_windows: u32,
+}
+
+impl AdaptiveScale {
+    pub fn update(&mut self, ceiling: f32, measured: u32, ms: Option<f32>) -> f32 {
+        let floor = ceiling.min(0.5);
+        let scale = |step: u8| (ceiling - step as f32 * 0.125).max(floor);
+        if self.measured.replace(measured) != Some(measured) {
+            if let Some(ms) = ms.filter(|t| t.is_finite() && *t > 0.0) {
+                self.samples += 1;
+                self.slow += u32::from(ms > BUDGET_MS);
+                let next = scale(self.step.saturating_sub(1));
+                self.fast += u32::from(ms * (next / scale(self.step)).powi(2) < BUDGET_MS * 0.85);
+            }
+        }
+        if self.samples == 60 {
+            self.spare_windows = if self.fast >= 57 { self.spare_windows + 1 } else { 0 };
+            if self.slow >= 7 && scale(self.step) > floor {
+                self.step += 1;
+            } else if self.spare_windows >= 4 {
+                self.step = self.step.saturating_sub(1);
+                self.spare_windows = 0;
+            }
+            self.samples = 0;
+            self.slow = 0;
+            self.fast = 0;
+        }
+        scale(self.step)
+    }
+}
+
+#[test]
+fn adaptive_scale_rejects_stale_samples_spikes_and_unstable_recovery() {
+    let mut s = AdaptiveScale::default();
+    for _ in 0..100 { assert_eq!(s.update(1., 1, Some(99.)), 1.); }
+    for i in 2..=60 { assert_eq!(s.update(1., i, Some(12.)), 1.); }
+    for i in 61..=120 { s.update(1., i, Some(19.)); }
+    for i in 121..360 { assert_eq!(s.update(1., i, Some(7.)), 0.875); }
+    assert_eq!(s.update(1., 360, Some(7.)), 1.);
+    for i in 361..=900 { s.update(1., i, Some(25.)); }
+    assert_eq!(s.update(1., 901, None), 0.5);
+    assert_eq!(s.update(0.35, 902, None), 0.35);
+}
+
 /// Maximum warm-up frames; slow frames use the wall-time limit instead.
 pub const CALIBRATION_WARMUP_FRAMES: u32 = 150;
 /// Target number of readings; slow trials can use MIN_SAMPLES after SAMPLE_TIME.
