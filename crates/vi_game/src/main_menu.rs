@@ -19,37 +19,95 @@ pub enum Action {
 }
 pub(crate) struct ShaderWarmup {
     progress: std::sync::Arc<vi_render::PrecompileProgress>,
-    finished: Option<std::time::Instant>,
 }
 
 impl ShaderWarmup {
     pub fn new(progress: std::sync::Arc<vi_render::PrecompileProgress>) -> Self {
-        Self { progress, finished: None }
+        Self { progress }
     }
 
-    /// `(done, total)` while compilation runs, and for one second after it ends; then `None`.
-    pub fn progress(&mut self) -> Option<(u32, u32)> {
-        if self.progress.is_finished() {
-            let since = self.finished.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= std::time::Duration::from_secs(1) { return None; }
-        }
-        Some(self.progress.counts())
-    }
+    /// Keep the report in the menu even after the worker finishes.
+    pub fn progress(&self) -> Option<(u32, u32)> { Some(self.progress.counts()) }
 
-    pub fn is_running(&self) -> bool {
-        !self.progress.is_finished()
-    }
+    pub fn is_running(&self) -> bool { !self.progress.is_finished() }
 
-    pub fn draw(ctx: &egui::Context, (done, total): (u32, u32)) {
+    pub fn details(&self) -> vi_render::PrecompileDetails { self.progress.details() }
+
+    pub fn draw(ctx: &egui::Context, (done, total): (u32, u32), details: &vi_render::PrecompileDetails, running: bool) {
+        use vi_render::{DriverCacheState as Cache, PipelinePreparation as Prep};
+        let cache_reason = |offered: bool| -> &str {
+            if !offered { return "Пайплайн запрошен без дискового кэша"; }
+            match &details.cache {
+                Cache::Loaded { .. } => "Кэш передан драйверу; попадание или компиляция не раскрываются",
+                Cache::Cold(_) => "При запуске файл кэша отсутствовал; возможен кэш текущего запуска",
+                Cache::ReadFailed { .. } => "Дисковый кэш не прочитан; создан новый",
+                _ => "Кэш передан драйверу; результат неизвестен",
+            }
+        };
         egui::Area::new(egui::Id::new("shader_warmup"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
             .order(egui::Order::Foreground)
-            .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label("Подготовка шейдеров");
+                    ui.set_max_width(360.0);
+                    let heading = if details.error.is_some() { "Ошибка подготовки шейдеров" }
+                        else if running { "Подготовка шейдеров" } else { "Шейдеры готовы" };
+                    ui.strong(heading);
                     ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                        .desired_width(180.0).text(format!("{done}/{total}")));
+                        .desired_width(300.0).text(format!("{done}/{total}")));
+                    ui.label(format!("{:.1} с · {} запросов к драйверу · {} из памяти",
+                        details.elapsed_ms as f64 / 1000.0,
+                        details.pipelines.iter().filter(|p| matches!(p.preparation, Prep::DriverRequest { .. })).count(),
+                        details.pipelines.iter().filter(|p| matches!(p.preparation, Prep::RegistryReuse)).count()));
+                    if running {
+                        ui.label(&details.stage);
+                        if let Some(p) = details.pipelines.last().filter(|p| p.elapsed_ms.is_none()) {
+                            ui.label(&p.name);
+                        }
+                    }
+                    if let Some(error) = &details.error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, "Подготовка остановлена. Открытие мира заблокировано.");
+                        ui.colored_label(egui::Color32::LIGHT_RED, &details.stage);
+                        if let Some(p) = details.pipelines.iter().rev().find(|p| p.failed) {
+                            ui.colored_label(egui::Color32::LIGHT_RED, &p.name);
+                        }
+                        egui::ScrollArea::vertical().id_salt("shader_error").max_height(100.0)
+                            .show(ui, |ui| { ui.label(error); });
+                    }
+                    if !details.warnings.is_empty() {
+                        ui.label(format!("Предупреждения: {}", details.warnings.len()));
+                    }
+                    egui::CollapsingHeader::new("Подробности кэша и пайплайнов")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("shader_diagnostics").max_height(230.0)
+                                .show(ui, |ui| {
+                                    match &details.cache {
+                                        Cache::Unavailable => { ui.label("Дисковый кэш недоступен"); }
+                                        Cache::Disabled(reason) => { ui.label(format!("Кэш отключён: {reason}")); }
+                                        Cache::Cold(path) => { ui.label(format!("Холодный запуск: файл не найден\n{path}")); }
+                                        Cache::Loaded { path, bytes } => {
+                                            ui.label(format!("Загружен кэш: {:.2} МиБ\n{path}", *bytes as f64 / 1048576.0));
+                                            ui.label("Драйвер сам проверяет совместимость и ключи. Загруженный файл не гарантирует попадание.");
+                                        }
+                                        Cache::ReadFailed { path, error } => {
+                                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка чтения кэша: {error}\n{path}"));
+                                        }
+                                    }
+                                    for warning in &details.warnings { ui.colored_label(egui::Color32::YELLOW, warning); }
+                                    for p in details.pipelines.iter().rev() {
+                                        ui.separator();
+                                        let status = if p.failed { "Ошибка" } else if p.elapsed_ms.is_none() { "Подготовка" }
+                                            else if matches!(p.preparation, Prep::RegistryReuse) { "Из памяти" } else { "Готов" };
+                                        let duration = p.elapsed_ms.map_or(String::new(), |ms| format!(" · {ms} мс"));
+                                        ui.label(format!("{status}{duration} · {}", p.name));
+                                        ui.label(match p.preparation {
+                                            Prep::RegistryReuse => "Готовый пайплайн уже есть в реестре текущего процесса",
+                                            Prep::DriverRequest { cache_offered } => cache_reason(cache_offered),
+                                        });
+                                    }
+                                });
+                        });
                 });
             });
     }
@@ -61,6 +119,7 @@ pub struct MainMenu {
     pub loading: Option<String>,
     /// `(done, total)` of shader precompilation while it runs; world buttons stay disabled.
     pub shader_wait: Option<(u32, u32)>,
+    pub shader_failed: bool,
     pub error: Option<String>,
     screen: Screen,
     root: PathBuf,
@@ -76,6 +135,7 @@ impl MainMenu {
             in_game: false,
             loading: None,
             shader_wait: None,
+            shader_failed: false,
             error: None,
             screen: Screen::Main,
             root,
@@ -287,11 +347,11 @@ impl MainMenu {
                                 let selected = self.selected.and_then(|i| self.entries.get(i));
                                 if ui
                                     .add_enabled(
-                                        self.shader_wait.is_none()
+                                        !self.shader_failed && self.shader_wait.is_none()
                                             && selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
-                                        egui::Button::new(self.shader_wait.map_or_else(
+                                        egui::Button::new(if self.shader_failed { "Ошибка подготовки шейдеров".to_owned() } else { self.shader_wait.map_or_else(
                                             || "Загрузить выбранное".to_owned(),
-                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")))
+                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")) })
                                             .min_size(egui::vec2(300.0, 40.0)),
                                     )
                                     .clicked()
@@ -364,10 +424,10 @@ impl MainMenu {
                                 let valid = seed.is_some();
                                 if ui
                                     .add_enabled(
-                                        valid && self.shader_wait.is_none(),
-                                        egui::Button::new(self.shader_wait.map_or_else(
+                                        valid && !self.shader_failed && self.shader_wait.is_none(),
+                                        egui::Button::new(if self.shader_failed { "Ошибка подготовки шейдеров".to_owned() } else { self.shader_wait.map_or_else(
                                             || "Создать и начать".to_owned(),
-                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")))
+                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")) })
                                             .min_size(egui::vec2(form_width, 44.0)),
                                     )
                                     .clicked()
@@ -453,7 +513,7 @@ mod tests {
     use super::*;
     #[test]
     fn shader_warmup_draws_reported_counts_at_bottom_right() {
-        let mut warmup = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(7, 20, false));
+        let warmup = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(7, 20, false));
         assert!(warmup.is_running());
         let counts = warmup.progress().unwrap();
         assert_eq!(counts, (7, 20));
@@ -462,17 +522,17 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let render = || ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |_| ShaderWarmup::draw(&ctx, counts),
+            |_| ShaderWarmup::draw(&ctx, counts, &warmup.details(), true),
         );
         render().textures_delta.clear(); // Let egui measure the anchored area.
         let mut output = render();
         output.textures_delta.clear();
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text)
-                if text.galley.text() == "7/20" && text.pos.x > 600.0 && text.pos.y > 500.0)
+                if text.galley.text() == "7/20" && text.pos.x > 400.0 && text.pos.y > 350.0)
         }));
 
-        let mut done = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(20, 20, true));
+        let done = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(20, 20, true));
         assert!(!done.is_running());
         assert_eq!(done.progress(), Some((20, 20)));
     }

@@ -8,12 +8,120 @@ use std::time::Instant;
 
 use crate::renderer::{BasePipelines, VoxelRenderer};
 
+/// The persistent cache is opaque: a loaded blob is not evidence of a per-pipeline hit.
+#[derive(Clone, Debug, Default)]
+pub enum DriverCacheState {
+    #[default]
+    Unavailable,
+    Disabled(String),
+    Cold(String),
+    Loaded { path: String, bytes: usize },
+    ReadFailed { path: String, error: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PipelinePreparation {
+    DriverRequest { cache_offered: bool },
+    RegistryReuse,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineReport {
+    pub name: String,
+    pub preparation: PipelinePreparation,
+    pub elapsed_ms: Option<u64>,
+    pub failed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrecompileDetails {
+    pub cache: DriverCacheState,
+    pub stage: String,
+    pub pipelines: Vec<PipelineReport>,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+thread_local! {
+    static ACTIVE_REPORT: std::cell::RefCell<Option<Arc<PrecompileProgress>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the startup worker's calls are attributed to its report, not unrelated GPU work.
+struct ReportScope;
+impl ReportScope {
+    fn enter(report: Arc<PrecompileProgress>) -> Self {
+        ACTIVE_REPORT.with(|slot| *slot.borrow_mut() = Some(report));
+        Self
+    }
+}
+impl Drop for ReportScope {
+    fn drop(&mut self) { ACTIVE_REPORT.with(|slot| *slot.borrow_mut() = None); }
+}
+
+fn active_report() -> Option<Arc<PrecompileProgress>> {
+    ACTIVE_REPORT.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn report_registry_reuse(name: &str) {
+    if let Some(report) = active_report() {
+        report.details.lock().unwrap_or_else(|e| e.into_inner()).pipelines.push(PipelineReport {
+            name: name.into(), preparation: PipelinePreparation::RegistryReuse,
+            elapsed_ms: Some(0), failed: false,
+        });
+    }
+}
+
+fn report_warning(message: String) {
+    if let Some(report) = active_report() {
+        report.details.lock().unwrap_or_else(|e| e.into_inner()).warnings.push(message);
+    }
+}
+
+pub(crate) struct PipelineTrace {
+    report: Arc<PrecompileProgress>,
+    index: usize,
+    started: Instant,
+}
+impl PipelineTrace {
+    pub(crate) fn begin(name: String, cache_offered: bool) -> Option<Self> {
+        let report = active_report()?;
+        let index = {
+            let mut details = report.details.lock().unwrap_or_else(|e| e.into_inner());
+            let index = details.pipelines.len();
+            details.pipelines.push(PipelineReport {
+                name, preparation: PipelinePreparation::DriverRequest { cache_offered },
+                elapsed_ms: None, failed: false,
+            });
+            index
+        };
+        Some(Self { report, index, started: Instant::now() })
+    }
+}
+impl Drop for PipelineTrace {
+    fn drop(&mut self) {
+        let mut details = self.report.details.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = details.pipelines.get_mut(self.index) {
+            record.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
+            record.failed = std::thread::panicking();
+        }
+    }
+}
+
+const STAGES: [&str; 11] = [
+    "Base shader modules and layouts", "World, sky and objects", "Composition and history",
+    "Terrain clipmaps", "Voxel normal cache", "World and smoke variants", "Wireframe",
+    "Scene shadows", "TAA and bloom", "Vortex", "glTF models",
+];
+
 /// Progress of [`ShaderCache::precompile_all`], readable from the UI thread.
 #[derive(Default)]
 pub struct PrecompileProgress {
     done: std::sync::atomic::AtomicU32,
     total: std::sync::atomic::AtomicU32,
     finished: AtomicBool,
+    details: Mutex<PrecompileDetails>,
+    started: OnceLock<Instant>,
 }
 
 impl PrecompileProgress {
@@ -30,6 +138,22 @@ impl PrecompileProgress {
         let total = self.total.load(Ordering::Acquire);
         (self.done.load(Ordering::Acquire).min(total), total)
     }
+    pub fn details(&self) -> PrecompileDetails {
+        let mut details = self.details.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !self.is_finished() {
+            details.elapsed_ms = self.started.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+        }
+        details
+    }
+
+    fn stage(&self, name: &str) {
+        self.details.lock().unwrap_or_else(|e| e.into_inner()).stage = name.into();
+    }
+
+    fn fail(&self, error: String) {
+        self.details.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
+    }
+
     /// True once the worker has ended, normally or after a panic.
     pub fn is_finished(&self) -> bool { self.finished.load(Ordering::Acquire) }
 }
@@ -37,6 +161,7 @@ impl PrecompileProgress {
 pub struct ShaderCache {
     pub(crate) pipeline: Option<wgpu::PipelineCache>,
     path: Option<PathBuf>,
+    cache_state: DriverCacheState,
     save_lock: Mutex<()>,
     write_denied: AtomicBool,
     /// Size of the blob on disk (read or last written), bytes. The driver only appends
@@ -111,6 +236,7 @@ impl ShaderCache {
     pub fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
         let supported = device.features().contains(wgpu::Features::PIPELINE_CACHE);
         let key = wgpu::util::pipeline_cache_key(info);
+        let mut cache_state = DriverCacheState::Unavailable;
         let path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
             match std::fs::create_dir_all(&dir) {
                 Ok(()) => {
@@ -119,11 +245,15 @@ impl ShaderCache {
                 }
                 Err(error) => {
                     log::warn!("shader cache disabled at {}: {error}", dir.display());
+                    cache_state = DriverCacheState::Disabled(format!("{}: {error}", dir.display()));
                     None
                 }
             }
         } else {
             log::info!("persistent shader cache unavailable on {:?} or cache directory unset", info.backend);
+            cache_state = DriverCacheState::Disabled(if !supported {
+                format!("{:?}: PIPELINE_CACHE is not supported", info.backend)
+            } else { format!("{:?}: no compatible cache key or absolute cache directory", info.backend) });
             None
         };
         // The cache is shared by game versions. Discarding it at a size threshold makes
@@ -131,14 +261,17 @@ impl ShaderCache {
         let data = path.as_ref().and_then(|path| match std::fs::read(path) {
             Ok(data) => {
                 log::info!("shader cache read {} bytes from {}", data.len(), path.display());
+                cache_state = DriverCacheState::Loaded { path: path.display().to_string(), bytes: data.len() };
                 Some(data)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 log::info!("shader cache cold at {}", path.display());
+                cache_state = DriverCacheState::Cold(path.display().to_string());
                 None
             }
             Err(error) => {
                 log::warn!("shader cache read failed at {}: {error}", path.display());
+                cache_state = DriverCacheState::ReadFailed { path: path.display().to_string(), error: error.to_string() };
                 None
             }
         });
@@ -155,6 +288,7 @@ impl ShaderCache {
         Some(Arc::new(Self {
             pipeline,
             path,
+            cache_state,
             save_lock: Mutex::new(()),
             write_denied: AtomicBool::new(false),
             saved_len,
@@ -191,6 +325,7 @@ impl ShaderCache {
         &self, device: &wgpu::Device, format: wgpu::TextureFormat, stage_done: impl Fn(u8),
     ) -> BasePipelines {
         let mut base = self.base.lock().unwrap();
+        if base.contains_key(&format) { report_registry_reuse("Base pipelines"); }
         base.entry(format).or_insert_with(|| {
             let pipelines = VoxelRenderer::compile_base_pipelines(device, format, self.pipeline.as_ref(), stage_done);
             self.save();
@@ -211,21 +346,38 @@ impl ShaderCache {
         let cached = crate::cached::CachedRenderer::supported(device, (1, 1));
         let progress = Arc::new(PrecompileProgress::default());
         progress.total.store(Self::precompile_steps(rt, cached), Ordering::Release);
+        let _ = progress.started.set(Instant::now());
+        {
+            let mut details = progress.details.lock().unwrap_or_else(|e| e.into_inner());
+            details.cache = self.cache_state.clone();
+            if !cached { details.warnings.push("Cached geometry/GI skipped: insufficient GPU limits".into()); }
+            if !rt { details.warnings.push("Hardware RT skipped: ray queries unavailable or disabled".into()); }
+        }
         let (cache, device, queue, report) = (self.clone(), device.clone(), queue.clone(), progress.clone());
         if let Err(error) = crate::spawn_pipeline("precompile-pipelines", move || {
-            struct Finish(Arc<PrecompileProgress>);
-            impl Drop for Finish {
-                fn drop(&mut self) { self.0.finished.store(true, Ordering::Release); }
-            }
-            let _finish = Finish(report.clone());
-            let step = || { report.done.fetch_add(1, Ordering::AcqRel); };
+            let _scope = ReportScope::enter(report.clone());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut stages = STAGES.to_vec();
+            if cached { stages.extend(["Cached geometry", "Cached GI / HVIC"]); }
+            if rt { stages.extend(["Hardware RT", "Hardware RT GI", "RT self-test"]); }
+            let set_stage = |done: u32| {
+                report.stage(stages.get(done as usize).copied().unwrap_or("Saving driver cache"));
+            };
+            let step = || {
+                let done = report.done.fetch_add(1, Ordering::AcqRel) + 1;
+                set_stage(done);
+            };
+            set_stage(0);
             let started = Instant::now();
             let base = cache.base_pipelines_with_progress(&device, format, |completed| {
                 report.done.fetch_max(u32::from(completed), Ordering::AcqRel);
+                set_stage(u32::from(completed));
             });
             report.done.fetch_max(5, Ordering::AcqRel);
+            set_stage(5);
             VoxelRenderer::precompile_scene_variants(&device, &cache, &base, &step);
             let scene_shadows = crate::scene_shadows::SceneShadows::new(&device);
+            if cache.models.get().is_some() { report_registry_reuse("glTF models"); }
             crate::model_gpu::ModelRenderer::precompile(&device, &base.layout, &scene_shadows.layout, &cache);
             step();
             if cached {
@@ -247,15 +399,30 @@ impl ShaderCache {
                 step();
                 crate::wait_for_other_pipeline_jobs(std::time::Duration::from_secs(120));
                 crate::rt::caps::run_self_test_once(&cache, &device, &queue);
+                if let Some(Err(error)) = cache.rt_self_test.get() {
+                    report_warning(format!("RT self-test failed: {error}"));
+                }
                 step();
             }
             cache.save();
             log::info!("shader precompilation finished in {:.1}s ({} pipelines)",
                 started.elapsed().as_secs_f32(), crate::pipelines_created());
             crate::freeze_pipelines();
+            }));
+            if let Err(payload) = result {
+                let message = payload.downcast_ref::<String>().cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_else(|| "Unknown pipeline worker panic".into());
+                log::error!("shader precompilation failed: {message}");
+                report.fail(message);
+            }
+            report.details.lock().unwrap_or_else(|e| e.into_inner()).elapsed_ms =
+                report.started.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+            report.finished.store(true, Ordering::Release);
         }) {
             log::warn!("could not start pipeline precompilation: {error}");
-            return None;
+            progress.fail(format!("Could not start pipeline worker: {error}"));
+            progress.finished.store(true, Ordering::Release);
         }
         Some(progress)
     }
@@ -267,6 +434,7 @@ impl ShaderCache {
     }
 
     fn compile_rt_once(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &crate::rt::RtPipelines {
+        if self.rt.get().is_some() { report_registry_reuse("Hardware RT"); }
         self.rt.get_or_init(|| {
             let pipelines = VoxelRenderer::compile_rt_pipelines(device, layout, self.pipeline.as_ref());
             self.save();
@@ -277,6 +445,7 @@ impl ShaderCache {
     fn compile_cached_once(
         self: &Arc<Self>, device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
     ) -> &crate::cached::CachedPipelines {
+        if self.cached.get().is_some() { report_registry_reuse("Cached geometry"); }
         self.cached.get_or_init(|| {
             let persistent = Some(self.clone());
             let _stage = Self::stage(&persistent, "cached geometry");
@@ -318,6 +487,7 @@ impl ShaderCache {
         compile: impl FnOnce() -> crate::renderer::PreparedModePipelines,
     ) -> crate::renderer::PreparedModePipelines {
         let entry = self.modes.lock().unwrap().entry(variant).or_default().clone();
+        if entry.get().is_some() { report_registry_reuse(&format!("World variant {variant}")); }
         entry.get_or_init(compile).clone()
     }
 
@@ -327,6 +497,7 @@ impl ShaderCache {
         scene: &wgpu::BindGroupLayout,
         trace: &wgpu::BindGroupLayout,
     ) -> crate::rt::GiPipelines {
+        if self.rt_gi.get().is_some() { report_registry_reuse("Hardware RT GI"); }
         self.rt_gi.get_or_init(|| crate::rt::RtGi::compile(device, scene, trace, self.pipeline.as_ref())).clone()
     }
 
@@ -395,6 +566,7 @@ impl ShaderCache {
                     self.write_denied.store(true, Ordering::Relaxed);
                 }
                 log::warn!("shader cache write failed at {}: {error}", path.display());
+                report_warning(format!("Cache write failed at {}: {error}", path.display()));
             }
         }
     }
@@ -424,6 +596,26 @@ impl Drop for CompileStage<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostics_distinguish_driver_requests_registry_reuse_and_panics() {
+        use super::*;
+        let report = Arc::new(PrecompileProgress::default());
+        let _scope = ReportScope::enter(report.clone());
+        report_registry_reuse("already ready");
+        drop(PipelineTrace::begin("driver request".into(), true));
+        let _ = std::panic::catch_unwind(|| {
+            let _trace = PipelineTrace::begin("invalid pipeline".into(), false);
+            panic!("validation failed");
+        });
+        report.fail("validation failed".into());
+        let details = report.details();
+        assert!(matches!(details.pipelines[0].preparation, PipelinePreparation::RegistryReuse));
+        assert!(matches!(details.pipelines[1].preparation, PipelinePreparation::DriverRequest { cache_offered: true }));
+        assert!(!details.pipelines[1].failed);
+        assert!(details.pipelines[2].failed);
+        assert_eq!(details.error.as_deref(), Some("validation failed"));
+    }
+
     #[test]
     #[ignore = "requires Vulkan ray query; verifies full precompilation and the freeze"]
     fn precompile_all_finishes_and_freezes_pipeline_creation() {

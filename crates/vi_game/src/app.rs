@@ -1658,18 +1658,19 @@ impl App {
                 calibration.progress()
             }
         });
-        let shader_progress = gfx.shader_warmup.as_mut().and_then(crate::main_menu::ShaderWarmup::progress);
+        let shader_progress = gfx.shader_warmup.as_ref().and_then(crate::main_menu::ShaderWarmup::progress);
+        let shader_details = gfx.shader_warmup.as_ref().map(crate::main_menu::ShaderWarmup::details);
         let shader_running = gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
-        if shader_progress.is_none() { gfx.shader_warmup = None; }
         if let Some(menu) = main_menu.as_mut() {
             menu.shader_wait = shader_progress.filter(|_| shader_running);
+            menu.shader_failed = shader_details.as_ref().is_some_and(|d| d.error.is_some());
         }
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
                 menu_action = menu.draw(ui);
-                if let Some(counts) = shader_progress {
-                    crate::main_menu::ShaderWarmup::draw(&ctx, counts);
+                if let (Some(counts), Some(details)) = (shader_progress, shader_details.as_ref()) {
+                    crate::main_menu::ShaderWarmup::draw(&ctx, counts, details, shader_running);
                 }
             } else {
                 actions = hud::draw(

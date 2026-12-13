@@ -2217,15 +2217,20 @@ impl VoxelRenderer {
             });
         }
         step();
+        if registry.wireframe.get().is_some() { crate::shader_cache::report_registry_reuse("Wireframe"); }
         registry.wireframe.get_or_init(|| Self::compile_wireframe(
             device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
         step();
+        if registry.shadowed_scene.get().is_some() { crate::shader_cache::report_registry_reuse("Scene shadows"); }
         registry.shadowed_scene.get_or_init(|| Self::compile_shadowed_scene(
             device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
         step();
+        if registry.taa.get().is_some() { crate::shader_cache::report_registry_reuse("TAA"); }
         registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
+        if registry.bloom.get().is_some() { crate::shader_cache::report_registry_reuse("Bloom"); }
         registry.bloom.get_or_init(|| crate::bloom::BloomPipelines::compile(device, cache));
         step();
+        if registry.vortex.get().is_some() { crate::shader_cache::report_registry_reuse("Vortex"); }
         drop(crate::vortex::VortexRenderer::new(device, Some(registry)));
         step();
         registry.save();
