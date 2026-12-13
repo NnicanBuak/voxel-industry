@@ -17,14 +17,12 @@ fn module_sources(common: &str) -> Vec<(&'static str, String)> {
     let rt = format!("{GRID}{common}\n{world}\n{}", read("rt_gbuffer"));
     let rt_common = common.replace("// HW_RESIDENT_BODY", &read("rt_resident"));
     let rt_trace = format!("enable wgpu_ray_query;\n{rt}\n{}", read("rt_trace")).replace(common, &rt_common);
-    let model_all = [read("impostor_dither"), read("model_build"), read("model_lighting"), read("virtual_texture"),
-        read("virtual_texture_sample"), read("model"), read("vt_feedback")].join("\n");
+    let model_all = [read("model_build"), read("model_lighting"), read("model")].join("\n");
     vec![
         ("voxel normal pages", format!("{GRID}{}\n{}", common.replace("var<storage, read> voxel_normal_data:", "var<storage, read_write> voxel_normal_data:"), read("voxel_normal_update"))),
         ("RT trace", rt_trace.clone()),
         ("RT GI", format!("{rt_trace}\n{}", read("rt_gi"))),
         ("RT light", format!("{rt}\n{}", read("rt_light"))),
-        ("impostor", format!("{GRID}{common}\n{}\n{}\n{}\n{}", read("model_lighting"), read("impostor_dither"), read("impostor_surface"), read("impostor"))),
         ("particles", format!("{GRID}{common}\n{}", read("particles"))),
         ("glTF PBR", format!("{GRID}{common}\n{model_all}")),
         ("cached", cached.clone()),

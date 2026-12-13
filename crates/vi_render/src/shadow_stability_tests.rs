@@ -54,7 +54,7 @@ fn compare(a: &[u8], b: &[u8]) -> Stability {
 
 struct Rig {
     gpu: crate::Gpu,
-    world: vi_world::World,
+    world: vi_world::VoxelWorld,
     renderer: VoxelRenderer,
     texture: wgpu::Texture,
     base: Vec3,
@@ -92,7 +92,7 @@ impl Rig {
             asset: Arc::new(crate::ModelAsset::from_slice(&crate::unit_box_glb([0.7, 0.7, 0.7], false)).unwrap()),
             transform: Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(0.4), at),
             animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World,
-            lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+            build: None, pose_tweak: None,
         }
     }
 
