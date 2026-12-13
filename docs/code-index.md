@@ -8,13 +8,13 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 | Crate | Workspace dependencies (normal, dev, build, target-specific) |
 | --- | --- |
 | vi_core | None |
-| vi_game | None |
-| vi_machines | None |
-| vi_moon | None |
-| vi_physics | None |
-| vi_render | None |
-| vi_sim | None |
-| vi_world | None |
+| vi_game | vi_core, vi_machines, vi_moon, vi_physics, vi_render, vi_sim, vi_world |
+| vi_machines | vi_core, vi_moon, vi_physics, vi_sim, vi_world |
+| vi_moon | vi_core |
+| vi_physics | vi_core, vi_world |
+| vi_render | vi_core, vi_world |
+| vi_sim | vi_core, vi_moon, vi_world |
+| vi_world | vi_core, vi_moon |
 
 ## Source files
 
