@@ -713,6 +713,12 @@ pub struct PassTimes {
 }
 
 impl PassTimes {
+    /// Encoder timestamps include gaps and passes such as bloom. Older devices
+    /// expose only per-pass timestamps.
+    pub fn budget_ms(&self) -> f32 {
+        if self.frame.is_finite() && self.frame > 0.0 { self.frame } else { self.total() }
+    }
+
     /// Everything the GPU spent on the frame, without the diagnostic split passes.
     pub fn total(&self) -> f32 {
         self.normals + self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows
@@ -1296,6 +1302,7 @@ pub struct VoxelRenderer {
     /// Diagnostic GPU timers, extra timing passes and timestamp readback. Off by default;
     /// rendering output and the Cached Progressive budget do not depend on it.
     profiling: bool,
+    pub track_frame_time: bool,
     /// Benchmarks read timestamps after waiting for the GPU instead of through the async queue.
     pub blocking_timer_readback: bool,
     frame_stats: RenderFrameStats,
@@ -2041,6 +2048,7 @@ impl VoxelRenderer {
             targets: None,
             timer: GpuTimer::new(device, queue),
             profiling: false,
+            track_frame_time: false,
             blocking_timer_readback: false,
             frame_stats: RenderFrameStats::default(),
             sample_budget: SampleBudget::new(device, TIMESTAMPS),
@@ -3829,9 +3837,11 @@ impl VoxelRenderer {
         note_upload(std::mem::size_of_val(&uniforms));
         // Control timers feed the Cached Progressive budget and run whenever it is active;
         // diagnostic timers (and the extra passes that isolate categories) only while profiling.
-        let control = if self.profiling || cache_active { self.timer.as_ref() } else { None };
-        let diag = if self.profiling { self.timer.as_ref() } else { None };
-        if let Some(timer) = diag {
+        let span = self.timer.as_ref().filter(|_| self.profiling || self.track_frame_time);
+        // A single timestamp pair avoids splitting draw passes for adaptive resolution.
+        let diag = span.filter(|timer| self.profiling || !timer.frame_span);
+        let control = if cache_active { self.timer.as_ref() } else { diag };
+        if let Some(timer) = span {
             timer.frame_writes(encoder, false);
         }
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !ray_cost && (!self.normals_debug || self.light_debug == 3);
@@ -4351,11 +4361,11 @@ impl VoxelRenderer {
             let timings = self.gpu_timings();
             self.normals.log_stats(timings.latest.map(|times| (timings.measured, times.normals)));
         }
-        if let Some(t) = diag {
+        if let Some(t) = span {
             t.frame_writes(encoder, true);
         }
-        if let Some(t) = timer {
-            t.resolve_written(encoder, diag.is_some() && !self.blocking_timer_readback, diag.is_some() && self.blocking_timer_readback);
+        if let Some(t) = timer.or(span) {
+            t.resolve_written(encoder, span.is_some() && !self.blocking_timer_readback, span.is_some() && self.blocking_timer_readback);
             if accumulate {
                 self.sample_budget.record(encoder, &t.resolve, sample_count, seed_samples);
             }
@@ -4811,6 +4821,13 @@ fn moon_fog_distance_m(radius_voxels: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn resolution_budget_uses_the_whole_gpu_frame_when_available() {
+        let passes = super::PassTimes { world: 10.0, composite: 1.0, ..Default::default() };
+        assert_eq!(passes.budget_ms(), 11.0);
+        assert_eq!(super::PassTimes { frame: 23.0, ..passes }.budget_ms(), 23.0);
+    }
+
+    #[test]
     fn coincident_lights_keep_the_brightest_level() {
         let point = glam::IVec3::new(2, 3, 4);
         let other = glam::IVec3::new(3, 3, 4);
@@ -4953,7 +4970,7 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
         let target = texture.create_view(&Default::default());
-        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, texture.format(), &world, gpu.pipeline_cache.clone());
         // Compare profiling only, never a cold fast fallback against a warmed full shader.
         renderer.wait_for_active_pipelines(&gpu.device);
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 25.0);
@@ -4962,23 +4979,26 @@ mod tests {
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
-        let frame = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, profiling: bool| {
+        renderer.set_focus(camera.position);
+        let frame = |renderer: &mut VoxelRenderer, profiling: bool| {
             renderer.set_profiling(profiling);
-            renderer.sync(&gpu.device, &gpu.queue, world);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (192, 192), &camera, &scene);
             gpu.queue.submit([encoder.finish()]);
             // Poll without waiting, as the game does; timings arrive on later frames.
             gpu.device.poll(wgpu::PollType::Poll).unwrap();
         };
+        // Keep uploads and lighting identical between the two captures. Streaming
+        // during the measurement can change the scene independently of profiling.
         for _ in 0..24 {
-            frame(&mut renderer, &mut world, false);
+            renderer.sync(&gpu.device, &gpu.queue, &mut world);
+            frame(&mut renderer, false);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert_eq!(renderer.gpu_timings().measured, 0, "nothing is read back while profiling is off");
         let off = crate::read_texture_rgba8(&gpu, &texture).unwrap();
         for _ in 0..200 {
-            frame(&mut renderer, &mut world, true);
+            frame(&mut renderer, true);
             if renderer.gpu_timings().measured >= 8 {
                 break;
             }
@@ -4995,17 +5015,28 @@ mod tests {
         // Switching off stops the queue: the counter no longer moves and the ring drains.
         let measured = renderer.gpu_timings().measured;
         for _ in 0..10 {
-            frame(&mut renderer, &mut world, false);
+            frame(&mut renderer, false);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        frame(&mut renderer, &mut world, false);
+        frame(&mut renderer, false);
         assert!(renderer.gpu_timings().measured <= measured + TIMER_RING as u32);
         let drained = renderer.gpu_timings().measured;
         for _ in 0..4 {
-            frame(&mut renderer, &mut world, false);
+            frame(&mut renderer, false);
         }
         assert_eq!(renderer.gpu_timings().measured, drained);
+        renderer.track_frame_time = true;
+        for _ in 0..200 {
+            frame(&mut renderer, false);
+            if renderer.gpu_timings().measured > drained { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let adaptive = renderer.gpu_timings();
+        assert!(adaptive.measured > drained && adaptive.latest.unwrap().budget_ms() > 0.0);
+        if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
+            assert_eq!(adaptive.latest.unwrap().world, 0.0, "frame span needs no per-pass queries");
+        }
     }
 
 

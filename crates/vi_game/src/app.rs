@@ -1442,7 +1442,8 @@ impl App {
             let adaptive = settings.adaptive_low && self.calibration.is_none()
                 && (settings.quality == Quality::Preset(Preset::Low)
                     || (settings.quality == Quality::Auto && settings.auto_preset == Some(Preset::Low)));
-            renderer.set_profiling(timing || adaptive || self.calibration.is_some());
+            renderer.track_frame_time = adaptive;
+            renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
             self.game.graphics.apply_to_renderer(renderer);
@@ -1495,7 +1496,7 @@ impl App {
                 let gpu = renderer.gpu_timings();
                 let active = self.focused && !self.menu_paused && !self.stand_in && self.handover.is_none()
                     && self.debug_view == DebugView::Normal && !renderer.rt_pending();
-                self.adaptive.update(ceiling, gpu.measured, gpu.latest.filter(|_| active).map(|p| p.total()))
+                self.adaptive.update(ceiling, gpu.measured, gpu.latest.filter(|_| active).map(|p| p.budget_ms()))
             } else {
                 self.adaptive = Default::default();
                 ceiling
@@ -1523,7 +1524,7 @@ impl App {
                 if let Some(calibration) = self.calibration.as_mut().filter(|_| !renderer.rt_pending()) {
                     let timings = renderer.gpu_timings();
                     let done = if self.game.graphics.quality == crate::quality::Quality::Auto {
-                        calibration.step(&mut self.game.graphics, size.1, timings.supported, timings.measured, timings.latest.map(|times| times.total()))
+                        calibration.step(&mut self.game.graphics, size.1, timings.supported, timings.measured, timings.latest.map(|times| times.budget_ms()))
                     } else {
                         self.calibration = None;
                         None
