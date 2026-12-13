@@ -3606,6 +3606,9 @@ impl VoxelRenderer {
             if let Err(error) = models.prepare_instances(device, queue) {
                 log::error!("preparing models: {error:#}");
             }
+            if self.reflections && !self.wireframe {
+                models.prepare_reflections(device, queue, camera.position, self.object_draw_radius);
+            }
         }
         self.prepare_objects(device, queue, camera.position, view_proj);
         let (preview_center, preview_axes) = match scene.preview {

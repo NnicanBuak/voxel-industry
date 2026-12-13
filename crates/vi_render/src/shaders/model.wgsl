@@ -53,10 +53,16 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
     let emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
     let is_front = front == (v.handedness > 0.0);
-    let geometric_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);
-    var n = geometric_normal;
-    // Derivative tangent frame also works for meshes exported without TANGENT attributes.
+    let vertex_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);
+    var n = vertex_normal;
+    // The true triangle normal, not a smoothed vertex normal, controls secondary-ray bias.
     let dp1 = dpdx(v.world); let dp2 = dpdy(v.world);
+    let face = cross(dp1,dp2);
+    var geometric_normal = vertex_normal;
+    if (dot(face,face) > 1e-16) {
+        geometric_normal = normalize(face) * select(-1.0,1.0,dot(face,vertex_normal)>=0.0);
+    }
+    // Derivative tangent frame also works for meshes exported without TANGENT attributes.
     let duv1 = dpdx(model_uv(v, material.uv.z)); let duv2 = dpdy(model_uv(v, material.uv.z));
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
     // No normal texture means the geometric normal exactly (not a quantized dummy texel).
