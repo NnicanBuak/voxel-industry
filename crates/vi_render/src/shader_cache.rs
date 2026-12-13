@@ -178,6 +178,11 @@ impl ShaderCache {
         }))
     }
 
+    /// Prepare just the initial view without compiling optional render modes.
+    pub fn warm_base(&self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.base_pipelines(device, format);
+    }
+
     pub(crate) fn base_pipelines(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> BasePipelines {
         self.base_pipelines_with_progress(device, format, |_| {})
     }

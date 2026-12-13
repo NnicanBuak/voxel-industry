@@ -25,7 +25,6 @@ egui = "0.36.2"
 egui-wgpu = { version = "0.36.2", default-features = false, features = ["winit"] }
 egui-winit = { version = "0.36.2", default-features = false }
 glam = { version = "0.33", features = ["bytemuck", "serde"] }
-# Declared for the Bevy migration; no crate depends on them yet.
 bevy = { version = "=0.20.1", default-features = false }
 bevy_egui = { version = "=0.43.1", default-features = false }
 bytemuck = { version = "1.23", features = ["derive"] }

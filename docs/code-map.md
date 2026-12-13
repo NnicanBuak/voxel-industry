@@ -48,6 +48,8 @@
 | Катаклизм (удар астероида) | `vi_game/src/cataclysm.rs` + `cataclysm/{geometry,physics,sand}.rs` (**только debug-сборка**) |
 | Тик симуляции в рабочем потоке, снимки | `vi_game/src/sim_worker.rs`, `game.rs` (`Game::tick`, `poll_simulation`) |
 | Главный цикл, окно, ввод, меню Esc | `vi_game/src/app.rs`; главное меню и выбор сохранения — `main_menu.rs`; точка входа — `main.rs` |
+| Редактор рендера Bevy и визуальные сущности | `vi_game/src/bin/render_editor.rs` (`panel`, `extract`), `vi_game/src/bevy_render/mod.rs` (`VoxelRenderPlugin`), `vi_game/src/scene_ecs.rs` (`Scene`), [запуск и управление](bevy-migration/editor.md) |
+| Адаптивное разрешение Low | `vi_game/src/quality.rs` (`AdaptiveScale`), применение в `vi_game/src/app.rs` |
 | Параметры командной строки | `vi_game/src/args.rs` |
 | HUD, меню зданий и ракеты, F3, график кадров | `vi_game/src/hud.rs` |
 | Настройки графики и их сохранение | `vi_game/src/graphics.rs` (`GraphicsSettings`, файл `graphics.user.ron`) |

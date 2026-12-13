@@ -35,11 +35,13 @@ pub type WorldAccess = fn(&mut World) -> Option<&mut VoxelWorld>;
 pub struct VoxelRenderPlugin {
     /// Where the voxel world lives; [`voxel_world_resource`] reads [`VoxelWorldRes`].
     pub world: WorldAccess,
+    /// Keep the camera target available to egui before Bevy presents it.
+    pub overlay: bool,
 }
 
 impl Default for VoxelRenderPlugin {
     fn default() -> Self {
-        Self { world: voxel_world_resource }
+        Self { world: voxel_world_resource, overlay: false }
     }
 }
 
@@ -125,6 +127,8 @@ pub struct VoxelRenderReport {
 /// Render-world side of the bridge.
 #[derive(Resource)]
 struct VoxelRenderState {
+    overlay: bool,
+    warming: Option<std::thread::JoinHandle<Option<std::sync::Arc<vi_render::ShaderCache>>>>,
     access: WorldAccess,
     // NOTE: the renderer holds mpsc receivers (`!Sync`); the mutex only supplies `Sync`, access
     // goes through `get_mut` and never blocks.
@@ -147,6 +151,8 @@ impl Plugin for VoxelRenderPlugin {
         let frame = VoxelFrame::default();
         render_app
             .insert_resource(VoxelRenderState {
+                overlay: self.overlay,
+                warming: None,
                 access: self.world,
                 renderer: None,
                 format: None,
@@ -155,9 +161,13 @@ impl Plugin for VoxelRenderPlugin {
                 frames_drawn: 0,
                 size: (0, 0),
             })
-            .add_systems(ExtractSchedule, extract_voxels)
-            // After `upscaling`: the renderer writes the finished sRGB frame over the output.
-            .add_systems(Core3d, draw_voxels.after(Core3dSystems::PostProcess).after(upscaling));
+            .add_systems(ExtractSchedule, extract_voxels);
+        let draw = draw_voxels.after(Core3dSystems::PostProcess);
+        if self.overlay {
+            render_app.add_systems(Core3d, draw.before(bevy_egui::render::egui_pass).before(upscaling));
+        } else {
+            render_app.add_systems(Core3d, draw.after(upscaling));
+        }
     }
 }
 
@@ -177,7 +187,20 @@ fn extract_voxels(
         let Some(world) = access(main) else { return };
         if state.renderer.is_none() {
             let Some(format) = state.format else { return };
-            let mut renderer = VoxelRenderer::new_cached(device, queue, format, world, vi_render::ShaderCache::load(device, &adapter));
+            let job = state.warming.get_or_insert_with(|| {
+                let device = device.clone();
+                let adapter = (**adapter).clone();
+                std::thread::Builder::new().name("voxel-warmup".into()).stack_size(16 << 20).spawn(move || {
+                    let cache = vi_render::ShaderCache::load(&device, &adapter);
+                    if let Some(cache) = &cache {
+                        cache.warm_base(&device, format);
+                    }
+                    cache
+                }).expect("start shader warmup")
+            });
+            if !job.is_finished() { return; }
+            let cache = state.warming.take().unwrap().join().expect("shader warmup failed");
+            let mut renderer = VoxelRenderer::new_cached(device, queue, format, world, cache);
             if let Some(setup) = frame.setup.take() {
                 setup(&mut renderer);
             }
@@ -233,9 +256,12 @@ fn draw_voxels(
     mut ctx: RenderContext,
 ) {
     let (target, camera) = view.into_inner();
-    let (Some(out), Some(format), Some(size)) = (target.out_texture(), target.out_texture_view_format(), camera.physical_target_size)
-    else {
-        return;
+    let Some(size) = camera.physical_target_size else { return };
+    let (out, format) = if state.overlay {
+        (target.main_texture_view(), target.main_texture_format())
+    } else {
+        let (Some(out), Some(format)) = (target.out_texture(), target.out_texture_view_format()) else { return };
+        (out, format)
     };
     let state = &mut *state;
     if state.format != Some(format) {
