@@ -59,10 +59,19 @@ impl ShaderWarmup {
                         details.elapsed_ms as f64 / 1000.0,
                         details.pipelines.iter().filter(|p| matches!(p.preparation, Prep::DriverRequest { .. })).count(),
                         details.pipelines.iter().filter(|p| matches!(p.preparation, Prep::RegistryReuse)).count()));
+                    ui.label(match &details.cache {
+                        Cache::Loaded { .. } => "Дисковый кэш загружен",
+                        Cache::Cold(_) => "Холодный запуск: кэш отсутствовал",
+                        Cache::ReadFailed { .. } => "Ошибка чтения дискового кэша",
+                        _ => "Дисковый кэш недоступен",
+                    });
                     if running {
                         ui.label(&details.stage);
                         if let Some(p) = details.pipelines.last().filter(|p| p.elapsed_ms.is_none()) {
                             ui.label(&p.name);
+                            if let Prep::DriverRequest { cache_offered } = p.preparation {
+                                ui.label(cache_reason(cache_offered));
+                            }
                         }
                     }
                     if let Some(error) = &details.error {
@@ -94,6 +103,7 @@ impl ShaderWarmup {
                                             ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка чтения кэша: {error}\n{path}"));
                                         }
                                     }
+                                    ui.label("Время запроса включает ожидание драйвера и очереди компиляции.");
                                     for warning in &details.warnings { ui.colored_label(egui::Color32::YELLOW, warning); }
                                     for p in details.pipelines.iter().rev() {
                                         ui.separator();
@@ -535,6 +545,20 @@ mod tests {
         let done = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(20, 20, true));
         assert!(!done.is_running());
         assert_eq!(done.progress(), Some((20, 20)));
+    }
+
+    #[test]
+    fn failed_shader_preparation_blocks_world_creation() {
+        let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-shader-error"), WorldConfig::default());
+        menu.screen = Screen::New;
+        menu.shader_failed = true;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(menu.draw(ui).is_none());
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == "Ошибка подготовки шейдеров")));
     }
 
     #[test]
