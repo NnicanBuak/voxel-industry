@@ -1385,6 +1385,9 @@ pub struct VoxelRenderer {
     /// Procedural sunlit dust motes near the camera.
     pub dust_motes: bool,
     pub fog_color: [f32; 3],
+    /// Sky-only galactic haze and cool lunar colour grade.
+    pub space_haze: f32,
+    pub lunar_tint: f32,
     cave_stream_fog: CaveStreamFog,
     /// Faint ambient floor inside caves, linear; set from the F2 "Cave Light" slider.
     /// Volumetric sky and lamp light on the brick grid is always on.
@@ -2089,6 +2092,8 @@ impl VoxelRenderer {
             light_shafts: true,
             dust_motes: true,
             fog_color: DEFAULT_FOG_COLOR,
+            space_haze: 1.0,
+            lunar_tint: 0.85,
             cave_stream_fog: CaveStreamFog::default(),
             voxel_lod_pixels: 1.0,
             voxel_distance_voxels: None,
@@ -3737,8 +3742,8 @@ impl VoxelRenderer {
         let uniforms = FrameUniforms {
             view_proj: view_proj_jittered.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
-            cam_right: (right * (tan_half * aspect)).extend(0.0).to_array(),
-            cam_up: (up * tan_half).extend(0.0).to_array(),
+            cam_right: (right * (tan_half * aspect)).extend(self.space_haze.clamp(0.0, 2.0)).to_array(),
+            cam_up: (up * tan_half).extend(self.lunar_tint.clamp(0.0, 1.0)).to_array(),
             cam_fwd: forward.extend(dynamic_flags as f32).to_array(),
             sun_dir: scene
                 .sun_dir

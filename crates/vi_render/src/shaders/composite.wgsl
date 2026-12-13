@@ -112,6 +112,22 @@ fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
     return col * transmission + scattering * (1.0 - transmission);
 }
 
+// Direction-only sky detail. Keep the two noise octaves inside the galactic band,
+// out of terrain shading, GI and reflection rays.
+fn space_background(rd: vec3f) -> vec3f {
+    let strength = frame.cam_right.w;
+    if (strength <= 0.0) { return vec3f(0.0); }
+    let base = vec3f(0.006, 0.008, 0.031);
+    let latitude = dot(rd, normalize(vec3f(0.79, -0.57, 0.19)));
+    let band = 1.0 - smoothstep(0.0, 0.27, abs(latitude));
+    if (band <= 0.0) { return base * strength; }
+    let cloud = value_noise(rd * 19.0);
+    let filaments = value_noise(rd * 83.0);
+    let ridge = 1.0 - smoothstep(0.0, 0.085, abs(latitude + 0.1 * (cloud - 0.5)));
+    let glow = band * (0.22 + ridge) * (0.2 + cloud * cloud) * (0.3 + filaments);
+    return strength * (base + vec3f(0.045, 0.044, 0.13) * glow);
+}
+
 // Lunar horizon glow for a sky pixel: a soft dust band hugging the limb, brightest near the sun
 // and lingering a little after sunset. No texture reads.
 fn sky_horizon_glow(ro: vec3f, rd: vec3f) -> vec3f {
@@ -122,7 +138,10 @@ fn sky_horizon_glow(ro: vec3f, rd: vec3f) -> vec3f {
     // Sine of the dip of the limb below the local horizontal.
     let dip = sqrt(max(1.0 - ratio * ratio, 0.0));
     let twilight = smoothstep(-0.3, 0.0, dot(up, frame.sun_dir.xyz));
-    return horizon_glow(dot(rd, up) + dip, dot(rd, frame.sun_dir.xyz), max(frame.sun_dir.w, 0.0) * twilight);
+    let elevation = dot(rd, up) + dip;
+    let haze = exp(-abs(elevation) * 6.0) * ratio * ratio * clamp(frame.fog.y / 0.0016, 0.0, 1.0);
+    return horizon_glow(elevation, dot(rd, frame.sun_dir.xyz), max(frame.sun_dir.w, 0.0) * twilight)
+        + frame.fog_color.rgb * vec3f(0.078, 0.058, 0.15) * haze;
 }
 
 // Sunlit dust motes on three camera-centred shells of a world-fixed lattice (reach about 6 m).
@@ -267,6 +286,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
 
     // Composite Earth in HDR, separately from volume traversal and density filtering.
     if (is_sky) {
+        if ((frame.dims.y & DEBUG_RAY_COST) == 0u) { col += space_background(rd); }
         let earth = earth_color(rd, frame.sun_dir.xyz);
         col = mix(col, earth.rgb, earth.a) + select(earth.rgb, vec3f(0.0), earth.a > 0.5);
         if ((frame.dims.y & DEBUG_RAY_COST) == 0u) { col += sky_horizon_glow(ro, rd); }
@@ -384,6 +404,15 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     }
     let exposure = select(1.0, frame.post.x, frame.post.x > 0.0);
     var ldr = grade_display(tonemap_agx(col * exposure * 1.1), uv);
+    if (!is_sky && foreground_depth <= 0.0 && (frame.dims.y & DEBUG_RAY_COST) == 0u) {
+        // Cool neutral regolith, retaining saturated ore, lamps and deep blacks.
+        let peak = max(ldr.r, max(ldr.g, ldr.b));
+        let chroma = (peak - min(ldr.r, min(ldr.g, ldr.b))) / max(peak, 0.001);
+        let neutral = 1.0 - smoothstep(0.35, 0.85, chroma);
+        let grey = dot(ldr, vec3f(0.2126, 0.7152, 0.0722));
+        let moon = grey * mix(vec3f(1.03, 0.91, 2.0), vec3f(1.07, 0.90, 1.39), grey);
+        ldr = mix(ldr, moon, frame.cam_up.w * neutral);
+    }
     var disk = vec4f(0.0);
     if (is_sky) {
         disk = sun_disk(rd, pixel_angle());

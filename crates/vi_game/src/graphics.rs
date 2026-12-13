@@ -182,6 +182,8 @@ pub struct GraphicsSettings {
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
     pub fog_color: [f32; 3],
+    pub space_haze: f32,
+    pub lunar_tint: f32,
     /// Version of the art palette the fog colour and density were last reset for. Files saved
     /// before the field existed read as 0 and get the current fog defaults once.
     #[serde(default = "legacy_art_version")]
@@ -260,6 +262,8 @@ impl Default for GraphicsSettings {
             saturation: vi_render::DEFAULT_SATURATION,
             dynamic_light: vi_render::DynamicLight::Low,
             fog_color: vi_render::DEFAULT_FOG_COLOR,
+            space_haze: 1.0,
+            lunar_tint: 0.85,
             art_version: ART_VERSION,
             light_shafts: true,
             dust_motes: true,
@@ -310,6 +314,8 @@ impl GraphicsSettings {
             if !value.is_finite() || !range.contains(value) { *value = default; }
         };
         fix(&mut settings.bloom, 0.0..=1.0, vi_render::DEFAULT_BLOOM_STRENGTH);
+        fix(&mut settings.space_haze, 0.0..=2.0, 1.0);
+        fix(&mut settings.lunar_tint, 0.0..=1.0, 0.85);
         fix(&mut settings.vignette, 0.0..=1.0, vi_render::DEFAULT_VIGNETTE);
         fix(&mut settings.saturation, 0.5..=1.5, vi_render::DEFAULT_SATURATION);
         if !settings.mouse_sensitivity.is_finite() || !MOUSE_SENSITIVITY_RANGE.contains(&settings.mouse_sensitivity) {
@@ -498,6 +504,8 @@ impl GraphicsSettings {
         renderer.indirect_quality = self.indirect_quality;
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
+        renderer.space_haze = self.space_haze;
+        renderer.lunar_tint = self.lunar_tint;
         renderer.light_shafts = self.light_shafts;
         renderer.dust_motes = self.dust_motes;
         renderer.cave_ambient = self.cave_light.clamp(0.0, 3.0) * vi_render::CAVE_AMBIENT_UNIT;
@@ -917,6 +925,14 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.label("Fog color");
         ui.color_edit_button_rgb(&mut settings.fog_color)
             .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
+        ui.end_row();
+
+        ui.label("Space haze");
+        ui.add(egui::Slider::new(&mut settings.space_haze, 0.0..=2.0));
+        ui.end_row();
+
+        ui.label("Lunar tint");
+        ui.add(egui::Slider::new(&mut settings.lunar_tint, 0.0..=1.0));
         ui.end_row();
     });
     if env.ray_tracing_support == Some(false) {
@@ -1360,13 +1376,17 @@ mod tests {
         assert_eq!((first.fog_density, first.fog_color), (vi_render::DEFAULT_FOG_DENSITY, vi_render::DEFAULT_FOG_COLOR));
         assert_eq!(first.art_version, ART_VERSION);
         assert!(!first.light_shafts && first.dust_motes);
+        assert_eq!((first.space_haze, first.lunar_tint), (1.0, 0.85));
         let mut edited = first;
+        edited.space_haze = 0.6;
+        edited.lunar_tint = 0.3;
         edited.fog_density = 0.005;
         edited.fog_color = [0.9, 0.5, 0.2];
         let text = ron::to_string(&edited).unwrap();
         let second = GraphicsSettings::from_ron(&text).unwrap();
         assert_eq!((second.fog_density, second.fog_color), (0.005, [0.9, 0.5, 0.2]));
         assert_eq!(second.art_version, ART_VERSION);
+        assert_eq!((second.space_haze, second.lunar_tint), (0.6, 0.3));
     }
 
     #[test]

@@ -17,8 +17,8 @@ struct CaveFog {
 struct Frame {
     view_proj: mat4x4f,  // camera-relative: clip = view_proj * (world - cam_pos)
     cam_pos: vec4f,      // xyz (voxels), w = angle covered by one pixel
-    cam_right: vec4f,    // xyz = camera right * tan(fov_y / 2) * aspect
-    cam_up: vec4f,       // xyz = camera up * tan(fov_y / 2)
+    cam_right: vec4f,    // xyz = camera right * tan(fov_y / 2) * aspect, w = space haze
+    cam_up: vec4f,       // xyz = camera up * tan(fov_y / 2), w = lunar tint
     cam_fwd: vec4f,
     sun_dir: vec4f,      // xyz, w = intensity
     earth_dir: vec4f,    // xyz, w = reciprocal sine of angular radius
@@ -1678,25 +1678,24 @@ fn earth_color(rd: vec3f, sun: vec3f) -> vec4f {
 }
 
 fn sky(rd: vec3f) -> vec3f {
-    let sun = frame.sun_dir.xyz;
     var col = vec3f(0.0);
 
-    // Stars: one candidate per cell of a cube lattice intersected by the unit sphere. Sparse on
-    // purpose: tiny moving points cost video bitrate. The spot radius follows the render pixel
+    // Stars: one candidate per cell of a cube lattice intersected by the unit sphere.
+    // The spot radius follows the render pixel
     // (>= ~1.5 px), so a downscaled frame gets a soft blob instead of a sub-pixel point that
     // flickers under camera motion; wider spots are dimmed to keep the total energy similar.
     const STAR_SCALE: f32 = 120.0;
     let q = rd * STAR_SCALE;
     let cell = vec3i(floor(q));
     let h = hash3f(cell);
-    if (h.x > 0.996) {
+    if (h.x > 0.92) {
         // Radius in cell units; jitter (+-0.1) + radius (<= 0.4) stays inside the cell.
-        let radius = clamp(pixel_angle() * STAR_SCALE * 1.5, 0.12, 0.4);
+        let radius = clamp(pixel_angle() * STAR_SCALE * 1.7, 0.16, 0.4);
         let star = vec3f(cell) + vec3f(0.5) + (hash3f(cell + vec3i(7, 3, 1)) - 0.5) * 0.2;
         let d = length(q - star);
         let tint = mix(vec3f(0.8, 0.85, 1.0), vec3f(1.0, 0.9, 0.75), h.y);
-        let falloff = smoothstep(radius, 0.0, d);
-        col += tint * falloff * falloff * (0.5 + 2.0 * pow(h.z, 6.0)) * min(1.0, 0.18 / radius);
+        let falloff = 1.0 - smoothstep(0.0, radius, d);
+        col += tint * falloff * (0.32 + 4.0 * pow(h.z, 8.0)) * min(1.0, 0.22 / radius);
     }
 
     // Celestial disks are composited independently of the volume shader.
