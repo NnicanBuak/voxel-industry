@@ -194,14 +194,6 @@ impl Rocket {
         loose.saturating_add(if dense == AIR { 0 } else { self.contents.get(&dense).copied().unwrap_or(0).saturating_mul(3) })
     }
 
-    pub(crate) fn remaining(&self, material: MaterialId, requirements: &BTreeMap<MaterialId, u32>, compressed: &[MaterialId; 256]) -> u32 {
-        if requirements.iter().all(|(&m, &n)| self.loaded_equivalent(m, compressed) >= n) { return 0; }
-        let source = compressed.iter().position(|&id| id != AIR && id == material).map(|i| i as MaterialId).unwrap_or(material);
-        requirements.get(&source).map_or(u32::MAX, |&required| {
-            let remaining = required.saturating_sub(self.loaded_equivalent(source, compressed));
-            if source != material { remaining.div_ceil(3) } else { remaining }
-        })
-    }
 
     fn load(
         &mut self,

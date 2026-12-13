@@ -653,6 +653,7 @@ fn visible_debris(boxes: &[ObjectInstance], position: Vec3, view_proj: Mat4, dra
 /// How far (voxels) a primary ray that starts inside solid terrain looks for air before it ends as
 /// a miss. Mirrors `SEEK_AIR_RANGE` in common.wgsl; without it every ray from inside rock walks
 /// solid chunks until it leaves the moon.
+#[cfg(test)]
 pub(crate) const SEEK_AIR_RANGE: f32 = 256.0;
 
 /// X-ray is on only when requested and the camera is inside solid material.
@@ -3597,8 +3598,8 @@ impl VoxelRenderer {
         let earth_x = earth_dir.cross(earth_axis).normalize();
         let earth_y = earth_x.cross(earth_dir);
         // Camera-relative so object vertices keep precision far from the world origin.
-        let view_matrix = Mat4::look_to_rh(Vec3::ZERO, forward, up);
-        let proj = Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR);
+        let view_matrix = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, forward, up);
+        let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(camera.fov_y, aspect, NEAR);
         let view_proj = proj * view_matrix;
         if let Some(models) = &mut self.models {
             models.set_settings(queue,self.model_pbr);
@@ -5629,9 +5630,9 @@ mod tests {
         let internal = (1920, 1080);
         // Chunk 0 of region 0 spans voxels 0..8; the camera looks at it from 64 voxels away.
         let camera = Vec3::new(4.0, 4.0, 72.0);
-        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
         let aspect = internal.0 as f32 / internal.1 as f32;
-        let view_proj = Mat4::perspective_infinite_reverse_rh(75f32.to_radians(), aspect, NEAR) * view;
+        let view_proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(75f32.to_radians(), aspect, NEAR) * view;
         let rects = edit_rects(&[(0, 1)], dims, camera, view_proj, internal);
         assert!(!rects.is_empty());
         let centre = (internal.0 / 2, internal.1 / 2);
@@ -6029,7 +6030,7 @@ mod tests {
 
     #[test]
     fn object_draw_radius_culls_distant_bounds_and_keeps_intersections() {
-        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(90f32.to_radians(), 1.0, NEAR);
         let objects = [
             box_at(Vec3::new(0.0, 0.0, -8.0), Vec3::ONE),
             box_at(Vec3::new(0.0, 0.0, -11.0), Vec3::ONE),
@@ -6043,7 +6044,7 @@ mod tests {
 
     #[test]
     fn object_culling_keeps_intersections_and_skips_camera_inside() {
-        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(90f32.to_radians(), 1.0, NEAR);
         let objects = [
             box_at(Vec3::new(0.0, 0.0, -5.0), Vec3::ONE),
             box_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ONE),
@@ -6061,7 +6062,7 @@ mod tests {
 
     #[test]
     fn object_culling_skips_rotated_containing_boxes_but_keeps_near_intersections() {
-        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(90f32.to_radians(), 1.0, NEAR);
         let mut enclosing = box_at(Vec3::ZERO, Vec3::new(2.0, 1.0, 0.5));
         enclosing.rotation = Quat::from_rotation_y(0.7).to_array();
         let (visible, _) = visible_objects(&[enclosing], Vec3::new(0.1, 0.0, 0.0), projection, f32::INFINITY);
@@ -6077,7 +6078,7 @@ mod tests {
         let position = Vec3::splat(1_000_000.0);
         let mut object = box_at(position + Vec3::new(0.0, 0.0, -10.0), Vec3::splat(0.5));
         object.rotation = Quat::from_rotation_y(90f32.to_radians()).to_array();
-        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(90f32.to_radians(), 1.0, NEAR);
         let (visible, outside) = visible_objects(&[object], position, projection, f32::INFINITY);
         assert_eq!(outside, 1);
         assert_eq!(visible[0].material & 255, 7);
