@@ -1,28 +1,5 @@
-# Smooth и пыль
+# Smooth and dust: completed checklist
 
-Критерии: независимый переключатель пыли; всегда воксельные частицы;
-пыль сопровождает частицы, поднимается и исчезает; нет пропусков грунта
-на переходах к clipmap; сборка, тесты и визуальная проверка.
+Historical reference. The [original dated document](https://github.com/NnicanBuak/voxel-industry/blob/dd4f5652b404d099f9ef311f57ceec52e4729d32/docs/SMOOTH_DUST_PLAN.md) is preserved in Git history. It is not a task queue or evidence of current implementation. Consult it only for details relevant to the assigned goal.
 
-- [x] Сохранить сокращённую компиляцию шейдеров (один вызов трассировки).
-- [x] Отключить AO в Smooth, включая первые кадры.
-- [x] Убрать выбор формы частиц: всегда воксели.
-- [x] Отделить пыль от Smooth и от непрозрачных частиц.
-- [x] Сделать пыль разреженной, поднимающейся и затухающей.
-- [x] Воспроизвести полосы и пропуски поверхности в Smooth.
-- [x] Устранить пропуски и сгладить переход к clipmap.
-- [x] Проверить сборку, тесты, оба режима и изображения.
-
-Пыль ограничена 2048 облачками, до 48 новых за обновление перелётов;
-живёт 1,2 секунды, не участвует в симуляции и учёте материала.
-
-Дополнительно по уточнениям пользователя:
-
-- [x] Samples: полноразмерное освещение без сетки, история отделена от геометрии;
-  проверены покой, непрерывные перелёты, поворот и остановка камеры, Smooth вкл/выкл.
-- [x] Fog: отдельная дальность, плотность и цвет. По умолчанию 60 м и 0,010 / м.
-- [x] Сборка и обычные тесты; GPU-проверки изображения. Длительные стресс-тесты не запускались.
-
-Подробности, команды, ограничения и логи: `RENDERING.md`, `SAMPLES_PLAN.md`.
-Полный план оптимизации Samples не закрыт: бюджет 8 мс, локальная инвалидация
-и остановка после сходимости остаются отдельными этапами.
+The original checklist recorded 11 completed items. Preserve independent dust controls, voxel particles, continuous terrain transitions and separation of fog distance/density/color. Dust is presentation-only. Samples budget, local invalidation and convergence remain separate requirements; see [Samples reference](SAMPLES_PLAN.md).

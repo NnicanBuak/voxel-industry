@@ -1,169 +1,19 @@
-# Перенос на Bevy
+# Bevy migration: outcome and acceptance
 
-Обновление 13.12.2026. Ветка перебазирована на `main` (`a80d876`). В [редакторе](editor.md) работают Bevy, egui и игровой рендерер. Основная игра пока использует окно winit. В ECS перенесены визуальная часть игрока и импортированные модели. Физика, производственные машины и порядок тиков остаются в прежней симуляции. Все 13 контрольных состояний совпали с эталоном. Сетевой режим не реализован.
+The audited main snapshot (13 Dec 2026) still uses winit for the main game. Bevy 0.20.1 integration, editor/spike and presentation ECS exist; physics, machine logic and tick order remain in legacy simulation. The prior migration report recorded 13 matching reference states, not a new verification of this commit.
 
-## Промежуточный замер 13.12.2026
+## Required outcome
 
-Intel Arc B580, Vulkan, драйвер 101.8864, dev-сборка, Low, программный обход, 1280×720, масштаб 100%, воксель 0,1 м, радиус 1024 вокселя. Сцена горизонта без действующих производственных линий. Замер без окна, UI, VSync и профилирования. Масштаб фиксирован, адаптивное разрешение окна здесь не проверяется.
+- Move the game shell, input, UI, states, gameplay components and systems to Bevy ECS; use Bevy audio, glTF, animation and PBR where appropriate. Retain custom voxel renderer, voxel storage, granular simulation, spherical character/planet physics and save format. Do not introduce an entity per voxel.
+- Keep authoritative simulation in its worker with a fixed, explicit schedule, stable IDs and deterministic command/replay protocol. Presentation mirrors authoritative results; renderer/ECS entity IDs cannot change state hashes. See [determinism](../determinism.md).
+- Integrate the voxel renderer with Bevy's rendering schedule (the current editor uses Core3d systems). Preserve common depth, lighting, material and RT capabilities; test Bevy model integration before replacing current model rendering. Impostors and SVT were designated for removal without replacement.
+- Preserve save DTOs, generation and compatibility; do not change unrelated world generation. Keep headless scenarios, replays and benchmarks reproducible.
+- Migrate remaining shell and machine/player/tool/world systems, UI, audio and model paths; remove superseded shell code and dependencies only when equivalent behavior is demonstrated.
 
-| Режим | Прогрев | Кадры | FPS | p50, мс | p99, мс | Макс., мс |
-|---|---:|---:|---:|---:|---:|---:|
-| Статичный рендер | 30 | 300 | 75,4 | 12,73 | 23,27 | 25,92 |
-| Рендер с симуляцией | 60 | 300 | 91,4 | 9,61 | 48,48 | 69,28 |
+## Acceptance
 
-Прогоны независимы. В совместном режиме симуляция дала 29,9 тика/с, p99 тика 0,88 мс. В пиковом кадре подготовка данных GPU заняла 59,9 мс, включая 33,1 мс света и 16,5 мс записи буферов. Следующий шаг — проверить распределение этих работ по кадрам и скорость подгрузки. Стабильные 60 FPS не достигнуты. В отдельном прогоне с профилированием на масштабе 75% статичный рендер дал 72,8 FPS. Первый кадр после изменения шейдеров потребовал около 14 минут с компиляцией. Стресс-тест большой фабрики не проводился.
+- Game launches, menus/saves, mining/building/rails/rocket, audio and input work; test migration boundaries and old saves.
+- Replay hashes match expected baselines across thread counts for behavior-preserving changes. Run relevant Rust tests, GPU checks and visual comparisons where applicable; report intentional shading differences and let the user judge subjective art.
+- Use comparable render, simulation and full-loop measurements. The 13 Dec report recorded 75.4 FPS static / 91.4 FPS combined in independent offscreen runs at 1280×720 Low (Arc B580, Vulkan), but p99 combined frame time 48.48 ms and stable 60 FPS was not achieved. The reported next bottleneck is GPU data preparation (light and buffer writes). These are historical observations, not current measurements.
 
-Отдельно на пустой сцене без машин за 180 тиков p50 составил 0,15 мс, p99 0,30 мс, максимум 0,32 мс. Активных и отложенных чанков не было.
-
-```powershell
-$common = @('--radius','1024','--quality','low','--size','1280x720','--render-mode','standard','--backend','vulkan','--bench-scenario','horizon','--profiling','off','--render-scale','1.0')
-target/debug/voxel-industry.exe @common --bench-render 300
-target/debug/voxel-industry.exe @common --bench-frames 300
-target/debug/voxel-industry.exe --bench-sim --scenario rt-horizon --radius 1024 --ticks 180
-```
-
-## Исходный статус плана (на 2026-11-14)
-
-| Этап | Состояние |
-|---|---|
-| R. Рельсы ×1,5, предпросмотр | Готово, влито в `main` (0.6.0) |
-| G0. Документ `docs/FACTORY_DESIGN.md` | Готово, влит в `Bevy`; реализация (G1+) — после переноса построек на ECS |
-| 0. Подготовка (rust 1.97.1, glam 0.33, Bevy 0.20.1, `VoxelWorld`, эталон хешей) | Готово |
-| 1a. Спайк: RT в окне Bevy | Готово: `RenderCreation::Automatic` хватает, 300 кадров, 6,94 мс |
-| 1b. `VoxelRenderPlugin` (`vi_game/src/bevy_render/`) | Готово |
-| 3.4. Удаление импосторов и SVT | Сделано раньше срока |
-| 1c. Каркас приложения на Bevy | **Не закончено.** Черновик в ветке `claude/bevy-1-render-0fd7af` (не собирается: `frame_slot`, `Mutex`, `DefaultPlugins::set`) |
-| 2.0-2.6, 3.1-3.3, 3.5, 4 | Не начато |
-
-Правки к тексту ниже: «узел рендер-графа» в Bevy 0.20 - система в расписании `Core3d` (`ViewQuery` + `RenderContext`); `RenderCreation::Manual` не понадобился; хеши сверять с блоком «после обновления из main (e2c3e70)» в `baseline-hashes.md`.
-
----
-
-# Перенос voxel-industry на Bevy 0.20 (ветка `Bevy`)
-
-## Context
-
-Игра сейчас — самописная оболочка: winit `ApplicationHandler` (`vi_game/src/app.rs`), монолитный `Game` (~70 полей, `game.rs`), ручной egui-wgpu проход, rodio, собственный wgpu-рендер `vi_render` (30k строк Rust + 7k WGSL, аппаратная трассировка). Цель — перевести игру на Bevy в ветке `Bevy`.
-
-Решения пользователя:
-- **Полный ECS сразу**: `Game` разбирается на сущности, компоненты и системы.
-- **Всё на средства Bevy**: звук, модели glTF и анимация переходят на `bevy_audio` / `bevy_gltf` / `bevy_animation` / `bevy_pbr`; рендер моделей, импосторы и SVT переписываются.
-- Ветка `Bevy` перематывается на текущий `main`; `origin/Bevy` не трогаем.
-
-Что проверено разведкой:
-- Bevy **0.20.1** стоит на wgpu 30, winit 0.30; `bevy_egui` 0.43.1 — на egui 0.36. Версии совпадают с нашими.
-- Нужно поднять glam 0.30 → 0.33 и Rust 1.95 → 1.97.1.
-- `vi_render` не владеет окном и поверхностью: `VoxelRenderer::render(device, queue, encoder, view, size, &Camera, &SceneParams)`. Его можно вести с устройства Bevy.
-- Bevy умеет принимать чужое устройство (`RenderCreation::Manual`) и настраивать features/limits (`WgpuSettings`).
-
-Что остаётся своим (в Bevy аналогов нет): воксельный рендер и трассировка (`vi_render` без моделей), хранилище вокселей (`vi_world`), клеточный автомат (`vi_sim`), контроллер игрока на сфере (`vi_physics`), физика Луны (`vi_moon`), формат сохранений.
-
-## Ключевые архитектурные решения
-
-1. **Воксельный мир — ресурс, не сущности.** `vi_world::World` переименовать в `VoxelWorld` (конфликт с `bevy::ecs::World`).
-2. **Авторитетная симуляция остаётся в рабочем потоке**, но внутри становится отдельным `bevy_ecs::World` с фиксированным расписанием (все системы в явном `.chain()`, однопоточный исполнитель). Порядок обхода сущностей там, где он влияет на результат, — по стабильному идентификатору (`MachineId` и т. п.), а не по `Entity`. Протокол `TickRequest`/`TickResult` и `StateHasher` сохраняются: это контракт детерминизма для записей и бенчмарков.
-3. **Главный мир Bevy** — отображение и ввод: сущности игрока, машин, метеоров, обломков зеркалируются из `TickResult` (вместо нынешней замены `machines`/`tools`/`meteors` целиком).
-4. **Воксельный рендер — узел рендер-графа.** `VoxelRenderer` живёт ресурсом в рендер-мире; `renderer.sync(&mut VoxelWorld)` выполняется в `ExtractSchedule` (там есть доступ к главному миру). `PipelinedRenderingPlugin` на первом этапе отключён. Тонмаппинг Bevy выключен (`Tonemapping::None`): рендер делает свой HDR/ACES/TAA.
-5. **Модели через `bevy_pbr`** рисуются после воксельного узла в тот же цвет и глубину (reverse-Z, бесконечная перспектива — совпадает с Bevy). Освещение от воксельного мира (поле света пещер, тень солнца) — через `ExtendedMaterial`, читающий буферы `vi_render`.
-6. **Состояния приложения** — `States` (`Boot → StandIn → MainMenu → Loading → InGame`, под-состояние паузы) вместо полей `stand_in`/`handover`/`main_menu`/`menu_job` в `App`.
-7. **Сохранения**: формат `world.sav` не меняется; сущности ↔ существующие DTO (`save.rs`, `save_file.rs`). Генерация не трогается → версия мира не меняется.
-8. rayon остаётся в `vi_sim`/`vi_world`; пулы Bevy ограничить через `TaskPoolOptions`, чтобы не было переподписки потоков.
-
-## Организация работы
-
-- Интеграционная ветка — `Bevy`. Агенты работают в worktree `.git/wt/<имя>` от `Bevy`, только коммитят; лид проверяет, делает rebase и `merge --ff-only` в `Bevy`, после чего удаляет worktree.
-- В `main` ничего не сливается до отдельного решения пользователя.
-- Брифы по `docs/agent-brief.md` и правилам из памяти (формат брифа, caveman ultra).
-- Между этапами — ворота: этап не начинается, пока предыдущий не прошёл проверку.
-
-## Этапы
-
-### Этап R. Рельсы и масштаб построек (на `main`, до среза ветки `Bevy`)
-
-Отдельная игровая задача пользователя. Делается первой и сливается в `main`: миграция перепишет те же файлы, а эталон этапа 0 должен сниматься уже с новым масштабом. Два агента, файлы не пересекаются.
-
-**R1. Понятный предпросмотр рельсов (агент).** Сейчас при недопустимой трассе `rail_build::preview_result` возвращает `Err`, и игрок видит только текст ошибки (`error_label`) — непонятно, как рельс лёг бы и куда его повернуть.
-- `vi_machines/src/rail_geometry.rs`: рядом с `RailPath::between` добавить диагностический вариант, который строит трассу без отбраковки и возвращает её вместе с причиной и местом нарушения (кривизна меньше допустимой, уклон больше 20°, длина больше 20 м, препятствие).
-- `vi_game/src/rail_build.rs` (`preview_result`, `preview`, `aim_marker`), `rail_models.rs` (`path_instances`), `game.rs` (сборка предпросмотра), `hud.rs`: недопустимая трасса рисуется призраком красного цвета, нарушающий участок выделен; у обоих концов видны стрелки направления выхода (`RailAnchor::outward`) и дуга минимального радиуса, чтобы было ясно, куда довернуть; подпись с причиной и числом («радиус 0,2 м, нужно 0,34 м»).
-- Тесты: в `rail_tests.rs` и `rail_build.rs` — диагностика для каждого вида ошибки.
-
-**R2. Масштаб ×1,5 (агент).** Рельсы, коннекторы (порты), депо и вагонетки увеличиваются в 1,5 раза; постройки — тоже в 1,5 раза (пользователь разрешил).
-- Единая константа масштаба в `vi_machines` вместо правки чисел по месту. Затрагивает: `rail_geometry.rs` (`PORT_REACH_M`, `PORT_AXIS_M`, радиус авторского поворота), `rail.rs` (`CART_SPACING_M`, `PARKING_PROGRESS_M`; `CART_SPEED_M_S` — масштабировать, чтобы время пути между портами сохранилось), `vi_game/src/rail_models.rs` (`RAIL_LENGTH`, `AXIS_*`, `*_Z`, масштаб экземпляров), `rail_build.rs` (`SNAP_M`), коллайдеры и зоны взаимодействия.
-- Постройки: `vi_core/src/units.rs` (`BUILDING_BLOCK_SIZE_M`) и зависящие от него габариты, коллайдеры, зоны приёмников (`PAD_INTAKES`, `rocket_receiver_zones`), `machine_models.rs`, правила постановки (`placement.rs`, `machines/{flat,ground}.rs`). Стартовую площадку и кратер не трогать (ограничение из памяти проекта): если масштаб блока меняет площадку — оставить её прежней отдельной константой и сообщить лиду.
-- Сохранения: старые постройки и рельсы несовместимы. Поднять `RAIL_VERSION` (`save_container.rs`) и версию игры на минор по политике pre-alpha; генерация не меняется.
-- Ёмкость, цены и скорость производства не меняются.
-
-Проверка: `python scripts/changed_tests.py`, `replay_tests.rs` (записи с рельсами перезаписать, если хэши законно изменились), ручная проверка в игре — соединить две постройки прямым участком, поворотом и заведомо неверной трассой; `cargo test --workspace` перед слиянием в `main`.
-
-### Этап G. Постройки и прогрессия «как в Satisfactory» (добавлено пользователем после согласования)
-
-- **G0 (агент `factory-design`, запущен):** документ `docs/FACTORY_DESIGN.md` — неудобства текущего строительства и прогрессии, предложения, упорядоченный список задач, вопросы к пользователю. Только документ.
-- **Решения пользователя (2026-11-12):** электричество вводим (генераторы, провода, мощность построек); транспорт — только рельсы, конвейеров нет; постройки оплачиваются кредитами, как сейчас (задача 10 документа — без цен в материалах); постройки открываются по фиксированным вехам поставок ракетой, улучшения оборудования остаются случайным выбором «1 из 3». Реализация — сразу на ECS после переноса построек. Документ готов: ветка `claude/factory-design-afc571`, `0724374`; при слиянии дописать в него эти решения и задачи по энергии.
-- **Уточнение пользователя (позже в тот же день, отменяет «генераторы и провода у игрока»):** энергия и склад — только на базе. У базы своё дерево прокачки (как у дрона и построек): улучшения добавляют на базе солнечные панели и угольные генераторы, которые работают автоматически. Склад базы сам сортирует ресурсы, кормит генераторы и выдаёт ресурсы в производственные постройки игрока. Игрок ставит постройки только 4 типов: декор/фундамент, добыча, переработка, логистика. Агент `factory-design` переписывает документ под это.
-- **Уточнение 2026-11-13:** угля нет. Четыре ветки генерации (солнечная, радиоизотопная, ядерная, термоядерная), генераторы дают только мощность, строятся в нескольких экземплярах на базе, улучшения повышают отдачу уже стоящих; при дефиците производство замедляется. Энергия идёт от базы проводами, как в Astroneer, постройки подключаются по цепочке. Образец дерева базы — дерево исследований дрона (слито в `main` 2026-11-13). Этап R слит в `main` (`a8920f2`).
-- **G1+:** после ответа пользователя на вопросы документа задачи реализуются на Bevy ECS вместе с этапами 2.2 (машины) и 2.5 (UI), чтобы не переписывать дважды.
-
-### Этап 0. Подготовка (лид, последовательно)
-- `git branch -f Bevy main` (локальная ветка — предок `main`, потерь нет).
-- Снять эталон на `main`: хэши воспроизведения записей (`replay_tests.rs`, `--replay`), набор `--screenshot`, `--bench-*` по `docs/perf-rules.md`. Результаты — в `$env:TEMP\voxel-industry\bevy-baseline`.
-- Корневой `Cargo.toml`: `rust-version = "1.97.1"`, glam 0.33, `bevy = { version = "=0.20.1", default-features = false, features = [...] }`, `bevy_egui = "=0.43.1"`. Версии зафиксированы жёстко.
-- Механическое переименование `World` → `VoxelWorld`.
-- Проверка: `cargo test --workspace`, хэши совпадают с эталоном.
-
-### Этап 1. Оболочка и рендер под Bevy (1 агент-разведчик, затем 2 агента)
-**1a. Спайк (агент, выбрасываемый код):** окно Bevy + устройство с `EXPERIMENTAL_RAY_QUERY`, `ExperimentalFeatures::enabled()`, `PIPELINE_CACHE`, timestamp-запросами и полными лимитами адаптера. Сначала через `WgpuSettings`; если флаг экспериментальных возможностей или лимиты не настраиваются — через `RenderCreation::Manual` на базе `vi_render::Gpu` (`gpu.rs`). Вывести кадр `VoxelRenderer` в окно Bevy с включённой RT. Точные API Bevy 0.20 (рендер-граф, extract) сверить по исходникам тега `v0.20.1`. **Это ворота всего плана.**
-
-**1b. `VoxelRenderPlugin` (агент):** новый модуль `vi_game/src/bevy_render/` — ресурс рендерера, extract `Camera`/`SceneParams`/`ObjectInstance`/обломков/воронок, `sync` в extract, узел графа, кэш шейдеров (`shader_cache.rs`), перенос `frame_done`/present mode на `Window`. В `vi_render` открыть `ShaderCache::load`, развязать `read_texture_rgba8` от `&Gpu`.
-
-**1c. Каркас приложения (агент):** `main.rs` строит `App` Bevy; `Game` временно лежит ресурсом и обновляется одной системой (переходное состояние, чтобы игра запускалась с первого дня); ввод — `ButtonInput<KeyCode>`/`MouseMotion` → прежний `FrameInput`; UI — прежние функции `hud::draw` и др. из системы `bevy_egui`; захват курсора через `CursorOptions`. Удалить `egui-wgpu`, `egui-winit`, прямую зависимость от winit.
-
-Проверка: игра запускается, скриншоты совпадают с эталоном, бенчмарки в допуске.
-
-### Этап 2. Разбор `Game` на ECS
-**2.0 (лид):** механически разрезать `game.rs` на модули по доменам, чтобы у агентов не пересекались файлы. Описать каркас: компоненты, наборы систем, порядок расписаний (`FixedUpdate` 60 Гц физика, тик симуляции 30 Гц), сообщения, протокол зеркалирования.
-
-**2.1 Ядро симуляции (агент, первым):** `AuthoritativeSim` (`sim_worker.rs`) → `bevy_ecs::World` + фиксированное расписание в рабочем потоке; `Game::tick` → системы; `StateHasher`; `recorder.rs`/`replay.rs`.
-
-Затем параллельно (файлы не пересекаются):
-- **2.2 Машины:** `vi_machines` (`MachineSystem`, `MachineKind`, `machines/{flat,ground,rocket}.rs`, `placement.rs`) → сущности и компоненты; DTO сохранений.
-- **2.3 Игрок и инструменты:** `Player`, `Toolbelt` (`tools.rs`), шаги `vi_physics`, режим строительства (`build.rs`, `build_pose.rs`), карта действий ввода вместо жёстких `KeyCode`.
-- **2.4 Мир вокруг:** метеоры, обломки/полёты, `moon_step.rs`, `blast.rs`, обучение (`tutorial.rs`), катаклизм, пылесос.
-- **2.5 UI и состояния:** `hud.rs`, `main_menu.rs`, `worldgen.rs`, `graphics.rs`, `recording/menu.rs` → системы `bevy_egui` с запросами; `HudActions`/`Action` → сообщения Bevy; `States`; автосохранение; замена `moon-handover`.
-- **2.6 Headless:** `headless.rs`, `scenarios.rs`, `--screenshot`, `--bench-*`, `--replay` на `App` без `WinitPlugin` с ручным `app.update()` и рендером в текстуру; `scripts/`.
-
-Финал этапа (лид): удалить `Game` и `app.rs`, убрать глобальные статики (`svt::CONFIG`, `suction::SETTINGS`, `PLAYER_SIM_RADIUS_BITS` и др.) в ресурсы.
-
-Проверка: хэши записей **бит-в-бит** равны эталону при любом числе потоков; 371 тест `vi_game` зелёные; бенчмарки симуляции в допуске.
-
-### Этап 3. Подсистемы на средства Bevy
-- **3.1 Звук (агент):** `audio.rs` (rodio, 9 зацикленных `Sink`) → `bevy_audio`: сущности `AudioPlayer` + управление `AudioSink`; файлы встроить через `embedded_asset!`. `vibrations.rs`, `sound_captions.rs` — системы.
-- **3.2 Спайк моделей (агент):** одна модель через `bevy_gltf`/`bevy_pbr`/`bevy_animation` поверх воксельного кадра: общая глубина, `ExtendedMaterial` со светом пещер и тенью солнца по вокселям. **Ворота для 3.3–3.4.**
-- **3.3 Модели (агент):** `tool_model.rs`, `player_model.rs` (риг, `pose_tweak`), `machine_models.rs`, рельсы → сцены Bevy; удалить `model.rs`, `model_gpu.rs`, `model*.wgsl`, `scene_shadows.rs`, крейт `gltf`.
-- **3.4 Удаление импосторов и SVT (агент, после 3.3):** по решению пользователя они отбрасываются без замены. Удалить `impostor*.rs`, `impostor_bake/`, `impostor*.wgsl`, `assets/impostors.ron`, запекание в `vi_game/build.rs` и фичу `impostor-bake`; `vi_render/src/vt/`, `bin/vt_bake.rs`, `vi_game/src/svt.rs`, `virtual_texture*.wgsl`, `vt_feedback.wgsl`; настройки и строки F3, связанные с ними; `docs/IMPOSTOR_LOD.md`, `docs/STREAMING_VIRTUAL_TEXTURES.md`. Дальние модели — обычные меши Bevy с `VisibilityRange`.
-- **3.5 Частицы и боксы построек** остаются в воксельном узле (завязаны на его буферы).
-
-Проверка: визуальное сравнение со скриншотами эталона (точного совпадения не будет — другой шейдинг моделей, принимает пользователь), бенчмарки рендера.
-
-### Этап 4. Завершение (лид + `readme-architect`)
-- Удалить мёртвый код и зависимости (rodio, gltf, pollster где не нужен).
-- Обновить `docs/code-map.md` (и `scripts/test_code_map.py`), `docs/workflow.md`, `RENDERING.md`, README; `.github/workflows/release.yml` (Rust 1.97.1), `scripts/package.py`.
-- Полный `cargo test --workspace`, GPU-тесты (`--ignored`), сборка release.
-- Слияние `Bevy` → `main` — только по команде пользователя.
-
-## Риски
-
-| Риск | Мера |
-|---|---|
-| Bevy не даёт включить экспериментальные возможности wgpu через настройки | Спайк 1a, запасной путь `RenderCreation::Manual` |
-| Детерминизм ломается при переходе на ECS | Отдельный sim-мир с цепочкой систем, сортировка по стабильным ID, сверка хэшей на каждом слиянии |
-| Модели Bevy хуже вписываются в воксельное освещение | Спайк 3.2 до массового переноса |
-| Рост времени сборки и размера exe | `default-features = false`, только нужные плагины |
-| Объём: ~95k строк, из них `vi_game` 34k переписывается почти целиком | Ворота между этапами, игра запускается после каждого слияния в `Bevy` |
-
-## Проверка (сквозная)
-
-- После каждого слияния в `Bevy`: `python scripts/changed_tests.py`; перед закрытием этапа — `cargo test --workspace`.
-- Детерминизм: `replay_tests.rs` и `--replay` по записям из эталона — хэши равны.
-- Рендер: `--screenshot` против эталона; `--bench-*` по `docs/perf-rules.md`; GPU-тесты `vi_render` (`cargo test -p vi_render -- --ignored`) на этапах 1 и 3.
-- Ручной запуск копии debug-сборки из временной папки (по `code-map.md`): меню, загрузка сохранения с `main`, добыча, постройка, ракета, звук.
-- В конце каждой задачи `git status --short` чистый.
+[Original migration plan, commands and full baseline report](https://github.com/NnicanBuak/voxel-industry/blob/dd4f5652b404d099f9ef311f57ceec52e4729d32/docs/bevy-migration/PLAN.md); [reference hashes](baseline-hashes.md); [editor instructions](editor.md). The old phase sequence and agent assignments are historical, not required execution steps. Merge the migration into main only with user authorization.

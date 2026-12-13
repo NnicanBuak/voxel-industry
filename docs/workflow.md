@@ -1,44 +1,16 @@
-# Рабочий процесс: git, проверки, агенты
+# Development workflow
 
-Читать перед коммитом, слиянием, созданием worktree, запуском агентов или полного набора тестов.
+- Work in a task branch; isolate concurrent edits in worktrees under `.git/wt/<name>`. Never put worktrees in Git's internal `.git/worktrees` directory. Preserve other agents' changes.
+- Rebase onto the current target branch before integration. Use `git pull --rebase`, local `git merge --ff-only`, or GitHub **Rebase and merge**. No merge commits or squash merges. Do not force-push shared branches or merge into main without user authorization.
+- Commit messages and handoffs are in English. Report outcome, changed paths, verification commands/results and remaining blockers. Do not copy entire logs or plans.
+- Remove finished worktrees when safe; inspect `git status --short` before delivery. Store temporary builds, captures, logs and patches in the OS temporary directory or session scratchpad. Normal Cargo output belongs in the worktree's `target/`; use an external temporary CARGO_TARGET_DIR only when isolation is necessary.
+- Avoid overlapping edits and more than three simultaneous heavy Rust builds. Delegate independent work when useful, not by default. Choose models based on expected total cost and risk; no mandatory planner/reviewer/tester chain.
 
-## Слияние веток
+## Verification
 
-- Сливать pull request только через **Rebase and merge**; merge-коммиты и squash запрещены.
-- Перед локальным слиянием перебазировать рабочую ветку на актуальную целевую ветку (`git fetch origin`, затем `git rebase origin/<целевая-ветка>`). В целевой ветке выполнять только `git merge --ff-only <рабочая-ветка>`.
-- При обновлении ветки через `git pull` обязательно использовать `--rebase`.
-
-## Проверка (инкрементально)
-
-- Обычный путь: связный кусок правок → **`python scripts/changed_tests.py`** (тесты только изменённых крейтов и их зависимых, один запуск cargo, вывод отфильтрован). `--dry-run` — показать план, `--base main` — вся ветка.
-- Если правка только в одном крейте без зависимых: `cargo test -q -p <крейт>`; тест по имени — `cargo test -q -p <крейт> <фильтр>`.
-- Компилятор и тесты — пачкой после связного куска правок, не после каждой мелочи. Только WGSL — хватает `cargo check -p vi_render`.
-- Полный `cargo test --workspace` — один раз перед слиянием в `main`. GPU-тесты (`--ignored`), запекание и стресс-тесты — только когда задача их касается.
-
-## Чистота рабочей папки
-
-- Сборки, тесты, прогоны, скриншоты, логи, патчи и временные скрипты **не оставляют файлов в репозитории**. Всё временное пишется в системную временную папку (`$env:TEMP\voxel-industry\<задача>` или scratchpad сессии); пути вывода (`--capture`, `--out`, `tee`, `> file`) задавать туда.
-- Единственная папка сборки — `target/` (в worktree — его собственный `target/`; одна, без `CARGO_TARGET_DIR` внутри репозитория и без побочных `target/<имя-проверки>`). Для изолированной сборки использовать `CARGO_TARGET_DIR` во временной папке и удалять её после проверки.
-- После работы проверить `git status --short`: в нём должны быть только намеренные правки. Результаты, которые нужны навсегда, оформляются кратким отчётом в `docs/`, а не сырыми логами и PNG.
-
-## Worktree
-
-- Worktree создавать **только в `.git/wt/<имя>`**: `git worktree add .git/wt/<имя> -b <ветка>`. Не рядом с репозиторием (`../voxel-industry-wt-*`) и не в `.claude/worktrees`.
-- Не использовать `.git/worktrees/<имя>`: это служебная папка git, файлы `HEAD`, `index`, `logs/` попадут в рабочее дерево как неотслеживаемые.
-- Сборка worktree идёт в его собственный `target/`. После слияния: `git worktree remove .git/wt/<имя>` (вместе с `target`) и `git worktree prune`.
-
-## Работа с агентами и сессиями
-
-- Каждому агенту: «прочитай `docs/agent-brief.md`» + только суть задачи (ветка и worktree, файлы, что готово, какие тесты). Общие правила в бриф не копировать.
-- Лимит агента — **100k токенов**. Закончив, агент возвращает результат в сжатом виде (что сделано, какие файлы, итог тестов, что не сделано).
-- Модель под задачу: Opus — новые системы, дизайн, отладка; Sonnet — работа по точному ТЗ, конфиги, UI, документы.
-- Контекст агента не читать: опираться только на его краткий отчёт, затем проверить diff и результат.
-- Агенты, правящие одни и те же файлы, запускаются по очереди, не параллельно; одновременно не больше 3 тяжёлых (сборка Rust).
-- Перед запуском агентов сначала показать пользователю список незавершённого; продолжать только то, что он выбрал.
-
-## Экономия контекста
-
-- Файлы читать кусками: Grep по символу → Read с `offset`/`limit`. Целиком — только короткие файлы или когда правишь весь файл.
-- Вывод обрезать: `head_limit` у Grep, `| Select-Object -First N` / `| head`, только имена файлов, где хватает имён. Полные логи сборки и тестов в контекст не тащить.
-- Не перечитывать то, что уже в контексте; не перечитывать файл после Edit.
-- Агенты не делают скриншотов и визуальных сравнений: критерии готовности — только код и числовые тесты.
+- Default: `python scripts/changed_tests.py` for affected crates and source-index verification. After committing, use `--base main` (or actual base). `--dry-run` displays planned commands. Select narrower tests when appropriate.
+- Run full workspace tests before integrating code changes when not covered by equivalent evidence. Run GPU tests, visual captures, replays or stress tests when the affected subsystem warrants them. Never claim these passed without running them.
+- WGSL validation runs in the render crate build; compilation is not proof of correct images or performance. Read [performance rules](perf-rules.md) for measurements.
+- Run a debug game copy from a unique temporary directory with copied assets and isolated VI_ASSETS, VI_DATA and VI_LOG_DIR when the live executable or saves must be protected. Debug builds expose scenario, capture and benchmark flags; inspect CLI code for exact usage.
+- Keep output focused on relevant errors, warnings and results, but inspect additional context when needed to diagnose failures.
+- Regenerate the source index with `python scripts/generate_code_map.py` after adding, removing or moving source files or changing workspace dependencies; `--check` is read-only. Update semantic navigation if its links or ownership become stale.
