@@ -2395,6 +2395,23 @@ mod tests {
     }
 
     #[test]
+    fn light_cube_lifetime_does_not_advance_without_a_simulation_tick() {
+        let mut world = vi_world::test_util::small_world(96);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        let eye = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0);
+        let mut cube = LightCube::new(eye, Vec3::ZERO, 1);
+        cube.stuck = true;
+        tools.light_cubes.push(cube);
+        let dt = 1.0 / SIM_HZ;
+        let initial = tools.light_cubes[0].remaining_seconds();
+        tools.apply_tick(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), dt, false);
+        assert_eq!(tools.light_cubes[0].remaining_seconds(), initial);
+        tools.apply_tick(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), dt, true);
+        assert!(tools.light_cubes[0].remaining_seconds() < initial);
+    }
+
+    #[test]
     fn light_cube_is_thrown_on_release_and_does_not_become_dynamite_on_switch() {
         let mut world = vi_world::test_util::small_world(96);
         let mut machines = MachineSystem::new(world.materials()).unwrap();

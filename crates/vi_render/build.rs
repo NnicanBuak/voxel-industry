@@ -33,11 +33,8 @@ fn main() {
         ("model shadow", format!("{}
 {}", read("model_build"), read("model_shadow"))),
         ("voxel particles and smoke", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("particles"))),
-        ("glTF PBR", format!("const BUILDING_GRID_INV: f32 = 0.2;
-{common}
-{}
-{}
-{}", read("model_build"), read("model_lighting"), read("model"))),
+        ("glTF PBR", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}\n{}\n{}\n{}", read("model_build"), read("model_reflection"), read("model_lighting"), read("model"))),
+        ("glTF PBR fallback", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}\n{}\n{}\n{}", read("model_build"), shader_shake::MODEL_REFLECTION_FALLBACK, read("model_lighting"), read("model"))),
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("HVIC", format!("{cached}\n{}", read("hvic"))),

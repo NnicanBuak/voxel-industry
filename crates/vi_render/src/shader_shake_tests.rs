@@ -17,7 +17,8 @@ fn module_sources(common: &str) -> Vec<(&'static str, String)> {
     let rt = format!("{GRID}{common}\n{world}\n{}", read("rt_gbuffer"));
     let rt_common = common.replace("// HW_RESIDENT_BODY", &read("rt_resident"));
     let rt_trace = format!("enable wgpu_ray_query;\n{rt}\n{}", read("rt_trace")).replace(common, &rt_common);
-    let model_all = [read("model_build"), read("model_lighting"), read("model")].join("\n");
+    let model_all = [read("model_build"), read("model_reflection"), read("model_lighting"), read("model")].join("\n");
+    let model_fallback = [read("model_build"), crate::shader_shake::MODEL_REFLECTION_FALLBACK.to_owned(), read("model_lighting"), read("model")].join("\n");
     vec![
         ("voxel normal pages", format!("{GRID}{}\n{}", common.replace("var<storage, read> voxel_normal_data:", "var<storage, read_write> voxel_normal_data:"), read("voxel_normal_update"))),
         ("RT trace", rt_trace.clone()),
@@ -25,6 +26,7 @@ fn module_sources(common: &str) -> Vec<(&'static str, String)> {
         ("RT light", format!("{rt}\n{}", read("rt_light"))),
         ("particles", format!("{GRID}{common}\n{}", read("particles"))),
         ("glTF PBR", format!("{GRID}{common}\n{model_all}")),
+        ("glTF PBR fallback", format!("{GRID}{common}\n{model_fallback}")),
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("HVIC", format!("{cached}\n{}", read("hvic"))),

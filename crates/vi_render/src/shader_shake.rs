@@ -12,6 +12,9 @@
 //! directives and `const_assert`s are always roots. This file has no crate dependencies:
 //! `build.rs` includes it by path to validate the shaken sources.
 
+/// Shared fallback for devices that cannot bind the model reflection BVH.
+pub const MODEL_REFLECTION_FALLBACK: &str = "fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f { return vec3f(0.0); }";
+
 /// Returns `source` without comments and without top-level declarations unreachable from
 /// entry points, global variables, overrides and directives. Output order matches the input.
 pub fn shake(source: &str) -> String {

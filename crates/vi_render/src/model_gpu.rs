@@ -266,7 +266,7 @@ impl ModelRenderer {
             crate::shader_src::COMMON,
             [include_str!("shaders/model_build.wgsl"),
                 if reflection_layout.is_some() { include_str!("shaders/model_reflection.wgsl") } else {
-                    "fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f { return vec3f(0.0); }"
+                    crate::shader_shake::MODEL_REFLECTION_FALLBACK
                 }, include_str!("shaders/model_lighting.wgsl"), include_str!("shaders/model.wgsl")].join("\n")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

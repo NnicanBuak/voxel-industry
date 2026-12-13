@@ -1512,7 +1512,7 @@ impl Game {
             .then(|| self.player.collider(&self.world));
         for action in self.inventory_actions_pending.drain(..) { self.tools.transfer_inventory(action, &mut self.machines, self.world.materials()); }
         self.world.advance_flights();
-        self.tools.apply(
+        self.tools.apply_tick(
             &mut self.world,
             &mut self.machines,
             self.target,
@@ -1520,6 +1520,7 @@ impl Game {
             look,
             tool_input,
             1.0 / SIM_HZ,
+            !self.paused,
         );
         timings.tools_ms = tick_started.elapsed().as_secs_f32() * 1000.0;
         if !self.paused {
