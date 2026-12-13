@@ -190,7 +190,7 @@ impl AuthoritativeSim {
         );
         for &action in &request.inventory_actions { tools.transfer_inventory(action, machines, world.materials()); }
         world.advance_flights();
-        tools.apply(world, machines, request.target, request.eye, request.look, request.input, 1.0 / SIM_HZ);
+        tools.apply_tick(world, machines, request.target, request.eye, request.look, request.input, 1.0 / SIM_HZ, !request.paused);
         let player_impulse_m_s = if request.paused { Vec3::ZERO } else {
             let blast = if request.player_noclip { Vec3::ZERO } else {
                 crate::blast::player_impulse(

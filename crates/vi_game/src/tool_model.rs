@@ -606,13 +606,13 @@ impl ToolPalette {
     pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor]) {
         for meteor in meteors {
             self.append_rock(out, meteor.position, meteor.radius_m);
-            self.append_beacon(out, meteor.position, meteor.direction(), meteor.radius_m);
+            self.append_meteor_beacon(out, meteor.position, meteor.direction(), meteor.radius_m);
         }
     }
 
     /// A cool glowing streak behind the rock and a small cross-shaped glint around it, so the
     /// fall catches the eye like a shooting star. Nothing burns: no flame colours, no debris.
-    fn append_beacon(&self, out: &mut Vec<ObjectInstance>, position: Vec3, direction: Vec3, radius_m: f32) {
+    fn append_meteor_beacon(&self, out: &mut Vec<ObjectInstance>, position: Vec3, direction: Vec3, radius_m: f32) {
         // The glint stays readable at range: never thinner than a small block of the sky.
         let r = radius_m.max(0.5) * vi_core::units::VOXELS_PER_METRE;
         for half in [Vec3::new(2.4, 0.18, 0.18), Vec3::new(0.18, 2.4, 0.18), Vec3::new(0.18, 0.18, 2.4)] {

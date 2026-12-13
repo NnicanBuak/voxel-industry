@@ -349,7 +349,7 @@ pub(crate) fn capture_world(
     // Only a suction tool keeps voxels in transit: switching tools already lets them go. With
     // the button up, one tool step credits what arrived and drops the rest as loose grains.
     if matches!(tools.tool, Tool::Vacuum | Tool::Shovel) {
-        tools.apply(world, machines, None, eye, look, ToolInput::default(), 1.0 / crate::game::SIM_HZ);
+        tools.apply_tick(world, machines, None, eye, look, ToolInput::default(), 1.0 / crate::game::SIM_HZ, false);
     }
     WorldCapture {
         meteors: meteors.clone(),
