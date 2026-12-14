@@ -1,19 +1,29 @@
-# Bevy migration: outcome and acceptance
+# Sandbox architecture: Bevy ECS and extensible commands
 
-The audited main snapshot (13 Dec 2026) still uses winit for the main game. Bevy 0.20.1 integration, editor/spike and presentation ECS exist; physics, machine logic and tick order remain in legacy simulation. The prior migration report recorded 13 matching reference states, not a new verification of this commit.
+## Purpose (14 Dec 2026)
 
-## Required outcome
+Use ECS to make the world a flexible sandbox: game objects can be composed, queried, spawned, modified and removed through clear component/system boundaries and an extensible command interface. A developer console should make these operations and diagnostics easy. Bevy is a tool, not an end in itself. Minecraft-like flexibility is a product direction, not a requirement to clone its implementation.
 
-- Move the game shell, input, UI, states, gameplay components and systems to Bevy ECS; use Bevy audio, glTF, animation and PBR where appropriate. Retain custom voxel renderer, voxel storage, granular simulation, spherical character/planet physics and save format. Do not introduce an entity per voxel.
-- Keep authoritative simulation in its worker with a fixed, explicit schedule, stable IDs and deterministic command/replay protocol. Presentation mirrors authoritative results; renderer/ECS entity IDs cannot change state hashes. See [determinism](../determinism.md).
-- Integrate the voxel renderer with Bevy's rendering schedule (the current editor uses Core3d systems). Preserve common depth, lighting, material and RT capabilities; test Bevy model integration before replacing current model rendering. Impostors and SVT were designated for removal without replacement.
-- Preserve save DTOs, generation and compatibility; do not change unrelated world generation. Keep headless scenarios, replays and benchmarks reproducible.
-- Migrate remaining shell and machine/player/tool/world systems, UI, audio and model paths; remove superseded shell code and dependencies only when equivalent behavior is demonstrated.
+The old wholesale Bevy migration plan is superseded. The audited 13 Dec main still uses winit and Game; scene_ecs wraps a presentation World, Avatar and imported models, and the Bevy editor/plugin runs separately. This is a useful transition, not proof of a completed ECS sandbox. Keep it if it serves the outcome; do not rewrite working systems merely to use Bevy APIs.
 
-## Acceptance
+## Architectural constraints
 
-- Game launches, menus/saves, mining/building/rails/rocket, audio and input work; test migration boundaries and old saves.
-- Replay hashes match expected baselines across thread counts for behavior-preserving changes. Run relevant Rust tests, GPU checks and visual comparisons where applicable; report intentional shading differences and let the user judge subjective art.
-- Use comparable render, simulation and full-loop measurements. The 13 Dec report recorded 75.4 FPS static / 91.4 FPS combined in independent offscreen runs at 1280×720 Low (Arc B580, Vulkan), but p99 combined frame time 48.48 ms and stable 60 FPS was not achieved. The reported next bottleneck is GPU data preparation (light and buffer writes). These are historical observations, not current measurements.
+- Retain specialized voxel storage/streaming, custom voxel renderer and ray tracing, granular materials, lunar physics, deterministic simulation and save formats. Do not create an ECS entity per voxel. Do not force Bevy PBR, glTF, audio, windowing or UI onto existing systems. Select integration only when it reduces complexity or improves measured results.
+- Establish a single authoritative owner of gameplay objects and their stable IDs. Avoid parallel ECS and legacy authoritative states. Presentation mirrors authoritative state; Bevy entity IDs, renderer residency, frame time and console timing must not leak into authoritative hashes.
+- Commands should have one typed, extensible registration/dispatch boundary. Console text parsing, UI actions, headless scenarios and replay should share command semantics; authoritative mutations run at explicit deterministic tick boundaries, not in presentation callbacks. Validate parameters, targets, permissions/scope where relevant, and return meaningful failures. Read-only diagnostics must not mutate authoritative state.
+- Preserve save DTOs and replay compatibility; version intentional rule changes and verify expected changes. Keep the existing worker/tick protocol and optimized domain algorithms unless a measured or architectural reason justifies changing them. Follow [determinism](../determinism.md).
+- Plan migration by complete vertical slices with clear ownership, actual execution path, no hidden duplicate implementation, and explicit acceptance. Prototype commands or machine models are not production-complete mechanics.
 
-[Original migration plan, commands and full baseline report](https://github.com/NnicanBuak/voxel-industry/blob/dd4f5652b404d099f9ef311f57ceec52e4729d32/docs/bevy-migration/PLAN.md); [reference hashes](baseline-hashes.md); [editor instructions](editor.md). The old phase sequence and agent assignments are historical, not required execution steps. Merge the migration into main only with user authorization.
+## Proposed acceptance for the sandbox foundation
+
+Define exact task-level criteria in the completion ledger before implementation. The foundation is accepted when:
+- A representative object can be created, queried, modified and removed using component/system APIs and typed commands; console help/discovery and parameter errors work.
+- The same authoritative command semantics are exercised by console and at least one non-console path, with deterministic replay and appropriate save/load coverage.
+- The normal playable game uses the chosen object boundary (not just a standalone editor or wrapper); old ownership for the migrated slice is removed or explicitly isolated.
+- Existing mining/building/rails/rocket, UI and input remain usable for affected paths; no renderer, physics, generation or save regression. Run relevant tests and comparable performance measurements, not mandatory rewrites of unrelated systems.
+
+These are target requirements, not a claim that the console or ECS sandbox exists. Decide the concrete data model and migration slice through the architect role only if the existing contracts do not settle it.
+
+## References
+
+[Previous migration plan and measured baseline](https://github.com/NnicanBuak/voxel-industry/blob/f22e2db6df6b47f35132eb69374688077a00cd8d/docs/bevy-migration/PLAN.md), [reference hashes](baseline-hashes.md), [editor instructions](editor.md). Prior measurements (Arc B580, 1280x720 Low offscreen) reported p99 combined frame time 48.48 ms; stable 60 FPS was not established. Reproduce relevant conditions before claiming current performance. The prior 13 reference states were subsequently updated for simulation rule version 3; intended versus incidental changes remain to be reviewed.

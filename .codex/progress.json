@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "active": null,
+  "backlog": [
+    {
+      "id": "SANDBOX-ECS",
+      "goal": "Design the authoritative object and command boundary for a flexible sandbox; add an extensible console without replacing specialized voxel systems.",
+      "note": "Updated project direction; not yet assigned or accepted."
+    },
+    {
+      "id": "MODEL-REFLECTIONS",
+      "goal": "Measure and review whole-scene reflection BVH rebuilds, scalability and budget fallback.",
+      "note": "Review risk, not a measured bottleneck."
+    },
+    {
+      "id": "RIG-PROTOTYPES",
+      "goal": "Review and redesign prototype extraction machines against real gameplay, operator position, save/restore and simulation focus.",
+      "note": "User clarified current machines were primarily model-test prototypes; do not report them as finished production mechanics."
+    },
+    {
+      "id": "REPLAY-BASELINE-V3",
+      "goal": "Audit intended vs incidental changes to rule-version-3 replay baselines and add missing rig coverage.",
+      "note": "Existing deterministic checks are useful but do not establish all new behavior."
+    },
+    {
+      "id": "SHADER-WARMUP-E2E",
+      "goal": "Verify real preparation failure through the world creation/loading interaction.",
+      "note": "Existing UI test sets the failure flag rather than triggering the worker failure."
+    }
+  ]
+}

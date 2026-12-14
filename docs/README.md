@@ -6,10 +6,10 @@ Only AGENTS.md is global agent policy. Use code and tests for implementation fac
 | --- | --- |
 | Source navigation | [code-map](code-map.md), [generated index](code-index.md) |
 | Current direction | [goals](goals.md) |
-| Development / verification | [workflow](workflow.md), [performance rules](perf-rules.md) |
+| Development / verification | [workflow and completion gate](workflow.md), [agent defaults](../.codex/config.toml), [active task](../.codex/progress.json), [performance rules](perf-rules.md) |
 | Authoritative simulation | [determinism](determinism.md), [saves](SAVES.md), [recordings](recordings.md) |
 | Factory requirements | [factory design](FACTORY_DESIGN.md) |
-| Bevy migration | [current migration goals](bevy-migration/PLAN.md), [editor](bevy-migration/editor.md) |
+| Sandbox ECS / commands | [current architecture goals](bevy-migration/PLAN.md), [editor](bevy-migration/editor.md) |
 | Rendering | [rendering contracts](RENDERING.md), [lighting invariants](LIGHTING_INVARIANTS.md) |
 
 Other docs (including VOXEL_ARCHITECTURE, VOXEL_LOD, GRAPHICS_PRESETS, RT reports, profiling reports, diagnostics and files under plans/) are topic-specific, dated references or proposals. Their old implementation claims, agent schedules and task order are not binding. Read only when the current goal requires their details; verify against code. Historical benchmarks are not measurements of current main.
