@@ -41,6 +41,7 @@ impl ShaderWarmup {
                 Cache::Loaded { .. } => "Кэш передан драйверу; попадание или компиляция не раскрываются",
                 Cache::Cold(_) => "При запуске файл кэша отсутствовал; возможен кэш текущего запуска",
                 Cache::ReadFailed { .. } => "Дисковый кэш не прочитан; создан новый",
+                Cache::Rejected { .. } => "Старый кэш отклонён wgpu; создан новый",
                 _ => "Кэш передан драйверу; результат неизвестен",
             }
         };
@@ -60,9 +61,10 @@ impl ShaderWarmup {
                         details.pipelines.iter().filter(|p| matches!(p.preparation, Prep::DriverRequest { .. })).count(),
                         details.pipelines.iter().filter(|p| matches!(p.preparation, Prep::RegistryReuse)).count()));
                     ui.label(match &details.cache {
-                        Cache::Loaded { .. } => "Дисковый кэш загружен",
+                        Cache::Loaded { .. } => "Дисковый кэш принят wgpu",
                         Cache::Cold(_) => "Холодный запуск: кэш отсутствовал",
                         Cache::ReadFailed { .. } => "Ошибка чтения дискового кэша",
+                        Cache::Rejected { .. } => "Старый кэш отклонён wgpu",
                         _ => "Дисковый кэш недоступен",
                     });
                     if running {
@@ -97,10 +99,13 @@ impl ShaderWarmup {
                                         Cache::Cold(path) => { ui.label(format!("Холодный запуск: файл не найден\n{path}")); }
                                         Cache::Loaded { path, bytes } => {
                                             ui.label(format!("Загружен кэш: {:.2} МиБ\n{path}", *bytes as f64 / 1048576.0));
-                                            ui.label("Драйвер сам проверяет совместимость и ключи. Загруженный файл не гарантирует попадание.");
+                                            ui.label("wgpu принял файл; попадание отдельных пайплайнов зависит от драйвера.");
                                         }
                                         Cache::ReadFailed { path, error } => {
                                             ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка чтения кэша: {error}\n{path}"));
+                                        }
+                                        Cache::Rejected { path, error } => {
+                                            ui.colored_label(egui::Color32::YELLOW, format!("Кэш отклонён wgpu: {error}\n{path}"));
                                         }
                                     }
                                     ui.label("Время запроса включает ожидание драйвера и очереди компиляции.");
