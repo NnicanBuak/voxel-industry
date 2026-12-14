@@ -466,31 +466,49 @@ mod input_tests {
     }
 
     #[test]
-    fn operator_input_turns_excavator_without_moving_player() {
-        let mut config = load_config(96);
-        config.margin_voxels = 500;
-        let mut game = Game::new(config, load_materials()).unwrap();
-        game.player.noclip = true;
-        game.paused = true;
-        let origin = game.world.center() + Vec3::Y * 140.0;
-        let id = game.machines.place(&mut game.world, vi_machines::Placement::new(
-            vi_machines::MachineKind::Excavator, origin, glam::Quat::IDENTITY)).unwrap();
-        game.camera_override = Some(Camera { position: origin + Vec3::Y * 15.0 + Vec3::Z * 120.0,
-            forward: -Vec3::Z, up: Vec3::Y, fov_y: 1.0 });
-        game.refresh_target();
-        assert_eq!(game.aimed_rig(), Some(id));
-        assert!(game.toggle_rig());
-        game.camera_override = None;
-        game.paused = false;
-        let feet = game.player.feet;
-        let mut input = FrameInput::default();
-        input.movement.right = 1.0;
-        game.update(1.0 / SIM_HZ, &input).unwrap();
-        assert_eq!(game.player.feet, feet);
-        assert!(game.controlled_rig().unwrap().yaw.abs() > 0.0);
-        assert!(game.view_camera().position.is_finite());
-        assert!(game.toggle_rig());
-        assert!(game.controlled_rig().is_none());
+    fn operator_controls_both_excavators_without_moving_player_or_holding_primary() {
+        use vi_machines::{MachineKind, Placement};
+        for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+            let mut config = load_config(96);
+            config.margin_voxels = 500;
+            let mut game = Game::new(config, load_materials()).unwrap();
+            game.player.noclip = true;
+            game.paused = true;
+            let origin = game.world.center() + Vec3::Y * 140.0;
+            let id = game.machines.place(&mut game.world, Placement::new(kind, origin, glam::Quat::IDENTITY)).unwrap();
+            let edge = kind.size_m(kind.default_length_m()).z * 0.5 * VPM;
+            game.camera_override = Some(Camera { position: origin + Vec3::Y * 15.0 + Vec3::Z * (edge + 20.0),
+                forward: -Vec3::Z, up: Vec3::Y, fov_y: 1.0 });
+            game.refresh_target();
+            assert_eq!(game.aimed_rig(), Some(id));
+            assert!(game.toggle_rig());
+            game.camera_override = None;
+            game.paused = false;
+            let feet = game.player.feet;
+            let initial = game.controlled_rig().unwrap();
+            let mut input = FrameInput::default();
+            input.movement.right = 1.0;
+            input.movement.forward = -1.0;
+            input.movement.jump = true;
+            game.update(1.0 / SIM_HZ, &input).unwrap();
+            let raised = game.controlled_rig().unwrap();
+            assert_ne!(raised.yaw, initial.yaw);
+            assert!(raised.radius_m < initial.radius_m);
+            assert!(raised.depth_m < initial.depth_m);
+
+            input.movement.right = 0.0;
+            input.movement.forward = 1.0;
+            input.movement.jump = false;
+            input.movement.crouch = true;
+            game.update(1.0 / SIM_HZ, &input).unwrap();
+            let lowered = game.controlled_rig().unwrap();
+            assert!(lowered.depth_m > raised.depth_m);
+            assert!(lowered.radius_m > raised.radius_m);
+            assert_eq!(game.player.feet, feet);
+            assert!(game.view_camera().position.is_finite());
+            assert!(game.toggle_rig());
+            assert!(game.controlled_rig().is_none());
+        }
     }
 
     #[test]
@@ -2149,7 +2167,7 @@ impl Game {
             warning: verdict == BuildVerdict::Warning,
             kind: match spec.kind {
                 vi_machines::MachineKind::Rocket | vi_machines::MachineKind::CargoCapsule | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor
-                | vi_machines::MachineKind::Excavator | vi_machines::MachineKind::TunnelDrill
+                | vi_machines::MachineKind::Excavator | vi_machines::MachineKind::MiniExcavator | vi_machines::MachineKind::TunnelDrill
                 | vi_machines::MachineKind::Crusher | vi_machines::MachineKind::Collector => PreviewKind::Block,
                 vi_machines::MachineKind::Platform => PreviewKind::Platform,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,

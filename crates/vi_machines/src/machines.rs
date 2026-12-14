@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use vi_core::units::RAIL_SCALE;
 use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_moon::{Cargo, MassProfile};
-use vi_world::{voxel_index, BrickView, VoxelWorld};
+use vi_world::VoxelWorld;
 
 use crate::mining::fracture_with_impulse;
 use crate::placement::{dominant_axis, ray_box_entry, PortPose};
@@ -20,7 +20,7 @@ mod displace;
 mod ground;
 mod rigs;
 pub use rigs::{RigControl, RigPose, EXCAVATOR_INNER_RADIUS_M, EXCAVATOR_OUTER_RADIUS_M};
-use rigs::Rig;
+use rigs::{Rig, EXCAVATOR_CUTTER_HALF_M, EXCAVATOR_DEPTH_M};
 
 pub use flat::BuildSurface;
 
@@ -81,6 +81,11 @@ const PLATFORM_PAD_THICKNESS_M: f32 = 0.15;
 pub const DRILL_MODEL_SCALE: f32 = 1.0;
 /// Edge of a drill's square bore and of the output slot in front of it, metres: the model's shaft.
 pub const DRILL_BORE_M: f32 = 1.0;
+/// Horizontal pivots of Drill_kop_L/R in drill.glb, in local metres.
+pub const DRILL_HEAD_OFFSETS_M: [Vec3; 2] = [
+    Vec3::new(0.002_414, 0.0, 2.442_906),
+    Vec3::new(0.002_414, 0.0, -2.442_906),
+];
 const ENLARGED_DRILL_MODEL_SCALE: f32 = 0.75;
 const PREVIOUS_DRILL_MODEL_SCALE: f32 = 0.5;
 const DRILL_SOURCE_SIZE: Vec3 = Vec3::new(6.534, 13.886, 6.435);
@@ -133,8 +138,6 @@ const SEAM_TOLERANCE: f32 = 0.02;
 /// Voxel layers of a face a new building may share with flush neighbours: the seam; anything
 /// deeper is a real intersection.
 const SEAM_LAYERS: f32 = 1.5;
-/// Spread direct voxel output from drills across simulation ticks.
-const OUTPUT_SPAWN_INTERVAL_TICKS: u64 = 3;
 /// Build time of the smallest player building, seconds.
 const BUILD_SECONDS_MIN: f32 = 1.5;
 /// Build time of the largest player building, seconds.
@@ -155,7 +158,6 @@ pub fn build_ticks_for(kind: MachineKind, length_m: f32) -> u32 {
     let seconds = BUILD_SECONDS_MIN + (BUILD_SECONDS_MAX - BUILD_SECONDS_MIN) * t.clamp(0.0, 1.0);
     (seconds * TICK_HZ).round() as u32
 }
-const OUTPUT_SPAWN_VOXELS_PER_TICK: usize = 16;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum MachineKind {
@@ -177,6 +179,7 @@ pub enum MachineKind {
     TunnelDrill,
     Crusher,
     Collector,
+    MiniExcavator,
 }
 
 impl MachineKind {
@@ -190,13 +193,18 @@ impl MachineKind {
             Self::Rocket => Vec3::new(2.0 * ROCKET_HALF_M, ROCKET_HEIGHT_M, 2.0 * ROCKET_HALF_M),
             Self::CargoCapsule => Vec3::new(2.6, 2.8, 3.0),
             // The excavator's rotating arm sweeps outside its stationary chassis.
-            Self::Excavator => Vec3::new(17.0, 39.0, 19.0),
+            Self::Excavator | Self::MiniExcavator => {
+                // Only the reservation rounds outward. The mesh and arm keep their exact scale.
+                let voxel = vi_core::units::WORLD_VOXEL_SIZE_M;
+                let size = Vec3::new(17.0, 39.0, 19.0) * self.excavator_scale();
+                (size / voxel).ceil() * voxel
+            }
             Self::TunnelDrill => Vec3::new(20.6, 19.8, 89.2),
             Self::Crusher => Vec3::new(5.3, 3.0, 6.0),
             Self::Collector => Vec3::new(6.6, 6.0, 6.5),
         }
     }
-    pub const ALL: [MachineKind; 9] = [
+    pub const ALL: [MachineKind; 10] = [
         MachineKind::Platform,
         MachineKind::Drill,
         MachineKind::Rocket,
@@ -206,10 +214,24 @@ impl MachineKind {
         MachineKind::TunnelDrill,
         MachineKind::Crusher,
         MachineKind::Collector,
+        MachineKind::MiniExcavator,
     ];
 
     fn is_rig(self) -> bool {
-        matches!(self, Self::Excavator | Self::TunnelDrill | Self::Crusher | Self::Collector)
+        self.is_excavator() || matches!(self, Self::TunnelDrill | Self::Crusher | Self::Collector)
+    }
+
+    pub fn is_excavator(self) -> bool {
+        matches!(self, Self::Excavator | Self::MiniExcavator)
+    }
+
+    /// Scale of the excavator's shared authored GLB and tooling dimensions.
+    pub fn excavator_scale(self) -> f32 {
+        match self {
+            Self::Excavator => 0.5,
+            Self::MiniExcavator => 0.25,
+            _ => 1.0,
+        }
     }
 
     /// Whether this kind bores down like a drill rig.
@@ -243,6 +265,7 @@ impl MachineKind {
             MachineKind::Container => "Container",
             MachineKind::Compressor => "Compressor",
             MachineKind::Excavator => "Экскаватор",
+            MachineKind::MiniExcavator => "Мини-экскаватор",
             MachineKind::TunnelDrill => "Тоннельная дрель",
             MachineKind::Crusher => "Дробитель",
             MachineKind::Collector => "Собиратель",
@@ -467,57 +490,6 @@ fn iter_obb_cells(obb: &Obb) -> impl Iterator<Item = IVec3> + use<> {
     }))
 }
 
-/// Cells grouped by the 8³ brick they lie in, so a scan reads each brick's storage once and
-/// skips whole bricks that cannot match. Machines scan their intakes and belt zones every tick;
-/// voxel-by-voxel world reads made that the dominant machine cost.
-struct CellSet {
-    /// In the order the owner wants them visited.
-    cells: Vec<IVec3>,
-    /// (a cell of the brick, members as (voxel index in the brick, position in `cells`)).
-    groups: Vec<(IVec3, Vec<(u16, u32)>)>,
-}
-
-impl CellSet {
-    fn new(cells: Vec<IVec3>) -> Self {
-        let mut by_brick: HashMap<IVec3, usize> = HashMap::new();
-        let mut groups: Vec<(IVec3, Vec<(u16, u32)>)> = Vec::new();
-        // determinism: ok — a Vec in canonical order
-        for (i, &c) in cells.iter().enumerate() {
-            let g = *by_brick.entry(c >> 3).or_insert_with(|| {
-                groups.push((c, Vec::new()));
-                groups.len() - 1
-            });
-            groups[g].1.push((voxel_index(c.x, c.y, c.z) as u16, i as u32));
-        }
-        Self { cells, groups }
-    }
-
-    /// Positions in `cells` of the cells whose material matches, in visiting order.
-    fn matching(&self, world: &VoxelWorld, pred: impl Fn(MaterialId) -> bool, out: &mut Vec<u32>) {
-        out.clear();
-        for (probe, members) in &self.groups {
-            match world.brick_view(*probe) {
-                BrickView::Uniform(m) => {
-                    if pred(m) {
-                        out.extend(members.iter().map(|&(_, i)| i));
-                    }
-                }
-                BrickView::Dense(data) => {
-                    out.extend(members.iter().filter(|&&(v, _)| pred(data[v as usize])).map(|&(_, i)| i));
-                }
-                BrickView::Unknown => {
-                    let mut data = [AIR; 512];
-                    if world.copy_archived_brick(*probe, &mut data) {
-                        out.extend(members.iter().filter(|&&(v, _)| pred(data[v as usize])).map(|&(_, i)| i));
-                    } else {
-                        out.extend(members.iter().filter(|&&(_, i)| pred(world.get(self.cells[i as usize]))).map(|&(_, i)| i));
-                    }
-                }
-            }
-        }
-        out.sort_unstable();
-    }
-}
 
 #[derive(Clone)]
 struct Palette {
@@ -552,7 +524,6 @@ struct Layout {
 enum Function {
     Drill {
         bore: DrillBore,
-        port: CellSet,
     },
 
     Rocket,
@@ -758,6 +729,7 @@ impl Occupancy {
 /// The bore is implicit: retain only its cross-section and generate the current digging
 /// layer. Precomputing every voxel down to 48 m scales cubically with voxel resolution.
 struct DrillBore {
+    heads: Vec<Vec3>,
     transform: Xform,
     /// Cross-section samples; `true` for the wall band that becomes casing.
     samples: Vec<(Vec3, bool)>,
@@ -1029,7 +1001,7 @@ impl MachineSystem {
     /// hold the hulls. Advance the generator revision to refresh gravity sources.
     pub fn restore_state(&mut self, world: &mut VoxelWorld, save: MachinesSave) {
         let mut site_hulls = Vec::new();
-        self.machines = save.machines.into_iter().map(|m| {
+        self.machines = save.machines.into_iter().map(|mut m| {
             let legacy_drill = m.placement.kind == MachineKind::Drill && m.bricks.len() <= 27;
             let drill_scale = if m.placement.kind == MachineKind::Drill && !legacy_drill {
                 let saved: HashSet<_> = m.bricks.iter().copied().collect();
@@ -1045,6 +1017,10 @@ impl MachineSystem {
                     .into_iter().min_by_key(|&scale| mismatch(scale)).unwrap()
             } else { DRILL_MODEL_SCALE };
             let mut layout = self.layout_with_legacy(&m.placement, legacy_drill, drill_scale, !m.placement.kind.is_rig());
+            // A saved partial layer can contain cells from the former central shaft.
+            if let (State::Drill { front, layer, .. }, Function::Drill { bore }) = (&mut m.state, &layout.function) {
+                if !layer.is_empty() { *layer = bore.layer(*front, self.rates.voxel_m); }
+            }
             if let State::Platform { supports } = &m.state {
                 self.add_platform_supports(world, &m.placement, *supports, &mut layout);
             }
@@ -1153,9 +1129,8 @@ impl MachineSystem {
             let (lo, hi) = Self::column(p);
             let transform = Xform::new(p, self.rates.voxel_m);
             let bounds = transform.obb(lo, hi);
-            match p.kind {
-                MachineKind::Container | MachineKind::Compressor => {
-                    // Their authored bodies are smaller than previous saves' volumes.
+            if matches!(p.kind, MachineKind::Container | MachineKind::Compressor | MachineKind::Excavator) {
+                    // These bodies are smaller than some previous saves' volumes.
                     let mut keys = Vec::with_capacity(machine.bricks.len());
                     let inverse = bounds.rotation.inverse();
                     // determinism: ok — the saved brick list is canonical and each edit is independent
@@ -1180,8 +1155,9 @@ impl MachineSystem {
                         }
                     }
                     machine.bricks = Arc::from(keys);
-                }
-                kind if kind.is_rig() => {
+            }
+            match p.kind {
+                kind if kind.is_rig() && kind != MachineKind::MiniExcavator => {
                     let old = match kind {
                         MachineKind::Excavator => Vec3::new(3.4, 7.8, 3.8),
                         MachineKind::TunnelDrill => Vec3::new(3.1, 3.1, 13.4),
@@ -1398,9 +1374,11 @@ impl MachineSystem {
             if p.kind.is_drill() {
                 lo.y -= DRILL_MAX_DEPTH_M;
             }
-            if p.kind == MachineKind::Excavator {
-                lo = Vec3::new(-11.0, -6.0, -11.0);
-                hi = Vec3::new(11.0, hi.y, 11.0);
+            if p.kind.is_excavator() {
+                let scale = p.kind.excavator_scale();
+                let reach = (EXCAVATOR_OUTER_RADIUS_M + EXCAVATOR_CUTTER_HALF_M) * scale + 2.0;
+                lo = Vec3::new(-reach, -EXCAVATOR_DEPTH_M * scale - 2.0, -reach);
+                hi = Vec3::new(reach, hi.y, reach);
             }
             let radial = p.origin - world.center();
             let up = radial.normalize_or(Vec3::Y);
@@ -1450,7 +1428,7 @@ impl MachineSystem {
             // The pad and the rocket are drawn by `rocket`; the body moves in flight.
             MachineKind::Rocket | MachineKind::CargoCapsule => Vec::new(),
             // Rendered by the GLB model; occupancy and collision are handled separately.
-            MachineKind::Compressor | MachineKind::Excavator | MachineKind::TunnelDrill
+            MachineKind::Compressor | MachineKind::Excavator | MachineKind::MiniExcavator | MachineKind::TunnelDrill
                 | MachineKind::Crusher | MachineKind::Collector => Vec::new(),
             MachineKind::Container => vec![part([-0.5 * kind.size_m(length_m).x, 0.0, -0.5 * kind.size_m(length_m).z], [0.5 * kind.size_m(length_m).x, kind.size_m(length_m).y, 0.5 * kind.size_m(length_m).z], Frame)],
             // Drawn with a repeating one-metre grid, see `PLATFORM_GRID_M`.
@@ -1515,7 +1493,13 @@ impl MachineSystem {
         };
         let (function, clear) = match p.kind {
             MachineKind::Drill => {
-                // Square bore of the block's footprint, so a row of rigs cuts one trench.
+                // Both heads share one depth and work budget. Alternate corresponding
+                // samples so a limited tick can work on both sides of the rig.
+                let heads = if legacy_drill {
+                    vec![Vec3::ZERO]
+                } else {
+                    DRILL_HEAD_OFFSETS_M.map(|p| p * drill_scale).to_vec()
+                };
                 let step = v * 0.5;
                 let n = ((h - step * 0.5) / step).floor() as i32;
                 let inner = h - CASING_WALL_VOXELS * v;
@@ -1523,12 +1507,13 @@ impl MachineSystem {
                 for iz in -n..=n {
                     for ix in -n..=n {
                         let s = Vec3::new(ix as f32 * step, 0.0, iz as f32 * step);
-                        samples.push((s, s.x.abs().max(s.z.abs()) > inner));
+                        let wall = s.x.abs().max(s.z.abs()) > inner;
+                        for head in &heads { samples.push((*head + s, wall)); }
                     }
                 }
-                let bore = DrillBore { transform: x, samples, layers: (DRILL_MAX_DEPTH_M / v) as usize };
+                let bore = DrillBore { transform: x, heads, samples, layers: (DRILL_MAX_DEPTH_M / v) as usize };
                 let port = outlet(0.0);
-                (Function::Drill { bore, port: CellSet::new(port.clone()) }, port)
+                (Function::Drill { bore }, port)
             }
             MachineKind::Rocket | MachineKind::CargoCapsule => (Function::Rocket, Vec::new()),
             _ => (Function::Passive, Vec::new()),
@@ -2013,7 +1998,7 @@ impl MachineSystem {
             Function::Passive if placement.kind == MachineKind::Platform => State::Platform { supports: supports.unwrap_or([0.0; 4]) },
             Function::Passive if placement.kind == MachineKind::Compressor => State::Compressor { input: BTreeMap::new(), output: BTreeMap::new(), progress: 0 },
             Function::Passive if placement.kind == MachineKind::Container => State::Storage(BTreeMap::new()),
-            Function::Passive if placement.kind.is_rig() => State::Rig(Rig::default()),
+            Function::Passive if placement.kind.is_rig() => State::Rig(Rig::new(placement.kind)),
             Function::Passive => State::Passive,
         };
         self.machines.push(Machine {
@@ -2404,7 +2389,7 @@ impl MachineSystem {
         let mut out = Vec::new();
         for m in &self.machines {
             let kinds: &[PortKind] = match m.placement.kind {
-                MachineKind::Drill | MachineKind::Excavator | MachineKind::TunnelDrill
+                MachineKind::Drill | MachineKind::Excavator | MachineKind::MiniExcavator | MachineKind::TunnelDrill
                     | MachineKind::Crusher | MachineKind::Collector => &[PortKind::Output],
                 MachineKind::Container | MachineKind::Compressor => &[PortKind::Input, PortKind::Output],
                 _ => &[],
@@ -2938,62 +2923,65 @@ impl MachineSystem {
                 out.extend(m.visuals.iter().copied());
             }
             let x = Xform::new(&m.placement, self.rates.voxel_m);
-            let plain = |min: Vec3, max: Vec3, material: MaterialId| Visual { obb: x.obb(min, max), material, block: 0.0 };
             match (&m.state, m.function.as_ref()) {
 
-                (State::Drill { front, lift, clock, turning, .. }, Function::Drill { .. }) if *front > 0 && !(imported_models && m.placement.kind == MachineKind::Drill && !m.legacy_drill) => {
+                (State::Drill { front, lift, clock, turning, .. }, Function::Drill { bore }) if *front > 0 && !(imported_models && m.placement.kind == MachineKind::Drill && !m.legacy_drill) => {
                     let v = self.rates.voxel_m;
                     let bore_m = drill_bore_m(m.legacy_drill, m.drill_scale);
                     let h = bore_m * 0.5;
                     let bottom = -(*front as f32) * v;
-                    // Casing drawn as an open truss so the auger shows; the wall itself is the
-                    // invisible structure band of the shaft.
-                    let t = CASING_WALL_VOXELS * v;
-                    for (sx, sz) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
-                        let (cx, cz) = (sx * (h - t * 0.5), sz * (h - t * 0.5));
-                        out.push(plain(Vec3::new(cx - t * 0.5, bottom, cz - t * 0.5), Vec3::new(cx + t * 0.5, 0.0, cz + t * 0.5), self.palette.frame));
-                    }
-                    let rings = (-bottom / CASING_RING_PITCH_M) as usize;
-                    for k in 1..=rings {
-                        let y = -(k as f32) * CASING_RING_PITCH_M;
-                        let (lo, hi) = (y - t * 0.5, y + t * 0.5);
-                        out.push(plain(Vec3::new(-h, lo, -h), Vec3::new(h, hi, -h + t), self.palette.frame));
-                        out.push(plain(Vec3::new(-h, lo, h - t), Vec3::new(h, hi, h), self.palette.frame));
-                        out.push(plain(Vec3::new(-h, lo, -h + t), Vec3::new(-h + t, hi, h - t), self.palette.frame));
-                        out.push(plain(Vec3::new(h - t, lo, -h + t), Vec3::new(h, hi, h - t), self.palette.frame));
-                    }
-                    // Auger: a rod and one blade per pitch, a quarter turn apart, grown to the front.
-                    out.push(plain(Vec3::new(-0.025, bottom, -0.025), Vec3::new(0.025, 0.0, 0.025), self.palette.light));
-                    let turned = (*clock as f32 + if *turning { alpha } else { 0.0 }) / TICK_HZ;
-                    let spin = turned * AUGER_TURNS_PER_S * std::f32::consts::TAU;
-                    let blades = (-bottom / AUGER_BLADE_PITCH_M) as usize;
-                    // Height of each batch on the auger; a blade carrying one is drawn loaded.
-                    let mut loads: Vec<Option<MaterialId>> = vec![None; blades];
-                    for batch in lift {
-                        let left_s = (batch.arrival as f32 - *clock as f32 - if *turning { alpha } else { 0.0 }) / TICK_HZ;
-                        let y = bore_m - left_s.max(0.0) * AUGER_LIFT_SPEED;
-                        // A shallow shaft can already carry material before its first full blade fits.
-                        if blades > 0 && y < 0.0 && y > bottom {
-                            let blade = ((-y / AUGER_BLADE_PITCH_M) as usize).min(blades - 1);
-                            loads[blade].get_or_insert(batch.material);
+                    for &head in &bore.heads {
+                        let x = Xform { origin: x.to_world(head), ..x };
+                        let plain = |min: Vec3, max: Vec3, material: MaterialId| Visual { obb: x.obb(min, max), material, block: 0.0 };
+                        // Casing drawn as an open truss so the auger shows; the wall itself is the
+                        // invisible structure band of the shaft.
+                        let t = CASING_WALL_VOXELS * v;
+                        for (sx, sz) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                            let (cx, cz) = (sx * (h - t * 0.5), sz * (h - t * 0.5));
+                            out.push(plain(Vec3::new(cx - t * 0.5, bottom, cz - t * 0.5), Vec3::new(cx + t * 0.5, 0.0, cz + t * 0.5), self.palette.frame));
                         }
-                    }
-                    let radius = h - t - 0.02;
-                    for (i, load) in loads.iter().enumerate() {
-                        let y = -(i as f32 + 0.5) * AUGER_BLADE_PITCH_M;
-                        let angle = spin + i as f32 * std::f32::consts::FRAC_PI_4;
-                        let blade = |half: Vec3, lift_m: f32, material| Visual {
-                            obb: Obb {
-                                center: x.to_world(Vec3::new(0.0, y + lift_m, 0.0)),
-                                half_extents: half * x.scale,
-                                rotation: m.placement.rotation * Quat::from_rotation_y(angle),
-                            },
-                            material,
-                            block: 0.0,
-                        };
-                        out.push(blade(Vec3::new(radius, 0.01, 0.04), 0.0, self.palette.dark));
-                        if let Some(material) = *load {
-                            out.push(blade(Vec3::new(radius * 0.8, 0.02, 0.035), 0.03, material));
+                        let rings = (-bottom / CASING_RING_PITCH_M) as usize;
+                        for k in 1..=rings {
+                            let y = -(k as f32) * CASING_RING_PITCH_M;
+                            let (lo, hi) = (y - t * 0.5, y + t * 0.5);
+                            out.push(plain(Vec3::new(-h, lo, -h), Vec3::new(h, hi, -h + t), self.palette.frame));
+                            out.push(plain(Vec3::new(-h, lo, h - t), Vec3::new(h, hi, h), self.palette.frame));
+                            out.push(plain(Vec3::new(-h, lo, -h + t), Vec3::new(-h + t, hi, h - t), self.palette.frame));
+                            out.push(plain(Vec3::new(h - t, lo, -h + t), Vec3::new(h, hi, h - t), self.palette.frame));
+                        }
+                        // Auger: a rod and one blade per pitch, a quarter turn apart, grown to the front.
+                        out.push(plain(Vec3::new(-0.025, bottom, -0.025), Vec3::new(0.025, 0.0, 0.025), self.palette.light));
+                        let turned = (*clock as f32 + if *turning { alpha } else { 0.0 }) / TICK_HZ;
+                        let spin = turned * AUGER_TURNS_PER_S * std::f32::consts::TAU;
+                        let blades = (-bottom / AUGER_BLADE_PITCH_M) as usize;
+                        // Height of each batch on the auger; a blade carrying one is drawn loaded.
+                        let mut loads: Vec<Option<MaterialId>> = vec![None; blades];
+                        for batch in lift {
+                            let left_s = (batch.arrival as f32 - *clock as f32 - if *turning { alpha } else { 0.0 }) / TICK_HZ;
+                            let y = bore_m - left_s.max(0.0) * AUGER_LIFT_SPEED;
+                            // A shallow shaft can already carry material before its first full blade fits.
+                            if blades > 0 && y < 0.0 && y > bottom {
+                                let blade = ((-y / AUGER_BLADE_PITCH_M) as usize).min(blades - 1);
+                                loads[blade].get_or_insert(batch.material);
+                            }
+                        }
+                        let radius = h - t - 0.02;
+                        for (i, load) in loads.iter().enumerate() {
+                            let y = -(i as f32 + 0.5) * AUGER_BLADE_PITCH_M;
+                            let angle = spin + i as f32 * std::f32::consts::FRAC_PI_4;
+                            let blade = |half: Vec3, lift_m: f32, material| Visual {
+                                obb: Obb {
+                                    center: x.to_world(Vec3::new(0.0, y + lift_m, 0.0)),
+                                    half_extents: half * x.scale,
+                                    rotation: m.placement.rotation * Quat::from_rotation_y(angle),
+                                },
+                                material,
+                                block: 0.0,
+                            };
+                            out.push(blade(Vec3::new(radius, 0.01, 0.04), 0.0, self.palette.dark));
+                            if let Some(material) = *load {
+                                out.push(blade(Vec3::new(radius * 0.8, 0.02, 0.035), 0.03, material));
+                            }
                         }
                     }
                 }
@@ -3414,7 +3402,6 @@ impl MachineSystem {
         }
         let mut processed = 0;
         let mut budgeted = 0;
-        let mut scratch = Vec::new();
         let mut earned = 0.0;
         let quota_requirements = self.current_quota_requirements();
         // Casing walls of finished bore layers, stamped after the pass (ownership is read
@@ -3422,7 +3409,6 @@ impl MachineSystem {
         let mut casings: Vec<(usize, Vec<IVec3>)> = Vec::new();
         for index in order {
             let machine = &mut self.machines[index];
-            let output_tick = tick % OUTPUT_SPAWN_INTERVAL_TICKS == machine.id as u64 % OUTPUT_SPAWN_INTERVAL_TICKS;
             if let Some((_, budget)) = budget {
                 if budgeted >= budget.max_machines {
                     if let State::Rig(rig) = &mut machine.state {
@@ -3442,7 +3428,7 @@ impl MachineSystem {
                 }
                 (
                     State::Drill { work, buffer, depth, front, layer, status, lift, lift_held, clock, turning },
-                    Function::Drill { bore, port },
+                    Function::Drill { bore },
                 ) => {
                     // The top of the auger empties into the buffer; with the buffer full the
                     // auger stops, and with it the digging.
@@ -3464,11 +3450,6 @@ impl MachineSystem {
                     if *turning {
                         *clock += 1;
                     }
-                    port.matching(world, |m| m == AIR, &mut scratch);
-                    let connected = self.rails.connected(crate::rail::RailEndpoint::Port { machine: machine.id, kind: PortKind::Output });
-                    let out_room = if output_tick && !connected {
-                        scratch.len().min(rates.suction_per_tick).min(OUTPUT_SPAWN_VOXELS_PER_TICK)
-                    } else { 0 };
                     // The auger holds what a full-rate dig puts on it on the way up.
                     let bore_m = drill_bore_m(machine.legacy_drill, machine.drill_scale);
                     let capacity = rates.drill_buffer + rates.suction_per_tick * lift_ticks(rates, *front, bore_m) as usize;
@@ -3485,8 +3466,10 @@ impl MachineSystem {
                         let bottom = -(*front as f32 + 1.0) * rates.voxel_m;
                         let caught = world.catch_grains_where(room.min(rates.suction_per_tick), |pos| {
                             let p = x.to_local(pos);
-                            p.x.abs() <= bore_m * 0.5 && p.z.abs() <= bore_m * 0.5
-                                && p.y >= bottom - rates.voxel_m && p.y <= 0.0
+                            p.y >= bottom - rates.voxel_m && p.y <= 0.0 && bore.heads.iter().any(|head| {
+                                let d = p - *head;
+                                d.x.abs().max(d.z.abs()) <= bore_m * 0.5
+                            })
                         });
                         for (pos, material) in caught {
                             let from = (-x.to_local(pos).y / rates.voxel_m).max(0.0) as usize;
@@ -3506,11 +3489,6 @@ impl MachineSystem {
                         if !casing.is_empty() {
                             casings.push((index, casing));
                         }
-                    }
-                    let out = out_room.min(buffer.len());
-                    for &i in &scratch[..out] {
-                        let m = buffer.pop_front().expect("counted above");
-                        world.set(port.cells[i as usize], m);
                     }
                 }
 
@@ -3684,7 +3662,10 @@ fn drill_dig(
         let direction = -(bore.transform.rotation * Vec3::Y);
         let remaining = (bore.layers - *front) as f32;
         let margin = bore_m * std::f32::consts::FRAC_1_SQRT_2 / rates.voxel_m + 2.0;
-        if world.path_world_interval(origin, direction, remaining, margin).is_none() {
+        if bore.heads.iter().all(|head| {
+            let start = origin + bore.transform.rotation * *head / rates.voxel_m;
+            world.path_world_interval(start, direction, remaining, margin).is_none()
+        }) {
             *front = bore.layers;
             layer.clear();
             break;
@@ -3926,27 +3907,17 @@ mod drill_save_size_tests {
     }
 
     #[test]
-    fn cold_cell_scan_matches_direct_reads_and_observes_later_edits() {
-        let mut world = small_world(64);
-        let granular = world.materials().require("regolith").unwrap();
-        let mut cells: Vec<_> = (0..70).map(|i| IVec3::new(i, 127, 63)).collect();
-        cells.reverse(); // Preserve caller order across regions and chunks.
-        for &p in cells.iter().step_by(3) { world.set(p, granular); }
-        let edits = world.export_edits();
-        world = small_world(64);
-        world.import_edits(edits);
-        let set = CellSet::new(cells);
-        let check = |world: &VoxelWorld| {
-            let expected: Vec<_> = set.cells.iter().enumerate().filter_map(|(i,&p)|
-                (world.get(p) == granular).then_some(i as u32)).collect();
-            let mut actual = vec![];
-            set.matching(world, |m| m == granular, &mut actual);
-            assert_eq!(actual, expected);
-        };
-        check(&world);
-        world.set(set.cells[0], AIR);
-        world.set(set.cells[1], granular);
-        check(&world);
+    fn disconnected_drill_retains_stored_output_across_restore() {
+        let mut world = small_world(128);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let sand = world.materials().require("regolith").unwrap();
+        let origin = world.center() + Vec3::Y * 160.0;
+        let id = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
+        assert_eq!(machines.inventory_add(id, sand, 5, world.materials()), 5);
+        let saved = machines.save_state();
+        machines.restore_state(&mut world, saved);
+        for _ in 0..12 { machines.tick(&mut world); }
+        assert_eq!(machines.inventory_take(id, sand, 5), 5);
     }
 
     #[test]

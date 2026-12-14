@@ -29,6 +29,7 @@ const PLATFORM: &[u8] = include_bytes!("../../../assets/models/platform.glb");
 const DECK_WIDTH_M: f32 = 5.0;
 const DECK_THICKNESS_M: f32 = 0.25;
 const PISTON_LENGTH_M: f32 = 3.0;
+const EXCAVATOR_BUCKET_REVOLUTION_S: f32 = 6.0;
 
 struct ModelPart {
     asset: Arc<ModelAsset>,
@@ -263,11 +264,12 @@ impl MachineModels {
     }
 
     fn rig_instance(&self, mut placement: Placement, rig: Option<RigPose>, build: Option<f32>, time: f32) -> Option<ModelInstance> {
-        let part = self.rigs.get(&placement.kind)?;
+        let part_kind = if placement.kind.is_excavator() { MachineKind::Excavator } else { placement.kind };
+        let part = self.rigs.get(&part_kind)?;
         let working = rig.is_some_and(|r| r.working);
         let elapsed = rig.map_or(0.0, |r| r.clock as f32 / vi_core::determinism::TICKS_PER_SECOND as f32);
         // The GLBs use +Z for the two long arms, whereas the simulation works towards -Z.
-        let offset = match placement.kind {
+        let offset = match part_kind {
             MachineKind::TunnelDrill => {
                 placement.rotation *= Quat::from_rotation_y(std::f32::consts::PI);
                 Vec3::new(0.0, 8.44, 44.45)
@@ -280,12 +282,13 @@ impl MachineModels {
             MachineKind::Collector => Vec3::ZERO,
             _ => return None,
         };
-        let mut model = part.instance(placement, 1.0, offset, elapsed);
-        match placement.kind {
+        let scale = placement.kind.excavator_scale();
+        let mut model = part.instance(placement, scale, offset * scale, elapsed);
+        match part_kind {
             MachineKind::Excavator => {
                 model.looping = false;
                 if let (None, Some(rig)) = (build, rig) {
-                    self.excavator.pose(&mut model, rig);
+                    self.excavator.pose(&mut model, rig, scale);
                 } else {
                     model.animation = Some(self.excavator.deploy);
                     model.time = build.unwrap_or(1.0) * part.asset.animations[self.excavator.deploy].duration;
@@ -369,26 +372,27 @@ impl MachineModels {
 impl ExcavatorRig {
     /// Sample the telescoping arm from the authored digging modes. Adjust pitch and
     /// reach to keep the rotating cutter on the actual layer, independently of yaw.
-    fn pose(&self, model: &mut ModelInstance, rig: RigPose) {
+    fn pose(&self, model: &mut ModelInstance, rig: RigPose, scale: f32) {
         let asset = &model.asset;
-        let reach = ((EXCAVATOR_OUTER_RADIUS_M - rig.radius_m)
+        let radius_m = rig.radius_m / scale;
+        let reach = ((EXCAVATOR_OUTER_RADIUS_M - radius_m)
             / (EXCAVATOR_OUTER_RADIUS_M - EXCAVATOR_INNER_RADIUS_M)).clamp(0.0, 1.0);
         let (clip, phase) = if reach < 0.5 {
             (self.digging[0], reach * 2.0)
         } else {
             (self.digging[1], reach * 2.0 - 1.0)
         };
-        let spin = model.time.fract() * std::f32::consts::TAU;
+        let spin = (model.time / EXCAVATOR_BUCKET_REVOLUTION_S).fract() * std::f32::consts::TAU;
         model.animation = Some(clip);
         model.time = asset.animations[clip].duration * phase;
         let pose = asset.pose(model.animation, model.time, false);
         let pivot = pose[self.arm].w_axis.truncate();
         let tip = pose[self.wheel].w_axis.truncate();
         let source = tip - pivot;
-        let radius = rig.radius_m.max(tip.x.abs());
+        let radius = radius_m.max(tip.x.abs());
         // The wheel is laterally offset from the turret axis. Aim its centre at the cut.
         let yaw = Quat::from_rotation_y(rig.yaw - (tip.x / radius).asin());
-        let target = Vec3::new(tip.x, 6.0 - rig.depth_m, (radius * radius - tip.x * tip.x).sqrt());
+        let target = Vec3::new(tip.x, 6.0 - rig.depth_m / scale, (radius * radius - tip.x * tip.x).sqrt());
         let dest = target - pivot;
         let pitch = Quat::from_rotation_arc(source.normalize(), dest.normalize());
         let turn = |q| yaw * q * yaw.inverse();
@@ -419,21 +423,23 @@ mod tests {
     #[test]
     fn excavator_hits_the_commanded_layer_without_turning_its_tracks() {
         let registry = MachineModels::new().unwrap();
-        let kind = MachineKind::Excavator;
         let origin = Vec3::new(4.0, 15.0, -20.0);
         let rotation = Quat::from_rotation_z(0.7);
-        let placement = Placement::new(kind, origin, rotation);
-        for (yaw, radius_m, depth_m) in [(0.0, 39.0, 0.0), (0.9, 30.5, 3.5), (-2.0, 23.75, 15.0)] {
-            let rig = RigPose { id: 1, kind, origin, rotation, yaw, radius_m, depth_m, working: true, clock: 10 };
-            let model = registry.rig_instance(placement, Some(rig), None, 1.0).unwrap();
-            let asset = &model.asset;
-            let pose = asset.pose_with(model.animation, model.time, false, model.pose_tweak.as_deref());
-            let wheel = pose[asset.node_index("Ковш").unwrap()].w_axis.truncate();
-            let local = rotation.inverse() * (model.transform.transform_point3(wheel) - origin) / vi_core::units::VOXELS_PER_METRE;
-            let target = Quat::from_rotation_y(yaw) * Vec3::new(0.0, 5.94 - depth_m, -radius_m);
-            assert!(local.abs_diff_eq(target, 0.01), "{local:?} vs {target:?}");
-            let track = asset.node_index("Down_L").unwrap();
-            assert!(pose[track].abs_diff_eq(asset.pose(model.animation, model.time, false)[track], 1e-4));
+        for (kind, scale) in [(MachineKind::Excavator, 0.5), (MachineKind::MiniExcavator, 0.25)] {
+            let placement = Placement::new(kind, origin, rotation);
+            for (yaw, source_radius, source_depth) in [(0.0, 39.0, 0.0), (0.9, 30.5, -3.5), (-2.0, 23.75, 15.0)] {
+                let (radius_m, depth_m) = (source_radius * scale, source_depth * scale);
+                let rig = RigPose { id: 1, kind, origin, rotation, yaw, radius_m, depth_m, working: true, clock: 10 };
+                let model = registry.rig_instance(placement, Some(rig), None, 1.0).unwrap();
+                let asset = &model.asset;
+                let pose = asset.pose_with(model.animation, model.time, false, model.pose_tweak.as_deref());
+                let wheel = pose[asset.node_index("Ковш").unwrap()].w_axis.truncate();
+                let local = rotation.inverse() * (model.transform.transform_point3(wheel) - origin) / vi_core::units::VOXELS_PER_METRE;
+                let target = Quat::from_rotation_y(yaw) * Vec3::new(0.0, 5.94 * scale - depth_m, -radius_m);
+                assert!(local.abs_diff_eq(target, 0.01), "{kind:?}: {local:?} vs {target:?}");
+                let track = asset.node_index("Down_L").unwrap();
+                assert!(pose[track].abs_diff_eq(asset.pose(model.animation, model.time, false)[track], 1e-4));
+            }
         }
     }
 
@@ -480,12 +486,13 @@ mod tests {
         let ground = |m: &ModelInstance| m.asset.posed_points(m.animation, m.time, m.looping, m.pose_tweak.as_deref())
             .into_iter().map(|p| m.transform.transform_point3(p).y).reduce(f32::min).unwrap();
         assert!(ground(&transporter).abs() < 0.1);
-        for kind in [MachineKind::TunnelDrill, MachineKind::Crusher, MachineKind::Collector, MachineKind::Excavator] {
+        for (kind, size) in [(MachineKind::TunnelDrill, 1.0), (MachineKind::Crusher, 1.0), (MachineKind::Collector, 1.0),
+            (MachineKind::Excavator, 0.5), (MachineKind::MiniExcavator, 0.25)] {
             let placement = Placement::new(kind, origin, rotation);
             let preview = registry.preview(placement).unwrap();
-            assert!(scale(&preview).abs_diff_eq(authored_scale, 1e-4));
+            assert!(scale(&preview).abs_diff_eq(authored_scale * size, 1e-4));
             assert!(ground(&preview).abs() < 0.5, "{kind:?}: {}", ground(&preview));
-            let rig = RigPose { id: 1, kind, origin, rotation, yaw: 0.0, radius_m: EXCAVATOR_OUTER_RADIUS_M, depth_m: 0.0, working: true, clock: 45 };
+            let rig = RigPose { id: 1, kind, origin, rotation, yaw: 0.0, radius_m: EXCAVATOR_OUTER_RADIUS_M * size, depth_m: 0.0, working: true, clock: 45 };
             let built = registry.rig_instance(placement, Some(rig), None, 0.0).unwrap();
             assert!(Arc::ptr_eq(&preview.asset, &built.asset));
             assert_eq!(preview.transform, built.transform);
@@ -518,6 +525,34 @@ mod tests {
         assert!((instances[2].transform.x_axis.truncate().length() - vi_machines::DRILL_MODEL_SCALE * vi_core::units::VOXELS_PER_METRE).abs() < 1e-4);
         for (placement, model) in [(compressor, &instances[0]), (drill, &instances[2])] {
             assert_eq!(registry.preview(placement).unwrap().transform, model.transform);
+        }
+    }
+
+    #[test]
+    fn animated_drill_head_axes_match_both_simulated_bores() {
+        let registry = MachineModels::new().unwrap();
+        let rotation = Quat::from_rotation_y(0.9) * Quat::from_rotation_z(0.7);
+        let placement = Placement::new(MachineKind::Drill, Vec3::new(84.0, 516.0, -42.0), rotation);
+        let scale = vi_machines::DRILL_MODEL_SCALE;
+        let up = rotation * Vec3::Y;
+        let voxels_per_metre = vi_core::units::VOXELS_PER_METRE;
+
+        for (time, depth_m) in [(0.0, 0.0), (0.13, 36.0), (0.27, 47.9)] {
+            let instances = registry.instances(std::iter::once(MachineModelPlacement {
+                placement, rig: None, drill: Some(DrillModelPose { legacy: false, scale, depth_m }),
+                platform_legs: None, site: None, build: None,
+            }), time);
+            let body = &instances[0];
+            assert!(body.animation.is_some());
+            let bones = body.asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref());
+            for (name, offset) in ["Drill_kop_L", "Drill_kop_R"].into_iter().zip(vi_machines::DRILL_HEAD_OFFSETS_M) {
+                let head = body.transform * bones[body.asset.node_index(name).unwrap()];
+                let axis = head.transform_vector3(Vec3::Y).normalize();
+                let bore = placement.origin + rotation * (offset * scale - Vec3::Y * depth_m) * voxels_per_metre;
+                let distance = (bore - head.w_axis.truncate()).cross(axis).length();
+                assert!(axis.abs_diff_eq(up, 1e-4), "{name} has a tilted axis at depth {depth_m} m");
+                assert!(distance < 1e-3, "{name} misses its bore at depth {depth_m} m by {distance} voxels");
+            }
         }
     }
 

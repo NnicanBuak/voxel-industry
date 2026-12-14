@@ -25,6 +25,7 @@
         (kind: Platform, credits: 10.0),
         (kind: Drill, credits: 1000.0),
         (kind: Excavator, credits: 1200.0),
+        (kind: MiniExcavator, credits: 600.0),
         (kind: TunnelDrill, credits: 1500.0),
         (kind: Crusher, credits: 1000.0),
         (kind: Collector, credits: 300.0),

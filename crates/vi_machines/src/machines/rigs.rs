@@ -10,7 +10,12 @@ pub const EXCAVATOR_OUTER_RADIUS_M: f32 = 39.0;
 pub const EXCAVATOR_INNER_RADIUS_M: f32 = 23.75;
 const OUTER: f32 = EXCAVATOR_OUTER_RADIUS_M;
 const INNER: f32 = EXCAVATOR_INNER_RADIUS_M;
-const DEPTH: f32 = 15.0;
+pub(super) const EXCAVATOR_DEPTH_M: f32 = 15.0;
+pub(super) const EXCAVATOR_CUTTER_HALF_M: f32 = 2.25;
+const EXCAVATOR_RAISE_M: f32 = 6.0;
+const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
+// One full revolution per simulated minute.
+const EXCAVATOR_TURN_STEP: f32 = std::f32::consts::TAU / EXCAVATOR_SWEEP_STEPS as f32;
 const ANGLE: f32 = std::f32::consts::TAU / 360.0;
 const RING_STEP_M: f32 = 3.9;
 const MOVE_INTERVAL: u8 = 3;
@@ -20,6 +25,8 @@ pub struct RigControl {
     pub turn: i8,
     pub drive: i8,
     pub dig: bool,
+    #[serde(default)]
+    pub vertical: i8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,12 +85,25 @@ impl Default for Rig {
 }
 
 impl Rig {
+    pub(super) fn new(kind: MachineKind) -> Self {
+        Self { radius_m: OUTER * kind.excavator_scale(), ..Self::default() }
+    }
+
     pub(super) fn restore_authored_geometry(&mut self, kind: MachineKind) {
-        if kind == MachineKind::Excavator && self.radius_m < INNER {
-            self.radius_m *= 5.0;
-            self.depth_m *= 5.0;
-            self.layer = self.layer.saturating_mul(5);
-        }
+        if kind != MachineKind::Excavator { return; }
+        let current_scale = kind.excavator_scale();
+        let previous_scale = if self.radius_m < INNER * current_scale {
+            0.2
+        } else if self.radius_m > OUTER * current_scale {
+            1.0
+        } else {
+            return;
+        };
+        let ratio = current_scale / previous_scale;
+        self.radius_m = (self.radius_m * ratio).clamp(INNER * current_scale, OUTER * current_scale);
+        self.depth_m *= ratio;
+        self.layer = (f32::from(self.layer) * ratio).round() as u16;
+        self.sweep = (self.sweep % 360) * (EXCAVATOR_SWEEP_STEPS / 360);
     }
 }
 
@@ -99,7 +119,7 @@ impl MachineSystem {
         };
         if !matches!(
             m.placement.kind,
-            MachineKind::Excavator | MachineKind::TunnelDrill
+            MachineKind::Excavator | MachineKind::MiniExcavator | MachineKind::TunnelDrill
         ) {
             return false;
         }
@@ -126,7 +146,7 @@ impl MachineSystem {
                 m.build_ticks_left == 0
                     && matches!(
                         m.placement.kind,
-                        MachineKind::Excavator | MachineKind::TunnelDrill
+                        MachineKind::Excavator | MachineKind::MiniExcavator | MachineKind::TunnelDrill
                     )
             })
             .filter_map(|m| {
@@ -177,7 +197,9 @@ impl Machine {
         let budget = (128 * level).min(r.room());
         let was_working = std::mem::take(&mut r.working);
         match p.kind {
-            MachineKind::Excavator => r.excavate(world, occupied, x, input, budget, voxel),
+            MachineKind::Excavator | MachineKind::MiniExcavator => {
+                r.excavate(world, occupied, x, input, budget, voxel, p.kind.excavator_scale())
+            }
             MachineKind::Collector => r.collect(world, occupied, x, budget, voxel),
             MachineKind::TunnelDrill | MachineKind::Crusher => {
                 let cmd = if p.kind == MachineKind::Crusher {
@@ -185,6 +207,7 @@ impl Machine {
                         turn: 0,
                         drive: 1,
                         dig: true,
+                        vertical: 0,
                     }
                 } else {
                     input.unwrap_or_default()
@@ -309,23 +332,34 @@ impl Rig {
         input: Option<RigControl>,
         mut budget: u32,
         voxel: f32,
+        scale: f32,
     ) {
+        let (inner, outer) = (INNER * scale, OUTER * scale);
+        let max_depth = EXCAVATOR_DEPTH_M * scale;
+        let turn = EXCAVATOR_TURN_STEP;
         if let Some(cmd) = input {
             self.yaw =
-                (self.yaw + cmd.turn.signum() as f32 * ANGLE).rem_euclid(std::f32::consts::TAU);
-            self.radius_m = (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(INNER, OUTER);
-            self.working = cmd.turn != 0 || cmd.drive != 0;
-            if !cmd.dig {
-                return;
-            }
+                (self.yaw + cmd.turn.signum() as f32 * turn).rem_euclid(std::f32::consts::TAU);
+            self.radius_m = (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(inner, outer);
+            self.depth_m = (self.depth_m - cmd.vertical.signum() as f32 * 0.05)
+                .clamp(-EXCAVATOR_RAISE_M * scale, max_depth - voxel);
+            self.working = cmd.turn != 0 || cmd.drive != 0 || cmd.vertical != 0;
         } else {
             let depth = f32::from(self.layer) * voxel;
-            if depth >= DEPTH || budget == 0 {
+            if depth >= max_depth || budget == 0 {
                 return;
             }
             self.depth_m = depth;
-            self.yaw = f32::from(self.sweep) * ANGLE;
-            self.radius_m = (OUTER - f32::from(self.ring) * RING_STEP_M).max(INNER);
+            let target = f32::from(self.sweep) * turn;
+            let delta = (target - self.yaw + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            if delta.abs() > turn + 1e-6 {
+                self.yaw = (self.yaw + delta.signum() * turn).rem_euclid(std::f32::consts::TAU);
+                self.working = true;
+                return;
+            }
+            self.yaw = target;
+            self.radius_m = (outer - f32::from(self.ring) * RING_STEP_M * scale).max(inner);
         }
         if budget == 0 {
             return;
@@ -333,8 +367,9 @@ impl Rig {
         self.working = true;
         x.rotation *= Quat::from_rotation_y(self.yaw);
         let centre = Vec3::new(0.0, -self.depth_m, -self.radius_m);
-        let lo = centre - Vec3::new(2.25, voxel, 2.25);
-        let hi = centre + Vec3::new(2.25, 0.0, 2.25);
+        let cutter = EXCAVATOR_CUTTER_HALF_M * scale;
+        let lo = centre - Vec3::new(cutter, voxel, cutter);
+        let hi = centre + Vec3::new(cutter, 0.0, cutter);
         for c in obb_cells(&x.obb(lo, hi)) {
             let Some(mined) = self.harvest(world, occupied, c, false, budget) else {
                 return;
@@ -345,15 +380,12 @@ impl Rig {
             }
         }
         if input.is_some() {
-            if self.clock % 6 == 0 {
-                self.depth_m = (self.depth_m + voxel).min(DEPTH - voxel);
-            }
             return;
         }
         self.sweep += 1;
-        if self.sweep == 360 {
+        if self.sweep == EXCAVATOR_SWEEP_STEPS {
             self.sweep = 0;
-            if self.radius_m <= INNER {
+            if self.radius_m <= inner {
                 self.layer += 1;
                 self.ring = 0;
             } else {

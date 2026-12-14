@@ -95,7 +95,7 @@ impl RewardParcel {
 }
 
 /// Buildings offered on construction turns; each has four upgrade levels.
-pub const BUILDING_ORDER: [MachineKind; 8] = [
+pub const BUILDING_ORDER: [MachineKind; 9] = [
     MachineKind::Platform,
     MachineKind::Container,
     MachineKind::Drill,
@@ -104,6 +104,7 @@ pub const BUILDING_ORDER: [MachineKind; 8] = [
     MachineKind::TunnelDrill,
     MachineKind::Crusher,
     MachineKind::Collector,
+    MachineKind::MiniExcavator,
 ];
 
 /// What a reward card shows.

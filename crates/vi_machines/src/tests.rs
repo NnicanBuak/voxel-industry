@@ -384,14 +384,16 @@ fn shallow_drills_render_while_lifting_their_first_material() {
             let sand = world.materials().require("regolith").unwrap();
             let barrier = world.materials().require("machine_hull").unwrap();
             let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-            let base = origin.floor().as_ivec3();
             let reach = vox(DRILL_BORE_M * 0.5).ceil() as i32;
-            // A thin loose deposit over an undrillable floor keeps the auger shallow.
-            for z in -reach..=reach {
-                for x in -reach..=reach {
-                    for depth in 1..=layers + 1 {
-                        let material = if depth <= layers { sand } else { barrier };
-                        world.set(base + IVec3::new(x, -depth, z), material);
+            // Put a thin loose deposit and an undrillable floor under each auger.
+            for offset in DRILL_HEAD_OFFSETS_M {
+                let base = (origin + offset / voxel_m()).floor().as_ivec3();
+                for z in -reach..=reach {
+                    for x in -reach..=reach {
+                        for depth in 1..=layers + 1 {
+                            let material = if depth <= layers { sand } else { barrier };
+                            world.set(base + IVec3::new(x, -depth, z), material);
+                        }
                     }
                 }
             }
@@ -411,15 +413,69 @@ fn shallow_drills_render_while_lifting_their_first_material() {
             if layers > 0 {
                 assert!(lifted, "{kind:?}, {layers} layers: no material lifted");
                 let reach = IVec3::splat(reach);
-                assert!(count_in_box(&world, output - reach, output + reach, |m| m == sand) > 0,
-                    "{kind:?}, {layers} layers: no material delivered");
+                assert_eq!(count_in_box(&world, output - reach, output + reach, |m| m == sand), 0);
+                assert!(machines.inventory_take(rig, sand, 1) == 1,
+                    "{kind:?}, {layers} layers: no material reached storage");
             }
         }
     }
 }
 
 #[test]
-fn tilted_drill_lays_its_output_through_its_front_face() {
+fn rotated_drill_mines_both_heads_into_one_buffer_and_leaves_the_center_intact() {
+    let mut world = small_world(128);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(4.0);
+    let rotation = Quat::from_rotation_y(0.61) * Quat::from_rotation_x(0.23);
+    let to_world = |local: Vec3| origin + rotation * local / voxel_m();
+    let cell_at = |local: Vec3| to_world(local).floor().as_ivec3();
+    let sand = world.materials().require("regolith").unwrap();
+    let rock = world.materials().require("breccia").unwrap();
+    let rubble = world.materials().get(rock).fracture_product;
+    let barrier = world.materials().require("machine_hull").unwrap();
+    let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, rotation)).unwrap();
+
+    // Keep the cutters in an isolated shallow layer so only the seeded resources can be mined.
+    let slab_center = cell_at(Vec3::NEG_Y * 0.35);
+    for z in -37..=37 {
+        for y in -15..=15 {
+            for x in -37..=37 {
+                let cell = slab_center + IVec3::new(x, y, z);
+                let local = rotation.inverse() * ((cell.as_vec3() + Vec3::splat(0.5) - origin) * voxel_m());
+                if (-0.55..=-0.25).contains(&local.y) {
+                    world.set(cell, barrier);
+                }
+            }
+        }
+    }
+
+    let first_layer = Vec3::NEG_Y * (voxel_m() * 0.5);
+    let left = cell_at(first_layer + DRILL_HEAD_OFFSETS_M[0]);
+    let right = cell_at(first_layer + DRILL_HEAD_OFFSETS_M[1]);
+    let center = cell_at(first_layer);
+    assert!(world.set(left, sand));
+    assert!(world.set(right, rock));
+    assert!(world.set(center, sand));
+
+    for _ in 0..60 {
+        machines.tick(&mut world);
+    }
+
+    assert_eq!(world.get(left), AIR);
+    assert_eq!(world.get(right), AIR);
+    assert_eq!(world.get(center), sand);
+    assert_eq!(world.grain_count(), 0, "drilled rock never became a flying grain");
+    let body = cell_at(Vec3::Y * 0.5);
+    let output = machines.inventory_at(body).unwrap().output;
+    assert_eq!(output.len(), 2);
+    assert_eq!(output.get(&sand), Some(&1));
+    assert_eq!(output.get(&rubble), Some(&1));
+    assert_eq!(machines.inventory_take(drill, sand, 1), 1);
+    assert_eq!(machines.inventory_take(drill, rubble, 1), 1);
+}
+
+#[test]
+fn tilted_drill_keeps_its_output_inside() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
@@ -435,7 +491,9 @@ fn tilted_drill_lays_its_output_through_its_front_face() {
     for _ in 0..30 {
         machines.tick(&mut world);
     }
-    assert!(granular(&world) > before, "tilted drill did not emit material");
+    assert_eq!(granular(&world), before, "tilted drill spilled material");
+    let body = (origin + rotation * Vec3::Y * vox(0.5)).floor().as_ivec3();
+    assert!(!machines.inventory_at(body).unwrap().output.is_empty());
 }
 
 /// Removes nearly the moon's whole pull (as far as the ledger's block softening allows).
@@ -717,13 +775,11 @@ fn blast_debris_lands_nearby_on_the_intact_moon_and_escapes_from_a_hollow_one() 
 }
 
 #[test]
-fn drill_stops_digging_while_its_outlet_is_covered() {
+fn drill_stops_when_full_even_with_free_space_outside() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
-    let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
-    let (front, rotation) = machines.output_block(drill).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Platform, front, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
     let body = (origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
     for _ in 0..600 {
         machines.tick(&mut world);
@@ -892,7 +948,7 @@ fn compressed_material_is_sold_at_its_full_value() {
 }
 
 #[test]
-fn drill_buffer_remains_accessible_and_fully_drains_when_output_is_free() {
+fn drill_buffer_only_drains_on_collection() {
     let mut world = small_world(128);
     let materials = world.materials().clone();
     let sand = materials.require("regolith").unwrap();
@@ -904,11 +960,13 @@ fn drill_buffer_remains_accessible_and_fully_drains_when_output_is_free() {
     assert_eq!(machines.inventory_at(cell).unwrap().output[&sand], 5);
     assert_eq!(machines.inventory_take(id, sand, 2), 2);
     for _ in 0..9 { machines.tick(&mut world); }
-    assert!(machines.inventory_at(cell).unwrap().output.is_empty());
+    assert_eq!(machines.inventory_at(cell).unwrap().output[&sand], 3);
     let (output, _) = machines.output_block(id).unwrap();
     let center = output.floor().as_ivec3();
     let reach = IVec3::splat(vox(DRILL_BORE_M * 0.5) as i32);
-    assert_eq!(count_in_box(&world, center - reach, center + reach, |m| m == sand), 3);
+    assert_eq!(count_in_box(&world, center - reach, center + reach, |m| m == sand), 0);
+    assert_eq!(machines.inventory_take(id, sand, 3), 3);
+    assert!(machines.inventory_at(cell).unwrap().output.is_empty());
 }
 
 #[test]

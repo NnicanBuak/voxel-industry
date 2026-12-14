@@ -53,17 +53,19 @@ impl Game {
 
     pub(super) fn rig_input(&mut self, input: &FrameInput) -> Option<InventoryAction> {
         let op = self.operator.as_mut()?;
-        if self.machines.rig_pose(op.id).is_none() {
+        let Some(pose) = self.machines.rig_pose(op.id) else {
             self.operator = None;
             return None;
-        }
+        };
         op.orbit -= input.movement.look.x;
         op.elevation = (op.elevation + input.movement.look.y).clamp(-0.15, 1.35);
-        Some(InventoryAction::ControlRig {
-            id: op.id,
-            turn: -input.movement.right.round() as i8,
-            drive: input.movement.forward.round() as i8,
-            dig: input.primary,
+        let turn = -input.movement.right.round() as i8;
+        let drive = input.movement.forward.round() as i8;
+        Some(if pose.kind.is_excavator() {
+            let vertical = input.movement.jump as i8 - input.movement.crouch as i8;
+            InventoryAction::ControlExcavator { id: op.id, turn, drive, vertical }
+        } else {
+            InventoryAction::ControlRig { id: op.id, turn, drive, dig: input.primary }
         })
     }
 

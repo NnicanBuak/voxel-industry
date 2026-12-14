@@ -83,29 +83,35 @@ HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=
 ## Rules v4 reference
 
 The original v3 simulation at 6963846 reproduced all 13 v3 rows. An isolated
-control with only RAIL_SCALE, BUILDING_SCALE, DRILL_MODEL_SCALE and DRILL_BORE_M
-set to 1.0 and SIMULATION_RULES_VERSION set to 4 reproduced all 13 rows below
-including every subsystem, independently of the model, pose and save changes.
+control with RAIL_SCALE, BUILDING_SCALE, DRILL_MODEL_SCALE and DRILL_BORE_M
+set to 1.0, SIMULATION_RULES_VERSION set to 4 and the old output branch
+disabled was first checked with a single bore. Translating its samples and
+pickup windows to x = 0.002414 m, z = ±2.442906 m reproduced the twin-head
+behavior. Adding the mini excavator to the granted building set and upgrade
+order changed only the machine and total hashes at all 13 checkpoints.
+This control reproduced the reference below without the new rig behavior,
+model transforms or save migration.
 Each scenario places a larger drill. Its hull and bore affect world edits,
 granular activity, body mass, machine state and tool interactions. The rail
 scenario also changes container footprints, port positions and cart motion.
-Meteor hashes are identical throughout. Individual grains differ only at rail
-tick 200. The v3 reference is retained for comparison.
+Meteor hashes are identical throughout. Before adding the second head,
+retaining output alone changed eight checkpoints, starting after tick 30.
+The v3 reference is retained for comparison.
 
 ```text
-HASH scenario_90 tick=30 voxels=86a39bb16f16b173 granular=0f757c1198ba5922 grains=1eeddb94483008b6 body=ef57783688bac598 machines=463c7dbb9c629941 tools=dca3b2f0b76ef3c2 meteors=8ab10b85cd895005 total=a9a6ff7ca2f4ae46
-HASH scenario_90 tick=60 voxels=d7e14ff2b3b4a49b granular=5d1afd18b24f4e58 grains=1eeddb94483008b6 body=2464a7b977ad7083 machines=25003bedcd6c8a0d tools=57a3ec07b40317a2 meteors=cdce56bdac710cf5 total=f0554ef8ae44ee65
-HASH scenario_90 tick=90 voxels=9074f494519d6b7b granular=59bb6a6d95df302c grains=1eeddb94483008b6 body=63d898db9ad0c58d machines=0cedbca7d67fcd59 tools=1019ef5718153f51 meteors=72a4ded2195365bb total=edba70b85a322f31
-HASH scenario_budget7_60 tick=20 voxels=f53309b55deb871b granular=61f5fc9333b0f55e grains=1eeddb94483008b6 body=8ca67e936f68947a machines=89c4f0a8ed08b2aa tools=a308e7b1d703a527 meteors=a68829a8a2d2ca72 total=f8cb2a0514aa62c4
-HASH scenario_budget7_60 tick=40 voxels=be71bb684566e293 granular=4fb1e88547f6af73 grains=1eeddb94483008b6 body=04590ed4882ba872 machines=c1ebb41279ae6196 tools=f428d68cd12d3b3a meteors=1f80a543d4dfda57 total=8fa77b5db3eee539
-HASH scenario_budget7_60 tick=60 voxels=39897d41cf366ecf granular=305ff67dea01a300 grains=1eeddb94483008b6 body=c9cb396ea4b9f35f machines=9ee9f274b564817f tools=60030836618cb9eb meteors=cdce56bdac710cf5 total=1ab70df02a825370
-HASH throw_45 tick=15 voxels=fd947395246fdb76 granular=a2e01be960f5efbf grains=1eeddb94483008b6 body=b953e6245aa977b2 machines=342e8484142d3f00 tools=8e35f803c2c44c15 meteors=c96b246aec10dfd7 total=11d32f7c447e98e6
-HASH throw_45 tick=30 voxels=86a39bb16f16b173 granular=0f757c1198ba5922 grains=1eeddb94483008b6 body=ef57783688bac598 machines=463c7dbb9c629941 tools=dca3b2f0b76ef3c2 meteors=8ab10b85cd895005 total=a9a6ff7ca2f4ae46
-HASH throw_45 tick=45 voxels=bb46fafac1e7d295 granular=c8a1d09924f78720 grains=1eeddb94483008b6 body=d6feb45c65baa66f machines=d005cb0df848c1e5 tools=5423f91fdfbf0f95 meteors=b5edba8ab8c057e9 total=bc8963960ef4304e
-HASH rail_200 tick=50 voxels=e3c6951898c2ed8a granular=2b7f96e11a202bec grains=1eeddb94483008b6 body=9ec278dadb5b7b88 machines=b652c9538ce46cbc tools=bbe74f7ff26a4ffa meteors=ebc7a95d4d7cbe1a total=21237e48c267cc1d
-HASH rail_200 tick=100 voxels=3e477fcf1beb9b2a granular=ff3d74515bb134da grains=1eeddb94483008b6 body=ceb61b0390fd1729 machines=a4e8e4d9fd6c2f6c tools=2c3cfc83a1c9d999 meteors=7606f7af841484ae total=4053b77860dc91fe
-HASH rail_200 tick=150 voxels=b77f292ef43e2c94 granular=7e141ee31322a5a3 grains=1eeddb94483008b6 body=e06019d91bfeaf17 machines=293ff29492108ced tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=3da428b7d9817f61
-HASH rail_200 tick=200 voxels=e37b475aa6fe3a7a granular=44ec355f9a065f26 grains=6cf09dcff79d44b3 body=e2b15610abe5604d machines=28bd5176fbc6fc30 tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=599d6c784faceb53
+HASH scenario_90 tick=30 voxels=4aa877365f60e23a granular=6c76821a00a7eef4 grains=1eeddb94483008b6 body=122f5cbf712e640c machines=7a0d7e4918d5ef06 tools=8436c70efec0c44e meteors=8ab10b85cd895005 total=e027a32e4203f486
+HASH scenario_90 tick=60 voxels=4e3ec23717c1f0c1 granular=4599925e88947dc0 grains=1eeddb94483008b6 body=4b6e4dd004b8756f machines=7911afbde41e5b90 tools=2e6317e49b610db6 meteors=cdce56bdac710cf5 total=2e4472e0265abe91
+HASH scenario_90 tick=90 voxels=c207440d5c77bf3c granular=d21ec543c6726c77 grains=1eeddb94483008b6 body=1570d109d6aaecbe machines=d40179a7a249e2ad tools=0000a1a475427a03 meteors=72a4ded2195365bb total=7b8297e5b242e2fa
+HASH scenario_budget7_60 tick=20 voxels=6654ecbc84a3eb65 granular=aa5489b6641b4921 grains=1eeddb94483008b6 body=16164c4171c2a734 machines=819d9bc4517cedc6 tools=244a497084b8912a meteors=a68829a8a2d2ca72 total=d427e54c2a977737
+HASH scenario_budget7_60 tick=40 voxels=7e7e49ca94f3e983 granular=7f628137bcee185e grains=1eeddb94483008b6 body=149530fb2e46061d machines=2277afcd05bf9f01 tools=46b0389e413d28f5 meteors=1f80a543d4dfda57 total=8fdd4b474348f5c2
+HASH scenario_budget7_60 tick=60 voxels=ce94f3919bcbfedc granular=a305069d99497cdc grains=1eeddb94483008b6 body=5da3787616f57749 machines=5ad9317422ed1082 tools=6b3365e993e8e879 meteors=cdce56bdac710cf5 total=e529212df6f3e188
+HASH throw_45 tick=15 voxels=abc2853e3d6ec02e granular=6f4dce7326ec2534 grains=1eeddb94483008b6 body=ca27f7b1729e6883 machines=0f12974a19a887cc tools=9f247c179f52c258 meteors=c96b246aec10dfd7 total=7b5b64593f94e073
+HASH throw_45 tick=30 voxels=4aa877365f60e23a granular=6c76821a00a7eef4 grains=1eeddb94483008b6 body=122f5cbf712e640c machines=7a0d7e4918d5ef06 tools=8436c70efec0c44e meteors=8ab10b85cd895005 total=e027a32e4203f486
+HASH throw_45 tick=45 voxels=1d6ed8853c764f72 granular=b356918c1ac0f39f grains=1eeddb94483008b6 body=785ff2132bf138cb machines=26b612c552cc91e4 tools=4b0d003cdfe9456e meteors=b5edba8ab8c057e9 total=6c1d97131c853600
+HASH rail_200 tick=50 voxels=839be4b376089794 granular=40b595e582f1fb6a grains=1eeddb94483008b6 body=88194a08b60b8b75 machines=d36e06a114718258 tools=34a76954e4c38395 meteors=ebc7a95d4d7cbe1a total=59707280fa3725b1
+HASH rail_200 tick=100 voxels=b4e9391a9de567c9 granular=ba4b7b2b1c48626d grains=1eeddb94483008b6 body=2352a3835be5c5eb machines=662db8069e0d64c3 tools=726aaae634159e28 meteors=7606f7af841484ae total=95a5db3acb7e6d65
+HASH rail_200 tick=150 voxels=6f06f1fb45172735 granular=2c1ebadae9c31ec2 grains=1eeddb94483008b6 body=1d14fb4168da2128 machines=4a04c9fd9ef737b4 tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=dc172f1dda18cd99
+HASH rail_200 tick=200 voxels=efad88af70510eb0 granular=4e4c84d811cbccb5 grains=857732550d5d427d body=570520aded9ef701 machines=4872d2d9d1edc894 tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=7edc34e9fa342995
 ```
 
 ## Эталон для правил версии 3

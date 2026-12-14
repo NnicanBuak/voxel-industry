@@ -593,7 +593,7 @@ fn building_name(kind: MachineKind) -> &'static str {
 
 fn machine_description(kind: MachineKind) -> &'static str {
     match kind {
-        MachineKind::Excavator => "Без оператора снимает грунт вокруг себя по слоям. [E] Управлять",
+        MachineKind::Excavator | MachineKind::MiniExcavator => "Снимает грунт автоматически. [E] Управлять",
         MachineKind::TunnelDrill => "Прокладывает тоннель под управлением игрока. [E] Управлять",
         MachineKind::Crusher => "Автоматически проходит тоннель и оставляет освещение.",
         MachineKind::Collector => "Собирает ресурсы в воронку и передаёт их на рельсы.",
@@ -1856,8 +1856,11 @@ pub fn draw(
             if let Some(rig) = controlled {
                 hud_frame().show(ui, |ui| {
                     ui.strong(rig.kind.display_name());
-                    let drive = if rig.kind == MachineKind::Excavator { "Вылет ковша" } else { "Ход" };
-                    ui.label(format!("W/S  {drive}     A/D  Поворот     ЛКМ  Копать     E  Выйти"));
+                    if rig.kind.is_excavator() {
+                        ui.label("W/S  Вылет ковша     A/D  Поворот     Space/Ctrl  Поднять/опустить     E  Выйти");
+                    } else {
+                        ui.label("W/S  Ход     A/D  Поворот     ЛКМ  Копать     E  Выйти");
+                    }
                 });
             } else {
                 hand_toolbar(ui, game, &mut actions);

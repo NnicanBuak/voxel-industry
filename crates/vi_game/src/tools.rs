@@ -532,6 +532,7 @@ pub(crate) enum InventoryAction {
     Machine { id: u32, material: MaterialId, count: u32, to_machine: bool, slot: CarrySlot },
     Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
     ControlRig { id: u32, turn: i8, drive: i8, dig: bool },
+    ControlExcavator { id: u32, turn: i8, drive: i8, vertical: i8 },
     #[cfg(any(debug_assertions, test))]
     Debug(crate::debug_console::WorldCommand),
 }
@@ -655,7 +656,10 @@ impl Toolbelt {
                 }
             }
             InventoryAction::ControlRig { id, turn, drive, dig } => {
-                machines.control_rig(id, vi_machines::RigControl { turn, drive, dig });
+                machines.control_rig(id, vi_machines::RigControl { turn, drive, dig, vertical: 0 });
+            }
+            InventoryAction::ControlExcavator { id, turn, drive, vertical } => {
+                machines.control_rig(id, vi_machines::RigControl { turn, drive, vertical, dig: true });
             }
             InventoryAction::RemoveRailCart { id } => {
                 self.message = Some(match machines.remove_rail_cart(id) {
@@ -3516,7 +3520,7 @@ mod tests {
         let mut ui = full_kit();
         let mut sim = full_kit();
         let config = ProgressionConfig::load_default().unwrap();
-        for kind in [MachineKind::Excavator, MachineKind::TunnelDrill, MachineKind::Crusher, MachineKind::Collector] {
+        for kind in [MachineKind::Excavator, MachineKind::MiniExcavator, MachineKind::TunnelDrill, MachineKind::Crusher, MachineKind::Collector] {
             let tool = Tool::Build(kind);
             assert!(config.building_price(kind).is_some_and(|price| price.is_finite() && price > 0.0));
             assert_eq!(ui.build_tools().filter(|&entry| entry == tool).count(), 1);
