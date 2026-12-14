@@ -29,13 +29,13 @@
     },
     {
       "id": "NATIVE-GAME-UI",
-      "goal": "Evaluate and adopt a declarative retained native UI for player-facing HUD and menus, inspired by Unity UI Toolkit, with reusable components and separate styles.",
-      "note": "Framework choice pending. Compare Bevy UI/BSN and compatible markup plugins in a representative slice; preserve custom renderer and existing UI behavior. No webview or full web engine."
+      "goal": "Adopt native Bevy UI for player-facing HUD and menus with declarative reusable components and required data bindings.",
+      "note": "Framework selected: Bevy UI. Prove a representative slice with live bindings, input, command dispatch and custom renderer overlay. No mandatory HTML/CSS templates or web tooling."
     },
     {
       "id": "BEVY-UTILITIES",
-      "goal": "Evaluate useful existing Bevy asset, model/animation, audio and tooling integrations individually.",
-      "note": "Prefer reusable standard functionality; retain working specialized code and require demonstrated benefit and parity before replacement."
+      "goal": "Integrate the approved standard Bevy utilities in complete verified slices.",
+      "note": "See the target integration table in docs/bevy-migration/PLAN.md; preserve specialized systems, avoid unnecessary rewrites, validate compatibility and parity."
     }
   ]
 }

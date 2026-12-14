@@ -14,20 +14,39 @@ The old wholesale Bevy migration plan is superseded. The audited 13 Dec main sti
 - Preserve save DTOs and replay compatibility; version intentional rule changes and verify expected changes. Keep the existing worker/tick protocol and optimized domain algorithms unless a measured or architectural reason justifies changing them. Follow [determinism](../determinism.md).
 - Plan migration by complete vertical slices with clear ownership, actual execution path, no hidden duplicate implementation, and explicit acceptance. Prototype commands or machine models are not production-complete mechanics.
 
-## Selective Bevy integration
+## Adopt useful Bevy infrastructure
 
-- Adopt ECS components, systems, hierarchy, transforms, typed commands and object lifecycle as the shared game-object foundation. Evaluate Bevy reflection, scene templates, asset handles/hot reload, picking, gizmos, input and state utilities as needs arise; do not activate unused plugins just because they exist.
-- Prefer evaluating Bevy's asset management, glTF loading, animation graphs/skinning and audio (including spatial audio) to avoid maintaining generic implementations unnecessarily. Existing game-specific animation logic, geometry/material semantics, voxel lighting, reflections and custom rendering remain valid. Model loading and animation evaluation are separate from drawing; validate an adapter to the existing renderer before replacing any working path. Preserve specialized audio behaviors and verify parity before retiring code.
-- Evaluate the community `bevy_console` 0.19 (Bevy 0.20 / bevy_egui 0.43) for history, completion, help and parsing. It is not a built-in Bevy console. Keep game commands independent of its UI and dispatch authoritative operations through the same deterministic boundary. [Console documentation](https://docs.rs/crate/bevy_console/0.19.0).
-- Scope each integration independently. A working old subsystem is not a migration failure; replace it only when the improvement justifies the cost and regression risk.
+The following are approved target integrations, not claims of existing implementation. Migrate each in a complete, verified slice; avoid replacing working specialized algorithms just for framework uniformity.
 
-## Player-facing UI direction
+| Concern | Target |
+| --- | --- |
+| Game objects | Bevy ECS entities, components, systems, hierarchy and lifecycle |
+| Transforms and cameras | Bevy transforms, hierarchy and camera infrastructure; preserve custom camera behavior and renderer |
+| Assets | Bevy asset handles, loaders, lifecycle and hot reload |
+| Models | Bevy glTF/scene loading; adapt model data to the existing renderer |
+| Animation | Bevy animation, skeletons and blending; retain game-specific procedural animation and custom rendering |
+| Sound | Bevy audio, playback and spatial audio; preserve existing game-specific sound behavior |
+| Inspection and editing | Bevy reflection, scene utilities and picking for suitable game objects |
+| Diagnostics | Bevy gizmos and logging; retain egui development tools where useful |
+| Input and application | Bevy input, events/messages, states and window integration; use Bevy's winit integration where it simplifies the application |
+| Player-facing UI | Native Bevy UI with declarative reusable component composition and data bindings |
+| Developer console | Community bevy_console plugin with typed commands, help, history and completion |
 
-Redesign the existing egui HUD and menus towards a native, retained, declarative UI inspired by Unity UI Toolkit (UXML/USS/UIDocument): hierarchical UI templates, reusable components, separate theme/style and layout, Rust event handlers and data bindings. CSS-like flex/grid layout and responsive scaling are desired. No embedded browser, JavaScript runtime or full HTML/CSS compatibility requirement. Keep egui for development tools, diagnostics and the console when useful; do not rewrite their UI for stylistic consistency.
+Keep game/session rules in the existing game/domain layer rather than forcing everything into ECS. Keep custom voxel storage and streaming, world generation, voxel and model rendering, ray tracing, lighting, materials simulation, lunar physics, deterministic rules and saves. No ECS entity per voxel. Bevy asset loading and animation evaluation do not imply replacing model drawing or lighting. Validate adapters and parity before retiring existing code.
 
-Evaluate native Bevy UI with BSN templates and reusable widgets first. Bevy 0.20 has CSS-inspired flex/grid layout, native widgets and editor-oriented Feathers; its first-party file-based hot-reloadable BSN format is still roadmap work in the 0.20 release. [Bevy UI](https://docs.rs/bevy/0.20.1/bevy/ui/), [0.20 release notes](https://bevy.org/news/bevy-0-20/). If separate editable markup and style files are materially useful, evaluate `bevy_markup` 0.9 (Bevy 0.20, native entities from HTML/CSS, hot reload; early unstable API) or `bevy_hui` 0.8 (component templates). Do not implement a new browser or template engine before testing suitable existing options. [bevy_markup](https://docs.rs/crate/bevy_markup/0.9.0), [bevy_hui](https://github.com/Lommix/bevy_hui), [Unity UI Toolkit reference](https://docs.unity.com/en-us/engine/6000.7/manual/uitoolkits/uielements/introduction-ui-toolkit).
+Use [bevy_console 0.19](https://docs.rs/crate/bevy_console/0.19.0) as the current compatible candidate (Bevy 0.20 / bevy_egui 0.43); confirm actual dependency compatibility at implementation. It is not built into Bevy. Its UI and parser must call the common game command API, not mutate authoritative state directly.
 
-Before selecting the UI stack, verify a small representative in-game slice (inventory or settings) with reusable styled elements, keyboard/mouse focus, scroll, layout scaling, dynamic state binding, localization, and correct overlay/input capture on the custom renderer. Check feature dependencies, maintenance, hot reload if needed, and frame cost. Keep gameplay mutations in the command layer, not UI callbacks. Replace menus/HUD in accepted vertical slices; preserve existing functionality and startup/shader-error handling. Framework selection is pending; no dependency or runtime change is implied by this document.
+Use additional standard Bevy utilities when they offer concrete benefit; avoid unused plugins. If a target integration conflicts with specialized behavior or causes a meaningful regression, preserve the current behavior, record the blocker and propose an adapter or alternative rather than silently dropping the target.
+
+## Player-facing UI: native Bevy UI
+
+Native [Bevy UI](https://docs.rs/bevy/0.20.1/bevy/ui/) is the selected stack for redesigning the existing egui HUD and menus. Use declarative hierarchical component composition, reusable widgets, native layout (flex/grid), consistent themes and responsive scaling. Unity UI Toolkit is an inspiration for architecture and maintainability, not a file-format specification.
+
+- Data bindings are required: UI derives its displayed values from ECS components/resources or read-only domain projections. Update affected widgets when the underlying state changes; use typed actions/commands for mutations. Avoid duplicating authoritative state in widgets or scattering manual label updates. Support input focus, accessibility where supported, localization and validation.
+- Use native Rust/Bevy UI composition and existing Bevy facilities first. BSN may be used where supported and helpful; separate HTML/XML templates, CSS files, web-style tooling, custom template engines and a browser runtime are not required. Do not spend a task comparing HTML markup frameworks or reproducing web development unless explicitly requested.
+- Keep egui for developer diagnostics, editor tools and the console when useful. Migrate player-facing HUD and menus in complete slices, preserving startup/shader-error handling and existing functionality.
+
+First prove a representative real in-game slice (inventory or settings): reusable components, live bindings, command dispatch, focus, scroll, layout scaling, localization, and correct overlay/input capture with the custom renderer. Verify frame cost and regression behavior; remove the corresponding obsolete UI only after acceptance. This is a target, not a claim that the UI has already been migrated.
 
 ## Proposed acceptance for the sandbox foundation
 
