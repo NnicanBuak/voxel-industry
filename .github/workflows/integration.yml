@@ -27,7 +27,7 @@ jobs:
 
   integration:
     name: Integration tests
-    needs: completion
+    # Tests provide evidence for acceptance; they must run before the gate passes.
     runs-on: macos-15
     timeout-minutes: 45
     steps:
