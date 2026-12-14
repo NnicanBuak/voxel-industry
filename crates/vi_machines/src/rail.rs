@@ -10,8 +10,7 @@ use crate::machines::PortKind;
 use crate::rail_geometry::{RailAnchor, RailMode, RailPath};
 
 pub const CART_CAPACITY: u32 = 64;
-/// Scaled with the rails so travel time between ports is unchanged.
-pub const CART_SPEED_M_S: f32 = 2.0 * RAIL_SCALE;
+pub const CART_SPEED_M_S: f32 = 2.0;
 pub const CART_SPACING_M: f32 = 0.35 * RAIL_SCALE;
 pub const DEPOT_CAPACITY: usize = 4;
 pub const PARKING_PROGRESS_M: f32 = 0.38 * RAIL_SCALE;
@@ -123,7 +122,42 @@ pub struct RailCart {
 pub enum RailCartPhase { Travelling, Waiting, Entering { progress_m: f32 }, Parked { slot: u8 }, Turnaround { progress_m: f32 } }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct SavedSection { id: u32, from: RailEndpoint, to: RailEndpoint, a: RailAnchor, b: RailAnchor, mode: RailMode }
+struct SavedSection { id: u32, from: RailEndpoint, to: RailEndpoint, a: RailAnchor, b: RailAnchor, mode: SavedRailMode }
+
+/// Keep the original three discriminants used in rail save sections.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum SavedRailMode {
+    Auto,
+    Straight,
+    Corner,
+    AuthoredAuto,
+    AuthoredStraight,
+    AuthoredCorner,
+}
+
+impl SavedRailMode {
+    fn new(mode: RailMode, legacy: bool) -> Self {
+        match (mode, legacy) {
+            (RailMode::Auto, true) => Self::Auto,
+            (RailMode::Straight, true) => Self::Straight,
+            (RailMode::Corner, true) => Self::Corner,
+            (RailMode::Auto, false) => Self::AuthoredAuto,
+            (RailMode::Straight, false) => Self::AuthoredStraight,
+            (RailMode::Corner, false) => Self::AuthoredCorner,
+        }
+    }
+
+    fn geometry(self) -> (RailMode, bool) {
+        match self {
+            Self::Auto => (RailMode::Auto, true),
+            Self::Straight => (RailMode::Straight, true),
+            Self::Corner => (RailMode::Corner, true),
+            Self::AuthoredAuto => (RailMode::Auto, false),
+            Self::AuthoredStraight => (RailMode::Straight, false),
+            Self::AuthoredCorner => (RailMode::Corner, false),
+        }
+    }
+}
 
 /// Separate save section; does not alter the legacy machine encoding.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -159,15 +193,16 @@ impl RailSystem {
     pub(crate) fn allocate_id(&mut self) -> u32 { self.next_id = self.next_id.max(1); let id = self.next_id; self.next_id += 1; id }
     pub(crate) fn save(&self) -> RailSave {
         RailSave {
-            sections: self.sections.iter().map(|s| SavedSection { id: s.id, from: s.from, to: s.to, a: s.anchors.0, b: s.anchors.1, mode: s.mode }).collect(),
+            sections: self.sections.iter().map(|s| SavedSection { id: s.id, from: s.from, to: s.to, a: s.anchors.0, b: s.anchors.1, mode: SavedRailMode::new(s.mode, s.path.uses_legacy_geometry()) }).collect(),
             supports: self.supports.clone(), turnarounds: self.turnarounds.clone(), carts: self.carts.clone(), next_id: self.next_id,
         }
     }
     pub(crate) fn restore(save: RailSave, voxel_m: f32) -> Result<Self, RailBuildError> {
         let mut sections = Vec::with_capacity(save.sections.len());
         for s in save.sections {
-            let path = RailPath::between(s.a, s.b, s.mode, voxel_m).ok_or(RailBuildError::InvalidGeometry)?;
-            sections.push(RailSection { id: s.id, from: s.from, to: s.to, path, anchors: (s.a, s.b), mode: s.mode });
+            let (mode, legacy) = s.mode.geometry();
+            let path = RailPath::restore(s.a, s.b, mode, voxel_m, legacy).ok_or(RailBuildError::InvalidGeometry)?;
+            sections.push(RailSection { id: s.id, from: s.from, to: s.to, path, anchors: (s.a, s.b), mode });
         }
         if save.carts.iter().any(|c| !c.distance_m.is_finite() || !sections.iter().any(|s| s.id == c.section && (0.0..=s.path.len_m()).contains(&c.distance_m)) || c.cargo.values().map(|&n| n as u64).sum::<u64>() > CART_CAPACITY as u64 ||
             match c.phase { RailCartPhase::Parked { slot } => slot as usize >= DEPOT_CAPACITY, RailCartPhase::Entering { progress_m } | RailCartPhase::Turnaround { progress_m } => !progress_m.is_finite() || progress_m < 0.0, _ => false }) { return Err(RailBuildError::InvalidEndpoint); }
@@ -221,6 +256,18 @@ impl RailSystem {
     }
     pub(crate) fn connected(&self, endpoint: RailEndpoint) -> bool {
         self.sections.iter().any(|s| s.from == endpoint || s.to == endpoint)
+    }
+
+    pub(crate) fn connected_anchor(&self, endpoint: RailEndpoint) -> Option<RailAnchor> {
+        self.sections.iter().find_map(|section| {
+            if section.from == endpoint {
+                Some(section.anchors.0)
+            } else if section.to == endpoint {
+                Some(section.anchors.1)
+            } else {
+                None
+            }
+        })
     }
 
     fn end(&self, id: u32, end: u8) -> Option<RailEndpoint> {

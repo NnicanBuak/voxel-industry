@@ -8,8 +8,11 @@ use vi_core::units::RAIL_SCALE;
 pub const PORT_REACH_M: f32 = 0.90 * RAIL_SCALE;
 /// Height of the rail axis above the machine origin, in metres.
 pub const PORT_AXIS_M: f32 = 0.47 * RAIL_SCALE;
+/// Root-node scale of the turnaround export.
+pub const TURNAROUND_SCALE: f32 = 2.894_317_6;
+const LEGACY_CORNER_RADIUS_M: f32 = 0.226_932_1;
 /// Radius of the authored quarter turn, metres.
-pub const CORNER_RADIUS_M: f32 = 0.226_932_1 * RAIL_SCALE;
+pub const CORNER_RADIUS_M: f32 = LEGACY_CORNER_RADIUS_M * RAIL_SCALE;
 /// Longest single section, metres.
 pub const MAX_LENGTH_M: f32 = 20.0;
 /// Steepest allowed incline, degrees.
@@ -60,20 +63,32 @@ mod tests {
 
     #[test]
     fn rail_dimensions_match_authored_metres() {
-        assert_eq!(RAIL_SCALE, 1.0);
-        assert_eq!(PORT_REACH_M, 0.90);
-        assert_eq!(PORT_AXIS_M, 0.47);
-        assert_eq!(CORNER_RADIUS_M, 0.226_932_1);
-        assert_eq!(crate::rail::CART_SPACING_M, 0.35);
-        assert_eq!(crate::rail::PARKING_PROGRESS_M, 0.38);
+        assert!((PORT_REACH_M - 2.609_456).abs() < 1e-6);
+        assert!((PORT_AXIS_M - 1.362_715_7).abs() < 1e-6);
+        assert!((CORNER_RADIUS_M - 0.657_965_84).abs() < 1e-6);
+        assert!((crate::rail::CART_SPACING_M - 1.014_788_3).abs() < 1e-6);
+        assert!((crate::rail::PARKING_PROGRESS_M - 1.101_770_2).abs() < 1e-6);
         let a = anchor(Vec3::ZERO, Vec3::Z);
-        for (factor, valid) in [(1.0, true), (1.5, true), (3.0, true), (2.5, false)] {
-            let radius = CORNER_RADIUS_M * factor / 0.1;
+        for (radius_m, builds, restores) in [
+            (CORNER_RADIUS_M, true, false),
+            (LEGACY_CORNER_RADIUS_M, false, true),
+            (LEGACY_CORNER_RADIUS_M * 1.5, false, true),
+            (LEGACY_CORNER_RADIUS_M * 3.0, false, true),
+            (LEGACY_CORNER_RADIUS_M * 2.5, false, false),
+        ] {
+            let radius = radius_m / 0.1;
             let b = anchor(Vec3::new(radius, 0.0, radius), -Vec3::X);
             let path = RailPath::between(a, b, RailMode::Corner, 0.1);
-            assert_eq!(path.is_some(), valid);
+            assert_eq!(path.is_some(), builds);
             if let Some(path) = path {
-                assert_eq!(path.authored_corner().is_some(), factor == 1.0);
+                assert!(path.authored_corner().is_some());
+            }
+            let path = RailPath::restore(a, b, RailMode::Corner, 0.1, true);
+            assert_eq!(path.is_some(), restores);
+            if let Some(path) = path {
+                assert!((path.len_m() - radius_m * std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+                assert!(path.authored_corner().is_none());
+                assert!(path.uses_legacy_geometry());
             }
         }
     }
@@ -200,6 +215,15 @@ mod tests {
     }
 
     #[test]
+    fn legacy_orthogonal_section_keeps_its_original_corner_radius() {
+        let a = anchor(Vec3::ZERO, Vec3::Z);
+        let b = anchor(Vec3::new(40.0, 0.0, 60.0), -Vec3::X);
+        let path = RailPath::restore(a, b, RailMode::Straight, 0.1, true).unwrap();
+        let expected = 10.0 - (2.0 - std::f32::consts::FRAC_PI_2) * LEGACY_CORNER_RADIUS_M;
+        assert!((path.len_m() - expected).abs() < 1e-4);
+    }
+
+    #[test]
     fn orthogonal_ports_connect_with_straight_arms() {
         let a = anchor(Vec3::ZERO, Vec3::Z);
         let b = anchor(Vec3::new(40.0, 0.0, 60.0), -Vec3::X);
@@ -249,6 +273,7 @@ pub struct RailPath {
     poses: Arc<[RailPose]>,
     distances: Arc<[f32]>,
     authored_corner: Option<RailPose>,
+    legacy_geometry: bool,
 }
 
 fn rotation(forward: Vec3, up: Vec3) -> Option<Quat> {
@@ -294,17 +319,31 @@ impl RailPath {
     /// Constructs a section with outward-facing handles, in world voxels.
     /// Rejects degenerate routes, sections over 20 m and inclines over 20°.
     pub fn between(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32) -> Option<Self> {
-        let diagnosis = Self::diagnose(a, b, mode, voxel_m);
+        Self::restore(a, b, mode, voxel_m, false)
+    }
+
+    pub(crate) fn restore(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32, legacy: bool) -> Option<Self> {
+        let diagnosis = Self::diagnose_with_geometry(a, b, mode, voxel_m, legacy);
         if diagnosis.violation.is_some() {
             None
         } else {
-            diagnosis.path
+            let mut path = diagnosis.path?;
+            path.legacy_geometry = legacy;
+            Some(path)
         }
+    }
+
+    pub(crate) fn uses_legacy_geometry(&self) -> bool {
+        self.legacy_geometry
     }
 
     /// Same rules as [`Self::between`], but keeps the route it would have built and
     /// reports the first offence instead of discarding everything.
     pub fn diagnose(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32) -> RailDiagnosis {
+        Self::diagnose_with_geometry(a, b, mode, voxel_m, false)
+    }
+
+    fn diagnose_with_geometry(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32, legacy: bool) -> RailDiagnosis {
         let nothing = RailDiagnosis { path: None, violation: None };
         if !voxel_m.is_finite()
             || voxel_m <= 0.0
@@ -328,7 +367,7 @@ impl RailPath {
         };
         let f1 = -back;
         let mut fault: Fault = None;
-        let path = Self::trace(a, b, mode, voxel_m, [f0, f1, up0, up1], &mut fault);
+        let path = Self::trace(a, b, mode, voxel_m, [f0, f1, up0, up1], &mut fault, legacy);
         let chord_m = chord * voxel_m;
         let path_m = path.as_ref().map_or(chord_m, Self::len_m);
         if chord_m > MAX_LENGTH_M || path_m > MAX_LENGTH_M + 1e-4 {
@@ -358,13 +397,15 @@ impl RailPath {
         voxel_m: f32,
         [f0, f1, up0, up1]: [Vec3; 4],
         fault: &mut Fault,
+        legacy: bool,
     ) -> Option<Self> {
+        let corner_radius_m = if legacy { LEGACY_CORNER_RADIUS_M } else { CORNER_RADIUS_M };
         let delta = b.position - a.position;
         let chord = delta.length();
         let middle = a.position + delta * 0.5;
         let direction = delta / chord;
         if mode == RailMode::Straight && f0.dot(f1).abs() < 0.02 {
-            let radius = CORNER_RADIUS_M / voxel_m;
+            let radius = corner_radius_m / voxel_m;
             let along0 = delta.dot(f0);
             let along1 = delta.dot(f1);
             if up0.dot(up1) < 0.999
@@ -381,7 +422,7 @@ impl RailPath {
                 *fault = Some((
                     RailFault::Curvature {
                         radius_m: fit.max(0.0) * voxel_m,
-                        required_m: CORNER_RADIUS_M,
+                        required_m: corner_radius_m,
                     },
                     a.position + f0 * along0,
                 ));
@@ -424,11 +465,11 @@ impl RailPath {
                 return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1], &mut None);
             }
             // Saved 3x rails also accepted half their radius. Keep both paths segmented.
-            let legacy = [1.5, 3.0].into_iter()
-                .any(|factor| (radius * voxel_m - CORNER_RADIUS_M * factor).abs() <= 0.001);
-            if !legacy && (radius * voxel_m - CORNER_RADIUS_M).abs() > 0.001 {
+            let early_export = legacy && [1.5, 3.0].into_iter()
+                .any(|factor| (radius * voxel_m - LEGACY_CORNER_RADIUS_M * factor).abs() <= 0.001);
+            if !early_export && (radius * voxel_m - corner_radius_m).abs() > 0.001 {
                 *fault = Some((
-                    RailFault::Curvature { radius_m: radius * voxel_m, required_m: CORNER_RADIUS_M },
+                    RailFault::Curvature { radius_m: radius * voxel_m, required_m: corner_radius_m },
                     a.position + f0 * radius,
                 ));
             }
@@ -443,9 +484,13 @@ impl RailPath {
                 poses.push(RailPose { position, rotation: rotation(tangent, up0)? });
             }
             let mut path = Self::from_poses(poses, voxel_m)?;
-            // Left turns use segmented geometry; the source quarter turn faces right.
-            if sign > 0.0 && !legacy {
-                path.authored_corner = Some(path.poses[0]);
+            if !legacy {
+                // The same mesh fits a left turn from its exit, facing backwards.
+                path.authored_corner = Some(if sign > 0.0 {
+                    path.poses[0]
+                } else {
+                    RailPose { position: b.position, rotation: rotation(-f1, up0)? }
+                });
             }
             return Some(path);
         }
@@ -522,6 +567,7 @@ impl RailPath {
             poses: poses.into(),
             distances: distances.into(),
             authored_corner: None,
+            legacy_geometry: false,
         })
     }
 
@@ -605,7 +651,7 @@ impl RailPath {
             (0.0, 0.0),
         ];
         let point = |i: usize| {
-            let (z, y) = (knots[i].0 * RAIL_SCALE, knots[i].1 * RAIL_SCALE);
+            let (z, y) = (knots[i].0 * TURNAROUND_SCALE, knots[i].1 * TURNAROUND_SCALE);
             port.position + (forward * z + up * y) / voxel_m
         };
         let mut positions = Vec::new();

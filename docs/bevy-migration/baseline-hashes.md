@@ -80,6 +80,31 @@ HASH rail_200 tick=150 voxels=60090d44ba12ab91 granular=9f821f59dca4b9ef grains=
 HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=dfe94d7dafabf334 body=fe09b5623bfe64e3 machines=a75ab6a263f2ffbf tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=dc5a666b507b58d0
 ```
 
+## Rules v5 reference
+
+The v4 control now uses two circular cuts with a 1.2 m radius and a 0.15 m
+wall. The new rail exports use 2.8993952 for the station geometry and
+2.8943176 for the return track. Cart speed stays at 2 m/s. The independent
+control encodes the new straight section as integer 4 in the save stream.
+The old straight section used 1. This last change affects only machine and
+total hashes in the four rail checkpoints.
+
+```text
+HASH scenario_90 tick=30 voxels=a51a9661ce2d38fc granular=f0d9df597d447a31 grains=1eeddb94483008b6 body=c259001e1f8da41c machines=3330b234f1d59ddf tools=a00fe8514cc91b65 meteors=8ab10b85cd895005 total=7fe0defea9189084
+HASH scenario_90 tick=60 voxels=23d50cf86ba6b723 granular=a57e53c1069a967e grains=1eeddb94483008b6 body=6e4a2a99576f439e machines=3c4eddbb1478d2d9 tools=150c39c12dcaf085 meteors=cdce56bdac710cf5 total=da27f5744d870f35
+HASH scenario_90 tick=90 voxels=db456a1f873fb2fa granular=becb679830b96bb8 grains=1eeddb94483008b6 body=3eb599a600651575 machines=f70476712b45b0d8 tools=8547db45b67febb8 meteors=72a4ded2195365bb total=f9deed3a9e814c01
+HASH scenario_budget7_60 tick=20 voxels=405ab24fdbc5e577 granular=a713fcbb84f1ed86 grains=1eeddb94483008b6 body=9d1b89e8ce57b565 machines=04e34cc97887ff05 tools=ee8ecf4ad42502b5 meteors=a68829a8a2d2ca72 total=47b8e11e45ec6bcc
+HASH scenario_budget7_60 tick=40 voxels=41392d436f5a02b3 granular=a26fd750bbe1edaf grains=1eeddb94483008b6 body=2a113a041c1548a1 machines=f75855048353ce75 tools=356659ac16a132f5 meteors=1f80a543d4dfda57 total=ea830778586448c2
+HASH scenario_budget7_60 tick=60 voxels=3326fd3a1c3d0392 granular=3ea1ecb6aa9e0ed7 grains=1eeddb94483008b6 body=8ad20bd297e66f12 machines=0e530839fd57fda2 tools=c5141a34c5b8c3db meteors=cdce56bdac710cf5 total=aaa69e85ff84ae95
+HASH throw_45 tick=15 voxels=b0eb653f3ac01daa granular=4ef1fd092f2899cf grains=1eeddb94483008b6 body=511fffc4ffdbfe31 machines=bbf45fcb4d851a2c tools=6ed825d09696341f meteors=c96b246aec10dfd7 total=e45f96e1669eebb7
+HASH throw_45 tick=30 voxels=a51a9661ce2d38fc granular=f0d9df597d447a31 grains=1eeddb94483008b6 body=c259001e1f8da41c machines=3330b234f1d59ddf tools=a00fe8514cc91b65 meteors=8ab10b85cd895005 total=7fe0defea9189084
+HASH throw_45 tick=45 voxels=65eaec19dcea3645 granular=b9953f05b57a70f7 grains=1eeddb94483008b6 body=80b538005702fe01 machines=d25733fa7344b0e8 tools=2bba16d69277e41c meteors=b5edba8ab8c057e9 total=9ff9dcdf82c72e4b
+HASH rail_200 tick=50 voxels=d524f9aa7cd39c0d granular=da7276d687dc5eb3 grains=1eeddb94483008b6 body=aab36197766a3b3f machines=83d605408b31f291 tools=87e38968bd5c6c37 meteors=ebc7a95d4d7cbe1a total=563e8691ce0d93a3
+HASH rail_200 tick=100 voxels=f8752343720190a5 granular=902707aeac1e862d grains=1eeddb94483008b6 body=941c251361d48150 machines=76f72f0e104645df tools=a929a77d1d9aa220 meteors=7606f7af841484ae total=e63cfa6b74c80c7e
+HASH rail_200 tick=150 voxels=cfb47b86d08dab41 granular=226d265aec0115e2 grains=1eeddb94483008b6 body=f915a6e34ed288ca machines=b4d84859d7235ee8 tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=fcdfdee733314eb2
+HASH rail_200 tick=200 voxels=02312e52c35c6116 granular=8902e830cdb59e40 grains=22d6744ec5577616 body=cda1be1677fe416f machines=05f24c34cdea232d tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=e8c1429a54ccfd72
+```
+
 ## Rules v4 reference
 
 The original v3 simulation at 6963846 reproduced all 13 v3 rows. An isolated

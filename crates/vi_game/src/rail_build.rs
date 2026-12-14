@@ -9,7 +9,7 @@ use crate::tools::{RailTool, Tool, ToolInput, Toolbelt};
 use crate::build_pose::BUILD_REACH_M;
 
 const SNAP_M: f32 = 0.30 * RAIL_SCALE;
-const AXIS_M: f32 = 0.288_358_15 * RAIL_SCALE;
+const AXIS_M: f32 = crate::rail_models::SUPPORT_AXIS_M;
 
 fn rotate_ground(end: RailEndpoint, pivot: Option<Vec3>, yaw: f32) -> RailEndpoint {
     let RailEndpoint::Ground { mut anchor } = end else { return end };

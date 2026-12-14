@@ -69,6 +69,22 @@ CLI доступен в нативной версии. Общий renderer API �
 воксели, индекс клипа, время и зацикливание. `VoxelRenderer::set_models` обновляет
 набор экземпляров и позы перед обычным вызовом `render`.
 
+## Monorail models
+
+The nine GLBs from `Рельсовая система.zip` retain their source scene transforms.
+
+| Archive entry | Repository file | Use |
+| --- | --- | --- |
+| `Рельс_Заполненный.glb` | `rail_straight.glb` | Rail spans |
+| `Рельс_90.glb` | `rail_corner.glb` | Quarter turns |
+| `Рельс_Опора.glb` | `rail_support.glb` | Ground supports |
+| `Рельс_Разворот.glb` | `rail_turnaround.glb` | Depot turnarounds |
+| `Вагонетка.glb` | `Trolley.glb` | Carts |
+| `Заезд_Small.glb` | `Check_in_small.glb` | Machine-port depots |
+| `Заезд_Big.glb` | `rail_depot_large.glb` | Available for a future large depot |
+| `Аванпост.glb` | `rail_outpost.glb` | Available for a future outpost |
+| `Рельс_Подопорник.glb` | `rail_under_brace.glb` | Available as a separate support accessory |
+
 ## Проверки
 
 `animated_cube.gltf` и `.glb` — собственные синтетические тестовые модели, не экспорт

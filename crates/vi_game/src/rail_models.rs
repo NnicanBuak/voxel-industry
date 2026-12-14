@@ -2,18 +2,26 @@
 use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
+use vi_core::units::{RAIL_SCALE, WORLD_VOXEL_SIZE_M};
 use vi_machines::rail_geometry::{RailAnchor, RailPath, RailPose, PORT_AXIS_M, PORT_REACH_M};
 use vi_render::{ModelAsset, ModelInstance, ModelLayer};
 
-const RAILS: &[u8] = include_bytes!("../../../assets/models/Rails.glb");
+const STRAIGHT: &[u8] = include_bytes!("../../../assets/models/rail_straight.glb");
+const SUPPORT: &[u8] = include_bytes!("../../../assets/models/rail_support.glb");
+const CORNER: &[u8] = include_bytes!("../../../assets/models/rail_corner.glb");
+const TURNAROUND: &[u8] = include_bytes!("../../../assets/models/rail_turnaround.glb");
 const DEPOT: &[u8] = include_bytes!("../../../assets/models/Check_in_small.glb");
 const CART: &[u8] = include_bytes!("../../../assets/models/Trolley.glb");
-/// Source-model dimensions in metres.
-const RAIL_LENGTH: f32 = 0.453_864_22;
-const AXIS_X: f32 = -0.000_638_496;
-const AXIS_Y: f32 = 0.288_358_15;
-const STRAIGHT_Z: f32 = -0.032_189_07;
-const LOOP_Z: f32 = 0.194_743_04;
+
+// Anchors are measured in GLB scene metres, including the authored node transforms.
+const STRAIGHT_LENGTH_M: f32 = 0.453_864_22 * RAIL_SCALE;
+pub(crate) const SUPPORT_AXIS_M: f32 = 0.302_668_2 * RAIL_SCALE;
+const CART_ANCHOR: Vec3 = Vec3::new(0.0, 0.006_185 * RAIL_SCALE, 0.097_225 * RAIL_SCALE);
+const DEPOT_ANCHOR: Vec3 = Vec3::new(
+    0.0,
+    PORT_AXIS_M,
+    PORT_REACH_M - 0.358_875 * RAIL_SCALE - 0.808_338_76,
+);
 
 pub struct RailModels {
     straight: Arc<ModelAsset>,
@@ -22,12 +30,6 @@ pub struct RailModels {
     turnaround: Arc<ModelAsset>,
     depot: Arc<ModelAsset>,
     cart: Arc<ModelAsset>,
-}
-
-fn selected(name: &str) -> Result<Arc<ModelAsset>> {
-    let mut asset = ModelAsset::from_slice(RAILS)?;
-    asset.select_roots(&[name])?;
-    Ok(Arc::new(asset))
 }
 
 fn instance(
@@ -57,10 +59,10 @@ fn instance(
 impl RailModels {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            straight: selected("Рельс")?,
-            support: selected("Рельс_Опора")?,
-            corner: selected("Рельс_90")?,
-            turnaround: selected("Рельс_Разворот")?,
+            straight: Arc::new(ModelAsset::from_slice(STRAIGHT)?),
+            support: Arc::new(ModelAsset::from_slice(SUPPORT)?),
+            corner: Arc::new(ModelAsset::from_slice(CORNER)?),
+            turnaround: Arc::new(ModelAsset::from_slice(TURNAROUND)?),
             depot: Arc::new(ModelAsset::from_slice(DEPOT)?),
             cart: Arc::new(ModelAsset::from_slice(CART)?),
         })
@@ -113,14 +115,20 @@ impl RailModels {
             }
             let rotation =
                 Quat::from_mat3(&glam::Mat3::from_cols(right, forward.cross(right), forward));
-            let length_m = a.position.distance(b.position) * vi_core::units::WORLD_VOXEL_SIZE_M;
-            result.push(instance(
-                &self.straight,
-                (a.position + b.position) * 0.5,
-                rotation,
-                Vec3::new(1.0, 1.0, length_m / RAIL_LENGTH),
-                Vec3::new(AXIS_X, AXIS_Y, STRAIGHT_Z),
-            ));
+            let length_m = a.position.distance(b.position) * WORLD_VOXEL_SIZE_M;
+            let pieces = (length_m / STRAIGHT_LENGTH_M).ceil() as usize;
+            for piece in 0..pieces {
+                let start_m = piece as f32 * STRAIGHT_LENGTH_M;
+                let end_m = (start_m + STRAIGHT_LENGTH_M).min(length_m);
+                let middle = a.position + forward * ((start_m + end_m) * 0.5 / WORLD_VOXEL_SIZE_M);
+                result.push(instance(
+                    &self.straight,
+                    middle,
+                    rotation,
+                    Vec3::new(1.0, 1.0, (end_m - start_m) / STRAIGHT_LENGTH_M),
+                    Vec3::ZERO,
+                ));
+            }
         }
         result
     }
@@ -131,7 +139,7 @@ impl RailModels {
             pose.position,
             pose.rotation,
             Vec3::ONE,
-            Vec3::new(0.0, 0.006_185, 0.097_225),
+            CART_ANCHOR,
         )
     }
 
@@ -142,7 +150,7 @@ impl RailModels {
             anchor.position,
             rotation,
             Vec3::ONE,
-            Vec3::new(0.0, PORT_AXIS_M, PORT_REACH_M - 0.358_875),
+            DEPOT_ANCHOR,
         )
     }
 
@@ -153,7 +161,7 @@ impl RailModels {
             anchor.position,
             rotation,
             Vec3::ONE,
-            Vec3::new(AXIS_X, AXIS_Y, LOOP_Z),
+            Vec3::ZERO,
         )
     }
 
@@ -163,8 +171,8 @@ impl RailModels {
             &self.support,
             pose.position,
             pose.rotation,
-            Vec3::new(1.0, (height_m / AXIS_Y).max(1.0), 1.0),
-            Vec3::new(AXIS_X, AXIS_Y, STRAIGHT_Z),
+            Vec3::new(1.0, (height_m / SUPPORT_AXIS_M).max(1.0), 1.0),
+            Vec3::new(0.0, SUPPORT_AXIS_M, 0.0),
         )
     }
 
@@ -175,7 +183,7 @@ impl RailModels {
             pose.position,
             pose.rotation,
             Vec3::ONE,
-            Vec3::new(AXIS_X, AXIS_Y, LOOP_Z),
+            Vec3::ZERO,
         )
     }
 }
@@ -190,16 +198,59 @@ fn anchor_rotation(forward: Vec3, up: Vec3) -> Quat {
 }
 
 #[test]
-fn rigid_rail_models_preserve_metres_and_cart_anchor() {
+fn rigid_rail_models_preserve_authored_dimensions_and_anchors() {
     let models = RailModels::new().unwrap();
     let position = Vec3::new(20.0, 10.0, -30.0);
     let rotation = Quat::from_rotation_y(0.7);
     let pose = RailPose { position, rotation };
     let anchor = RailAnchor { position, outward: rotation * Vec3::Z, up: Vec3::Y };
     let cart = models.cart_instance(pose);
-    assert!(cart.transform.transform_point3(Vec3::new(0.0, 0.006_185, 0.097_225)).abs_diff_eq(position, 1e-5));
-    for model in [cart, models.depot_instance(anchor), models.turnaround_instance(anchor), models.corner_instance(pose)] {
+    let depot = models.depot_instance(anchor);
+    let turnaround = models.turnaround_instance(anchor);
+    let corner = models.corner_instance(pose);
+    let support = models.support_instance(pose, SUPPORT_AXIS_M);
+    for (model, local_anchor) in [
+        (cart, CART_ANCHOR),
+        (depot, DEPOT_ANCHOR),
+        (turnaround, Vec3::ZERO),
+        (corner, Vec3::ZERO),
+        (support, Vec3::Y * SUPPORT_AXIS_M),
+    ] {
         let (scale, _, _) = model.transform.to_scale_rotation_translation();
         assert!(scale.abs_diff_eq(Vec3::splat(vi_core::units::VOXELS_PER_METRE), 1e-5));
+        assert!(model.transform.transform_point3(local_anchor).abs_diff_eq(position, 1e-5));
+    }
+    let (min, max) = models.straight.bounds().unwrap();
+    assert!(((max.z - min.z) - STRAIGHT_LENGTH_M).abs() < 1e-5);
+    let (min, max) = models.cart.bounds().unwrap();
+    assert!(((max.z - min.z) - 0.725_567_55).abs() < 1e-5);
+    let (min, max) = models.support.bounds().unwrap();
+    assert_eq!(min.y, 0.0);
+    assert!((max.y - SUPPORT_AXIS_M).abs() < 1e-5);
+}
+
+#[test]
+fn supplied_corner_connects_both_turn_directions() {
+    use vi_machines::rail_geometry::{RailMode, CORNER_RADIUS_M};
+
+    let models = RailModels::new().unwrap();
+    let a = RailAnchor { position: Vec3::ZERO, outward: Vec3::Z, up: Vec3::Y };
+    let local_exit = Vec3::new(CORNER_RADIUS_M, 0.0, CORNER_RADIUS_M);
+    let (min, max) = models.corner.bounds().unwrap();
+    assert_eq!(min.z, 0.0);
+    assert!((max.x - local_exit.x).abs() < 1e-5);
+    for sign in [1.0, -1.0] {
+        let b = RailAnchor {
+            position: Vec3::new(sign * local_exit.x, 0.0, local_exit.z) / WORLD_VOXEL_SIZE_M,
+            outward: -sign * Vec3::X,
+            up: Vec3::Y,
+        };
+        let path = RailPath::between(a, b, RailMode::Corner, WORLD_VOXEL_SIZE_M).unwrap();
+        let instances = models.path_instances(&path);
+        assert_eq!(instances.len(), 1);
+        let transform = instances[0].transform;
+        let (entry, exit) = if sign > 0.0 { (a, b) } else { (b, a) };
+        assert!(transform.transform_point3(Vec3::ZERO).abs_diff_eq(entry.position, 1e-5));
+        assert!(transform.transform_point3(local_exit).abs_diff_eq(exit.position, 1e-5));
     }
 }

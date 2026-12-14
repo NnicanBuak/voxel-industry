@@ -42,20 +42,22 @@ fn look_at(position: Vec3, target: Vec3, up: Vec3) -> Camera {
 pub(crate) fn build_monorail(game: &mut Game) -> Result<(u32, u32, u32)> {
     use vi_machines::{Placement, PortKind};
     let frame = game.spawn.frame;
-    use vi_core::units::BUILDING_SCALE;
     let vpm = vi_core::units::VOXELS_PER_METRE;
     let center = game.spawn.feet + frame.east * (14.0 * vpm);
     let rotation = vi_machines::basis_rotation(frame.up, frame.north);
     let forward = rotation * Vec3::Z;
+    let half_spacing_m = MachineKind::Container.size_m(0.0).z * 0.5
+        + vi_machines::rail_geometry::PORT_REACH_M
+        + 1.6;
     let level = (-10..=10)
-        .map(|i| ground_point(game, center + forward * (i as f32 * 0.5 * BUILDING_SCALE * vpm)).dot(frame.up))
+        .map(|i| ground_point(game, center + forward * (i as f32 * 0.1 * half_spacing_m * vpm)).dot(frame.up))
         .fold(f32::NEG_INFINITY, f32::max) + 0.06 * vpm;
     let origin = center + frame.up * (level - center.dot(frame.up));
     let source = game.machines.place(&mut game.world, Placement::new(
-        MachineKind::Container, origin - forward * (5.0 * BUILDING_SCALE * vpm), rotation,
+        MachineKind::Container, origin - forward * (half_spacing_m * vpm), rotation,
     )).map_err(|error| anyhow::anyhow!("monorail source: {error:?}"))?;
     let sink = game.machines.place(&mut game.world, Placement::new(
-        MachineKind::Container, origin + forward * (5.0 * BUILDING_SCALE * vpm), rotation,
+        MachineKind::Container, origin + forward * (half_spacing_m * vpm), rotation,
     )).map_err(|error| anyhow::anyhow!("monorail sink: {error:?}"))?;
     place_monorail(game, RailBuild::Section {
         from: RailEndpoint::Port { machine: source, kind: PortKind::Output },

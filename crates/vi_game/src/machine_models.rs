@@ -80,7 +80,7 @@ fn required_clip(asset: &ModelAsset, name: &str) -> Result<usize> {
 }
 
 struct DrillAttachments {
-    heads: [usize; 2],
+    drives: [usize; 2],
     rods: [usize; 2],
     rod_mask: Arc<PoseTweak>,
     rod_top: f32,
@@ -95,7 +95,8 @@ impl DrillAttachments {
         let (rod_min, rod_max) = asset.node_bounds(rods[0]).context("Missing drill rod geometry")?;
         let (min, max) = asset.bounds().context("Missing drill geometry")?;
         Ok(Self {
-            heads: [node("Drill_kop_L")?, node("Drill_kop_R")?],
+            // Each drive owns both the oval housing and the spinning child.
+            drives: [node("Drill_Own_L")?, node("Drill_Own_R")?],
             rods,
             rod_mask: Arc::new(PoseTweak {
                 hidden_meshes: asset.mesh_nodes().into_iter().filter(|node| !rods.contains(node)).collect(),
@@ -115,7 +116,7 @@ impl DrillAttachments {
         let mut rods = body.clone();
         body.pose_tweak = Some(Arc::new(PoseTweak {
             hidden_meshes: self.rods.to_vec(),
-            shifts: self.heads.map(|i| (i, -Vec3::Y * depth)).to_vec(),
+            shifts: self.drives.map(|i| (i, -Vec3::Y * depth)).to_vec(),
             ..Default::default()
         }));
         out.push(body);
@@ -573,7 +574,8 @@ mod tests {
         let rest_pose = model_pose(&rest[0]);
         let body_pose = model_pose(body);
         let down = placement.rotation * -Vec3::Y * depth_m * vi_core::units::VOXELS_PER_METRE;
-        for name in ["Drill_kop_L", "Drill_kop_R"] {
+        for name in ["Drill_Own_L", "Drill_Own_R", "Drill_kop_L", "Drill_kop_R",
+                     "Бурильная установка 1.001", "Бурильная установка 1.002"] {
             let i = body.asset.node_index(name).unwrap();
             let start = rest[0].transform.transform_point3(rest_pose[i].w_axis.truncate());
             let end = body.transform.transform_point3(body_pose[i].w_axis.truncate());

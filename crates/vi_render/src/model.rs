@@ -1108,7 +1108,25 @@ mod tests {
             assert!(names.contains(&clip), "missing clip {clip} in {names:?}");
         }
         assert_eq!(asset.skins.len(), 1);
-        assert_eq!(asset.images.len(), 2);
+        assert_eq!(asset.images.len(), 3);
+        let body = asset.document.materials().find(|material| {
+            material.pbr_metallic_roughness().base_color_texture().is_some()
+        }).expect("textured suit material");
+        let pbr = body.pbr_metallic_roughness();
+        let albedo = pbr.base_color_texture().unwrap().texture().source();
+        let roughness = pbr.metallic_roughness_texture().unwrap().texture().source();
+        let emission = body.emissive_texture().unwrap().texture().source();
+        assert_eq!(albedo.name(), Some("Own_Albedo_BaseColor.1001"));
+        assert_eq!(roughness.name(), Some("Own_Albedo_Roughness.1001"));
+        assert_eq!(body.emissive_strength(), Some(10.0));
+        assert_ne!(emission.index(), albedo.index());
+        assert_ne!(emission.index(), roughness.index());
+        for texture in [albedo, roughness, emission] {
+            assert!(!asset.images[texture.index()].pixels.is_empty());
+        }
+        assert!(asset.document.meshes().flat_map(|mesh| mesh.primitives()).any(|primitive| {
+            primitive.material().index() == body.index()
+        }));
         let (min, max) = asset.bounds().unwrap();
         // Feet on the origin, facing +Z, close to 1.85 m tall.
         assert!(min.y.abs() < 0.05 && (max.y - 1.85).abs() < 0.05, "bounds {min:?} .. {max:?}");

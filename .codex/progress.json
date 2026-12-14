@@ -3,7 +3,7 @@
   "active": {
     "id": "ENTER-CHAT",
     "goal": "Replace the modal debug command console with an in-game chat overlay.",
-    "scope_change": "User requested Enter chat in place of the previous console. Preserve pending shader checks separately.",
+    "scope_change": "User requested Enter chat in place of the previous console. Preserve pending shader checks separately. User explicitly requested merging all December 14 changes into main.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
@@ -18,6 +18,12 @@
       {
         "id": "C2",
         "requirement": "Bottom-left translucent message history, full-width bottom input, no modal. Retain commands, history and delayed results after submission.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C3",
+        "requirement": "Integrate all December 14 gameplay and asset updates on main, retaining the new chat and current shader cache fixes. Build playable debug executable.",
         "status": "pending",
         "evidence": []
       }
@@ -151,5 +157,103 @@
       ],
       "blocker": "Full menu warm reuse remains unverified. Intel Arc B580 Vulkan logged 1169.8s for 61 pipelines and a later native exception. The separate low-quality scene measures renderer construction only."
     }
-  ]
+  ],
+  "model_baseline": {
+    "id": "AUTHORED-SIZE",
+    "goal": "Use authored model sizes across gameplay and retain drill resources internally until collected.",
+    "scope_change": "User specified Human _3_.glb with new textures in place of the first human export and requested updated rails, descending drive housings and circular shafts wider than the player collider.",
+    "status": "verified",
+    "revision": "84a41725a888e44f68814d3c66316e279b168e46",
+    "snapshot": "275b0cd48c20c26524064800b09566e9fcc2bdb6fbeda46dde89c551b4750f93",
+    "criteria": [
+      {
+        "id": "HUMAN",
+        "requirement": "Use the superseding Human _3_.glb with its new textures and functioning player pose, tool and animation bindings.",
+        "status": "passed",
+        "evidence": [
+          "SHA-256 3144b8d9288178c31cd3a48107b74273b401e8847ea204ac168d8954d33bd2a0 matches Human _3_.glb. 29 player, 8 tool and 12 renderer model checks passed. Verified three decoded maps, emission and idle-pose Blender preview."
+        ]
+      },
+      {
+        "id": "RAILS",
+        "requirement": "Use supplied GLBs for corresponding rail components with correct anchors and previews, and account for all supplied files.",
+        "status": "passed",
+        "evidence": [
+          "All nine GLBs match archive SHA-256 digests. Six supplied models used by gameplay and previews. Large depot, under-brace and outpost catalogued as assets without equivalent game objects. 12 game and 23 machine rail tests passed, including legacy corners and saves during turnaround."
+        ]
+      },
+      {
+        "id": "HOUSING",
+        "requirement": "Both oval drive housings descend with the corresponding rotating heads and rods, verified by pose tests and cutaway.",
+        "status": "passed",
+        "evidence": [
+          "drill_heads_and_rods_extend_to_the_same_depth checks both housing meshes, drive parents and spinning children. Inspected Blender cutaway at 12 m extension."
+        ]
+      },
+      {
+        "id": "BORES",
+        "requirement": "Both shaft cuts are circular at voxel resolution and the free opening accommodates the player collider even with casing.",
+        "status": "passed",
+        "evidence": [
+          "both_round_drill_shafts_fit_the_standing_player passed with the game collider at both axes and 16 radial casing checks each. Rotated two-head and shallow no-ejection tests passed. Nominal 2.4 m cut and 2.1 m inner diameter."
+        ]
+      },
+      {
+        "id": "SLEW",
+        "requirement": "Slow excavator rotation in both modes and variants, with a measured angular rate limit.",
+        "status": "passed",
+        "evidence": [
+          "cargo test -p vi_machines excavator_sizes_share_the_slow_slew: manual and automatic 6 deg/s, both sizes, bounded handover. Wheel period 6 s in ExcavatorRig::pose."
+        ]
+      },
+      {
+        "id": "EXCAVATOR",
+        "requirement": "Selectable half-size and quarter-size excavators match their geometry and reach, support horizontal and vertical manual control and dig automatically without held LMB. Verify placement, saves, controls and operation.",
+        "status": "passed",
+        "evidence": [
+          "cargo test -p vi_game -p vi_machines excavator: operator controls, both sizes, raised-head collection without dig input, restore and pose tests passed. --scenario excavators --ticks 2 inspected on GPU."
+        ]
+      },
+      {
+        "id": "HEADS",
+        "requirement": "Both model heads dig at the authored axes under rotation, leaving the central gap intact and using a shared lift and storage.",
+        "status": "passed",
+        "evidence": [
+          "rotated_drill_mines_both_heads_into_one_buffer_and_leaves_the_center_intact and animated_drill_head_axes_match_both_simulated_bores passed. Both drives now move with their heads."
+        ]
+      },
+      {
+        "id": "BUFFER",
+        "requirement": "Drills retain output without world ejection, stop when full, and allow inventory and rail collection.",
+        "status": "passed",
+        "evidence": [
+          "Drill storage, restore, tilted drill, backpressure and rail transport tests passed in vi_machines. No direct voxel output remains."
+        ]
+      },
+      {
+        "id": "WORLD",
+        "requirement": "Use 1:1 authored sizes for world assets, machines, drones, rails and previews with matching gameplay geometry and preserved unit conversion.",
+        "status": "passed",
+        "evidence": [
+          "Machine preview, rail transform, drone, hull and legacy restore tests passed. Inspected monorail and excavators captures. Excavator scales 0.5 and 0.25 per user override. Old drills retain saved scale."
+        ]
+      },
+      {
+        "id": "TOOLS",
+        "requirement": "Use authored sizes for player and tools including held and dropped variants and consistent anchors.",
+        "status": "passed",
+        "evidence": [
+          "cargo test -p vi_game player_model and tool_model: 37 passed including shovel ground reach and held and thrown dimensions."
+        ]
+      },
+      {
+        "id": "CHECK",
+        "requirement": "Verify affected tests, deterministic compatibility and source index, and inspect runtime rendering.",
+        "status": "passed",
+        "evidence": [
+          "RUST_TEST_THREADS=4 python scripts/changed_tests.py --base main --verbose: 970 Rust passed, 70 ignored, 29 Python passed, index current. All 13 v5 rows match independent control. Vulkan monorail 1100x620 inspected at tick 2: both depots connect, carts on both sides of rail and support reaches ground."
+        ]
+      }
+    ]
+  }
 }

@@ -512,6 +512,38 @@ mod input_tests {
     }
 
     #[test]
+    fn both_round_drill_shafts_fit_the_standing_player() {
+        let mut game = flying_game();
+        game.player.noclip = false;
+        let origin = game.world.center().floor() + Vec3::Y * 170.0;
+        let hull = game.materials.require("machine_hull").unwrap();
+        let rotation = glam::Quat::from_rotation_y(0.38);
+        for x in -40..=40 {
+            for z in -40..=40 {
+                game.world.set(origin.as_ivec3() + glam::IVec3::new(x, -41, z), hull);
+            }
+        }
+        game.machines.place(&mut game.world, vi_machines::Placement::new(vi_machines::MachineKind::Drill, origin, rotation)).unwrap();
+        for _ in 0..8 {
+            game.machines.tick(&mut game.world);
+        }
+        game.refresh_player_colliders();
+        for offset in vi_machines::DRILL_HEAD_OFFSETS_M {
+            let axis = origin + rotation * offset * vi_core::units::VOXELS_PER_METRE;
+            let feet = axis - Vec3::Y * 39.8;
+            assert!(game.player.can_stand_at(&game.world, feet));
+            for i in 0..16 {
+                let dir = glam::Quat::from_rotation_y(i as f32 * std::f32::consts::TAU / 16.0) * Vec3::X;
+                let wall = (0..=30).find(|j| {
+                    let cell = (axis - Vec3::Y * 20.0 + dir * (*j as f32 * 0.5)).floor().as_ivec3();
+                    game.world.get(cell) == hull
+                });
+                assert!(matches!(wall, Some(17..=25)), "ray {i}: {wall:?}");
+            }
+        }
+    }
+
+    #[test]
     fn idle_ground_drill_renders_one_animated_rig_and_its_depot() {
         let mut game = flying_game();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Drill, game.world.center(), glam::Quat::IDENTITY);

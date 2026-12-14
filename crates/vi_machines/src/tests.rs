@@ -412,8 +412,10 @@ fn shallow_drills_render_while_lifting_their_first_material() {
             }
             if layers > 0 {
                 assert!(lifted, "{kind:?}, {layers} layers: no material lifted");
-                let reach = IVec3::splat(reach);
-                assert_eq!(count_in_box(&world, output - reach, output + reach, |m| m == sand), 0);
+                // Inspect the 1 m output port, excluding the deposit below the wider bore.
+                let reach = IVec3::splat(vox(0.5).ceil() as i32);
+                let min = output - IVec3::new(reach.x, 0, reach.z);
+                assert_eq!(count_in_box(&world, min, output + reach, |m| m == sand), 0);
                 assert!(machines.inventory_take(rig, sand, 1) == 1,
                     "{kind:?}, {layers} layers: no material reached storage");
             }
