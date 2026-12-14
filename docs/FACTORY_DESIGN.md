@@ -1,6 +1,6 @@
 # Factory design: approved requirements
 
-These are user-approved target mechanics, not claims about the existing implementation. Implement on Bevy ECS after machine migration. The detailed design, alternatives, layout notes and original questions are preserved in [the original design](https://github.com/NnicanBuak/voxel-industry/blob/dd4f5652b404d099f9ef311f57ceec52e4729d32/docs/FACTORY_DESIGN.md); consult the relevant sections when implementing.
+These are user-approved target mechanics, not claims about the existing implementation. Implement against the agreed authoritative ECS/object and command boundary where relevant; preserve specialized machine simulation. Existing extraction machines are prototypes for model testing, not accepted final gameplay. The detailed design, alternatives, layout notes and original questions are preserved in [the original design](https://github.com/NnicanBuak/voxel-industry/blob/dd4f5652b404d099f9ef311f57ceec52e4729d32/docs/FACTORY_DESIGN.md); consult the relevant sections when implementing.
 
 - Energy generation exists only at the base: solar, radioisotope, fission and fusion. No coal, batteries, grid simulation or heat-transfer fluids; research improves output. Generators occupy base sections, are added via the base tree and cannot be freely placed in the world.
 - Power reaches buildings along chained wires from the base, Astroneer-style.

@@ -23,6 +23,8 @@ Authoritative state (world, granules, machines, tools, meteors, player physics, 
 
 ## Evidence for authoritative changes
 
+Treat approved replay baselines as independent acceptance evidence. A rule-version bump does not by itself justify every changed hash. Record expected differences by subsystem and demonstrate unaffected contracts; do not regenerate reference values to conceal unintended changes. Add representative coverage for new authoritative command/object behavior.
+
 Update StateHashes/hash_state, use stable order and EventRng::for_event with unique streams, resolve conflicting edits through CommandKey, and add replay/thread-count regression tests where applicable. Run `cargo test -p vi_core determinism_lint` and relevant replay tests. The lint is heuristic: justified exceptions use `// determinism: ok — <reason>` on the same or preceding line. Its source defines checked modules and permitted profiling clocks.
 
 See [save contract](SAVES.md) and [code navigation](code-map.md).

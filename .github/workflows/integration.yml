@@ -1,0 +1,58 @@
+name: Integration
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  completion:
+    name: Completion gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s scripts -p test_completion_gate.py
+      - run: python scripts/generate_code_map.py --check
+      - name: Validate acceptance and candidate identity
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python scripts/completion_gate.py --pr-base "$BASE_SHA"
+
+  integration:
+    name: Integration tests
+    needs: completion
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect Rust or asset changes
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          if git diff --name-only "$BASE_SHA" HEAD | grep -E '^(crates/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain(\.toml)?$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install Rust
+        if: steps.scope.outputs.code == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test workspace and compile all targets
+        if: steps.scope.outputs.code == 'true'
+        run: cargo test --locked --workspace --all-targets
+      - name: No runtime code changed
+        if: steps.scope.outputs.code != 'true'
+        run: echo "Documentation or tooling only; Rust tests not required."

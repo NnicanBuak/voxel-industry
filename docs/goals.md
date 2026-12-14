@@ -2,13 +2,13 @@
 
 This page records project direction, not a mandatory agent execution plan. The user's current assignment takes precedence. Do not start unrelated goals automatically. Confirm current implementation from code and tests.
 
-## Bevy migration
+## Flexible sandbox: ECS and commands
 
-User-approved direction: move the application, presentation and game systems to Bevy ECS while preserving the custom destructible voxel world, renderer, granular simulation, spherical physics and saves. The main executable still uses winit in the audited snapshot; a Bevy editor/plugin and presentation ECS exist. See [migration acceptance criteria](bevy-migration/PLAN.md).
+Use Bevy ECS where it materially improves game object composition, systems, tools and a flexible command console. This is not a rewrite into Bevy's general-purpose engine: retain the specialized voxel renderer, storage, physics, material simulation and existing optimized subsystems. Choose application shell, audio, model and UI integrations on their merits. The audited snapshot has a winit game and partial presentation ECS. See [sandbox architecture and acceptance](bevy-migration/PLAN.md).
 
 ## Factory gameplay
 
-User-approved mechanics are in [FACTORY_DESIGN.md](FACTORY_DESIGN.md). Implement after the relevant machine/ECS migration. Do not confuse approved design with current behavior.
+User-approved mechanics are in [FACTORY_DESIGN.md](FACTORY_DESIGN.md). Implement against the agreed object/command architecture; do not require a full Bevy rewrite. The current extraction machines are model-test prototypes, not accepted production mechanics. Do not confuse approved design with current behavior.
 
 ## Rendering and performance
 

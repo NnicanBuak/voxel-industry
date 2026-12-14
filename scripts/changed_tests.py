@@ -77,7 +77,7 @@ def plan(files: set[str], graph: dict[str, set[str]], dirs: dict[str, str]) -> t
             direct |= ASSET_CRATES & set(graph)
         elif parts[0] == "scripts" and f.endswith(".py"):
             python = True
-        elif f == "AGENTS.md" or (f.startswith("docs/") and f.endswith(".md")):
+        elif f == "AGENTS.md" or f.startswith(".codex/") or (f.startswith("docs/") and f.endswith(".md")):
             python = True  # the code map check lives in scripts/
     affected = set(direct)
     grew = True
@@ -119,7 +119,8 @@ def main() -> int:
     files = changed_files(args.base)
     crates, python = plan(files, crate_graph(), dir_to_crate())
     print(f"changed files: {len(files)}; crates: {', '.join(sorted(crates)) or '-'}; python: {python}")
-    commands = [[sys.executable, "scripts/generate_code_map.py", "--check"]]
+    commands = [[sys.executable, "scripts/generate_code_map.py", "--check"],
+                [sys.executable, "scripts/completion_gate.py"]]
     if crates:
         cmd = ["cargo", "test", "-q"]
         for crate in sorted(crates):
