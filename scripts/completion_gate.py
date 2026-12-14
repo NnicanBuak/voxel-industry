@@ -83,19 +83,46 @@ def validate(data: dict, ready: bool = False) -> list[str]:
     return errors
 
 
-def transition(previous: dict, current: dict) -> list[str]:
+def transition(previous: dict, current: dict, *, integrated: bool = False) -> list[str]:
     before, after = previous.get("active"), current.get("active")
-    if not isinstance(before, dict) or before.get("status") in READY:
+    if not isinstance(before, dict):
         return []
-    if isinstance(after, dict) and nonempty(after.get("scope_change")):
-        return []  # Human/verifier must confirm the recorded user approval.
+    approved = (isinstance(after, dict) and nonempty(after.get("scope_change"))
+                and after.get("scope_change") != before.get("scope_change"))
     if not isinstance(after, dict) or before.get("id") != after.get("id"):
-        return ["Unfinished task cannot be replaced without recorded user scope approval"]
+        if integrated and before.get("status") in READY:
+            return []
+        if before.get("status") not in READY and approved:
+            return []  # Human/verifier must confirm the recorded user approval.
+        return ["Task cannot be replaced before integration without explicit user scope approval"]
+    if approved:
+        return []
     if before.get("goal") != after.get("goal"):
-        return ["Unfinished task goal changed without recorded user scope approval"]
+        return ["Task goal changed without recorded user scope approval"]
     old = {c["id"]: c["requirement"] for c in before["criteria"]}
     new = {c["id"]: c["requirement"] for c in after["criteria"]}
     return [f"{k}: mandatory criterion removed or changed" for k, v in old.items() if new.get(k) != v]
+
+
+def review_history(previous: dict, revisions: list[dict]) -> tuple[list[str], list[int]]:
+    """Check all committed ledger transitions, not only the final list of criteria."""
+    errors = validate(previous)
+    starts = []
+    before = previous
+    for i, current in enumerate(revisions):
+        if errors:
+            break
+        errors.extend(validate(current))
+        if errors:
+            break
+        errors.extend(transition(before, current, integrated=(i == 0)))
+        old, new = before.get("active"), current.get("active")
+        if isinstance(new, dict) and (not isinstance(old, dict) or new["id"] != old["id"]):
+            starts.append(i)
+            if new["status"] != "in_progress" or any(c["status"] != "pending" for c in new["criteria"]):
+                errors.append("Commit the initial pending criteria before implementation")
+        before = current
+    return errors, starts
 
 
 def snapshot() -> str:
@@ -123,8 +150,8 @@ def read_base(ref: str) -> dict:
         return {"schema": 1, "active": None, "backlog": []}
 
 
-def code_changes(base: str) -> bool:
-    names = git("diff", "--name-only", "-z", base, "HEAD").decode("utf-8").split("\0")
+def code_changes(base: str, head: str = "HEAD") -> bool:
+    names = git("diff", "--name-only", "-z", base, head).decode("utf-8").split("\0")
     return any(p.startswith(("crates/", "assets/", ".cargo/")) or p in {
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain"
     } for p in names)
@@ -148,13 +175,30 @@ def main() -> int:
     base_ref = args.pr_base or args.base
     before = read_base(base_ref) if base_ref else None
     active = data.get("active") if isinstance(data, dict) else None
+    changed_code = bool(args.pr_base and code_changes(args.pr_base))
     ready = args.ready or bool(args.pr_base and (
-        code_changes(args.pr_base) or (active is not None and active != before.get("active"))
+        changed_code or (active is not None and (active != before.get("active")
+                         or active.get("status") not in READY))
     ))
     errors = validate(data, ready)
     if not errors and before:
-        previous_errors = validate(before)
-        errors.extend(previous_errors or transition(before, data))
+        if args.pr_base:
+            commits = git("rev-list", "--first-parent", "--reverse", f"{args.pr_base}..HEAD", "--", LEDGER).decode().splitlines()
+            history = [read_base(commit) for commit in commits]
+            # Include a final comparison if HEAD does not touch the ledger.
+            if not history or history[-1] != data:
+                history.append(data)
+            history_errors, starts = review_history(before, history)
+            errors.extend(history_errors)
+            if changed_code and not errors:
+                if starts and starts[0] < len(commits):
+                    if code_changes(args.pr_base, commits[starts[0]]):
+                        errors.append("Commit initial criteria before any runtime code changes")
+                elif not isinstance(before.get("active"), dict) or before["active"]["status"] in READY:
+                    errors.append("Code changes require a newly committed task definition")
+        else:
+            previous_errors = validate(before)
+            errors.extend(previous_errors or transition(before, data, integrated=True))
     if not errors and ready:
         dirty = dirty_paths()
         if dirty:
