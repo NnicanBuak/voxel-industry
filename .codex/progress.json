@@ -3,21 +3,25 @@
   "active": {
     "id": "SHADER-CACHE-REUSE",
     "goal": "Fix local persistent shader cache reuse/persistence faults without replacing renderer or invalidating compatible existing caches; diagnose the remaining driver behavior.",
-    "status": "in_progress",
-    "revision": null,
+    "status": "blocked",
+    "revision": "d1ba20bd3ccb89be4ae024f34717cc684be94cde",
     "snapshot": null,
     "criteria": [
       {
         "id": "C1",
         "requirement": "Same-size changed driver cache data is persisted; unchanged bytes are not rewritten. Existing cache filename/format remains compatible.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Static review of candidate d1ba20bd: save decision now uses SHA-256 of serialized data; filename unchanged; same-length regression test added but not executed."
+        ]
       },
       {
         "id": "C2",
         "requirement": "Explicitly surface wgpu rejection of stored cache data and fall back safely without claiming a hit. Cache serialization is synchronized with gated pipeline creation on Intel.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Static review of candidate d1ba20bd: strict wgpu cache load captures validation rejection and explicitly creates empty fallback; uses existing Intel pipeline gate for get_data; menu handles rejected state. Runtime validation pending."
+        ]
       },
       {
         "id": "C3",
@@ -32,7 +36,7 @@
         "evidence": []
       }
     ],
-    "blocker": null
+    "blocker": "Rust toolchain and the affected Windows Vulkan GPU are unavailable in this session. Run affected tests, then compare same-executable warm launch and Rust-only rebuilt launch on the affected adapter; report cache acceptance and world pipeline duration. Do not mark the startup performance issue solved until measured."
   },
   "backlog": [
     {
