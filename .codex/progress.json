@@ -3,6 +3,11 @@
   "active": null,
   "backlog": [
     {
+      "id": "BEVY-APP-SHELL",
+      "goal": "Move the playable game application host from direct winit ownership to Bevy App and bevy_winit, integrating the custom renderer and existing Game/domain and deterministic worker.",
+      "note": "Preserve lifecycle, startup/shader preparation, window and input behavior, saves and performance. Single application event loop and coherent GPU ownership; verify real game parity before retiring legacy shell. Coordinate with ECS and native UI slices."
+    },
+    {
       "id": "SANDBOX-ECS",
       "goal": "Design the authoritative object and command boundary for a flexible sandbox; add an extensible console without replacing specialized voxel systems.",
       "note": "Updated project direction; not yet assigned or accepted."
