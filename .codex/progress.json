@@ -26,6 +26,16 @@
       "id": "SHADER-WARMUP-E2E",
       "goal": "Verify real preparation failure through the world creation/loading interaction.",
       "note": "Existing UI test sets the failure flag rather than triggering the worker failure."
+    },
+    {
+      "id": "NATIVE-GAME-UI",
+      "goal": "Evaluate and adopt a declarative retained native UI for player-facing HUD and menus, inspired by Unity UI Toolkit, with reusable components and separate styles.",
+      "note": "Framework choice pending. Compare Bevy UI/BSN and compatible markup plugins in a representative slice; preserve custom renderer and existing UI behavior. No webview or full web engine."
+    },
+    {
+      "id": "BEVY-UTILITIES",
+      "goal": "Evaluate useful existing Bevy asset, model/animation, audio and tooling integrations individually.",
+      "note": "Prefer reusable standard functionality; retain working specialized code and require demonstrated benefit and parity before replacement."
     }
   ]
 }

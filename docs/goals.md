@@ -4,7 +4,7 @@ This page records project direction, not a mandatory agent execution plan. The u
 
 ## Flexible sandbox: ECS and commands
 
-Use Bevy ECS where it materially improves game object composition, systems, tools and a flexible command console. This is not a rewrite into Bevy's general-purpose engine: retain the specialized voxel renderer, storage, physics, material simulation and existing optimized subsystems. Choose application shell, audio, model and UI integrations on their merits. The audited snapshot has a winit game and partial presentation ECS. See [sandbox architecture and acceptance](bevy-migration/PLAN.md).
+Use Bevy ECS where it materially improves game object composition, systems, tools and a flexible command console. This is not a rewrite into Bevy's general-purpose engine: retain the specialized voxel renderer, storage, physics, material simulation and existing optimized subsystems. Adopt useful standard Bevy utilities selectively (assets, transforms, reflection, glTF, animation, audio, console); do not rewrite working systems just for uniformity. Redesign the player-facing egui interface toward native retained declarative UI with reusable components and separated structure/style/behavior, inspired by Unity UI Toolkit. Evaluate native Bevy UI/BSN and compatible markup plugins before selecting the stack; keep egui for useful developer tooling. The audited snapshot has a winit game and partial presentation ECS. See [sandbox architecture and acceptance](bevy-migration/PLAN.md).
 
 ## Factory gameplay
 
