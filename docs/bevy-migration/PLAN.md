@@ -8,7 +8,7 @@ The old wholesale Bevy migration plan is superseded. The audited 13 Dec main sti
 
 ## Architectural constraints
 
-- Retain specialized voxel storage/streaming, custom voxel renderer and ray tracing, granular materials, lunar physics, deterministic simulation and save formats. Do not create an ECS entity per voxel. Do not force Bevy PBR, windowing or other general-purpose replacements onto specialized systems. Prefer existing Bevy utilities for standard game-engine concerns when they demonstrably simplify maintenance or improve functionality. Preserve working behavior and avoid rewriting solely for framework uniformity.
+- Retain specialized voxel storage/streaming, custom voxel renderer and ray tracing, granular materials, lunar physics, deterministic simulation and save formats. Do not create an ECS entity per voxel. Do not force Bevy PBR or other general-purpose replacements onto specialized systems. Bevy App is the selected application host for the playable game, including Bevy's winit integration. Prefer existing Bevy utilities for standard game-engine concerns when they demonstrably simplify maintenance or improve functionality. Preserve working behavior and avoid rewriting solely for framework uniformity.
 - Establish a single authoritative owner of gameplay objects and their stable IDs. Avoid parallel ECS and legacy authoritative states. Presentation mirrors authoritative state; Bevy entity IDs, renderer residency, frame time and console timing must not leak into authoritative hashes.
 - Commands should have one typed, extensible registration/dispatch boundary. Console text parsing, UI actions, headless scenarios and replay should share command semantics; authoritative mutations run at explicit deterministic tick boundaries, not in presentation callbacks. Validate parameters, targets, permissions/scope where relevant, and return meaningful failures. Read-only diagnostics must not mutate authoritative state.
 - Preserve save DTOs and replay compatibility; version intentional rule changes and verify expected changes. Keep the existing worker/tick protocol and optimized domain algorithms unless a measured or architectural reason justifies changing them. Follow [determinism](../determinism.md).
@@ -28,9 +28,11 @@ The following are approved target integrations, not claims of existing implement
 | Sound | Bevy audio, playback and spatial audio; preserve existing game-specific sound behavior |
 | Inspection and editing | Bevy reflection, scene utilities and picking for suitable game objects |
 | Diagnostics | Bevy gizmos and logging; retain egui development tools where useful |
-| Input and application | Bevy input, events/messages, states and window integration; use Bevy's winit integration where it simplifies the application |
+| Input and application | Bevy App owns the main application lifecycle, schedule, window/event loop via bevy_winit, input, events/messages and states |
 | Player-facing UI | Native Bevy UI with declarative reusable component composition and data bindings |
 | Developer console | Community bevy_console plugin with typed commands, help, history and completion |
+
+Move the playable game's application shell from the directly managed winit event loop into Bevy App. Let Bevy own window creation, input dispatch, lifecycle and frame scheduling; do not run a second competing application event loop. Keep the existing Game/domain abstraction for game and session rules, and bridge the custom renderer into the Bevy frame/render lifecycle without replacing its algorithms or maintaining a second conflicting GPU surface/device owner. Preserve deterministic worker ticks independently of variable frame scheduling. The shell migration must exercise the actual playable game, including startup/shader preparation, resize, fullscreen, focus, input capture, suspend/resume and shutdown/save behavior; retire superseded direct window/event-loop ownership only after parity is verified.
 
 Keep game/session rules in the existing game/domain layer rather than forcing everything into ECS. Keep custom voxel storage and streaming, world generation, voxel and model rendering, ray tracing, lighting, materials simulation, lunar physics, deterministic rules and saves. No ECS entity per voxel. Bevy asset loading and animation evaluation do not imply replacing model drawing or lighting. Validate adapters and parity before retiring existing code.
 
@@ -53,7 +55,7 @@ First prove a representative real in-game slice (inventory or settings): reusabl
 Define exact task-level criteria in the completion ledger before implementation. The foundation is accepted when:
 - A representative object can be created, queried, modified and removed using component/system APIs and typed commands; console help/discovery and parameter errors work.
 - The same authoritative command semantics are exercised by console and at least one non-console path, with deterministic replay and appropriate save/load coverage.
-- The normal playable game uses the chosen object boundary (not just a standalone editor or wrapper); old ownership for the migrated slice is removed or explicitly isolated.
+- The normal playable game runs under Bevy App and uses the chosen object boundary (not just a standalone editor or wrapper); the custom renderer, worker and game/domain logic are integrated, and superseded direct winit event-loop ownership is removed after verified parity.
 - Existing mining/building/rails/rocket, UI and input remain usable for affected paths; no renderer, physics, generation or save regression. Run relevant tests and comparable performance measurements, not mandatory rewrites of unrelated systems.
 
 These are target requirements, not a claim that the console or ECS sandbox exists. Decide the concrete data model and migration slice through the architect role only if the existing contracts do not settle it.
