@@ -301,6 +301,22 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
 
     match name {
         "transport" | "visual" | "chain" | "pit" | "factory" => bail!("scenario '{name}' awaits adaptation after conveyor and elevator removal"),
+        "excavators" => {
+            let rotation = vi_machines::basis_rotation(up, north);
+            let centre = game.spawn.feet + east * m(48.0);
+            for (kind, lateral) in [
+                (MachineKind::Excavator, -14.0),
+                (MachineKind::MiniExcavator, 5.0),
+                (MachineKind::Drill, 17.0),
+            ] {
+                let origin = ground_point(game, centre + east * m(lateral));
+                let placement = vi_machines::Placement::new(kind, origin, rotation);
+                game.machines.place(&mut game.world, placement)
+                    .map_err(|error| anyhow::anyhow!("placing {kind:?}: {error:?}"))?;
+            }
+            let focus = ground_point(game, centre) + up * m(7.0);
+            game.camera_override = Some(look_at(focus - north * m(43.0) + up * m(14.0), focus, up));
+        }
         "monorail" => {
             let (source, _, section) = build_monorail(game)?;
             let material = game.world.materials().require("regolith")?;
