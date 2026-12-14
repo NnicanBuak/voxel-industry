@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+use sha2::{Digest, Sha256};
 
 use crate::renderer::{BasePipelines, VoxelRenderer};
 
@@ -17,6 +18,7 @@ pub enum DriverCacheState {
     Cold(String),
     Loaded { path: String, bytes: usize },
     ReadFailed { path: String, error: String },
+    Rejected { path: String, error: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,11 +164,10 @@ pub struct ShaderCache {
     pub(crate) pipeline: Option<wgpu::PipelineCache>,
     path: Option<PathBuf>,
     cache_state: DriverCacheState,
-    save_lock: Mutex<()>,
+    /// Fingerprint of the actual on-disk blob, protected by the save lock. Drivers may
+    /// replace or evict entries without changing the serialized size.
+    saved_digest: Mutex<Option<[u8; 32]>>,
     write_denied: AtomicBool,
-    /// Size of the blob on disk (read or last written), bytes. The driver only appends
-    /// entries, so an equal size means nothing new to write.
-    saved_len: AtomicU64,
     base: Mutex<HashMap<wgpu::TextureFormat, BasePipelines>>,
     previews: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     rt: OnceLock<crate::rt::RtPipelines>,
@@ -231,6 +232,10 @@ fn remove_stale_temps(dir: &std::path::Path) {
     }
 }
 
+fn cache_digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
 impl ShaderCache {
     /// Opens the driver pipeline cache of this adapter; `None` when the device or the cache directory does not support one.
     pub fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
@@ -275,23 +280,43 @@ impl ShaderCache {
                 None
             }
         });
-        // The driver keys individual descriptors. wgpu checks binary compatibility and
-        // falls back to an empty cache. Only get_data() blobs are written to this file.
-        let pipeline = path.as_ref().map(|_| unsafe {
-            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                label: Some("persistent renderer shaders"),
-                data: data.as_deref(),
-                fallback: true,
-            })
+        // Do not silently substitute an empty cache for rejected disk data. A successful
+        // strict load means wgpu accepted the blob, not that every driver lookup will hit.
+        // SAFETY: this file is populated only by PipelineCache::get_data().
+        let pipeline = path.as_ref().map(|path| {
+            if let Some(bytes) = data.as_deref() {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let candidate = unsafe {
+                    device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("persistent renderer shaders"),
+                        data: Some(bytes),
+                        fallback: false,
+                    })
+                };
+                if let Some(error) = pollster::block_on(scope.pop()) {
+                    let error = error.to_string();
+                    log::warn!("shader cache rejected at {}: {error}", path.display());
+                    cache_state = DriverCacheState::Rejected { path: path.display().to_string(), error };
+                } else {
+                    log::info!("shader cache accepted by wgpu: {} bytes from {}", bytes.len(), path.display());
+                    return candidate;
+                }
+            }
+            unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("persistent renderer shaders"),
+                    data: None,
+                    fallback: true,
+                })
+            }
         });
-        let saved_len = AtomicU64::new(data.as_ref().map_or(0, |data| data.len() as u64));
+        let saved_digest = Mutex::new(data.as_deref().map(cache_digest));
         Some(Arc::new(Self {
             pipeline,
             path,
             cache_state,
-            save_lock: Mutex::new(()),
+            saved_digest,
             write_denied: AtomicBool::new(false),
-            saved_len,
             base: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             rt: OnceLock::new(),
@@ -536,11 +561,18 @@ impl ShaderCache {
     /// Called by compilation workers; keep the previous file on a failed write.
     pub(crate) fn save(&self) {
         let (Some(path), Some(pipeline)) = (&self.path, &self.pipeline) else { return };
-        let Ok(_guard) = self.save_lock.lock() else { return };
+        let Ok(mut saved_digest) = self.saved_digest.lock() else { return };
         if self.write_denied.load(Ordering::Relaxed) { return; }
-        let Some(data) = pipeline.get_data() else { return };
-        if data.len() as u64 == self.saved_len.load(Ordering::Relaxed) {
-            // Every pipeline was a cache hit: rewriting hundreds of megabytes gains nothing.
+        // On Intel, serialize cache extraction against pipeline creation as well.
+        // Release the driver gate before hashing or doing disk I/O.
+        let data = {
+            let _gate = crate::pipeline_gate();
+            pipeline.get_data()
+        };
+        let Some(data) = data else { return };
+        let digest = cache_digest(&data);
+        if *saved_digest == Some(digest) {
+            // Identical serialized bytes do not need another disk write.
             return;
         }
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -557,7 +589,7 @@ impl ShaderCache {
         })();
         match result {
             Ok(()) => {
-                self.saved_len.store(data.len() as u64, Ordering::Relaxed);
+                *saved_digest = Some(digest);
                 log::info!("shader cache saved {} bytes to {}", data.len(), path.display());
             }
             Err(error) => {
@@ -596,6 +628,16 @@ impl Drop for CompileStage<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_fingerprint_distinguishes_changed_bytes_of_equal_length() {
+        use super::cache_digest;
+        let old = b"driver cache A";
+        let new = b"driver cache B";
+        assert_eq!(old.len(), new.len());
+        assert_ne!(cache_digest(old), cache_digest(new));
+        assert_eq!(cache_digest(old), cache_digest(old));
+    }
+
     #[test]
     fn diagnostics_distinguish_driver_requests_registry_reuse_and_panics() {
         use super::*;
