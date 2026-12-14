@@ -1,5 +1,14 @@
 import copy
+import io
+import json
+import subprocess
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import completion_gate as gate
 
 from completion_gate import validate, transition, review_history
 
@@ -70,6 +79,60 @@ class CompletionGateTests(unittest.TestCase):
         data = ledger()
         data["active"]["criteria"] *= 2
         self.assertTrue(validate(data))
+
+
+class GitGateTests(unittest.TestCase):
+    def test_real_candidate_history_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def run(*args):
+                return subprocess.check_output(["git", *args], cwd=root,
+                                               stderr=subprocess.STDOUT).decode().strip()
+            run("init", "-q")
+            run("config", "user.email", "test@example.invalid")
+            run("config", "user.name", "Completion gate test")
+            progress = root / gate.LEDGER
+            progress.parent.mkdir()
+            source = root / "crates/vi_test/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("before\\n", encoding="utf-8")
+            idle = {"schema": 1, "active": None, "backlog": []}
+            def write(data):
+                progress.write_text(json.dumps(data), encoding="utf-8")
+            def commit(message):
+                run("add", ".")
+                run("commit", "-qm", message)
+                return run("rev-parse", "HEAD")
+            write(idle)
+            base = commit("Base")
+            initial = ledger()
+            initial["active"]["revision"] = None
+            initial["active"]["snapshot"] = None
+            write(initial)
+            commit("Define criteria")
+            source.write_text("after\\n", encoding="utf-8")
+            candidate = commit("Implement")
+            with patch.object(gate, "ROOT", root):
+                def check():
+                    with patch("sys.argv", ["completion_gate.py", "--pr-base", base]), redirect_stdout(io.StringIO()):
+                        return gate.main()
+                self.assertEqual(check(), 1)  # Pending criteria.
+                verified = ledger("verified", "passed", ["test: exit 0"])
+                verified["active"]["revision"] = candidate
+                verified["active"]["snapshot"] = gate.snapshot()
+                write(verified)
+                commit("Accept")
+                self.assertEqual(check(), 0)
+                source.write_text("changed after verification\\n", encoding="utf-8")
+                self.assertEqual(check(), 1)  # Dirty candidate.
+                commit("Change after verification")
+                self.assertEqual(check(), 1)  # Committed change invalidates evidence.
+                verified["active"]["snapshot"] = gate.snapshot()
+                verified["active"]["revision"] = run("rev-parse", "HEAD")
+                verified["active"]["criteria"][0]["requirement"] = "Silently weakened"
+                write(verified)
+                commit("Attempt to weaken")
+                self.assertEqual(check(), 1)  # History still protects original criteria.
 
 
 if __name__ == "__main__":
