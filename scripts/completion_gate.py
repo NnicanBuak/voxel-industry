@@ -140,14 +140,11 @@ def dirty_paths() -> set[str]:
 
 
 def read_base(ref: str) -> dict:
-    try:
-        return json.loads(git("show", f"{ref}:{LEDGER}"))
-    except subprocess.CalledProcessError:
-        # Only the initial adoption may have no ledger. The base ref must exist.
-        git("rev-parse", "--verify", ref)
-        if LEDGER.encode() in git("ls-tree", "-r", "--name-only", ref).splitlines():
-            raise
+    # The initial adoption may have no ledger; a missing ref must still fail.
+    git("rev-parse", "--verify", ref)
+    if LEDGER.encode() not in git("ls-tree", "-r", "--name-only", ref).splitlines():
         return {"schema": 1, "active": None, "backlog": []}
+    return json.loads(git("show", f"{ref}:{LEDGER}"))
 
 
 def code_changes(base: str, head: str = "HEAD") -> bool:
