@@ -59,48 +59,31 @@ mod tests {
     }
 
     #[test]
-    fn rail_dimensions_are_three_times_the_original() {
-        // Original values, before the rails were enlarged.
-        const OLD_REACH: f32 = 0.90;
-        const OLD_AXIS: f32 = 0.47;
-        const OLD_RADIUS: f32 = 0.226_932_1;
-        const OLD_SPACING: f32 = 0.35;
-        const OLD_PARKING: f32 = 0.38;
-        const OLD_SPEED: f32 = 2.0;
-        let k = 3.0;
-        assert!((RAIL_SCALE - k).abs() < 1e-6);
-        assert!((PORT_REACH_M - OLD_REACH * k).abs() < 1e-6);
-        assert!((PORT_AXIS_M - OLD_AXIS * k).abs() < 1e-6);
-        assert!((CORNER_RADIUS_M - OLD_RADIUS * k).abs() < 1e-6);
-        assert!((crate::rail::CART_SPACING_M - OLD_SPACING * k).abs() < 1e-6);
-        assert!((crate::rail::PARKING_PROGRESS_M - OLD_PARKING * k).abs() < 1e-6);
-        assert!((crate::rail::CART_SPEED_M_S - OLD_SPEED * k).abs() < 1e-6);
-        // A straight segment between two ports 3.2 m apart is 9.6 m now.
+    fn rail_dimensions_match_authored_metres() {
+        assert_eq!(RAIL_SCALE, 1.0);
+        assert_eq!(PORT_REACH_M, 0.90);
+        assert_eq!(PORT_AXIS_M, 0.47);
+        assert_eq!(CORNER_RADIUS_M, 0.226_932_1);
+        assert_eq!(crate::rail::CART_SPACING_M, 0.35);
+        assert_eq!(crate::rail::PARKING_PROGRESS_M, 0.38);
         let a = anchor(Vec3::ZERO, Vec3::Z);
-        let b = anchor(Vec3::Z * 96.0, -Vec3::Z);
-        let path = RailPath::between(a, b, RailMode::Straight, 0.1).unwrap();
-        assert!((path.len_m() - 3.2 * k).abs() < 1e-4);
-        // The authored quarter turn only accepts the enlarged radius.
-        let radius = CORNER_RADIUS_M / 0.1;
-        let b = anchor(Vec3::new(radius, 0.0, radius), -Vec3::X);
-        assert!(RailPath::between(a, b, RailMode::Corner, 0.1).is_some());
-        let old = OLD_RADIUS / 0.1;
-        let b = anchor(Vec3::new(old, 0.0, old), -Vec3::X);
-        assert!(RailPath::between(a, b, RailMode::Corner, 0.1).is_none());
+        for (factor, valid) in [(1.0, true), (1.5, true), (3.0, true), (2.5, false)] {
+            let radius = CORNER_RADIUS_M * factor / 0.1;
+            let b = anchor(Vec3::new(radius, 0.0, radius), -Vec3::X);
+            let path = RailPath::between(a, b, RailMode::Corner, 0.1);
+            assert_eq!(path.is_some(), valid);
+            if let Some(path) = path {
+                assert_eq!(path.authored_corner().is_some(), factor == 1.0);
+            }
+        }
     }
 
     #[test]
-    fn travel_time_between_ports_is_unchanged_by_the_scale() {
-        use crate::rail::CART_SPEED_M_S;
-        let old = {
-            let path = RailPath::between(anchor(Vec3::ZERO, Vec3::Z), anchor(Vec3::Z * 32.0, -Vec3::Z), RailMode::Straight, 0.1).unwrap();
-            path.len_m() / 2.0
-        };
-        let new = {
-            let path = RailPath::between(anchor(Vec3::ZERO, Vec3::Z), anchor(Vec3::Z * 96.0, -Vec3::Z), RailMode::Straight, 0.1).unwrap();
-            path.len_m() / CART_SPEED_M_S
-        };
-        assert!((old - new).abs() < 1e-4, "{old} s vs {new} s");
+    fn cart_covers_original_segment_in_1_6_seconds() {
+        let a = anchor(Vec3::ZERO, Vec3::Z);
+        let b = anchor(Vec3::Z * 32.0, -Vec3::Z);
+        let path = RailPath::between(a, b, RailMode::Straight, 0.1).unwrap();
+        assert!((path.len_m() / crate::rail::CART_SPEED_M_S - 1.6).abs() < 1e-4);
     }
 
     #[test]
@@ -440,8 +423,9 @@ impl RailPath {
                 *fault = Some((RailFault::Shape, middle));
                 return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1], &mut None);
             }
-            // Retain the radius of quarter turns stored before rails doubled in size.
-            let legacy = (radius * voxel_m - CORNER_RADIUS_M * 0.5).abs() <= 0.001;
+            // Saved 3x rails also accepted half their radius. Keep both paths segmented.
+            let legacy = [1.5, 3.0].into_iter()
+                .any(|factor| (radius * voxel_m - CORNER_RADIUS_M * factor).abs() <= 0.001);
             if !legacy && (radius * voxel_m - CORNER_RADIUS_M).abs() > 0.001 {
                 *fault = Some((
                     RailFault::Curvature { radius_m: radius * voxel_m, required_m: CORNER_RADIUS_M },

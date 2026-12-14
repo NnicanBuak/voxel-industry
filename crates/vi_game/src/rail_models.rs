@@ -1,6 +1,5 @@
 //! Shared GLB assets and transforms for rail sections and vehicles.
 use anyhow::Result;
-use vi_core::units::RAIL_SCALE;
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 use vi_machines::rail_geometry::{RailAnchor, RailPath, RailPose, PORT_AXIS_M, PORT_REACH_M};
@@ -9,7 +8,7 @@ use vi_render::{ModelAsset, ModelInstance, ModelLayer};
 const RAILS: &[u8] = include_bytes!("../../../assets/models/Rails.glb");
 const DEPOT: &[u8] = include_bytes!("../../../assets/models/Check_in_small.glb");
 const CART: &[u8] = include_bytes!("../../../assets/models/Trolley.glb");
-/// Source-model units: every instance is scaled by `RAIL_SCALE` in [`instance`].
+/// Source-model dimensions in metres.
 const RAIL_LENGTH: f32 = 0.453_864_22;
 const AXIS_X: f32 = -0.000_638_496;
 const AXIS_Y: f32 = 0.288_358_15;
@@ -39,7 +38,6 @@ fn instance(
     local_anchor: Vec3,
 ) -> ModelInstance {
     let vpm = vi_core::units::VOXELS_PER_METRE;
-    let scale = scale * RAIL_SCALE;
     ModelInstance {
         asset: asset.clone(),
         transform: Mat4::from_scale_rotation_translation(
@@ -71,7 +69,7 @@ impl RailModels {
     /// Approximate the simulation centreline, preserving curves and merging straight runs.
     pub fn path_instances(&self, path: &RailPath) -> Vec<ModelInstance> {
         if let Some(pose) = path.authored_corner() {
-            return vec![self.corner_instance(pose, 1.0)];
+            return vec![self.corner_instance(pose)];
         }
         let mut points = Vec::new();
         let source = path.samples();
@@ -120,7 +118,7 @@ impl RailModels {
                 &self.straight,
                 (a.position + b.position) * 0.5,
                 rotation,
-                Vec3::new(1.0, 1.0, length_m / (RAIL_LENGTH * RAIL_SCALE)),
+                Vec3::new(1.0, 1.0, length_m / RAIL_LENGTH),
                 Vec3::new(AXIS_X, AXIS_Y, STRAIGHT_Z),
             ));
         }
@@ -144,7 +142,7 @@ impl RailModels {
             anchor.position,
             rotation,
             Vec3::ONE,
-            Vec3::new(0.0, PORT_AXIS_M / RAIL_SCALE, PORT_REACH_M / RAIL_SCALE - 0.358_875),
+            Vec3::new(0.0, PORT_AXIS_M, PORT_REACH_M - 0.358_875),
         )
     }
 
@@ -165,18 +163,18 @@ impl RailModels {
             &self.support,
             pose.position,
             pose.rotation,
-            Vec3::new(1.0, (height_m / (AXIS_Y * RAIL_SCALE)).max(1.0), 1.0),
+            Vec3::new(1.0, (height_m / AXIS_Y).max(1.0), 1.0),
             Vec3::new(AXIS_X, AXIS_Y, STRAIGHT_Z),
         )
     }
 
     /// Authored quarter-turn, with the input port at `pose.position`.
-    pub fn corner_instance(&self, pose: RailPose, scale: f32) -> ModelInstance {
+    fn corner_instance(&self, pose: RailPose) -> ModelInstance {
         instance(
             &self.corner,
             pose.position,
             pose.rotation,
-            Vec3::splat(scale),
+            Vec3::ONE,
             Vec3::new(AXIS_X, AXIS_Y, LOOP_Z),
         )
     }
@@ -189,4 +187,19 @@ fn anchor_rotation(forward: Vec3, up: Vec3) -> Quat {
         return Quat::IDENTITY;
     }
     Quat::from_mat3(&glam::Mat3::from_cols(right, forward.cross(right), forward))
+}
+
+#[test]
+fn rigid_rail_models_preserve_metres_and_cart_anchor() {
+    let models = RailModels::new().unwrap();
+    let position = Vec3::new(20.0, 10.0, -30.0);
+    let rotation = Quat::from_rotation_y(0.7);
+    let pose = RailPose { position, rotation };
+    let anchor = RailAnchor { position, outward: rotation * Vec3::Z, up: Vec3::Y };
+    let cart = models.cart_instance(pose);
+    assert!(cart.transform.transform_point3(Vec3::new(0.0, 0.006_185, 0.097_225)).abs_diff_eq(position, 1e-5));
+    for model in [cart, models.depot_instance(anchor), models.turnaround_instance(anchor), models.corner_instance(pose)] {
+        let (scale, _, _) = model.transform.to_scale_rotation_translation();
+        assert!(scale.abs_diff_eq(Vec3::splat(vi_core::units::VOXELS_PER_METRE), 1e-5));
+    }
 }

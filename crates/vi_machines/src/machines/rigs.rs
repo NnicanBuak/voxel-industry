@@ -6,11 +6,13 @@ use super::*;
 mod tests;
 
 pub(super) const CAPACITY: u32 = 100_000;
-const OUTER: f32 = 7.8;
-const INNER: f32 = 4.75;
-const DEPTH: f32 = 3.0;
+pub const EXCAVATOR_OUTER_RADIUS_M: f32 = 39.0;
+pub const EXCAVATOR_INNER_RADIUS_M: f32 = 23.75;
+const OUTER: f32 = EXCAVATOR_OUTER_RADIUS_M;
+const INNER: f32 = EXCAVATOR_INNER_RADIUS_M;
+const DEPTH: f32 = 15.0;
 const ANGLE: f32 = std::f32::consts::TAU / 360.0;
-const RING_STEP_M: f32 = 0.78;
+const RING_STEP_M: f32 = 3.9;
 const MOVE_INTERVAL: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,16 @@ impl Default for Rig {
             travel: 0,
             scan: 0,
             move_cooldown: 0,
+        }
+    }
+}
+
+impl Rig {
+    pub(super) fn restore_authored_geometry(&mut self, kind: MachineKind) {
+        if kind == MachineKind::Excavator && self.radius_m < INNER {
+            self.radius_m *= 5.0;
+            self.depth_m *= 5.0;
+            self.layer = self.layer.saturating_mul(5);
         }
     }
 }
@@ -321,8 +333,8 @@ impl Rig {
         self.working = true;
         x.rotation *= Quat::from_rotation_y(self.yaw);
         let centre = Vec3::new(0.0, -self.depth_m, -self.radius_m);
-        let lo = centre - Vec3::new(0.45, voxel, 0.45);
-        let hi = centre + Vec3::new(0.45, 0.0, 0.45);
+        let lo = centre - Vec3::new(2.25, voxel, 2.25);
+        let hi = centre + Vec3::new(2.25, 0.0, 2.25);
         for c in obb_cells(&x.obb(lo, hi)) {
             let Some(mined) = self.harvest(world, occupied, c, false, budget) else {
                 return;
@@ -365,16 +377,16 @@ impl Rig {
         let caught = world.catch_grains_matching(budget as usize, |p, material| {
             let p = x.to_local(p);
             materials.is_granular(material)
-                && (2.6..=3.8).contains(&p.y)
-                && p.x.abs().max(p.z.abs()) <= 1.65
+                && (5.2..=7.6).contains(&p.y)
+                && p.x.abs().max(p.z.abs()) <= 3.3
         });
         for (_, material) in caught {
             *self.items.entry(material).or_default() += 1;
             budget -= 1;
             self.working = true;
         }
-        let width = (3.3 / voxel).ceil() as usize;
-        let height = (0.8 / voxel).ceil() as usize;
+        let width = (6.6 / voxel).ceil() as usize;
+        let height = (1.6 / voxel).ceil() as usize;
         // A rotating window bounds the work even on an empty funnel.
         for _ in 0..256 {
             if budget == 0 {
@@ -388,7 +400,7 @@ impl Rig {
                 ((i / width) % width) as f32,
             );
             let c = x
-                .to_world((local + Vec3::splat(0.5)) * voxel + Vec3::new(-1.65, 3.0, -1.65))
+                .to_world((local + Vec3::splat(0.5)) * voxel + Vec3::new(-3.3, 6.0, -3.3))
                 .floor()
                 .as_ivec3();
             if self.harvest(world, occupied, c, true, budget) == Some(1) {
@@ -411,7 +423,8 @@ impl Rig {
         let x = Xform::new(p, voxel);
         let (lo, hi) = MachineSystem::column(p);
         let min = Vec3::new(lo.x - 0.2, 0.0, lo.z - voxel * 0.5);
-        let max = Vec3::new(hi.x + 0.2, (hi.y + 0.2).max(2.7), lo.z + voxel * 1.5);
+        let clearance = if p.kind == MachineKind::Crusher { 5.4 } else { 0.0 };
+        let max = Vec3::new(hi.x + 0.2, (hi.y + 0.2).max(clearance), lo.z + voxel * 1.5);
         let mut clear = true;
         for c in obb_cells(&x.obb(min, max)) {
             if world.get(c) == AIR {
@@ -525,8 +538,8 @@ fn install_lamp(world: &mut VoxelWorld, occupied: &Occupancy, x: Xform) {
     let Some(light) = world.materials().id("light_cube_green") else {
         return;
     };
-    // Inside the cleared roof, above the 1.5 m chassis. Never replace cargo or terrain.
-    for c in obb_cells(&x.obb(Vec3::new(-0.25, 2.4, -1.5), Vec3::new(0.25, 2.7, -1.0))) {
+    // Inside the cleared roof, above the crusher chassis.
+    for c in obb_cells(&x.obb(Vec3::new(-0.25, 5.1, -3.0), Vec3::new(0.25, 5.4, -2.5))) {
         if !occupied.contains_key(&c) && world.get(c) == AIR {
             world.set(c, light);
         }

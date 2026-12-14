@@ -1,6 +1,6 @@
 //! Voxel models of the hand tools and of thrown dynamite.
 //!
-//! A model is a short list of plain boxes sized in world voxels (2.5 cm), drawn by the object
+//! A model is a short list of plain boxes sized in model voxels (2.5 cm), drawn by the object
 //! pass. Model axes: x right, y up, z forward along the tool, origin in the palm of the right
 //! glove. NOTE: no two parts may share a face plane facing the same way over a common area, or
 //! the depth test flickers between them (z-fighting); details stick out by a fraction of a voxel.
@@ -55,8 +55,8 @@ const BIT_AXIS: [f32; 2] = [0.0, 2.0];
 const BIT_RATE: f32 = 40.0;
 /// Upward tilt of a held tool, radians.
 const HELD_PITCH: f32 = 0.08;
-/// Compact tools should be a little wider than the hammer, not several times its size.
-const COMPACT_TOOL_SCALE: f32 = 0.3;
+/// Convert authored model voxels to world voxels.
+const WORLD_PER_MODEL_VOXEL: f32 = 0.025 * vi_core::units::VOXELS_PER_METRE;
 
 const GRIP: Part = part([-1.0, -4.0, -1.0], [1.0, 0.0, 1.0], Paint::Trim);
 
@@ -131,8 +131,6 @@ fn vacuum_parts(level: u8) -> Vec<Part> {
 /// Upright hammer: the handle rises from the fist, the head's striking faces point
 /// forward/back along Z so the forward face swings down onto the rock. The head grows with the
 /// level; the handle stays in the palm.
-const HAMMER_SCALE: f32 = 0.35;
-
 fn hammer_head(level: u8) -> (f32, f32) {
     let k = tier(level) as f32;
     (3.0 + 0.6 * k, 8.5 + 0.9 * k)
@@ -160,11 +158,6 @@ fn hammer_parts(level: u8) -> Vec<Part> {
     if level >= 4 {
         parts.push(part([-(hw - 1.0), 5.0, -hz - 0.55], [hw - 1.0, top - 1.5, -hz - 0.3], Paint::Glow));
         parts.push(part([-(hw - 1.0), 5.0, hz + 0.3], [hw - 1.0, top - 1.5, hz + 0.55], Paint::Glow));
-    }
-    // The 10 cm world grid is too coarse as a one-to-one scale for hand-tool details.
-    // Scale around the palm so the grip stays attached to the hand at every level.
-    for p in &mut parts {
-        for axis in 0..3 { p.min[axis] *= HAMMER_SCALE; p.max[axis] *= HAMMER_SCALE; }
     }
     parts
 }
@@ -233,35 +226,12 @@ fn dynamite_parts(level: u8) -> Vec<Part> {
     parts
 }
 
-/// Size of a dynamite bundle lying or flying in the world relative to the authored model; the
-/// bundle in the hand keeps the authored size.
-const WORLD_DYNAMITE_SCALE: f32 = 0.5;
-
-/// Thrown bundle, centred on its position, at world size.
+/// Thrown bundle, centred on its position.
 fn thrown_parts(level: u8) -> Vec<Part> {
-    let mut parts = thrown_parts_authored(level);
-    for part in &mut parts {
-        for axis in 0..3 {
-            part.min[axis] *= WORLD_DYNAMITE_SCALE;
-            part.max[axis] *= WORLD_DYNAMITE_SCALE;
-        }
-    }
-    parts
-}
-
-/// Thrown bundle at the authored size.
-fn thrown_parts_authored(level: u8) -> Vec<Part> {
-    let mut parts = Vec::new();
-    for (x, z) in bundle(level) {
-        let o = |a: [f32; 3], b: [f32; 3], paint| part([a[0] + x, a[1], a[2] + z], [b[0] + x, b[1], b[2] + z], paint);
-        parts.push(o([-1.0, -4.5, -1.0], [1.0, 4.5, 1.0], Paint::Stick));
-        parts.push(o([-1.1, -2.5, -1.1], [1.1, -1.5, 1.1], Paint::Paper));
-        parts.push(o([-1.1, 1.5, -1.1], [1.1, 2.5, 1.1], Paint::Paper));
-        parts.push(o([-0.25, 4.5, -0.25], [0.25, 6.0, 0.25], Paint::Paper));
-    }
-    if level >= 2 {
-        let reach = bundle_reach(level);
-        parts.push(part([-reach, -0.5, -reach], [reach, 0.5, reach], Paint::Trim));
+    let mut parts = dynamite_parts(level);
+    for piece in &mut parts {
+        piece.min[1] -= 2.5;
+        piece.max[1] -= 2.5;
     }
     parts
 }
@@ -379,7 +349,7 @@ pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
     rest
 }
 
-/// Model-space point of the working end: the nozzle mouth of the vacuum, the middle of the
+/// Local point of the working end in world voxels: the nozzle mouth of the vacuum, the middle of the
 /// shovel blade. Other tools work where they strike, so the palm stands in for them.
 pub fn working_point(tool: Tool, level: u8) -> Vec3 {
     let point = match tool {
@@ -387,7 +357,7 @@ pub fn working_point(tool: Tool, level: u8) -> Vec3 {
         Tool::Shovel => shovel_blade_centre(level),
         _ => Vec3::ZERO,
     };
-    if matches!(tool, Tool::Vacuum | Tool::HandDrill) { point * COMPACT_TOOL_SCALE } else { point }
+    point * WORLD_PER_MODEL_VOXEL
 }
 
 /// The tool's own frame given the frame of the hand holding it: the held tilt plus the swing's.
@@ -398,7 +368,7 @@ pub fn held_basis(hand: Basis, tool: Tool, swing: Option<f32>) -> Basis {
 
 /// Radius of the visible vacuum opening, in world voxels, at the actual model scale.
 pub fn vacuum_mouth_radius(level: u8) -> f32 {
-    VACUUM_MOUTH_HALF[tier(level)] * COMPACT_TOOL_SCALE
+    VACUUM_MOUTH_HALF[tier(level)] * WORLD_PER_MODEL_VOXEL
 }
 
 pub fn held_mouth(hand: Basis, held: HeldTool) -> (Vec3, Vec3) {
@@ -500,12 +470,11 @@ impl ToolPalette {
         let min = parts.iter().fold(Vec3::splat(f32::INFINITY), |a, p| a.min(Vec3::from_array(p.min)));
         let max = parts.iter().fold(Vec3::splat(f32::NEG_INFINITY), |a, p| a.max(Vec3::from_array(p.max)));
         let center = (min + max) * 0.5;
-        let scale = 4.0 / (max - min).max_element().max(1.0);
         for p in parts {
             let lo = Vec3::from_array(p.min);
             let hi = Vec3::from_array(p.max);
-            out.push(ObjectInstance { center: (position + rotation * ((lo + hi) * 0.5 - center) * scale).to_array(),
-                half_extents: ((hi - lo) * (scale * 0.5)).to_array(), rotation: rotation.to_array(), material: self.material(p.paint), block: 0.0 });
+            out.push(ObjectInstance { center: (position + rotation * ((lo + hi) * 0.5 - center) * WORLD_PER_MODEL_VOXEL).to_array(),
+                half_extents: ((hi - lo) * (WORLD_PER_MODEL_VOXEL * 0.5)).to_array(), rotation: rotation.to_array(), material: self.material(p.paint), block: 0.0 });
         }
     }
 
@@ -522,7 +491,7 @@ impl ToolPalette {
         let pitch = -std::f32::consts::FRAC_PI_2 + motion.pitch - impact.pitch;
         let mut basis = surface.pitched(pitch);
         let (depth, height) = hammer_head(held.level);
-        let face = Vec3::new(0.0, (4.0 + height) * 0.5, depth + 0.3) * HAMMER_SCALE;
+        let face = Vec3::new(0.0, (4.0 + height) * 0.5, depth + 0.3) * WORLD_PER_MODEL_VOXEL;
         let lift = (motion.lift - impact.lift).max(0.0);
         let point = surface.origin + surface.up * ((0.05 + lift) * vi_core::units::VOXELS_PER_METRE);
         basis.origin += point - basis.point(face);
@@ -596,8 +565,7 @@ impl ToolPalette {
             }
             let blink = if d.fuse < 30 { 2 } else { 6 };
             if (d.fuse / blink) % 2 == 0 {
-                let s = WORLD_DYNAMITE_SCALE;
-                self.push(out, &basis, &part([-0.6 * s, 6.0 * s, -0.6 * s], [0.6 * s, 7.2 * s, 0.6 * s], Paint::Spark), 0.0, self.dark);
+                self.push(out, &basis, &part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark), 0.0, self.dark);
             }
         }
     }
@@ -639,14 +607,9 @@ impl ToolPalette {
 
     pub fn append_beacon(&self, out: &mut Vec<ObjectInstance>, position: Vec3, up: Vec3, seconds: f32) {
         let rotation = Quat::from_rotation_arc(Vec3::Y, up.normalize_or(Vec3::Y));
-        let scale = 0.30 * vi_core::units::VOXELS_PER_METRE / 6.0;
-        let basis = Basis { origin: position - rotation * Vec3::Y * (3.0 * scale),
+        let basis = Basis { origin: position - rotation * Vec3::Y * (3.0 * WORLD_PER_MODEL_VOXEL),
             right: rotation * Vec3::X, up: rotation * Vec3::Y, forward: rotation * -Vec3::Z };
-        for mut piece in beacon_parts(-seconds, seconds <= 15.0) {
-            for axis in 0..3 {
-                piece.min[axis] *= scale;
-                piece.max[axis] *= scale;
-            }
+        for piece in beacon_parts(-seconds, seconds <= 15.0) {
             self.push(out, &basis, &piece, 0.0, 0);
         }
     }
@@ -676,16 +639,16 @@ impl ToolPalette {
         let mut rotation = basis.rotation();
         if p.spins && spin != 0.0 {
             let (s, cs) = spin.sin_cos();
-            let (ax, ay) = (BIT_AXIS[0] * COMPACT_TOOL_SCALE, BIT_AXIS[1] * COMPACT_TOOL_SCALE);
+            let [ax, ay] = BIT_AXIS;
             let (dx, dy) = (c.x - ax, c.y - ay);
             c.x = ax + dx * cs - dy * s;
             c.y = ay + dx * s + dy * cs;
             rotation *= Quat::from_rotation_z(spin);
         }
         out.push(ObjectInstance {
-            center: (basis.origin + basis.right * c.x + basis.up * c.y + basis.forward * c.z).to_array(),
+            center: basis.point(c * WORLD_PER_MODEL_VOXEL).to_array(),
             block: 0.0,
-            half_extents: half.to_array(),
+            half_extents: (half * WORLD_PER_MODEL_VOXEL).to_array(),
             material: if p.paint == Paint::Payload { payload } else { self.material(p.paint) },
             rotation: rotation.to_array(),
         });
@@ -719,7 +682,7 @@ fn beacon_parts(time: f32, warning: bool) -> [Part; 7] {
 /// Parts of the held tool in model voxels, including the ones that show its state.
 fn held_parts(held: HeldTool) -> Vec<Part> {
     let level = held.level.clamp(1, 4);
-    let mut parts = match held.tool {
+    match held.tool {
         Tool::Empty => Vec::new(),
         Tool::HandDrill => drill_parts(level),
         Tool::Pickaxe => hammer_parts(level),
@@ -763,16 +726,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             parts.push(part([-1.0, 1.0, 7.0], [1.0, 3.0, 7.5], lens));
             parts
         }
-    };
-    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::LightCube | Tool::Build(_) | Tool::Rail(_)) {
-        for part in &mut parts {
-            for axis in 0..3 {
-                part.min[axis] *= COMPACT_TOOL_SCALE;
-                part.max[axis] *= COMPACT_TOOL_SCALE;
-            }
-        }
     }
-    parts
 }
 
 #[cfg(test)]
@@ -860,8 +814,14 @@ mod tests {
         for level in 1..=4 {
             for tool in Tool::HOTBAR {
                 let mut out = Vec::new();
-                palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: false, time: 1.0, swing: None, visual_swing: None, level, payload: None });
+                let held = HeldTool { tool, fill: 0.5, working: false, time: 1.0, swing: None, visual_swing: None, level, payload: None };
+                palette.append_held(&mut out, basis, held);
                 assert!(out.len() >= 4, "{tool:?} {level} has {} parts", out.len());
+                for (instance, piece) in out.iter().zip(held_parts(held)) {
+                    let size = (Vec3::from_array(piece.max) - Vec3::from_array(piece.min)) * 0.025;
+                    let rendered = Vec3::from_array(instance.half_extents) * (2.0 * vi_core::units::WORLD_VOXEL_SIZE_M);
+                    assert!(rendered.abs_diff_eq(size, 1e-5), "{tool:?} {level}: {rendered:?} m vs authored {size:?} m");
+                }
                 // Small enough to sit in a hand: within 1 m of the palm.
                 for o in &out {
                     assert!(Vec3::from_array(o.center).length() < 24.0, "{tool:?} {level} part at {:?}", o.center);
@@ -877,15 +837,12 @@ mod tests {
     }
 
     #[test]
-    fn dynamite_is_half_size_in_the_world_and_full_size_in_the_hand() {
+    fn held_and_thrown_dynamite_share_authored_dimensions() {
         for level in 1..=4u8 {
             let world = extent(&thrown_parts(level));
-            let authored = extent(&thrown_parts_authored(level));
-            assert!((world - authored * 0.5).abs().max_element() < 1e-4, "level {level}: world {world:?} vs authored {authored:?}");
             // At time 0.4 the fuse spark is off, so only the bundle itself is measured.
             let held = held_parts(HeldTool { tool: Tool::Dynamite, fill: 0.0, working: false, time: 0.4, swing: None, visual_swing: None, level, payload: None });
-            let expected = extent(&dynamite_parts(level)) * COMPACT_TOOL_SCALE;
-            assert!((extent(&held) - expected).abs().max_element() < 1e-4, "level {level}: hand {:?} vs {expected:?}", extent(&held));
+            assert!(world.abs_diff_eq(extent(&held), 1e-4), "level {level}: world {world:?} vs held {:?}", extent(&held));
         }
     }
 

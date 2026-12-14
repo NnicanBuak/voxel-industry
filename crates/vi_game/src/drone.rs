@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use vi_core::{MaterialId, MaterialState, AIR};
 use vi_world::VoxelWorld;
 
+/// The authored model's rest bounds, rounded out to the nearest millimetre.
+pub(crate) const BODY_HALF_EXTENTS_M: Vec3 = Vec3::new(0.455, 0.407, 0.413);
+/// Horizontal envelope at any heading.
+pub(crate) const BODY_RADIUS_M: f32 = 0.615;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Drone {
     pub position: Option<Vec3>,
@@ -78,9 +83,11 @@ impl Drone {
         let right = look.cross(up).normalize_or(Vec3::X);
         let desired = eye + right * (1.3 * scale) + up * (0.25 * scale);
         self.position.get_or_insert_with(|| {
-            let half = 0.2 * scale;
+            let forward = up.cross(right);
             let free = [-1.0, 1.0].into_iter().all(|x| [-1.0, 1.0].into_iter().all(|y| [-1.0, 1.0].into_iter().all(|z|
-                world.get((desired + Vec3::new(x, y, z) * half).floor().as_ivec3()) == AIR)));
+                world.get((desired + (right * (x * BODY_HALF_EXTENTS_M.x)
+                    + up * (y * BODY_HALF_EXTENTS_M.y) + forward * (z * BODY_HALF_EXTENTS_M.z))
+                    * scale).floor().as_ivec3()) == AIR)));
             if free { desired } else { eye }
         });
         self.move_towards(world, desired, dt, up);
@@ -89,17 +96,26 @@ impl Drone {
     fn move_towards(&mut self, world: &VoxelWorld, desired: Vec3, dt: f32, up: Vec3) {
         let Some(position) = self.position else { return };
         let scale = vi_core::units::VOXELS_PER_METRE;
-        let right = up.cross(desired - position).normalize_or(Vec3::X);
         let delta = desired - position;
         if delta.length_squared() < (0.1 * scale).powi(2) { return; }
         let distance = delta.length().min(2.5 * scale * dt);
         let direction = delta.normalize_or_zero();
-        let side = up.cross(direction).normalize_or(right) * (0.2 * scale);
-        let vertical = up * (0.2 * scale);
-        let clear = [Vec3::ZERO, side, -side, vertical, -vertical, side + vertical, side - vertical, -side + vertical, -side - vertical].into_iter().all(|offset| {
-            let start = position + offset;
-            world.get(start.floor().as_ivec3()) == AIR
-                && vi_world::raycast(world, start, direction, distance + 0.05 * scale).is_none()
+        let right = up.cross(direction).normalize_or(up.any_orthonormal_vector());
+        let side = right * (BODY_RADIUS_M * scale);
+        let forward = right.cross(up) * (BODY_RADIUS_M * scale);
+        let vertical = up * (BODY_HALF_EXTENTS_M.y * scale);
+        let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+        let across = [
+            Vec3::ZERO, side, -side, forward, -forward,
+            (side + forward) * diagonal, (side - forward) * diagonal,
+            (-side + forward) * diagonal, (-side - forward) * diagonal,
+        ];
+        let clear = across.into_iter().all(|lateral| {
+            [Vec3::ZERO, vertical, -vertical].into_iter().all(|height| {
+                let start = position + lateral + height;
+                world.get(start.floor().as_ivec3()) == AIR
+                    && vi_world::raycast(world, start, direction, distance).is_none()
+            })
         });
         if clear { self.position = Some(position + direction * distance); }
     }
@@ -149,6 +165,31 @@ mod tests {
         drone.tick(&mut world, eye, Vec3::Z, 1.0 / 30.0, 1, 0, 0);
         assert_eq!(world.get(cell), material, "a full drone cannot remove material");
         assert!(Drone::capacity(1) > Drone::capacity(0));
+    }
+
+    #[test]
+    fn drone_descends_to_a_grain_without_its_body_crossing_the_ground() {
+        let mut world = vi_world::test_util::small_world(96);
+        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let sand = world.materials().require("regolith").unwrap();
+        let rock = world.materials().require("breccia").unwrap();
+        for z in -8..=8 {
+            for x in -8..=8 {
+                world.set(cell + IVec3::new(x, -1, z), rock);
+            }
+        }
+        world.set(cell, sand);
+        let eye = cell.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 25.0;
+        let mut drone = Drone { position: Some(eye), target: Some(cell), ..Default::default() };
+        drone.allowed.insert(sand);
+        for _ in 0..60 {
+            drone.tick(&mut world, eye, Vec3::Z, 1.0 / 30.0, 1, 0, 0);
+            if world.get(cell) == AIR {
+                break;
+            }
+        }
+        assert_eq!(drone.inventory.get(&sand), Some(&1));
+        assert!(drone.position.unwrap().y - BODY_HALF_EXTENTS_M.y * vi_core::units::VOXELS_PER_METRE > cell.y as f32);
     }
 
     #[test]

@@ -467,11 +467,15 @@ mod input_tests {
 
     #[test]
     fn operator_input_turns_excavator_without_moving_player() {
-        let mut game = flying_game();
+        let mut config = load_config(96);
+        config.margin_voxels = 500;
+        let mut game = Game::new(config, load_materials()).unwrap();
+        game.player.noclip = true;
+        game.paused = true;
         let origin = game.world.center() + Vec3::Y * 140.0;
         let id = game.machines.place(&mut game.world, vi_machines::Placement::new(
             vi_machines::MachineKind::Excavator, origin, glam::Quat::IDENTITY)).unwrap();
-        game.camera_override = Some(Camera { position: origin + Vec3::Y * 15.0 + Vec3::Z * 42.0,
+        game.camera_override = Some(Camera { position: origin + Vec3::Y * 15.0 + Vec3::Z * 120.0,
             forward: -Vec3::Z, up: Vec3::Y, fov_y: 1.0 });
         game.refresh_target();
         assert_eq!(game.aimed_rig(), Some(id));
@@ -555,10 +559,9 @@ mod input_tests {
         // A metre above the ground its base hangs in the air, and autolift never lowers it.
         aim_at(&mut game, surface + Vec3::Y * vi_core::units::VOXELS_PER_METRE);
         assert!(!game.preview().unwrap().valid);
-        // A 4.5 m shelf buries more than 30% of the 10.5 m rig: autolift climbs it and the climb is valid.
+        // A six-metre shelf buries more than 30% of the rig.
         let centre = surface.floor().as_ivec3();
-        let scale = vi_core::units::BUILDING_SCALE * vi_core::units::VOXELS_PER_METRE;
-        let (shelf, half) = ((3.0 * scale) as i32, (3.0 * scale) as i32);
+        let (shelf, half) = ((6.0 * VPM) as i32, (4.0 * VPM) as i32);
         for z in -half..=half {
             for x in -half..=half {
                 for y in -30..shelf {
@@ -1028,7 +1031,7 @@ impl Game {
         if matches!(self.tools.tool, Tool::Build(_)) && self.remove_zone.is_none() {
             if let Some(plan) = self.build_plan() {
                 for placement in self.machines.line_placements(&plan.line) {
-                    models.extend(self.machine_models.rig_preview(placement));
+                    models.extend(self.machine_models.preview(placement));
                 }
             }
         }
@@ -1656,7 +1659,7 @@ impl Game {
         let camera = self.camera();
         let delta = position - camera.position;
         let along = delta.dot(camera.forward);
-        let radius = 0.35 * vi_core::units::VOXELS_PER_METRE;
+        let radius = crate::drone::BODY_RADIUS_M * vi_core::units::VOXELS_PER_METRE;
         along >= 0.0 && along <= 3.0 * vi_core::units::VOXELS_PER_METRE
             && (delta - camera.forward * along).length_squared() <= radius * radius
             && self.target.as_ref().is_none_or(|hit| along - radius <= hit.distance)
@@ -2370,8 +2373,11 @@ impl Game {
         // Fallback: the cube, only when the drone model did not load.
         if let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0 && self.drone_model().is_none()) {
             if let Some(material) = self.world.materials().id("drone_orange") {
-                let half = 0.2 * vi_core::units::VOXELS_PER_METRE;
-                objects.push(ObjectInstance { center: position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
+                let half = crate::drone::BODY_HALF_EXTENTS_M * vi_core::units::VOXELS_PER_METRE;
+                let up = self.world.up_at(position);
+                let heading = self.player.heading;
+                let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
+                objects.push(ObjectInstance { center: position.to_array(), half_extents: half.to_array(), rotation: rotation.to_array(), material: material as u32, block: 0.0 });
             }
         }
         for cube in &self.tools.light_cubes {
@@ -2409,9 +2415,8 @@ impl Game {
                 let lo = parts.iter().fold(Vec3::splat(f32::INFINITY), |a, v| a.min(v.obb.center - v.obb.half_extents));
                 let hi = parts.iter().fold(Vec3::splat(f32::NEG_INFINITY), |a, v| a.max(v.obb.center + v.obb.half_extents));
                 let center = (lo + hi) * 0.5;
-                let scale = 4.0 / (hi - lo).max_element().max(1.0);
-                for part in parts { objects.push(ObjectInstance { center: (position + rotation * (part.obb.center - center) * scale).to_array(),
-                    half_extents: (part.obb.half_extents * scale).to_array(), rotation: (rotation * part.obb.rotation).to_array(), material: part.material as u32, block: 0.0 }); }
+                for part in parts { objects.push(ObjectInstance { center: (position + rotation * (part.obb.center - center)).to_array(),
+                    half_extents: part.obb.half_extents.to_array(), rotation: (rotation * part.obb.rotation).to_array(), material: part.material as u32, block: 0.0 }); }
             } else {
                 self.tool_palette.append_reward(&mut objects, parcel.reward, parcel.level.unwrap_or(1), position, rotation);
             }

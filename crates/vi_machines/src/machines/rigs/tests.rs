@@ -1,8 +1,12 @@
 use super::*;
-use vi_world::test_util::small_world;
+use vi_world::test_util::{load_config, load_materials};
 
 fn scene(kind: MachineKind) -> (VoxelWorld, MachineSystem, Vec3, u32) {
-    let mut world = small_world(96);
+    let mut config = load_config(96);
+    config.margin_voxels = 520;
+    config.physics.flow_gravity_fraction = 0.0;
+    config.physics.float_gravity_fraction = 0.0;
+    let mut world = VoxelWorld::generate(&config, load_materials()).unwrap().0;
     let mut machines = MachineSystem::new(world.materials()).unwrap();
     let origin = world.center() + Vec3::Y * 140.0;
     let p = Placement::new(kind, origin, Quat::IDENTITY);
@@ -28,12 +32,12 @@ fn support(world: &mut VoxelWorld, origin: Vec3, z_range: std::ops::RangeInclusi
 #[test]
 fn excavator_yields_to_driver_then_resumes_and_preserves_cargo() {
     let (mut world, mut m, origin, id) = scene(MachineKind::Excavator);
-    let cell = origin.as_ivec3() + IVec3::new(0, -1, -78);
+    let cell = origin.as_ivec3() + IVec3::new(0, -1, -(OUTER / m.rates.voxel_m).round() as i32);
     let rock = world.materials().id("breccia").unwrap();
     let rubble = world.materials().id("breccia_rubble").unwrap();
     world.set(cell, rock);
     assert_eq!(
-        m.rig_at_ray(origin + Vec3::Y * 15.0 + Vec3::Z * 40.0, Vec3::NEG_Z, 30.0),
+        m.rig_at_ray(origin + Vec3::Y * 15.0 + Vec3::Z * 120.0, Vec3::NEG_Z, 30.0),
         Some(id)
     );
     assert!(m.control_rig(
@@ -59,7 +63,7 @@ fn excavator_yields_to_driver_then_resumes_and_preserves_cargo() {
 #[test]
 fn excavator_finishes_each_layer_and_preserves_compressed_mass() {
     let (mut world, mut m, origin, id) = scene(MachineKind::Excavator);
-    let top = origin.as_ivec3() + IVec3::new(0, -1, -78);
+    let top = origin.as_ivec3() + IVec3::new(0, -1, -(OUTER / m.rates.voxel_m).round() as i32);
     let bottom = top - IVec3::Y;
     let compressed = world.materials().id("compressed_regolith").unwrap();
     let loose = world.materials().id("regolith").unwrap();
@@ -104,10 +108,11 @@ fn excavator_finishes_each_layer_and_preserves_compressed_mass() {
 #[test]
 fn tunnel_drill_moves_ownership_only_when_face_is_clear() {
     let (mut world, mut m, origin, id) = scene(MachineKind::TunnelDrill);
-    support(&mut world, origin, -69..=67);
+    let half = (MachineKind::TunnelDrill.size_m(0.0).z * 0.5 / m.rates.voxel_m).round() as i32;
+    support(&mut world, origin, -half - 2..=half - 1);
     let rock = world.materials().id("breccia").unwrap();
-    let front = origin.as_ivec3() + IVec3::new(0, 4, -68);
-    let rear = origin.as_ivec3() + IVec3::new(0, 4, 66);
+    let front = origin.as_ivec3() + IVec3::new(0, 4, -half - 1);
+    let rear = origin.as_ivec3() + IVec3::new(0, 4, half - 1);
     world.set(front, rock);
     let mut cmd = RigControl {
         drive: 1,
@@ -132,9 +137,10 @@ fn tunnel_drill_moves_ownership_only_when_face_is_clear() {
 fn tunnel_drill_stops_at_the_edge_without_mining_ahead() {
     let (mut world, mut m, origin, id) = scene(MachineKind::TunnelDrill);
     let solid = world.materials().id("breccia").unwrap();
-    let face = origin.as_ivec3() + IVec3::new(0, 4, -68);
+    let half = (MachineKind::TunnelDrill.size_m(0.0).z * 0.5 / m.rates.voxel_m).round() as i32;
+    let face = origin.as_ivec3() + IVec3::new(0, 4, -half - 1);
     world.set(face, solid);
-    support(&mut world, origin, -67..=67);
+    support(&mut world, origin, -half..=half - 1);
 
     for _ in 0..4 {
         m.control_rig(
@@ -152,7 +158,7 @@ fn tunnel_drill_stops_at_the_edge_without_mining_ahead() {
     assert_eq!(world.get(face), solid);
     assert!(m.cargo(world.materials()).is_empty());
 
-    support(&mut world, origin, -68..=-68);
+    support(&mut world, origin, -half - 1..=-half - 1);
     m.control_rig(
         id,
         RigControl {
@@ -169,16 +175,16 @@ fn tunnel_drill_stops_at_the_edge_without_mining_ahead() {
 #[test]
 fn crusher_advances_and_lights_the_roof() {
     let (mut world, mut m, origin, id) = scene(MachineKind::Crusher);
-    support(&mut world, origin, -55..=15);
+    support(&mut world, origin, -70..=30);
     let start = origin.as_ivec3();
     let rock = world.materials().id("breccia").unwrap();
     let light = world.materials().id("light_cube_green").unwrap();
-    world.set(start + IVec3::new(0, 1, -16), rock);
+    world.set(start + IVec3::new(0, 1, -31), rock);
     for _ in 0..120 {
         m.tick(&mut world);
     }
     assert_eq!(m.rig_pose(id).unwrap().origin, origin - Vec3::Z * 40.0);
-    assert_eq!(world.get(start + IVec3::new(0, 25, -52)), light);
+    assert_eq!(world.get(start + IVec3::new(0, 52, -67)), light);
     assert_eq!(m.cargo(world.materials()).len(), 1);
     for _ in 0..6 {
         m.tick(&mut world);
@@ -201,8 +207,8 @@ fn collector_picks_up_loose_material_and_unloads_into_carts() {
             Placement::new(MachineKind::Container, receiver_origin, Quat::IDENTITY),
         )
         .unwrap();
-    support(&mut world, origin, 40..=90);
-    let grain = origin.as_ivec3() + IVec3::Y * 30;
+    support(&mut world, origin, 40..=120);
+    let grain = origin.as_ivec3() + IVec3::Y * 60;
     world.set(grain, mat);
     for _ in 0..40 {
         m.tick(&mut world);

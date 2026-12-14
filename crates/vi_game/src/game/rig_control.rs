@@ -26,9 +26,10 @@ impl Game {
             self.operator = None;
             self.refresh_player_colliders();
             let up = pose.rotation * Vec3::Y;
+            let size = pose.kind.size_m(pose.kind.default_length_m());
             // Keep the entry point as a safe fallback in a blocked tunnel.
             for side in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
-                let offset = if side.z != 0.0 && pose.kind == MachineKind::TunnelDrill { 7.6 } else { 2.7 };
+                let offset = (side.abs().dot(size) * 0.5) + 1.0;
                 let start = pose.origin + (pose.rotation * side * offset + up * 2.0) * VPM;
                 if let Some(hit) = raycast(&self.world, start, -up, 5.0 * VPM) {
                     let feet = hit.point + up * 0.15;
@@ -72,16 +73,17 @@ impl Game {
         let yaw = pose.rotation * glam::Quat::from_rotation_y(pose.yaw);
         let up = yaw * Vec3::Y;
         let drill = pose.kind == MachineKind::TunnelDrill;
-        let focus = pose.origin + up * (if drill { 1.8 } else { 3.0 } * VPM);
+        let size = pose.kind.size_m(pose.kind.default_length_m());
+        let focus = pose.origin + up * (if drill { size.y * 0.58 } else { size.y * 0.38 } * VPM);
         let forward = yaw * glam::Quat::from_rotation_y(op.orbit)
             * glam::Quat::from_rotation_x(-op.elevation) * -Vec3::Z;
-        let distance = if drill { 12.0 } else { 15.0 } * VPM;
+        let distance = if drill { size.z * 0.9 } else { size.y * 1.92 } * VPM;
         let mut position = focus - forward * distance;
         if let Some(hit) = raycast(&self.world, focus, -forward, distance) {
             position = focus - forward * (hit.distance - 0.3 * VPM).max(0.0);
-            if drill && hit.distance < 7.5 * VPM {
+            if drill && hit.distance < (size.z * 0.5 + 0.8) * VPM {
                 // In a narrow bore the roof blocks the chase camera. Look out from the nose.
-                position = focus - yaw * Vec3::Z * (6.75 * VPM);
+                position = focus - yaw * Vec3::Z * ((size.z * 0.5 + 0.05) * VPM);
                 return Some(Camera { position, forward: yaw * -Vec3::Z, up, fov_y: 85f32.to_radians() });
             }
         }

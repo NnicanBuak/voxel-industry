@@ -24,8 +24,6 @@ const SHOVEL_CLIPS: [&str; 3] = ["Idle_Lopata", "Idle_Lopata_Run", "Lopata_Kopka
 /// Working clip inside hand_drill.glb. The model also has a static "Anim_Drill_Work"; this one moves the bit.
 const DRILL_CLIP: &str = "Drill_Work";
 const VACUUM_GLB: &[u8] = include_bytes!("../../../assets/models/vacuum.glb");
-/// Standing height of the source model, metres. Scaled to the player's collision height.
-const BODY_HEIGHT_M: f32 = 1.85;
 
 /// Share of the head turn taken by the neck bone; the head bone takes the rest.
 const NECK_SHARE: f32 = 0.4;
@@ -123,14 +121,13 @@ fn shovel_heap_local(fill: f32) -> Option<(Mat4, Vec3)> {
     })
 }
 
-/// Growth of the shovel in the hands about the middle between them (the clip alone leaves the
-/// blade ~18 cm above the ground at the bottom of the dig).
-const SHOVEL_REACH: f32 = 1.25;
-/// Shovel model size relative to the authored one when it lies on the ground; the grip point scales with it.
-const SHOVEL_SCALE: f32 = 1.510;
 /// Forward lean of the torso the dig clip may keep, radians. Unlimited (pi): the Anim_Lopata_Kopka
 /// squat and bend play as authored; lower it to take part of the lean out.
 const DIG_LEAN_MAX: f32 = std::f32::consts::PI;
+/// Reach of both hands (down and back, in metres) as the blade approaches the ground.
+const DIG_HAND_REACH: Vec3 = Vec3::new(0.0, -0.14, -0.21);
+/// The blade is lowest about 0.167 s into the 0.467 s clip.
+const DIG_CONTACT_PHASE: f32 = 0.36;
 /// Standing breath: period, chest lift (metres, model space) and arm sway (radians, 2 degrees).
 const BREATH_PERIOD_S: f32 = 3.0;
 const BREATH_LIFT_M: f32 = 0.01;
@@ -294,7 +291,7 @@ impl PlayerModel {
     /// rig's clip. Crouching is the crouch clips' job; the body is never squashed.
     pub fn body_instance(&self, player: &Player, world: &VoxelWorld, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let (frame, _) = self.body_frame(player, world);
-        let transform = Self::body_transform(&frame, player.body_up(world), pose.torso, player.config.height);
+        let transform = Self::body_transform(&frame, player.body_up(world), pose.torso);
         let tweak = self.body_tweak(pose);
         let looping = !pose.clip.is_one_shot();
         ModelInstance {
@@ -406,7 +403,8 @@ impl PlayerModel {
     /// dropped, knees bent, feet where the clip has them. The forward bend is limited to
     /// `DIG_LEAN_MAX` by turning the torso back about the pelvis, with the thighs counter-turned
     /// and the pelvis shifted so the hips and legs keep the clip's pose and no tilt travels
-    /// through the legs. The arms then reach for the hands' original places as far as they can.
+    /// through the legs. Retarget the arms through the middle of the stroke so the blade
+    /// reaches the ground at its authored length.
     fn straighten_dig(&self, pose: &BodyPose, looping: bool, tweak: &mut vi_render::PoseTweak) {
         if pose.clip != Clip::ShovelDig && pose.fade.map(|f| f.0) != Some(Clip::ShovelDig) {
             return;
@@ -429,9 +427,28 @@ impl PlayerModel {
         let turned = self.body.pose_with(clip, pose.time, looping, Some(tweak));
         let hips = |p: &[Mat4]| (p[self.thigh_l].w_axis.truncate() + p[self.thigh_r].w_axis.truncate()) * 0.5;
         tweak.shifts.push((self.root, hips(&plain) - hips(&turned)));
+        let reach_at = |clip: Clip, time: f32| {
+            if clip == Clip::ShovelDig {
+                let phase = (time / crate::body_rig::DIG_CLIP_S).clamp(0.0, 1.0);
+                let contact = if phase <= DIG_CONTACT_PHASE {
+                    phase / DIG_CONTACT_PHASE
+                } else {
+                    (1.0 - phase) / (1.0 - DIG_CONTACT_PHASE)
+                };
+                (contact * std::f32::consts::FRAC_PI_2).sin().powi(2)
+            } else {
+                0.0
+            }
+        };
+        let mut reach = reach_at(pose.clip, pose.time);
+        if let Some((clip, time, weight)) = pose.fade {
+            reach += (reach_at(clip, time) - reach) * weight;
+        }
+        let offset = Quat::from_rotation_y(pose.twist) * DIG_HAND_REACH * reach;
         let fixed = self.body.pose_with(clip, pose.time, looping, Some(tweak));
         for (arm, fore, hand) in [(self.arm_r, self.forearm_r, self.hand_r), (self.arm_l, self.forearm_l, self.hand_l)] {
-            let (upper, lower) = two_bone_turns(&fixed, arm, fore, hand, plain[hand].w_axis.truncate());
+            let target = plain[hand].w_axis.truncate() + offset;
+            let (upper, lower) = two_bone_turns(&fixed, arm, fore, hand, target);
             add_turn(&mut tweak.turns, arm, upper);
             add_turn(&mut tweak.turns, fore, lower);
         }
@@ -502,14 +519,13 @@ impl PlayerModel {
         Quat::IDENTITY.slerp(Quat::from_axis_angle(axis, angle.min(AIM_ARM_LIMIT)), pose.aim_weight.clamp(0.0, 1.0))
     }
 
-    /// Orthonormal body frame (scaled uniformly). The side axis
+    /// Orthonormal body frame with metre-to-voxel conversion. The side axis
     /// comes from the torso, not the view: a head turn must not shear the body.
-    fn body_transform(frame: &Frame, tilted_up: Vec3, torso: Vec3, height: f32) -> Mat4 {
+    fn body_transform(frame: &Frame, tilted_up: Vec3, torso: Vec3) -> Mat4 {
         let forward = (torso - tilted_up * torso.dot(tilted_up)).normalize_or(frame.forward - tilted_up * frame.forward.dot(tilted_up)).normalize_or(tilted_up.any_orthonormal_vector());
         // glTF faces +Z with +X on the character's left.
         let left = tilted_up.cross(forward).normalize_or(-frame.right);
-        let scale = height / BODY_HEIGHT_M * VPM;
-        Mat4::from_cols((left * scale).extend(0.0), (tilted_up * scale).extend(0.0), (forward * scale).extend(0.0), frame.origin.extend(1.0))
+        Mat4::from_cols((left * VPM).extend(0.0), (tilted_up * VPM).extend(0.0), (forward * VPM).extend(0.0), frame.origin.extend(1.0))
     }
 
     /// Model-space positions of the right and left palms in the body's current pose, and the
@@ -528,29 +544,28 @@ impl PlayerModel {
 
     /// First-person working pose at a world surface. The working end stays near the aim point.
     pub fn aimed_tool(&self, held: HeldTool, surface: Basis, shovel_phase: Option<f32>) -> ModelInstance {
-        let (asset, rotation, origin, size, animation) = if held.tool == Tool::Shovel {
+        let (asset, rotation, origin, animation) = if held.tool == Tool::Shovel {
             let dish = self.tools.shovel_rest_dish;
             let motion = shovel_phase.map(|phase| swing_pose(Tool::Shovel, phase)).unwrap_or_default();
             let tilted = surface.pitched(motion.pitch);
             let rotation = frame(-tilted.forward, tilted.up)
                 * frame(dish.y_axis.truncate(), dish.z_axis.truncate()).transpose();
             let center = surface.origin + VPM * (surface.up * (0.12 + motion.lift) + surface.forward * motion.reach);
-            let size = VPM * SHOVEL_SCALE;
-            let origin = center - rotation * dish.w_axis.truncate() * size;
-            (&self.tools.shovel, rotation, origin, size, None)
+            let origin = center - rotation * dish.w_axis.truncate() * VPM;
+            (&self.tools.shovel, rotation, origin, None)
         } else {
             debug_assert_eq!(held.tool, Tool::HandDrill);
             let axis = (surface.forward * 0.45 - surface.up).normalize();
             let rotation = frame(axis, surface.right) * frame(DRILL_GRIP.axis, DRILL_GRIP.side).transpose();
             let origin = surface.origin + surface.up * (0.04 * VPM);
             let animation = held.working.then(|| self.tools.drill.animation_index(DRILL_CLIP)).flatten();
-            (&self.tools.drill, rotation, origin, VPM, animation)
+            (&self.tools.drill, rotation, origin, animation)
         };
         ModelInstance {
             asset: asset.clone(),
             transform: Mat4::from_cols(
-                (rotation.x_axis * size).extend(0.0), (rotation.y_axis * size).extend(0.0),
-                (rotation.z_axis * size).extend(0.0), origin.extend(1.0),
+                (rotation.x_axis * VPM).extend(0.0), (rotation.y_axis * VPM).extend(0.0),
+                (rotation.z_axis * VPM).extend(0.0), origin.extend(1.0),
             ),
             animation, time: held.time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::World, build: None, pose_tweak: self.tool_tweak(held.tool).map(Arc::new),
@@ -581,10 +596,9 @@ impl PlayerModel {
         let world = frame(axis_dir, side_dir);
         let local = frame(grip.axis, grip.side);
         let rotation = world * local.transpose();
-        let size = Self::tool_scale(tool);
         let matrix = Mat4::from_cols(
-            (rotation.x_axis * size).extend(0.0), (rotation.y_axis * size).extend(0.0), (rotation.z_axis * size).extend(0.0),
-            (right - rotation * (grip.grip * size)).extend(1.0),
+            rotation.x_axis.extend(0.0), rotation.y_axis.extend(0.0), rotation.z_axis.extend(0.0),
+            (right - rotation * grip.grip).extend(1.0),
         );
         let animation = clip.and_then(|name| asset.animation_index(name));
         Some(ModelInstance {
@@ -604,7 +618,7 @@ impl PlayerModel {
     /// The shovel plays its own clip in step with the body's: the clips are authored together, so
     /// the handle lies in both hands and the blade follows the dig. The body's tweaks (twist, lean
     /// correction) move the hands off their authored places; the shovel follows them rigidly about
-    /// the middle of the hands, and grows by `SHOVEL_REACH` there so the blade meets the ground.
+    /// the middle of the hands.
     fn shovel_instance(&self, body: &ModelInstance, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         // Match the arms' blend into the last dig frame. Locomotion fades must not
         // replace this layer each time the player starts or stops walking.
@@ -635,7 +649,7 @@ impl PlayerModel {
         let (_, r1, l1, _) = self.hands(body);
         let turn = Quat::from_rotation_arc((l0 - r0).normalize_or(Vec3::X), (l1 - r1).normalize_or(Vec3::X));
         let (mid0, mid1) = ((r0 + l0) * 0.5, (r1 + l1) * 0.5);
-        let fit = Mat4::from_translation(mid1) * Mat4::from_quat(turn) * Mat4::from_scale(Vec3::splat(SHOVEL_REACH)) * Mat4::from_translation(-mid0);
+        let fit = Mat4::from_rotation_translation(turn, mid1 - turn * mid0);
         ModelInstance {
             asset: self.tools.shovel.clone(), transform: body.transform * fit, animation: Some(animation), time,
             looping, shadow_only, layer: vi_render::ModelLayer::Player, build: None, pose_tweak: blend.map(|blend| Arc::new(vi_render::PoseTweak { blend: Some(blend), ..Default::default() })),
@@ -690,11 +704,6 @@ impl PlayerModel {
         }]
     }
 
-    /// Size of a tool model relative to the authored one.
-    fn tool_scale(tool: Tool) -> f32 {
-        if tool == Tool::Shovel { SHOVEL_SCALE } else { 1.0 }
-    }
-
     /// The drill in both hands: handle centre in front of the chest, bit towards the look, the
     /// arms reaching the handles (see `body_tweak`).
     fn two_handed_drill(&self, body: &ModelInstance, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
@@ -730,9 +739,8 @@ impl PlayerModel {
             .map(|k| Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z }))
             .map(|c| (rotation * c).dot(up))
             .fold(f32::INFINITY, f32::min);
-        let size = VPM * Self::tool_scale(tool);
-        let r = rotation * Mat3::from_diagonal(Vec3::splat(size));
-        let origin = ground - up * (lowest * size);
+        let r = rotation * VPM;
+        let origin = ground - up * (lowest * VPM);
         Some(ModelInstance {
             asset: asset.clone(), transform: Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), origin.extend(1.0)),
             animation: None, time: 0.0, looping: false, shadow_only: false, layer: vi_render::ModelLayer::Player,
@@ -882,10 +890,10 @@ mod tests {
         let tilted = (Vec3::Y + Vec3::X * 0.5).normalize();
         for torso in [Vec3::Z, Vec3::X, -Vec3::Z, (Vec3::X + Vec3::Z).normalize()] {
             for u in [up, tilted] {
-                let m = PlayerModel::body_transform(&frame, u, torso, 1.8);
+                let m = PlayerModel::body_transform(&frame, u, torso);
                 let (x, y, z) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate());
                 assert!(x.dot(y).abs() < 1e-3 && y.dot(z).abs() < 1e-3 && x.dot(z).abs() < 1e-3, "sheared body");
-                assert!((x.length() - y.length()).abs() < 1e-3 && (y.length() - z.length()).abs() < 1e-3);
+                assert!(scales(&m).iter().all(|length| (*length - VPM).abs() < 1e-3));
                 assert!(x.cross(y).dot(z) > 0.0, "mirrored body");
             }
         }
@@ -1057,22 +1065,25 @@ mod tests {
     }
 
     #[test]
-    fn the_held_shovel_grows_by_its_reach_and_the_one_on_the_ground_keeps_its_size() {
+    fn tools_keep_their_authored_size_in_the_hand_on_the_ground_and_while_aiming() {
         let model = model();
         let pose = pose_of(Clip::ShovelIdle, 0.0, 0.0, 0.0, 0.0);
         let body = body_at(&model, &pose);
-        let shovel = model.tool_instance(&body, &pose, Tool::Shovel, false).unwrap();
-        let vacuum = model.tool_instance(&body, &pose, Tool::Vacuum, false).unwrap();
-        for k in scales(&shovel.transform) {
-            assert!((k / SHOVEL_REACH - 1.0).abs() < 0.01, "shovel scale {k}");
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum] {
+            let held = model.tool_instance(&body, &pose, tool, false).unwrap();
+            let flat = model.tool_on_ground(tool, Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
+            assert!(scales(&held.transform).iter().all(|length| (*length - 1.0).abs() < 1e-3), "{tool:?}");
+            assert!(scales(&flat.transform).iter().all(|length| (*length - VPM).abs() < 1e-3), "{tool:?}");
         }
-        for k in scales(&vacuum.transform) {
-            assert!((k - 1.0).abs() < 0.01, "other tools keep their size: {k}");
-        }
-        // Lying on the ground it is the same size.
-        let flat = model.tool_on_ground(Tool::Shovel, Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
-        for k in scales(&flat.transform) {
-            assert!((k / (SHOVEL_SCALE * VPM) - 1.0).abs() < 0.01);
+        let surface = Basis { origin: Vec3::new(1.0, 2.0, 3.0), right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
+        for tool in [Tool::Shovel, Tool::HandDrill] {
+            let held = HeldTool { tool, fill: 0.0, working: true, time: 0.0, swing: None, visual_swing: None, level: 1, payload: None };
+            let aimed = model.aimed_tool(held, surface, None);
+            assert!(scales(&aimed.transform).iter().all(|length| (*length - VPM).abs() < 1e-3), "{tool:?}");
+            if tool == Tool::Shovel {
+                let center = surface.origin + surface.up * (0.12 * VPM);
+                assert!(model.shovel_blade_point(&aimed).abs_diff_eq(center, 1e-4));
+            }
         }
     }
 
@@ -1672,7 +1683,7 @@ mod tests {
     #[test]
     fn the_body_is_never_squashed_by_crouching() {
         let frame = Frame { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z, squash: 0.6 };
-        let m = PlayerModel::body_transform(&frame, Vec3::Y, Vec3::Z, 1.8);
+        let m = PlayerModel::body_transform(&frame, Vec3::Y, Vec3::Z);
         let (x, y, z) = (m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length());
         assert!((x - y).abs() < 1e-4 && (y - z).abs() < 1e-4, "uniform scale: {x} {y} {z}");
     }
