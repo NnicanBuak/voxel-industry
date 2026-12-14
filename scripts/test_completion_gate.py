@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from completion_gate import validate, transition
+from completion_gate import validate, transition, review_history
 
 
 def ledger(state="in_progress", result="pending", evidence=None):
@@ -42,7 +42,28 @@ class CompletionGateTests(unittest.TestCase):
         after["active"]["scope_change"] = "User explicitly approved revised scope"
         self.assertEqual(transition(before, after), [])
         self.assertTrue(transition(before, {"active": None}))
-        self.assertEqual(transition(ledger("verified", "passed", ["test"]), after), [])
+        self.assertEqual(transition(ledger("verified", "passed", ["test"]), after, integrated=True), [])
+
+    def test_history_rejects_removed_criterion_even_if_final_snapshot_passes(self):
+        idle = {"schema": 1, "active": None, "backlog": []}
+        initial = ledger()
+        final = ledger("verified", "passed", ["test"])
+        final["active"]["criteria"][0]["requirement"] = "Weaker"
+        self.assertTrue(review_history(idle, [initial, final])[0])
+        self.assertTrue(review_history(idle, [final])[0])
+        complete = ledger("verified", "passed", ["test"])
+        self.assertEqual(review_history(idle, [initial, complete]), ([], [0]))
+        next_task = ledger()
+        next_task["active"]["id"] = "T2"
+        self.assertTrue(review_history(idle, [initial, complete, next_task])[0])
+        self.assertEqual(review_history(complete, [next_task]), ([], [0]))
+
+    def test_scope_approval_cannot_be_reused(self):
+        before = ledger()
+        before["active"]["scope_change"] = "Old approval"
+        after = copy.deepcopy(before)
+        after["active"]["criteria"][0]["requirement"] = "Different requirement"
+        self.assertTrue(transition(before, after))
 
     def test_blocker_and_duplicate_ids(self):
         self.assertTrue(validate(ledger("blocked")))

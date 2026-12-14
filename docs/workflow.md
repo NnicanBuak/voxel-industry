@@ -48,4 +48,4 @@ Minimal active record (illustrative, not evidence):
 {"id":"EXAMPLE","goal":"Observable behavior","status":"in_progress","revision":null,"snapshot":null,"criteria":[{"id":"C1","requirement":"Observable acceptance","status":"pending","evidence":[]}],"blocker":null}
 ```
 
-The Python gate checks structure, acceptance completeness, unchanged candidate snapshot and unresolved baseline scope; it cannot judge whether evidence is truthful. CI independently runs tests on code-changing PRs. Required branch checks must be enabled in GitHub settings to prevent manual bypass; scripts and policy alone cannot enforce that permission boundary.
+The Python gate checks structure, acceptance completeness, unchanged candidate snapshot and committed task-definition history; it cannot judge whether evidence is truthful. CI independently runs tests on code-changing PRs. Required branch checks must be enabled in GitHub settings to prevent manual bypass; scripts and policy alone cannot enforce that permission boundary.
