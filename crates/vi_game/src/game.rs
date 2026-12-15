@@ -613,6 +613,8 @@ mod input_tests {
         // A metre above the ground its base hangs in the air, and autolift never lowers it.
         aim_at(&mut game, surface + Vec3::Y * vi_core::units::VOXELS_PER_METRE);
         assert!(!game.preview().unwrap().valid);
+        assert!(game.scene_params(false).preview.is_none());
+        assert!(game.authored_model_instances().iter().any(|m| m.build.is_some_and(|b| b.height < 0.0)));
         // A six-metre shelf buries more than 30% of the rig.
         let centre = surface.floor().as_ivec3();
         let (shelf, half) = ((6.0 * VPM) as i32, (4.0 * VPM) as i32);
@@ -1152,24 +1154,7 @@ impl Game {
             crate::rail_build::preview_blocked(&self.tools, &self.world, &self.machines, self.target.as_ref(), self.player.eye(&self.world), self.player.view_dir(&self.world))
         } else { Err(crate::rail_build::RailBlocked { error: vi_machines::rail::RailBuildError::InvalidEndpoint, failure: None }) };
         if let Err(blocked) = &rail_preview {
-            if let Some(failure) = &blocked.failure {
-                let fallback = || {
-                    let (mut a, mut b) = failure.anchors;
-                    let direction = (b.position - a.position).try_normalize()?;
-                    let up = (a.up - direction * a.up.dot(direction)).try_normalize()
-                        .or_else(|| (Vec3::Y - direction * direction.y).try_normalize())
-                        .unwrap_or(Vec3::X);
-                    a.outward = direction; b.outward = -direction;
-                    a.up = up; b.up = up;
-                    vi_machines::rail_geometry::RailPath::diagnose(a, b, vi_machines::rail_geometry::RailMode::Straight, vi_core::units::WORLD_VOXEL_SIZE_M).path
-                };
-                if let Some(path) = failure.diagnosis.path.clone().or_else(fallback) {
-                    models.extend(self.rail_models.path_instances(&path).into_iter().map(|mut model| {
-                        model.build = Some(vi_render::BuildFx::invalid_preview());
-                        model
-                    }));
-                }
-            }
+            models.extend(crate::rail_ghost::path_instances(blocked, &self.rail_models));
         }
         if let Ok(plan) = rail_preview {
             use vi_machines::rail::{RailBuild, RailCart, RailCartPhase};
@@ -2800,7 +2785,7 @@ impl Game {
             } else {
                 self.target.map(|h| h.cell)
             },
-            preview: if self.remove_zone.is_some() || (build && !self.build_plan().is_some_and(|plan| {
+            preview: if self.remove_zone.is_some() || (build && !(matches!(self.tools.tool, Tool::Rail(crate::tools::RailTool::Track | crate::tools::RailTool::Corner)) && self.tools.rail_start.is_some()) && !self.build_plan().is_some_and(|plan| {
                 let placements = self.machines.line_placements(&plan.line);
                 !placements.is_empty() && placements.into_iter().all(|p| self.machine_models.preview(p).is_some())
             })) { self.preview() } else { None },
