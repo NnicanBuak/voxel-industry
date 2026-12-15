@@ -195,6 +195,22 @@ fn preview_command(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSyste
                 if matches!(from, RailEndpoint::Ground { .. }) { from = RailEndpoint::Ground { anchor: start }; }
                 if matches!(aimed, RailEndpoint::Ground { .. }) { RailEndpoint::Ground { anchor: end } } else { aimed }
             } else {
+                let aimed = if let RailEndpoint::Ground { mut anchor } = aimed {
+                    let start = machines.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
+                    if !matches!(from, RailEndpoint::Ground { .. }) {
+                        let up = start.up.normalize_or_zero();
+                        let delta = anchor.position - start.position;
+                        let height = delta.dot(up);
+                        let axis = (start.outward - up * start.outward.dot(up)).normalize_or_zero();
+                        let horizontal = delta - up * height;
+                        if axis != Vec3::ZERO && horizontal.normalize_or_zero().dot(axis) >= 6.0_f32.to_radians().cos() {
+                            let level = if height.abs() * world.body().voxel_m() <= 0.25 { 0.0 } else { height };
+                            anchor.position = start.position + axis * horizontal.dot(axis) + up * level;
+                        }
+                    }
+                    anchor.outward = (start.position - anchor.position).try_normalize().ok_or(E::InvalidGeometry)?;
+                    RailEndpoint::Ground { anchor }
+                } else { aimed };
                 rotate_ground(aimed, None, tools.adjust_degrees().x.to_radians())
             };
             RailBuild::Section { from, to, mode }

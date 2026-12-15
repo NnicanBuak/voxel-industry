@@ -2457,7 +2457,7 @@ impl MachineSystem {
         let mut b = self.rail_endpoint_anchor(to).ok_or(E::InvalidEndpoint)?;
         let direction = (b.position - a.position).try_normalize().ok_or(E::InvalidGeometry)?;
         if mode != RailMode::Corner && matches!(from, RailEndpoint::Ground { .. }) { a.outward = direction; }
-        if mode != RailMode::Corner && matches!(to, RailEndpoint::Ground { .. }) { b.outward = -direction; }
+        if mode == RailMode::Straight && matches!(to, RailEndpoint::Ground { .. }) { b.outward = -direction; }
         Ok((a, b))
     }
 
@@ -3711,6 +3711,18 @@ fn sorted_cells(cells: HashSet<IVec3>) -> Vec<IVec3> {
 mod drill_save_size_tests {
     use super::*;
     use vi_world::test_util::small_world;
+
+    #[test]
+    fn auto_section_preserves_ground_end_heading() {
+        use crate::rail::RailEndpoint;
+        use crate::rail_geometry::{RailAnchor, RailMode};
+        let world = small_world(256);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let a = RailEndpoint::Ground { anchor: RailAnchor { position: Vec3::ZERO, outward: Vec3::Z, up: Vec3::Y } };
+        let b = RailEndpoint::Ground { anchor: RailAnchor { position: Vec3::Z * 10.0, outward: Vec3::X, up: Vec3::Y } };
+        assert_eq!(machines.rail_section_anchors(a, b, RailMode::Auto).unwrap().1.outward, Vec3::X);
+        assert_eq!(machines.rail_section_anchors(a, b, RailMode::Straight).unwrap().1.outward, -Vec3::Z);
+    }
 
     #[test]
     fn rail_transports_drill_output_through_compressor_without_taking_its_input() {
