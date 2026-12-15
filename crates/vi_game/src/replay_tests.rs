@@ -83,6 +83,44 @@ fn command_with_clicks(tick: u64, focus: Vec3, budget: Option<SimBudget>, click:
     }
 }
 
+#[test]
+fn lockstep_replay_keeps_two_simulators_in_sync() {
+    use vi_core::determinism::TickId;
+    use vi_core::lockstep::{Input, Lockstep};
+
+    let (mut a, focus_a) = scenario();
+    let (mut b, focus_b) = scenario();
+    let mut left = Lockstep::new([1, 2], TickId::ZERO).unwrap();
+    let mut right = Lockstep::new([2, 1], TickId::ZERO).unwrap();
+
+    for number in 1..=4 {
+        let tick = TickId(number);
+        let a_hash = a.state_hashes().total;
+        let b_hash = b.state_hashes().total;
+        let a_input = Input { previous_hash: a_hash, commands: vec![number == 2] };
+        let b_input = Input { previous_hash: b_hash, commands: vec![number == 3] };
+
+        left.submit(tick, 1, a_input.clone()).unwrap();
+        right.submit(tick, 2, b_input.clone()).unwrap();
+        assert_eq!(left.take_ready(a_hash), Ok(None));
+        assert_eq!(right.take_ready(b_hash), Ok(None));
+        left.submit(tick, 2, b_input.clone()).unwrap();
+        left.submit(tick, 2, b_input).unwrap();
+        right.submit(tick, 1, a_input).unwrap();
+
+        // The replay fixture has one toolbelt. Combine both peers' trigger intents into
+        // the one request this fixture supports, then advance the normal simulation once.
+        let left_inputs = left.take_ready(a_hash).unwrap().unwrap();
+        let right_inputs = right.take_ready(b_hash).unwrap().unwrap();
+        assert_eq!(left_inputs, right_inputs);
+        let left_trigger = left_inputs.values().flat_map(|input| &input.commands).any(|&pressed| pressed);
+        let right_trigger = right_inputs.values().flat_map(|input| &input.commands).any(|&pressed| pressed);
+        a.tick(&command_with_clicks(number, focus_a, None, |_| left_trigger), 0.0);
+        b.tick(&command_with_clicks(number, focus_b, None, |_| right_trigger), 0.0);
+        assert_eq!(a.state_hashes(), b.state_hashes(), "tick {number}");
+    }
+}
+
 fn run_inline(threads: usize, ticks: u64, budget: Option<SimBudget>) -> Vec<StateHashes> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     pool.install(|| {
