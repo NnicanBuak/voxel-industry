@@ -66,6 +66,10 @@ pub(crate) struct ShaderWarmup {
     progress: std::sync::Arc<vi_render::PrecompileProgress>,
 }
 
+fn shader_details_max_height(screen_height: f32, header_height: f32) -> f32 {
+    (screen_height - header_height - 40.0).max(0.0)
+}
+
 impl ShaderWarmup {
     pub fn new(progress: std::sync::Arc<vi_render::PrecompileProgress>) -> Self {
         Self { progress }
@@ -95,7 +99,7 @@ impl ShaderWarmup {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_max_width(360.0);
+                    ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, 560.0));
                     let heading = if details.error.is_some() { "Ошибка подготовки шейдеров" }
                         else if running { "Подготовка шейдеров" } else { "Шейдеры готовы" };
                     ui.strong(heading);
@@ -116,9 +120,11 @@ impl ShaderWarmup {
                         ui.label(&details.stage);
                         if let Some(p) = details.pipelines.last().filter(|p| p.elapsed_ms.is_none()) {
                             ui.label(&p.name);
-                            if let Prep::DriverRequest { cache_offered } = p.preparation {
-                                ui.label(cache_reason(cache_offered));
-                            }
+                        }
+                    }
+                    if running {
+                        if let Some(reason) = details.cache_diagnostics.first() {
+                            ui.label(reason);
                         }
                     }
                     if let Some(error) = &details.error {
@@ -136,8 +142,11 @@ impl ShaderWarmup {
                     egui::CollapsingHeader::new("Подробности кэша и пайплайнов")
                         .default_open(false)
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical().id_salt("shader_diagnostics").max_height(230.0)
+                            egui::ScrollArea::vertical().id_salt("shader_diagnostics").max_height(shader_details_max_height(
+                                ctx.content_rect().height(), ui.cursor().top() - ui.min_rect().top(),
+                            ))
                                 .show(ui, |ui| {
+                                    for reason in &details.cache_diagnostics { ui.label(reason); }
                                     match &details.cache {
                                         Cache::Unavailable => { ui.label("Дисковый кэш недоступен"); }
                                         Cache::Disabled(reason) => { ui.label(format!("Кэш отключён: {reason}")); }
@@ -740,6 +749,13 @@ mod tests {
         assert!(matches!(frame(vec![egui::Event::Text("d12".into())]), Some(Action::JoinLobby(code, name)) if code == "AB9C4D" && name.is_empty()));
         assert!(frame(Vec::new()).is_none());
     }
+    #[test]
+    fn shader_details_height_scales_with_screen() {
+        assert_eq!(shader_details_max_height(600.0, 180.0), 380.0);
+        assert_eq!(shader_details_max_height(1000.0, 180.0), 780.0);
+        assert_eq!(shader_details_max_height(100.0, 180.0), 0.0);
+    }
+
     #[test]
     fn shader_warmup_draws_reported_counts_at_bottom_right() {
         let warmup = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(7, 20, false));
