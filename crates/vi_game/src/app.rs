@@ -288,7 +288,7 @@ fn run_with(
         first_frame_logged: false,
         autosave: saves.map(AutoSaver::new),
         main_menu,
-        #[cfg(feature = "eos")]
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         lobby_worker: None,
         menu_job: None,
         menu_paused: false,
@@ -412,7 +412,7 @@ fn current_monitor_label(window: &Window) -> Option<String> {
 
 struct App {
     main_menu: Option<crate::main_menu::MainMenu>,
-    #[cfg(feature = "eos")]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     lobby_worker: Option<LobbyWorker>,
     menu_job: Option<MenuJob>,
     menu_paused: bool,
@@ -622,7 +622,7 @@ impl Gfx {
     }
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 #[derive(Default)]
 struct LobbySaveTransfer {
     selected: Option<std::path::PathBuf>,
@@ -637,21 +637,21 @@ struct LobbySaveTransfer {
     preparation_failed: bool,
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct LobbyPreparation {
     round: u64,
     reply: std::sync::mpsc::Receiver<anyhow::Result<Game>>,
     acknowledgement: Option<(String, crate::lobby_transfer::Manifest)>,
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct HostSaveTransfer {
     manifest: crate::lobby_transfer::Manifest,
     image: std::sync::Arc<Vec<u8>>,
     peers: std::collections::BTreeMap<String, (Option<usize>, bool)>,
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 impl LobbySaveTransfer {
     fn prepare(
         &mut self,
@@ -794,20 +794,20 @@ impl LobbySaveTransfer {
     }
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct LobbyWorker {
     requests: std::sync::mpsc::Sender<crate::main_menu::Action>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct LobbyWorkerUpdate {
     completed_request: bool,
     session_reset: bool,
     lobby: anyhow::Result<Option<crate::main_menu::LobbyView>>,
 }
 
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 impl LobbyWorker {
     fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
         let (requests, requests_rx) = std::sync::mpsc::channel();
@@ -910,7 +910,7 @@ impl LobbyWorker {
 
 impl App {
     fn lobby_action(&mut self, action: crate::main_menu::Action) {
-        #[cfg(feature = "eos")]
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         let result = (|| -> anyhow::Result<()> {
             if self.lobby_worker.is_none() {
                 self.lobby_worker = Some(LobbyWorker::spawn(self.game.materials.clone())?);
@@ -918,7 +918,7 @@ impl App {
             self.lobby_worker.as_ref().unwrap().requests.send(action)
                 .map_err(|_| anyhow::anyhow!("Поток Epic Online Services завершился."))
         })();
-        #[cfg(not(feature = "eos"))]
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
         let result: anyhow::Result<()> = {
             use crate::main_menu::Action;
             match action {
@@ -928,7 +928,7 @@ impl App {
                 Action::SelectLobbySave(entry) => drop(entry),
                 _ => {}
             }
-            Err(anyhow::anyhow!("Мультиплеер недоступен в этой сборке."))
+            Err(anyhow::anyhow!("EOS-мультиплеер поддерживается только на Windows x64 (MSVC)."))
         };
         if let Some(menu) = &mut self.main_menu {
             match result {
@@ -941,7 +941,7 @@ impl App {
         }
     }
 
-    #[cfg(feature = "eos")]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     fn poll_lobby(&mut self) {
         let (Some(worker), Some(menu)) = (&self.lobby_worker, &mut self.main_menu) else { return };
         loop {
@@ -1697,7 +1697,7 @@ impl App {
     }
 
     fn frame(&mut self) {
-        #[cfg(feature = "eos")]
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         self.poll_lobby();
         self.sync_quality();
         let console_open = self.console_open();
