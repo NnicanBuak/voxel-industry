@@ -452,6 +452,22 @@ impl PendingSave {
     }
 }
 
+/// Build the same starting world as single-player and serialize it without writing a save.
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+pub(crate) fn create_lobby_world(
+    config: WorldConfig,
+    materials: std::sync::Arc<vi_core::MaterialRegistry>,
+) -> Result<(Game, Vec<u8>)> {
+    let mut game = Game::new(config, materials)?;
+    game.save_name = "Новая Луна".into();
+    game.install_starting_capsule();
+    let pending = game.begin_save(Path::new(""))?;
+    let (_, header, state) = pending.try_finish()?
+        .map_err(|_| anyhow!("New lobby world capture must be synchronous"))?;
+    let bytes = file::encode(&header, &state)?;
+    Ok((game, bytes))
+}
+
 pub fn write(dir: &Path, header: &SaveHeader, state: &SaveState) -> Result<()> {
     file::write(dir, header, state)
 }
@@ -800,6 +816,18 @@ mod tests {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
         game
+    }
+
+    #[test]
+    fn new_lobby_world_has_a_self_contained_save_image() {
+        let config = load_config(640);
+        let materials = load_materials();
+        let (game, bytes) = create_lobby_world(config.clone(), materials).unwrap();
+        let (header, _) = file::decode(&bytes).unwrap();
+        assert_eq!(header.config.as_ref(), Some(&config));
+        assert_eq!(header.save_id, game.save_id);
+        assert!(game.machines.cargo_capsule_placement().is_some());
+        assert_eq!(header.ticks, 0);
     }
 
     #[test]

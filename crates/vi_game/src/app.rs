@@ -632,6 +632,7 @@ struct LobbySaveTransfer {
     context: Option<[u8; 32]>,
     preparation: Option<LobbyPreparation>,
     prepared_game: Option<Game>,
+    generated_image: Option<std::sync::Arc<Vec<u8>>>,
     pending_ack: Option<(String, crate::lobby_transfer::Manifest)>,
     round: u64,
     preparation_failed: bool,
@@ -640,7 +641,7 @@ struct LobbySaveTransfer {
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct LobbyPreparation {
     round: u64,
-    reply: std::sync::mpsc::Receiver<anyhow::Result<Game>>,
+    reply: std::sync::mpsc::Receiver<anyhow::Result<(Game, Option<std::sync::Arc<Vec<u8>>>)>>,
     acknowledgement: Option<(String, crate::lobby_transfer::Manifest)>,
 }
 
@@ -662,9 +663,28 @@ impl LobbySaveTransfer {
         let (sender, reply) = std::sync::mpsc::sync_channel(1);
         let materials = materials.clone();
         std::thread::Builder::new().name("lobby-world".into()).spawn(move || {
-            let _ = sender.send(crate::save::prepare_lobby_game(&image, materials));
+            let _ = sender.send(crate::save::prepare_lobby_game(&image, materials).map(|game| (game, None)));
         })?;
         self.preparation = Some(LobbyPreparation { round: self.round, reply, acknowledgement });
+        Ok(())
+    }
+
+    fn prepare_new_world(
+        &mut self,
+        materials: &std::sync::Arc<vi_core::MaterialRegistry>,
+    ) -> anyhow::Result<()> {
+        let (sender, reply) = std::sync::mpsc::sync_channel(1);
+        let materials = materials.clone();
+        std::thread::Builder::new().name("lobby-new-world".into()).spawn(move || {
+            let config = vi_core::config::WorldConfig {
+                seed: crate::worldgen::random_seed(),
+                ..Default::default()
+            };
+            let result = crate::save::create_lobby_world(config, materials)
+                .map(|(game, image)| (game, Some(std::sync::Arc::new(image))));
+            let _ = sender.send(result);
+        })?;
+        self.preparation = Some(LobbyPreparation { round: self.round, reply, acknowledgement: None });
         Ok(())
     }
 
@@ -699,6 +719,7 @@ impl LobbySaveTransfer {
             self.context = context;
             self.round = self.round.wrapping_add(1);
             self.prepared_game = None;
+            self.generated_image = None;
             self.pending_ack = None;
             self.preparation_failed = false;
         }
@@ -715,7 +736,9 @@ impl LobbySaveTransfer {
             };
             if preparation.round == self.round {
                 self.preparation_failed = result.is_err();
-                self.prepared_game = Some(result?);
+                let (game, image) = result?;
+                self.prepared_game = Some(game);
+                self.generated_image = image;
                 self.pending_ack = preparation.acknowledgement;
             }
         }
@@ -730,17 +753,28 @@ impl LobbySaveTransfer {
         let Some(context) = context else { return Ok(()) };
         let is_owner = lobby.local_id == lobby.owner_id;
         if is_owner && self.host.is_none() {
-            let path = self.selected.as_ref().ok_or_else(|| anyhow::anyhow!("Путь к выбранному сохранению недоступен."))?;
-            let mut image = Vec::new();
-            std::fs::File::open(path)?.take(lobby_transfer::MAX_SAVE as u64 + 1).read_to_end(&mut image)?;
+            let generated = lobby.save_name.is_none();
+            let image = if generated {
+                let Some(image) = self.generated_image.take() else {
+                    self.prepare_new_world(materials)?;
+                    return Ok(());
+                };
+                image
+            } else {
+                let path = self.selected.as_ref().ok_or_else(|| anyhow::anyhow!("Путь к выбранному сохранению недоступен."))?;
+                let mut image = Vec::new();
+                std::fs::File::open(path)?.take(lobby_transfer::MAX_SAVE as u64 + 1).read_to_end(&mut image)?;
+                std::sync::Arc::new(image)
+            };
             let mut nonce = [0; 8];
             getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("{error}"))?;
             let manifest = Manifest::from_bytes(u64::from_le_bytes(nonce), &image, context)
                 .ok_or_else(|| anyhow::anyhow!("Сохранение пустое или превышает 64 МиБ."))?;
             let peers = lobby.members.iter().filter(|id| *id != &lobby.local_id)
                 .map(|id| (id.clone(), (None, false))).collect();
-            let image = std::sync::Arc::new(image);
-            self.prepare(image.clone(), materials, None)?;
+            if !generated {
+                self.prepare(image.clone(), materials, None)?;
+            }
             self.host = Some(HostSaveTransfer { manifest, image, peers });
             return Ok(());
         }
@@ -853,6 +887,8 @@ impl LobbyWorker {
                                 }).collect();
                                 client.create(&new_code)?;
                                 code = new_code;
+                                transfer = LobbySaveTransfer::default();
+                                client.select_new_world()?;
                                 if !name.is_empty() { client.set_name(&name)?; }
                             }
                             Action::JoinLobby(new_code, name) => {
@@ -867,6 +903,10 @@ impl LobbyWorker {
                             }
                             Action::KickLobbyMember(id) => client.kick(&id)?,
                             Action::ToggleLobbyReady(ready) => client.ready(ready)?,
+                            Action::SelectLobbyNewWorld => {
+                                client.select_new_world()?;
+                                transfer = LobbySaveTransfer::default();
+                            }
                             Action::SelectLobbySave(entry) => {
                                 client.select_save(&entry.name)?;
                                 transfer = LobbySaveTransfer { selected: Some(entry.path), ..Default::default() };
@@ -988,7 +1028,8 @@ impl App {
             | Action::LeaveLobby
             | Action::ToggleLobbyReady(_)
             | Action::KickLobbyMember(_)
-            | Action::SelectLobbySave(_)) => self.lobby_action(action),
+            | Action::SelectLobbySave(_)
+            | Action::SelectLobbyNewWorld) => self.lobby_action(action),
             Action::Delete { root, entry } => {
                 if self.menu_job.is_some() || self.handover.is_some() {
                     return;

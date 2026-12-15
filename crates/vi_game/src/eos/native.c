@@ -611,7 +611,7 @@ const char *vi_eos_ready(LobbyClient *client, BOOL ready) {
     if (!ready) return update_attributes(client, NULL, "-", ready_key);
     const char *failure = vi_eos_snapshot(client, &snapshot);
     if (failure != NULL) return failure;
-    if (!snapshot.count || !snapshot.revision[0]) return "Select a lobby save before getting ready";
+    if (!snapshot.count || !snapshot.revision[0]) return "Lobby world is not initialized yet";
     return update_attributes(client, NULL, snapshot.revision, ready_key);
 }
 

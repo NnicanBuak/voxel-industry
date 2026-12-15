@@ -61,6 +61,7 @@ pub enum Action {
     ToggleLobbyReady(bool),
     KickLobbyMember(String),
     SelectLobbySave(SaveEntry),
+    SelectLobbyNewWorld,
 }
 pub(crate) struct ShaderWarmup {
     progress: std::sync::Arc<vi_render::PrecompileProgress>,
@@ -272,91 +273,134 @@ impl MainMenu {
     }
 
     fn draw_multiplayer(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        ui.heading("Мультиплеер");
-        let Some(lobby) = &self.lobby else {
-            ui.label("Твой ник");
-            ui.add(egui::TextEdit::singleline(&mut self.nickname).hint_text("До 24 символов").char_limit(24));
-            if ui.button("Создать лобби").clicked() {
-                self.error = None;
-                return Some(Action::CreateLobby(normalize_lobby_name(&self.nickname)));
-            }
-            if ui.button("Подключиться").clicked() {
-                self.error = None;
-                self.join_code = Some(String::new());
-            }
-            if ui.button("Назад").clicked() {
-                return self.back();
-            }
-            return None;
-        };
-
-        ui.horizontal(|ui| {
-            ui.label(format!("Код лобби: {}", lobby.code));
-            if ui.button("Копировать код").clicked() {
-                ui.ctx().copy_text(lobby.code.clone());
-            }
-        });
-        let mut apply_name = false;
-        ui.horizontal(|ui| {
-            ui.label("Твой ник");
-            ui.add(egui::TextEdit::singleline(&mut self.nickname).hint_text("До 24 символов").char_limit(24));
-            let name = normalize_lobby_name(&self.nickname);
-            apply_name = ui.add_enabled(!name.is_empty(), egui::Button::new("Сохранить")).clicked();
-        });
-        if apply_name {
-            return Some(Action::SetLobbyName(normalize_lobby_name(&self.nickname)));
-        }
-        ui.label(lobby.save_name.as_deref().unwrap_or("Сохранение не выбрано"));
-        let ready_count = lobby.members.iter().filter(|member| member.ready).count();
-        if lobby.save_name.is_some() {
-            ui.label(format!("Готовы: {} из {}", ready_count, lobby.members.len()));
-        }
-        if lobby.save_verified {
-            ui.label("Копия мира подготовлена.");
-        }
-        let is_owner = lobby.local_id == lobby.owner_id;
-        for member in &lobby.members {
-            let mut action = None;
-            ui.horizontal(|ui| {
-                ui.label(&member.name);
-                if member.id == lobby.owner_id {
-                    ui.label("Создатель");
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
+            let wide_button = |ui: &mut egui::Ui, label: &str| {
+                ui.add_sized([ui.available_width(), 38.0], egui::Button::new(label)).clicked()
+            };
+            ui.heading("Мультиплеер");
+            ui.add_space(6.0);
+            let Some(lobby) = &self.lobby else {
+                ui.label("Твой ник");
+                ui.add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::TextEdit::singleline(&mut self.nickname)
+                        .hint_text("До 24 символов").char_limit(24),
+                );
+                ui.add_space(10.0);
+                if wide_button(ui, "Создать лобби") {
+                    self.error = None;
+                    return Some(Action::CreateLobby(normalize_lobby_name(&self.nickname)));
                 }
-                ui.label(if member.ready { "Готов" } else { "Не готов" });
-                if member.id == lobby.local_id {
-                    if ui.add_enabled(
-                        lobby.save_name.is_some(),
-                        egui::Button::new(if member.ready { "Снять готовность" } else { "Готов" }),
-                    ).clicked() {
-                        action = Some(Action::ToggleLobbyReady(!member.ready));
-                    }
-                } else if is_owner && ui.button("Исключить").clicked() {
-                    action = Some(Action::KickLobbyMember(member.id.clone()));
+                if wide_button(ui, "Подключиться") {
+                    self.error = None;
+                    self.join_code = Some(String::new());
+                }
+                ui.add_space(8.0);
+                if wide_button(ui, "Назад") {
+                    return self.back();
+                }
+                return None;
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Код лобби");
+                ui.label(egui::RichText::new(&lobby.code).monospace().size(22.0).strong());
+                if ui.button("Копировать код").clicked() {
+                    ui.ctx().copy_text(lobby.code.clone());
                 }
             });
-            if action.is_some() {
-                return action;
+            let mut apply_name = false;
+            ui.label("Твой ник");
+            ui.horizontal_wrapped(|ui| {
+                let edit_width = ui.available_width().min(280.0);
+                ui.add_sized([edit_width, 30.0],
+                    egui::TextEdit::singleline(&mut self.nickname)
+                        .hint_text("До 24 символов").char_limit(24));
+                let name = normalize_lobby_name(&self.nickname);
+                apply_name = ui.add_enabled(!name.is_empty(), egui::Button::new("Сохранить")).clicked();
+            });
+            if apply_name {
+                return Some(Action::SetLobbyName(normalize_lobby_name(&self.nickname)));
             }
-        }
-        if is_owner && ui.button("Выбрать сохранение").clicked() {
-            self.refresh();
-            self.selecting_lobby_save = self.error.is_none();
-        }
-        if self.selecting_lobby_save && is_owner {
-            let mut available = self.entries.iter()
-                .filter(|entry| entry.error.is_none() && entry.version_block().is_none())
-                .peekable();
-            if available.peek().is_none() {
-                ui.label("Нет совместимых сохранений.");
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.heading("Мир");
+            let is_owner = lobby.local_id == lobby.owner_id;
+            let has_save = lobby.save_name.is_some();
+            ui.label(lobby.save_name.as_deref().unwrap_or("Новый стандартный мир"));
+            if lobby.save_verified {
+                ui.label("Копия мира подготовлена.");
             }
-            for entry in available {
-                if ui.button(&entry.name).clicked() {
-                    self.selecting_lobby_save = false;
-                    return Some(Action::SelectLobbySave(entry.clone()));
+
+            // Render the roster before refreshing the catalog so the lobby borrow ends here.
+            let ready_count = lobby.members.iter().filter(|member| member.ready).count();
+            let member_count = lobby.members.len();
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Игроки");
+                ui.label(format!("Готовы: {} из {}", ready_count, member_count));
+            });
+            for member in &lobby.members {
+                let mut action = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&member.name).strong());
+                    if member.id == lobby.owner_id {
+                        ui.small("Создатель");
+                    }
+                    ui.label(if member.ready { "Готов" } else { "Не готов" });
+                    if member.id == lobby.local_id {
+                        if ui.button(if member.ready { "Снять готовность" } else { "Готов" }).clicked() {
+                            action = Some(Action::ToggleLobbyReady(!member.ready));
+                        }
+                    } else if is_owner && ui.button("Исключить").clicked() {
+                        action = Some(Action::KickLobbyMember(member.id.clone()));
+                    }
+                });
+                if action.is_some() {
+                    return action;
                 }
             }
-        }
-        ui.button("Покинуть лобби").clicked().then_some(Action::LeaveLobby)
+            if is_owner {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.heading("Сохранения (необязательно)");
+                if has_save && wide_button(ui, "Создать новый стандартный мир") {
+                    self.selecting_lobby_save = false;
+                    return Some(Action::SelectLobbyNewWorld);
+                }
+                if wide_button(ui, if self.selecting_lobby_save {
+                    "Скрыть список сохранений"
+                } else {
+                    "Выбрать существующее сохранение"
+                }) {
+                    if self.selecting_lobby_save {
+                        self.selecting_lobby_save = false;
+                    } else {
+                        self.refresh();
+                        self.selecting_lobby_save = self.error.is_none();
+                    }
+                }
+                if self.selecting_lobby_save {
+                    let mut available = self.entries.iter()
+                        .filter(|entry| entry.error.is_none() && entry.version_block().is_none())
+                        .peekable();
+                    if available.peek().is_none() {
+                        ui.label("Нет совместимых сохранений.");
+                    }
+                    for entry in available {
+                        if wide_button(ui, &entry.name) {
+                            self.selecting_lobby_save = false;
+                            return Some(Action::SelectLobbySave(entry.clone()));
+                        }
+                    }
+                }
+            }
+            ui.add_space(12.0);
+            wide_button(ui, "Покинуть лобби").then_some(Action::LeaveLobby)
+        }).inner
     }
 
     pub fn draw(&mut self, root: &mut egui::Ui) -> Option<Action> {
@@ -370,7 +414,7 @@ impl MainMenu {
             Screen::Main => 360.0_f32,
             Screen::Saves => 800.0,
             Screen::New => 400.0,
-            Screen::Multiplayer => 440.0,
+            Screen::Multiplayer => 600.0,
         }
         .min((viewport.width() - 48.0).max(160.0));
         let mut delete_confirmed = false;
