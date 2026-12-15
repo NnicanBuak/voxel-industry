@@ -14,6 +14,7 @@ struct NativeSnapshot {
     save_name: [c_char; 65],
     revision: [c_char; 17],
     ready: [u8; 4],
+    member_names: [[c_char; 97]; 4],
 }
 
 extern "C" {
@@ -37,6 +38,7 @@ extern "C" {
         revision: *const c_char,
     ) -> *const c_char;
     fn vi_eos_ready(session: *mut c_void, ready: i32) -> *const c_char;
+    fn vi_eos_set_name(session: *mut c_void, name: *const c_char) -> *const c_char;
     fn vi_eos_send(
         session: *mut c_void,
         peer: *const c_char,
@@ -51,10 +53,29 @@ extern "C" {
     ) -> *const c_char;
 }
 
-fn setting(name: &str) -> Result<CString> {
-    let value = std::env::var(name).with_context(|| format!("Set {name}"))?;
-    anyhow::ensure!(!value.trim().is_empty(), "{name} cannot be empty");
-    CString::new(value).map_err(|_| anyhow::anyhow!("{name} contains a NUL byte"))
+// Restricted game-client credentials are distributable, not server secrets.
+// Cargo tracks option_env! changes; the values are never written to source files.
+fn settings() -> Result<[CString; 5]> {
+    let entries = [
+        ("VI_EOS_PRODUCT_ID", option_env!("VI_EOS_PRODUCT_ID")),
+        ("VI_EOS_SANDBOX_ID", option_env!("VI_EOS_SANDBOX_ID")),
+        ("VI_EOS_DEPLOYMENT_ID", option_env!("VI_EOS_DEPLOYMENT_ID")),
+        ("VI_EOS_CLIENT_ID", option_env!("VI_EOS_CLIENT_ID")),
+        ("VI_EOS_CLIENT_SECRET", option_env!("VI_EOS_CLIENT_SECRET")),
+    ];
+    // Use one complete configuration, rather than mixing deployments and clients.
+    let runtime_override = entries.iter().any(|(name, _)| std::env::var_os(name).is_some());
+    let values = entries.map(|(name, embedded)| {
+        let value = if runtime_override {
+            std::env::var(name).with_context(|| format!("Set {name} for the EOS runtime override"))?
+        } else {
+            embedded.with_context(|| format!("Set {name} before building the EOS game client"))?.to_owned()
+        };
+        anyhow::ensure!(!value.trim().is_empty(), "{name} cannot be empty");
+        CString::new(value).map_err(|_| anyhow::anyhow!("{name} contains a NUL byte"))
+    });
+    let [product, sandbox, deployment, client, secret] = values;
+    Ok([product?, sandbox?, deployment?, client?, secret?])
 }
 
 // The bridge returns only static, null-terminated error strings.
@@ -75,6 +96,7 @@ pub struct LobbySnapshot {
     pub local_id: String,
     pub owner_id: String,
     pub members: Vec<String>,
+    pub member_names: Vec<String>,
     pub save_name: Option<String>,
     pub save_revision: Option<String>,
     pub ready_ids: Vec<String>,
@@ -86,11 +108,7 @@ pub struct LobbyClient(NonNull<c_void>);
 
 impl LobbyClient {
     pub fn start() -> Result<Self> {
-        let product = setting("VI_EOS_PRODUCT_ID")?;
-        let sandbox = setting("VI_EOS_SANDBOX_ID")?;
-        let deployment = setting("VI_EOS_DEPLOYMENT_ID")?;
-        let client = setting("VI_EOS_CLIENT_ID")?;
-        let secret = setting("VI_EOS_CLIENT_SECRET")?;
+        let [product, sandbox, deployment, client, secret] = settings()?;
         let mut output = ptr::null_mut();
         status(unsafe {
             vi_eos_start(
@@ -140,6 +158,13 @@ impl LobbyClient {
         status(unsafe { vi_eos_ready(self.0.as_ptr(), i32::from(ready)) })
     }
 
+    pub fn set_name(&mut self, name: &str) -> Result<()> {
+        let name = crate::main_menu::normalize_lobby_name(name);
+        anyhow::ensure!(!name.is_empty(), "Player name must not be empty");
+        let name = CString::new(name)?;
+        status(unsafe { vi_eos_set_name(self.0.as_ptr(), name.as_ptr()) })
+    }
+
     pub fn send(&mut self, peer: &str, data: &[u8]) -> Result<()> {
         anyhow::ensure!(
             !data.is_empty() && data.len() <= MAX_PACKET_SIZE,
@@ -186,6 +211,7 @@ impl LobbyClient {
             save_name: [0; 65],
             revision: [0; 17],
             ready: [0; 4],
+            member_names: [[0; 97]; 4],
         };
         status(unsafe { vi_eos_snapshot(self.0.as_ptr(), &mut output) })?;
         if output.count == 0 {
@@ -196,6 +222,11 @@ impl LobbyClient {
             .get(..output.count as usize)
             .context("EOS SDK returned too many lobby members")?;
         let members = members.iter().map(parse_id).collect::<Result<Vec<_>>>()?;
+        let member_names = output.member_names[..members.len()].iter().map(|raw| {
+            let bytes = raw.map(|value| value as u8);
+            let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+            crate::main_menu::normalize_lobby_name(&String::from_utf8_lossy(&bytes[..end]))
+        }).collect();
         let ready_ids = members
             .iter()
             .zip(output.ready)
@@ -208,6 +239,7 @@ impl LobbyClient {
             local_id: parse_id(&output.local_id)?,
             owner_id: parse_id(&output.owner_id)?,
             members,
+            member_names,
             save_name: (!save_name.is_empty()).then_some(save_name),
             save_revision: (!revision.is_empty()).then_some(revision),
             ready_ids,
