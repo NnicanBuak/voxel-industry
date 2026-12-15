@@ -21,6 +21,24 @@ fn rotate_ground(end: RailEndpoint, pivot: Option<Vec3>, yaw: f32) -> RailEndpoi
     RailEndpoint::Ground { anchor }
 }
 
+fn corner_anchors(mut start: RailAnchor, target: Vec3, free_start: bool, radius: f32) -> Option<(RailAnchor, RailAnchor)> {
+    let forward = start.outward.try_normalize()?;
+    let right = start.up.cross(forward).try_normalize()?;
+    let headings: &[Vec3] = if free_start { &[forward, right, -right, -forward] } else { &[forward] };
+    let mut best = None;
+    for &heading in headings {
+        let side = start.up.cross(heading).try_normalize()?;
+        for sign in [1.0, -1.0] {
+            let end = RailAnchor { position: start.position + (heading + side * sign) * radius, outward: -side * sign, up: start.up };
+            let error = end.position.distance_squared(target);
+            if best.as_ref().is_none_or(|(old, _, _)| error < *old) { best = Some((error, heading, end)); }
+        }
+    }
+    let (_, heading, end) = best?;
+    start.outward = heading;
+    Some((start, end))
+}
+
 fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Option<f32> {
     let t = (point - eye).dot(look);
     (t >= 0.0 && t <= limit && (eye + look * t).distance(point) <= radius).then_some(t)
@@ -165,22 +183,20 @@ fn preview_command(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSyste
     let command = match kind {
         RailTool::Track | RailTool::Corner => {
             let from = tools.rail_start.ok_or(E::InvalidEndpoint)?;
-            let from = if kind == RailTool::Corner {
+            let mut from = if kind == RailTool::Corner {
                 rotate_ground(from, None, tools.adjust_degrees().x.to_radians())
             } else { from };
             let mode = if kind == RailTool::Corner { RailMode::Corner } else { tools.rail_mode };
             let aimed = endpoint(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)?;
             let to = if mode == RailMode::Corner {
                 let a = machines.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
-                let target = machines.rail_endpoint_anchor(aimed).ok_or(E::InvalidEndpoint)?.position;
-                let right = a.up.cross(a.outward).normalize_or_zero();
-                if right == Vec3::ZERO { return Err(E::InvalidGeometry); }
-                let sign = if (target - a.position).dot(right) < 0.0 { -1.0 } else { 1.0 };
+                let target = machines.rail_endpoint_anchor(aimed).ok_or(E::InvalidEndpoint)?;
                 let radius = vi_machines::rail_geometry::CORNER_RADIUS_M / world.body().voxel_m();
-                RailEndpoint::Ground { anchor: RailAnchor { position: a.position + (a.outward + right * sign) * radius, outward: -right * sign, up: a.up } }
+                let (start, end) = corner_anchors(a, target.position, matches!(from, RailEndpoint::Ground { .. }), radius).ok_or(E::InvalidGeometry)?;
+                if matches!(from, RailEndpoint::Ground { .. }) { from = RailEndpoint::Ground { anchor: start }; }
+                if matches!(aimed, RailEndpoint::Ground { .. }) { RailEndpoint::Ground { anchor: end } } else { aimed }
             } else {
-                let pivot = machines.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?.position;
-                rotate_ground(aimed, Some(pivot), tools.adjust_degrees().x.to_radians())
+                rotate_ground(aimed, None, tools.adjust_degrees().x.to_radians())
             };
             RailBuild::Section { from, to, mode }
         }
@@ -403,13 +419,30 @@ mod tests {
     }
 
     #[test]
-    fn wheel_rotates_free_track_around_start_and_keeps_sockets_fixed() {
+    fn wheel_rotates_free_track_at_aim_and_keeps_sockets_fixed() {
         let start = Vec3::X * 5.0;
         let end = RailEndpoint::Ground { anchor: RailAnchor { position: start + Vec3::Z * 40.0, outward: Vec3::Z, up: Vec3::Y } };
-        let RailEndpoint::Ground { anchor } = rotate_ground(end, Some(start), std::f32::consts::FRAC_PI_2) else { panic!() };
-        assert!(anchor.position.abs_diff_eq(start + 40.0 * Vec3::X, 1e-4));
+        let RailEndpoint::Ground { anchor } = rotate_ground(end, None, std::f32::consts::FRAC_PI_2) else { panic!() };
+        assert!(anchor.position.abs_diff_eq(start + 40.0 * Vec3::Z, 1e-4));
         let socket = RailEndpoint::Support { id: 1, end: 0 };
         assert_eq!(rotate_ground(socket, Some(start), 0.5), socket);
+    }
+
+    #[test]
+    fn corner_selects_both_sides_and_preserves_fixed_heading() {
+        let start = RailAnchor { position: Vec3::ZERO, outward: Vec3::Z, up: Vec3::Y };
+        for sign in [-1.0, 1.0] {
+            let target = Vec3::Z * 10.0 + Vec3::X * (10.0 * sign);
+            for free in [false, true] {
+                let (a, b) = corner_anchors(start, target, free, 10.0).unwrap();
+                assert!(a.outward.abs_diff_eq(Vec3::Z, 1e-5));
+                assert!(b.position.abs_diff_eq(target, 1e-5));
+                assert!(b.outward.abs_diff_eq(-Vec3::X * sign, 1e-5));
+            }
+        }
+        let (a, b) = corner_anchors(start, Vec3::X * 10.0 - Vec3::Z * 10.0, true, 10.0).unwrap();
+        assert!(b.position.abs_diff_eq(Vec3::X * 10.0 - Vec3::Z * 10.0, 1e-5));
+        assert!(a.outward != Vec3::Z);
     }
 
     #[test]
