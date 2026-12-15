@@ -123,6 +123,8 @@ def main():
     native_target, name, suffix = host_platform(platform.machine())
     target = args.target or native_target
     name, suffix = target_platform(target)
+    if name == "windows-x64" and target != EOS_TARGET:
+        raise SystemExit(f"Windows x64 EOS packages require {EOS_TARGET}")
     host_system = platform.system()
     system = "Windows" if name.startswith("windows-") else "Darwin" if name.startswith("macos-") else "Linux"
     if system == "Darwin" and host_system != "Darwin":
@@ -134,7 +136,7 @@ def main():
     manifest = tomllib.loads((ROOT / "crates/vi_game/Cargo.toml").read_text(encoding="utf-8"))
     legacy_eos = eos and "eos" in manifest.get("features", {})
     sdk = None
-    if legacy_eos:
+    if legacy_eos and not args.skip_build:
         sdk = Path(os.environ.get("VI_EOS_SDK") or r"C:\EOS\SDK").resolve()
         if not (sdk / "Bin" / EOS_DLL).is_file():
             raise SystemExit(f"EOS SDK runtime DLL not found: {sdk / 'Bin' / EOS_DLL}")
