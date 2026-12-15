@@ -461,6 +461,41 @@ mod tests {
     }
 
     #[test]
+    fn fixed_support_corner_preview_accepts_both_turns() {
+        use glam::IVec3;
+        use vi_core::AIR;
+        use vi_world::test_util::small_world;
+
+        let mut world = small_world(256);
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().radius() + 80.0)).floor().as_ivec3();
+        for x in -50..=50 { for z in -20..=60 {
+            world.set(base + IVec3::new(x, -1, z), rock);
+            for y in 0..=12 { world.set(base + IVec3::new(x, y, z), AIR); }
+        } }
+        let point = base.as_vec3() + Vec3::new(0.5, 0.0, 0.5);
+        let up = world.up_at(point);
+        let start = RailAnchor { position: point + up * (AXIS_M / world.body().voxel_m()), outward: Vec3::Z, up };
+        let radius = vi_machines::rail_geometry::CORNER_RADIUS_M / world.body().voxel_m();
+        for sign in [-1.0, 1.0] {
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let plan = machines.rail_plan(&world, RailBuild::Support { anchor: start }).unwrap();
+            machines.rail_commit(&world, plan).unwrap();
+            let id = machines.rails().supports()[0].id;
+            let mut tools = Toolbelt::new();
+            tools.select(Tool::Rail(RailTool::Corner));
+            tools.rail_start = Some(RailEndpoint::Support { id, end: 0 });
+            let heading = machines.rail_endpoint_anchor(tools.rail_start.unwrap()).unwrap().outward;
+            let target = point + (heading + up.cross(heading) * sign) * (radius * 3.0);
+            let look = Vec3::new(0.2, -1.0, 0.0).normalize();
+            let eye = target - look * 20.0;
+            let hit = RayHit { cell: (target - up * 0.1).floor().as_ivec3(), normal: IVec3::Y, distance: 20.0, point: target, material: rock };
+            let result = preview_result(&tools, &world, &machines, Some(&hit), eye, look);
+            assert!(result.is_ok(), "turn {sign}: {:?}", result.err());
+        }
+    }
+
+    #[test]
     fn port_aim_respects_occlusion_and_snap_radius() {
         let eye = Vec3::ZERO;
         let ray = Vec3::Z;
