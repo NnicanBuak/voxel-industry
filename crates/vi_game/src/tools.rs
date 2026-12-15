@@ -577,13 +577,13 @@ impl Toolbelt {
         #[cfg(any(debug_assertions, test))]
         if let InventoryAction::Debug(command) = action {
             if let crate::debug_console::WorldCommand::SpawnLight(position) = command {
-                self.message = Some(if position.is_finite() && world.in_bounds(position.floor().as_ivec3()) && self.light_cubes.len() < 64 {
+                let result = if position.is_finite() && world.in_bounds(position.floor().as_ivec3()) && self.light_cubes.len() < 64 {
                     self.light_cubes.push(LightCube::new(position, Vec3::ZERO, self.campaign.light_cube.clamp(1, 4)));
                     "Фонарь создан".into()
                 } else {
                     "Не удалось создать фонарь".into()
-                });
-                self.debug_results.push(self.message.take().unwrap());
+                };
+                self.debug_results.push(result);
                 return;
             }
             self.debug_results.push(command.apply(machines, world));

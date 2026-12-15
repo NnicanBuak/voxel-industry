@@ -57,7 +57,7 @@ impl WorldCommand {
             let placement = Placement::new(
                 kind,
                 origin,
-                vi_machines::basis_rotation(world.up_at(origin), Vec3::Z),
+                spawn_rotation(world.up_at(origin)),
             );
             return match machines.place(world, placement) {
                 Ok(id) => format!("Постройка №{id} создана в {origin:.2}"),
@@ -110,6 +110,11 @@ impl WorldCommand {
         machines.set_campaign(campaign);
         "Прогресс обновлён".into()
     }
+}
+
+fn spawn_rotation(up: Vec3) -> glam::Quat {
+    let forward = if up.dot(Vec3::Z).abs() > 0.99 { Vec3::X } else { Vec3::Z };
+    vi_machines::basis_rotation(up, forward)
 }
 
 #[derive(Default)]
@@ -325,6 +330,13 @@ fn coordinates([x, y, z]: [&str; 3]) -> Result<Vec3, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_rotation_is_finite_at_poles() {
+        for up in [Vec3::Z, -Vec3::Z, Vec3::Y] {
+            assert!(spawn_rotation(up).is_finite());
+        }
+    }
 
     #[test]
     fn relative_coordinates_resolve_against_player_position() {
