@@ -99,7 +99,10 @@ impl ShaderWarmup {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, 560.0));
+                    let details_id = ui.make_persistent_id(egui::IdSalt::new("shader_diagnostics_header"));
+                    let expanded = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, details_id, false).is_open();
+                    let width = if expanded { 560.0 } else { 360.0 };
+                    ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, width));
                     let popup_top = ui.cursor().top();
                     let heading = if details.error.is_some() { "Ошибка подготовки шейдеров" }
                         else if running { "Подготовка шейдеров" } else { "Шейдеры готовы" };
@@ -139,6 +142,7 @@ impl ShaderWarmup {
                         ui.label(format!("Предупреждения: {}", details.warnings.len()));
                     }
                     egui::CollapsingHeader::new("Подробности кэша и пайплайнов")
+                        .id_salt("shader_diagnostics_header")
                         .default_open(false)
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical().id_salt("shader_diagnostics").max_height(shader_details_max_height(
