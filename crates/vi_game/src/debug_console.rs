@@ -20,12 +20,13 @@ const UPGRADES: [(&str, Reward); 8] = [
     ("jetpack", Reward::Jetpack),
     ("light_cube", Reward::LightCube),
 ];
-const BUILDINGS: [(&str, MachineKind); 8] = [
+const BUILDINGS: [(&str, MachineKind); 9] = [
     ("platform", MachineKind::Platform),
     ("drill", MachineKind::Drill),
     ("container", MachineKind::Container),
     ("compressor", MachineKind::Compressor),
     ("excavator", MachineKind::Excavator),
+    ("mini_excavator", MachineKind::MiniExcavator),
     ("tunnel_drill", MachineKind::TunnelDrill),
     ("crusher", MachineKind::Crusher),
     ("collector", MachineKind::Collector),
