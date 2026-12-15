@@ -53,10 +53,29 @@ extern "C" {
     ) -> *const c_char;
 }
 
-fn setting(name: &str) -> Result<CString> {
-    let value = std::env::var(name).with_context(|| format!("Set {name}"))?;
-    anyhow::ensure!(!value.trim().is_empty(), "{name} cannot be empty");
-    CString::new(value).map_err(|_| anyhow::anyhow!("{name} contains a NUL byte"))
+// Restricted game-client credentials are distributable, not server secrets.
+// Cargo tracks option_env! changes; the values are never written to source files.
+fn settings() -> Result<[CString; 5]> {
+    let entries = [
+        ("VI_EOS_PRODUCT_ID", option_env!("VI_EOS_PRODUCT_ID")),
+        ("VI_EOS_SANDBOX_ID", option_env!("VI_EOS_SANDBOX_ID")),
+        ("VI_EOS_DEPLOYMENT_ID", option_env!("VI_EOS_DEPLOYMENT_ID")),
+        ("VI_EOS_CLIENT_ID", option_env!("VI_EOS_CLIENT_ID")),
+        ("VI_EOS_CLIENT_SECRET", option_env!("VI_EOS_CLIENT_SECRET")),
+    ];
+    // Use one complete configuration, rather than mixing deployments and clients.
+    let runtime_override = entries.iter().any(|(name, _)| std::env::var_os(name).is_some());
+    let values = entries.map(|(name, embedded)| {
+        let value = if runtime_override {
+            std::env::var(name).with_context(|| format!("Set {name} for the EOS runtime override"))?
+        } else {
+            embedded.with_context(|| format!("Set {name} before building the EOS game client"))?.to_owned()
+        };
+        anyhow::ensure!(!value.trim().is_empty(), "{name} cannot be empty");
+        CString::new(value).map_err(|_| anyhow::anyhow!("{name} contains a NUL byte"))
+    });
+    let [product, sandbox, deployment, client, secret] = values;
+    Ok([product?, sandbox?, deployment?, client?, secret?])
 }
 
 // The bridge returns only static, null-terminated error strings.
@@ -89,11 +108,7 @@ pub struct LobbyClient(NonNull<c_void>);
 
 impl LobbyClient {
     pub fn start() -> Result<Self> {
-        let product = setting("VI_EOS_PRODUCT_ID")?;
-        let sandbox = setting("VI_EOS_SANDBOX_ID")?;
-        let deployment = setting("VI_EOS_DEPLOYMENT_ID")?;
-        let client = setting("VI_EOS_CLIENT_ID")?;
-        let secret = setting("VI_EOS_CLIENT_SECRET")?;
+        let [product, sandbox, deployment, client, secret] = settings()?;
         let mut output = ptr::null_mut();
         status(unsafe {
             vi_eos_start(
