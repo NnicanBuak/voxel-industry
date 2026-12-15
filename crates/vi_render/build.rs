@@ -3,6 +3,34 @@ mod shader_shake;
 
 // Shader validation is part of building: no GPU, window or test execution is needed.
 fn main() {
+    fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        println!("cargo:rerun-if-changed={}", dir.display());
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { collect(&path, files); }
+            else if path.extension().is_some_and(|ext| ext == "wgsl") { files.push(path); }
+            else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path.file_name().unwrap().to_string_lossy().contains("test") {
+                println!("cargo:rerun-if-changed={}", path.display());
+                let source = std::fs::read_to_string(&path).unwrap();
+                if source.contains("create_render_pipeline") || source.contains("create_compute_pipeline")
+                    || source.contains("include_str!(") || path.ends_with("shader_shake.rs") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(std::path::Path::new("src"), &mut files);
+    files.sort();
+    let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    use sha2::{Digest, Sha256};
+    let entries = files.iter().map(|path| {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let hash = format!("{:x}", Sha256::digest(std::fs::read(manifest.join(path)).unwrap()));
+        format!("({:?}, {:?}),\n", path.to_string_lossy().replace('\\', "/"), hash)
+    }).collect::<String>();
+    std::fs::write(std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("shader_sources.rs"), format!("&[\n{entries}]\n")).unwrap();
     let read = |name: &str| {
         let path = format!("src/shaders/{name}.wgsl");
         println!("cargo:rerun-if-changed={path}");

@@ -8,6 +8,8 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::renderer::{BasePipelines, VoxelRenderer};
+#[path = "shader_cache_provenance.rs"]
+mod provenance;
 
 /// The persistent cache is opaque: a loaded blob is not evidence of a per-pipeline hit.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +40,7 @@ pub struct PipelineReport {
 #[derive(Clone, Debug, Default)]
 pub struct PrecompileDetails {
     pub cache: DriverCacheState,
+    pub cache_diagnostics: Vec<String>,
     pub stage: String,
     pub pipelines: Vec<PipelineReport>,
     pub warnings: Vec<String>,
@@ -66,6 +69,7 @@ fn active_report() -> Option<Arc<PrecompileProgress>> {
 }
 
 pub(crate) fn report_registry_reuse(name: &str) {
+    log::info!("shader pipeline {name}: reused from process registry (0 ms)");
     if let Some(report) = active_report() {
         report.details.lock().unwrap_or_else(|e| e.into_inner()).pipelines.push(PipelineReport {
             name: name.into(), preparation: PipelinePreparation::RegistryReuse,
@@ -81,31 +85,51 @@ fn report_warning(message: String) {
 }
 
 pub(crate) struct PipelineTrace {
-    report: Arc<PrecompileProgress>,
-    index: usize,
+    report: Option<(Arc<PrecompileProgress>, usize)>,
+    name: String,
     started: Instant,
 }
 impl PipelineTrace {
-    pub(crate) fn begin(name: String, cache_offered: bool) -> Option<Self> {
-        let report = active_report()?;
-        let index = {
-            let mut details = report.details.lock().unwrap_or_else(|e| e.into_inner());
-            let index = details.pipelines.len();
-            details.pipelines.push(PipelineReport {
-                name, preparation: PipelinePreparation::DriverRequest { cache_offered },
-                elapsed_ms: None, failed: false,
-            });
-            index
-        };
-        Some(Self { report, index, started: Instant::now() })
+    pub(crate) fn begin(name: String, cache_offered: bool) -> Self {
+        let started = Instant::now();
+        let mut reason = "no startup report".to_owned();
+        let report = active_report().map(|report| {
+            let index = {
+                let mut details = report.details.lock().unwrap_or_else(|e| e.into_inner());
+                reason = details.cache_diagnostics.first().map(|text| text.chars().take(200).collect())
+                    .unwrap_or_else(|| match &details.cache {
+                        DriverCacheState::Unavailable => "cache unavailable",
+                        DriverCacheState::Disabled(_) => "cache disabled",
+                        DriverCacheState::Cold(_) => "cold cache",
+                        DriverCacheState::Loaded { .. } => "cache loaded; provenance unknown",
+                        DriverCacheState::ReadFailed { .. } => "cache read failed",
+                        DriverCacheState::Rejected { .. } => "cache rejected",
+                    }.into());
+                let index = details.pipelines.len();
+                details.pipelines.push(PipelineReport {
+                    name: name.clone(), preparation: PipelinePreparation::DriverRequest { cache_offered },
+                    elapsed_ms: None, failed: false,
+                });
+                index
+            };
+            (report, index)
+        });
+        log::info!("shader pipeline {name}: requesting driver creation (cache offered: {cache_offered}; reason: {reason}; driver cache hit unknown)");
+        Self { report, name, started }
     }
 }
 impl Drop for PipelineTrace {
     fn drop(&mut self) {
-        let mut details = self.report.details.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(record) = details.pipelines.get_mut(self.index) {
-            record.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
-            record.failed = std::thread::panicking();
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let failed = std::thread::panicking();
+        log::info!("shader pipeline {}: {} after {} ms (driver cache hit unknown)",
+            self.name, if failed { "failed" } else { "created" }, elapsed_ms);
+        if let Some((report, index)) = &self.report {
+            let mut details = report.details.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = details.pipelines.get_mut(*index) {
+                record.elapsed_ms = Some(elapsed_ms);
+                record.failed = failed;
+            }
         }
     }
 }
@@ -167,6 +191,9 @@ pub struct ShaderCache {
     /// Fingerprint of the actual on-disk blob, protected by the save lock. Drivers may
     /// replace or evict entries without changing the serialized size.
     saved_digest: Mutex<Option<[u8; 32]>>,
+    cache_diagnostics: Vec<String>,
+    provenance_adapter: String,
+    provenance_profile: String,
     write_denied: AtomicBool,
     base: Mutex<HashMap<wgpu::TextureFormat, BasePipelines>>,
     previews: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
@@ -310,12 +337,38 @@ impl ShaderCache {
                 })
             }
         });
-        let saved_digest = Mutex::new(data.as_deref().map(cache_digest));
+        let provenance_adapter = format!("{:?} {:04x}:{:04x} {} / {} / {}", info.backend, info.vendor, info.device, info.name, info.driver, info.driver_info);
+        let provenance_profile = if cfg!(test) { "test".to_owned() } else { CACHE_PROFILE.get().cloned().unwrap_or_else(|| "default".into()) };
+        let mut metadata_current = false;
+        let mut cache_diagnostics = Vec::new();
+        let loaded_digest = data.as_deref().map(cache_digest);
+        if let (Some(path), Some(digest)) = (&path, &loaded_digest) {
+            let current = provenance::Provenance::current(digest, provenance_adapter.clone(), provenance_profile.clone());
+            let reasons = provenance::compare(&path.with_extension("json"), &current);
+            metadata_current = reasons.is_empty() && matches!(cache_state, DriverCacheState::Loaded { .. });
+            if reasons.is_empty() { log::info!("shader cache provenance matches; driver hits remain unknown"); }
+            for reason in &reasons { log::info!("shader cache provenance: {reason}"); }
+            cache_diagnostics = reasons.into_iter().map(|reason| {
+                if reason == "метаданные отсутствуют" {
+                    "метаданные отсутствуют; первое сравнение недоступно".into()
+                } else { reason }
+            }).collect();
+            if metadata_current {
+                cache_diagnostics.push("Шейдеры, исходный код конвейеров и устройство совпадают с последним сохранением; драйвер всё ещё может выполнять компиляцию".into());
+            }
+            if matches!(cache_state, DriverCacheState::Rejected { .. }) {
+                cache_diagnostics.push("кэш отклонён драйвером или wgpu".into());
+            }
+        }
+        let saved_digest = Mutex::new(if metadata_current { loaded_digest } else { None });
         Some(Arc::new(Self {
             pipeline,
             path,
             cache_state,
             saved_digest,
+            cache_diagnostics,
+            provenance_adapter,
+            provenance_profile,
             write_denied: AtomicBool::new(false),
             base: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
@@ -375,6 +428,7 @@ impl ShaderCache {
         {
             let mut details = progress.details.lock().unwrap_or_else(|e| e.into_inner());
             details.cache = self.cache_state.clone();
+            details.cache_diagnostics = self.cache_diagnostics.clone();
             if !cached { details.warnings.push("Cached geometry/GI skipped: insufficient GPU limits".into()); }
             if !rt { details.warnings.push("Hardware RT skipped: ray queries unavailable or disabled".into()); }
         }
@@ -579,17 +633,34 @@ impl ShaderCache {
         let temp = path.with_extension(format!("{}.{}.{}.tmp", std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
-        let result = (|| -> io::Result<()> {
+        let result = (|| -> io::Result<bool> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
             file.write_all(&data)?;
             file.sync_all()?;
             drop(file);
             // std::fs::rename replaces an existing file on Windows as well as Unix.
-            std::fs::rename(&temp, path)
+            std::fs::rename(&temp, path)?;
+            let metadata_path = path.with_extension("json");
+            let metadata_temp = temp.with_extension("metadata.tmp");
+            let metadata = provenance::Provenance::current(&digest, self.provenance_adapter.clone(), self.provenance_profile.clone());
+            let result = (|| -> io::Result<()> {
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&metadata_temp)?;
+                file.write_all(&provenance::serialize(&metadata)?)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&metadata_temp, &metadata_path)
+            })();
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&metadata_temp);
+                log::warn!("shader cache metadata write failed at {}: {error}", metadata_path.display());
+                report_warning(format!("Cache metadata write failed at {}: {error}", metadata_path.display()));
+                return Ok(false);
+            }
+            Ok(true)
         })();
         match result {
-            Ok(()) => {
-                *saved_digest = Some(digest);
+            Ok(metadata_saved) => {
+                *saved_digest = metadata_saved.then_some(digest);
                 log::info!("shader cache saved {} bytes to {}", data.len(), path.display());
             }
             Err(error) => {

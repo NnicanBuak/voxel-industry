@@ -180,6 +180,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_render/src/scene_shadow_tests.rs`
 - `crates/vi_render/src/scene_shadows.rs`
 - `crates/vi_render/src/shader_cache.rs`
+- `crates/vi_render/src/shader_cache_provenance.rs`
 - `crates/vi_render/src/shader_shake.rs`
 - `crates/vi_render/src/shader_shake_tests.rs`
 - `crates/vi_render/src/shader_src.rs`
