@@ -75,6 +75,18 @@
         "requirement": "The lobby creator chooses the save to launch. The game starts only when all lobby participants are ready.",
         "status": "pending",
         "evidence": []
+      },
+      {
+        "id": "C11",
+        "requirement": "Every lobby participant can set a bounded Unicode nickname; all participants see the synchronized name associated with the stable EOS player identity. Names do not affect readiness, save transfers or deterministic simulation.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C12",
+        "requirement": "After the multiplayer world handover, each remote player character displays its synchronized nickname as a camera-facing billboard associated with its stable player identity.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
