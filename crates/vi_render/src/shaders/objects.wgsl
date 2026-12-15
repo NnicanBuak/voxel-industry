@@ -386,6 +386,35 @@ struct DebrisShade {
 
 // Shades a hit with the world's treatment of natural ground: per-cell corner AO, material tint
 // and detail, sun and sky lighting, glowing ore. The shading normal is the cell face.
+fn debris_ice(in: DebrisOut, h: DebrisHit, rd: vec3f, ns: vec3f, albedo: vec3f, shadow: f32, lit: vec3f, dark: vec3f, dist: f32) -> vec3f {
+    let dir = normalize(refract(rd, ns, 0.76) + rd * 0.001);
+    let local_dir = quat_rotate(vec4f(-in.rot.xyz, in.rot.w), dir);
+    var transmit = vec3f(1.0);
+    var scatter = vec3f(0.0);
+    var behind = vec3f(0.012, 0.05, 0.095) * (dark + lit * 0.15);
+    for (var i = 0; i < ICE_STEPS; i++) {
+        let local = h.local + local_dir * (0.05 + (f32(i) + 0.5) * ICE_STEP);
+        let cell = vec3i(floor(local));
+        if (any(cell < vec3i(0)) || any(cell >= h.grid.size)) {
+            let world_pos = in.center + quat_rotate(in.rot, local - in.half);
+            behind = reflection_radiance(world_pos, rd, dist + f32(i) * ICE_STEP);
+            break;
+        }
+        let next_mat = debris_cell(h.grid, cell);
+        if (next_mat != h.mat) {
+            let world_pos = in.center + quat_rotate(in.rot, local - in.half);
+            behind = reflection_radiance(world_pos, rd, dist + f32(i) * ICE_STEP);
+            if (next_mat != 0u) { behind = materials[next_mat].rgb * mix(dark, lit, 0.3); }
+            break;
+        }
+        let inc = ice_inclusion(local);
+        scatter += transmit * inc.rgb * inc.a * lit * 0.55;
+        transmit *= exp(-ICE_ABSORB * ICE_STEP) * (1.0 - inc.a * 0.55);
+    }
+    let p = in.center + quat_rotate(in.rot, h.local - in.half);
+    return ice_finish(albedo, p, rd, ns, shadow, lit, dark, dist, scatter + transmit * behind);
+}
+
 fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade {
     let mat = materials[h.mat];
     let natural = mat.w < -0.5;
@@ -495,7 +524,7 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
             let rd = normalize(p - frame.cam_pos.xyz);
             let lit = lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
             let dark = lighting(p, ns, 0.0, ao_term);
-            col = mix(col, ice_surface(albedo, p, rd, ns, h.mat, shadow, lit, dark, dist), ice_detail);
+            col = mix(col, debris_ice(in, h, rd, ns, albedo, shadow, lit, dark, dist), ice_detail);
         }
     }
     out.surface.color = vec4f(col, 1.0);

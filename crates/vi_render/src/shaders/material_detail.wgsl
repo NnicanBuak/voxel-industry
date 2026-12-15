@@ -123,7 +123,7 @@ fn ice_interior(p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, lit: vec3f, dark: v
 
 // Final colour of an ice surface point: Fresnel mix of the reflection and the interior, a sun
 // glint, and a faint milky scatter of the surface itself. `lit` / `dark` as in `ice_interior`.
-fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shadow: f32, lit: vec3f, dark: vec3f, t_cam: f32) -> vec3f {
+fn ice_finish(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, shadow: f32, lit: vec3f, dark: vec3f, t_cam: f32, inside: vec3f) -> vec3f {
     let cosv = clamp(dot(-rd, ns), 0.0, 1.0);
     let fresnel = 0.03 + 0.97 * pow(1.0 - cosv, 5.0);
     let r = reflect(rd, ns);
@@ -134,8 +134,11 @@ fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shado
     }
     let h = normalize(frame.sun_dir.xyz - rd);
     let glint = pow(max(dot(ns, h), 0.0), 220.0) * shadow * 7.0 * frame.sun_dir.w * SUN_COLOR;
-    let inside = ice_interior(p, rd, ns, mat_id, lit, dark, t_cam);
     return mirror * fresnel + glint + inside * (1.0 - fresnel) + albedo * lit * 0.12;
+}
+
+fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shadow: f32, lit: vec3f, dark: vec3f, t_cam: f32) -> vec3f {
+    return ice_finish(albedo, p, rd, ns, shadow, lit, dark, t_cam, ice_interior(p, rd, ns, mat_id, lit, dark, t_cam));
 }
 
 // ---------------------------------------------------------------- glowing ore
