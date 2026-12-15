@@ -101,6 +101,9 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let metallic = select(clamp(material.factors.x * mr.b,0.0,1.0),material.controls.x,material.controls.x >= 0.0);
     let roughness = select(clamp(material.factors.y * mr.g,0.045,1.0),material.controls.y,material.controls.y >= 0.0);
     let shaded = shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
+    if (node.build.w < -0.5) {
+        return vec4f(mix(shaded.rgb, vec3f(1.0, 0.08, 0.02), 0.7), shaded.a);
+    }
     if (node.build.w > 0.5) {
         let fx = build_shade(shaded.rgb, v.world, geometric_normal, normalize(frame.cam_pos.xyz - v.world), node.build, node.build_plane, frame.resolution.z);
         if (build_discard(v.position.xy, fx.a)) { discard; }

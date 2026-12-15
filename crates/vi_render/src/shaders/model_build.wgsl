@@ -1,5 +1,5 @@
 // Building materialisation shared by the PBR and sun-shadow passes. Arithmetic only, no textures.
-// build = (progress 0..1, height (voxels), unused, flag: 0 = finished building, shader takes the old path)
+// build = (progress 0..1, height (voxels), unused, flag: -1 = invalid preview, 0 = finished, 1 = construction)
 // build_plane = (unit up xyz, dot(up, base point)); heights are world voxels above the base.
 struct ModelTransform { model: mat4x4f, normal: mat4x4f, build: vec4f, build_plane: vec4f };
 
