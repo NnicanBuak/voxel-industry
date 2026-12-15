@@ -273,8 +273,8 @@
     {
       "id": "PACKAGE-SHADER-CACHE",
       "goal": "Generate and distribute compatible driver pipeline caches during native release packaging.",
-      "status": "implemented",
-      "revision": "67a7ccf1bae9c47a3548c0521b57ccd6378e3648",
+      "status": "in_progress",
+      "revision": null,
       "snapshot": null,
       "criteria": [
         {
@@ -308,10 +308,16 @@
           "evidence": [
             "Added three packaging regression tests; not executed."
           ]
+        },
+        {
+          "id": "C5",
+          "requirement": "Shader-only export reads the matching normal player cache as a read-only seed, validates it through wgpu, falls back on missing/rejected data, and persists the resulting cache into the isolated export directory even when unchanged. Ordinary play and diagnostic cache profiles remain isolated.",
+          "status": "pending",
+          "evidence": []
         }
       ],
       "blocker": "GitHub connector allows source edits but no local checkout, native Windows Vulkan adapter, or build/test execution. Candidate must pass packaging tests, release build and live cache export/import verification before integration.",
-      "scope_change": "User explicitly requested shader precompilation as an opt-in build flag, not a default build step."
+      "scope_change": "User explicitly requested shader precompilation as an opt-in build flag, not a default build step. User requested reusing the existing compatible player cache from AppData during shader export."
     }
   ],
   "model_baseline": {
