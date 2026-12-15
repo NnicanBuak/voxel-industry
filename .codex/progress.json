@@ -79,5 +79,48 @@
       "goal": "Integrate the approved standard Bevy utilities in complete verified slices.",
       "note": "See the target integration table in docs/bevy-migration/PLAN.md; preserve specialized systems, avoid unnecessary rewrites, validate compatibility and parity."
     }
+  ],
+  "pending_tasks": [
+    {
+      "id": "DEBUG-CONSOLE-WORLD-POLISH",
+      "goal": "Add the debug command console, display cart cargo, and improve light cube and voxel fragment visuals.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "C1",
+          "requirement": "Debug-only Backquote console restores gameplay input on close and accepts discoverable upgrade, research, spawn and position commands. Tick commands work in both simulation paths and recorded playback.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C2",
+          "requirement": "Moving rail carts show packages for actual cargo, with resource color and load-dependent visible volume. Empty carts show no packages.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C3",
+          "requirement": "The handheld and deployed light cube use an original monochrome animated emissive pattern. Preserve the final-lifetime warning and existing emitted-light behavior.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C4",
+          "requirement": "Detached ice preserves the source material color and texture while rotating, using the fragment grid for transmission. Check ice and other fragments manually in game.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C5",
+          "requirement": "Preserve original persistent model settings. Keep the primary checkout on main and use a separate agent session for independent worktrees. Visual review is manual.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "blocker": null,
+      "scope_change": "User requested restoring the existing persistent defaults, using Terra for coding and Astra for architecture and planning in this session, with main kept in the primary checkout."
+    }
   ]
 }

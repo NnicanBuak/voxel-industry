@@ -1,6 +1,6 @@
 # Development workflow
 
-- Work in a task branch; isolate concurrent edits in worktrees under `.git/wt/<name>`. Never put worktrees in Git's internal `.git/worktrees` directory. Preserve other agents' changes.
+- Keep the primary session on main. Start a separate agent session for each task that needs an independent worktree. Use a task branch in the linked checkout. Preserve other agents’ changes.
 - Rebase onto the current target branch before integration. Use `git pull --rebase`, local `git merge --ff-only`, or GitHub **Rebase and merge**. No merge commits or squash merges. Do not force-push shared branches or merge into main without user authorization.
 - Commit messages and handoffs are in English. Report outcome, changed paths, verification commands/results and remaining blockers. Do not copy entire logs or plans.
 - Remove finished worktrees when safe; inspect `git status --short` before delivery. Store temporary builds, captures, logs and patches in the OS temporary directory or session scratchpad. Normal Cargo output belongs in the worktree's `target/`; use an external temporary CARGO_TARGET_DIR only when isolation is necessary.
