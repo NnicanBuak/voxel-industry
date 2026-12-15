@@ -91,6 +91,7 @@ fn precompile_shader_cache() -> Result<()> {
     let output = std::env::var_os("VI_SHADER_CACHE_DIR")
         .map(PathBuf::from).context("Set VI_SHADER_CACHE_DIR to an isolated absolute output directory")?;
     anyhow::ensure!(output.is_absolute(), "VI_SHADER_CACHE_DIR must be absolute");
+    vi_render::ShaderCache::seed_export_from_player_cache();
     let gpu = pollster::block_on(Gpu::with_ray_tracing(GraphicsBackend::Vulkan.instance(), None))?;
     anyhow::ensure!(gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE),
         "The Vulkan adapter does not support persistent pipeline caches");
@@ -100,6 +101,13 @@ fn precompile_shader_cache() -> Result<()> {
     let _preview = StartupPreview::new_cached(&gpu.device, format, Some(cache.as_ref()));
     let progress = cache.precompile_all(&gpu.device, &gpu.queue, format, gpu.ray_tracing)
         .context("Could not start shader precompilation")?;
+    match progress.details().cache {
+        vi_render::DriverCacheState::Loaded { path, bytes } =>
+            println!("Using compatible shader cache: {path} ({bytes} bytes)"),
+        vi_render::DriverCacheState::Rejected { path, error } =>
+            println!("Shader cache rejected: {path}: {error}. Compiling from scratch."),
+        _ => println!("No compatible existing shader cache found. Compiling from scratch."),
+    }
     let mut previous = None;
     while !progress.is_finished() {
         let counts = progress.counts();

@@ -115,7 +115,7 @@ def export_shader_cache(executable, package):
         cache.mkdir()
         env = dict(os.environ, VI_SHADER_CACHE_DIR=str(cache),
                    VI_LOG_DIR=str(scratch / "logs"))
-        print("Precompiling Vulkan pipelines on the local GPU...", flush=True)
+        print("Precompiling Vulkan pipelines on the local GPU (reusing the compatible player cache if available)...", flush=True)
         subprocess.run([str(executable.resolve()), "--precompile-shaders"],
                        cwd=scratch, env=env, check=True)
         blobs = sorted(p for p in cache.glob("*-wgpu30-v1.bin")

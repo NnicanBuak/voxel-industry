@@ -192,6 +192,7 @@ pub struct ShaderCache {
 const STALE_TEMP_SECS: u64 = 600;
 
 static CACHE_PROFILE: OnceLock<String> = OnceLock::new();
+static SEED_EXPORT_FROM_PLAYER: AtomicBool = AtomicBool::new(false);
 
 /// Keeps a separate driver cache for non-player runs (tests, screenshots, benchmarks), so they
 /// do not overwrite the player's cache with pipelines of other shader versions. Call before the
@@ -204,6 +205,11 @@ fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("VI_SHADER_CACHE_DIR").filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir)).filter(|path| path.is_absolute());
     }
+    let profile = if cfg!(test) { Some("test") } else { CACHE_PROFILE.get().map(String::as_str) };
+    default_cache_dir(profile)
+}
+
+fn default_cache_dir(profile: Option<&str>) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     #[cfg(target_os = "macos")]
@@ -212,7 +218,6 @@ fn cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
-    let profile = if cfg!(test) { Some("test") } else { CACHE_PROFILE.get().map(String::as_str) };
     let name = profile.map_or_else(|| "Shaders".to_string(), |p| format!("Shaders-{p}"));
     base.is_absolute().then(|| base.join("VoxelIndustry").join("Cache").join(name))
 }
@@ -225,15 +230,31 @@ fn bundled_cache(path: &std::path::Path) -> Option<(PathBuf, Vec<u8>)> {
         return None;
     }
     let executable = std::env::current_exe().ok()?;
-    let bundled = executable.parent()?.join("shader-cache").join(path.file_name()?);
-    match std::fs::read(&bundled) {
-        Ok(data) if !data.is_empty() => Some((bundled, data)),
+    read_cache_seed(&executable.parent()?.join("shader-cache"), path)
+}
+
+/// Read only the cache filename selected for this adapter and format, never other GPUs.
+fn read_cache_seed(directory: &std::path::Path, target: &std::path::Path) -> Option<(PathBuf, Vec<u8>)> {
+    let source = directory.join(target.file_name()?);
+    match std::fs::read(&source) {
+        Ok(data) if !data.is_empty() => Some((source, data)),
         Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            log::warn!("bundled shader cache read failed at {}: {error}", bundled.display());
+            log::warn!("shader cache seed read failed at {}: {error}", source.display());
             None
         }
+    }
+}
+
+fn cache_seed(path: &std::path::Path) -> Option<(PathBuf, Vec<u8>)> {
+    if SEED_EXPORT_FROM_PLAYER.load(Ordering::Acquire) {
+        // The export writes only to VI_SHADER_CACHE_DIR; the normal player cache
+        // is an optional read-only seed and goes through the same driver validation.
+        let directory = default_cache_dir(None)?;
+        read_cache_seed(&directory, path)
+    } else {
+        bundled_cache(path)
     }
 }
 
@@ -257,6 +278,12 @@ fn cache_digest(data: &[u8]) -> [u8; 32] {
 }
 
 impl ShaderCache {
+    /// Opt in to reading the normal player cache for an isolated packaging export.
+    /// Call before creating the GPU; ordinary gameplay and tests do not set this.
+    pub fn seed_export_from_player_cache() {
+        SEED_EXPORT_FROM_PLAYER.store(true, Ordering::Release);
+    }
+
     /// Opens the driver pipeline cache of this adapter; `None` when the device or the cache directory does not support one.
     pub fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
         let supported = device.features().contains(wgpu::Features::PIPELINE_CACHE);
@@ -283,7 +310,7 @@ impl ShaderCache {
         };
         // The cache is shared by game versions. Discarding it at a size threshold makes
         // switching versions repeatedly recompile every pipeline, including unchanged ones.
-        let mut from_bundle = false;
+        let mut seed_source = None;
         let data = path.as_ref().and_then(|path| match std::fs::read(path) {
             Ok(data) => {
                 log::info!("shader cache read {} bytes from {}", data.len(), path.display());
@@ -293,10 +320,10 @@ impl ShaderCache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 log::info!("shader cache cold at {}", path.display());
                 cache_state = DriverCacheState::Cold(path.display().to_string());
-                if let Some((source, data)) = bundled_cache(path) {
-                    from_bundle = true;
-                    log::info!("shader cache seeded from package: {} bytes at {}", data.len(), source.display());
+                if let Some((source, data)) = cache_seed(path) {
+                    log::info!("shader cache seed: {} bytes from {}", data.len(), source.display());
                     cache_state = DriverCacheState::Loaded { path: source.display().to_string(), bytes: data.len() };
+                    seed_source = Some(source);
                     Some(data)
                 } else {
                     None
@@ -321,12 +348,13 @@ impl ShaderCache {
                         fallback: false,
                     })
                 };
+                let source = seed_source.as_ref().unwrap_or(path);
                 if let Some(error) = pollster::block_on(scope.pop()) {
                     let error = error.to_string();
-                    log::warn!("shader cache rejected at {}: {error}", path.display());
-                    cache_state = DriverCacheState::Rejected { path: path.display().to_string(), error };
+                    log::warn!("shader cache rejected at {}: {error}", source.display());
+                    cache_state = DriverCacheState::Rejected { path: source.display().to_string(), error };
                 } else {
-                    log::info!("shader cache accepted by wgpu: {} bytes from {}", bytes.len(), path.display());
+                    log::info!("shader cache accepted by wgpu: {} bytes from {}", bytes.len(), source.display());
                     return candidate;
                 }
             }
@@ -338,9 +366,9 @@ impl ShaderCache {
                 })
             }
         });
-        // A bundled blob does not exist in the writable user cache yet. Persist the
-        // driver's resulting data even if its digest is identical to the bundled input.
-        let saved_digest = Mutex::new(if from_bundle { None } else { data.as_deref().map(cache_digest) });
+        // A seed blob does not exist in the writable destination yet. Persist the
+        // driver's resulting data even if its digest is identical to the seed input.
+        let saved_digest = Mutex::new(if seed_source.is_some() { None } else { data.as_deref().map(cache_digest) });
         Some(Arc::new(Self {
             pipeline,
             path,
@@ -658,6 +686,28 @@ impl Drop for CompileStage<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_seed_reads_only_matching_adapter_cache() {
+        use super::*;
+        let directory = std::env::temp_dir().join(format!(
+            "vi-cache-seed-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let other = directory.join("other-wgpu30-v1.bin");
+        std::fs::write(&other, b"other adapter").unwrap();
+        let target = directory.join("export").join("matching-wgpu30-v1.bin");
+        assert!(read_cache_seed(&directory, &target).is_none());
+        let matching = directory.join(target.file_name().unwrap());
+        std::fs::write(&matching, b"").unwrap();
+        assert!(read_cache_seed(&directory, &target).is_none());
+        std::fs::write(&matching, b"matching adapter").unwrap();
+        assert_eq!(read_cache_seed(&directory, &target), Some((matching, b"matching adapter".to_vec())));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(other).unwrap(), b"other adapter");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn cache_fingerprint_distinguishes_changed_bytes_of_equal_length() {
         use super::cache_digest;
