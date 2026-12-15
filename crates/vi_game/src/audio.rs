@@ -35,7 +35,7 @@ fn decode(bytes: &'static [u8]) -> Result<SamplesBuffer> {
 
 /// Sample a bounded number of points, requiring a local cluster to reject isolated fragments.
 fn acoustic_voxel_hit(world: &vi_world::VoxelWorld, origin: glam::Vec3, dir: glam::Vec3, reach: f32) -> Option<f32> {
-    let step = (1.0 / world.body().voxel_m()).max(reach / 96.0);
+    let step = 0.5_f32.max(reach / 512.0);
     let mut distance = step;
     while distance < reach {
         let cell = (origin + dir * distance).floor().as_ivec3();
@@ -278,3 +278,31 @@ mod tests {
 }
 
 
+
+#[cfg(test)]
+mod acoustic_tests {
+    use super::acoustic_voxel_hit;
+    use glam::{IVec3, Vec3};
+    use vi_world::test_util::small_world;
+
+    #[test]
+    fn isolated_voxel_is_ignored_but_clustered_wall_is_hit() {
+        let mut world = small_world(32);
+        let stone = world.materials().require("basalt").unwrap();
+        let base = world.center().as_ivec3() + IVec3::new(0, 40, 0);
+        for x in 0..20 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    world.set_quiet(base + IVec3::new(x, y, z), vi_core::AIR);
+                }
+            }
+        }
+        let target = base + IVec3::new(6, 0, 0);
+        world.set_quiet(target, stone);
+        let origin = base.as_vec3() + Vec3::splat(0.5);
+        assert!(acoustic_voxel_hit(&world, origin, Vec3::X, 15.0).is_none());
+        world.set_quiet(target + IVec3::Y, stone);
+        world.set_quiet(target - IVec3::Y, stone);
+        assert!(acoustic_voxel_hit(&world, origin, Vec3::X, 15.0).is_some());
+    }
+}
