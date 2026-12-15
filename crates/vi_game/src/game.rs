@@ -142,6 +142,34 @@ mod input_tests {
     use vi_world::test_util::{load_config, load_materials};
 
     #[test]
+    fn rail_cargo_packages_show_loaded_material_only() {
+        use vi_machines::rail::{RailBuild, RailCartPhase, RailLane};
+        let mut game = Game::new(load_config(256), load_materials()).unwrap();
+        let (source, _, section) = crate::scenarios::build_monorail(&mut game).unwrap();
+        let material = game.world.materials().require("regolith").unwrap();
+        let length = game.machines.rails().sections()[0].path.len_m();
+        crate::scenarios::place_monorail(&mut game, RailBuild::Cart {
+            section, distance_m: length * 0.5, lane: RailLane::Lower,
+        }).unwrap();
+        let scale = vi_core::units::RAIL_SCALE * vi_core::units::VOXELS_PER_METRE;
+        let half = (Vec3::new(0.021, 0.022, 0.020) * scale).to_array();
+        let packages = |game: &Game| game.object_instances_with_held(false).into_iter()
+            .filter(|object| object.half_extents == half).collect::<Vec<_>>();
+        assert!(packages(&game).is_empty());
+        assert_eq!(game.machines.inventory_add(source, material, 64, game.world.materials()), 64);
+        for _ in 0..300 {
+            game.machines.tick(&mut game.world);
+            let cart = &game.machines.rails().carts()[0];
+            if cart.lane == RailLane::Upper && matches!(cart.phase, RailCartPhase::Travelling)
+                && !cart.cargo.is_empty() { break; }
+        }
+        assert_eq!(game.machines.rails().carts()[0].cargo.get(&material), Some(&64));
+        let rendered = packages(&game);
+        assert_eq!(rendered.len(), 8);
+        assert!(rendered.iter().all(|package| package.material == u32::from(material)));
+    }
+
+    #[test]
     fn dying_in_open_space_returns_player_to_an_unoccupied_pad() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
