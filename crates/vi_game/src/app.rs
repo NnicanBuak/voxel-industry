@@ -680,8 +680,13 @@ impl LobbySaveTransfer {
                 seed: crate::worldgen::random_seed(),
                 ..Default::default()
             };
-            let result = crate::save::create_lobby_world(config, materials)
-                .map(|(game, image)| (game, Some(std::sync::Arc::new(image))));
+            let result = crate::save::create_lobby_world(config, materials.clone())
+                .and_then(|(game, image)| {
+                    // Host and guests must restore through the exact same save path.
+                    drop(game);
+                    let game = crate::save::prepare_lobby_game(&image, materials)?;
+                    Ok((game, Some(std::sync::Arc::new(image))))
+                });
             let _ = sender.send(result);
         })?;
         self.preparation = Some(LobbyPreparation { round: self.round, reply, acknowledgement: None });

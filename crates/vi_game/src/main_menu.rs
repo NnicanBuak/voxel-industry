@@ -785,6 +785,36 @@ mod tests {
         assert!(frame(Vec::new()).is_none());
     }
     #[test]
+    fn lobby_without_save_offers_default_world_and_ready() {
+        let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
+        menu.screen = Screen::Multiplayer;
+        menu.lobby = Some(LobbyView {
+            code: "ABC123".into(),
+            local_id: "owner".into(),
+            owner_id: "owner".into(),
+            save_name: None,
+            save_verified: false,
+            members: vec![LobbyMember { id: "owner".into(), name: "Игрок 1".into(), ready: false }],
+        });
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+        let mut draw = |events| ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ui| { menu.draw(ui); },
+        );
+        draw(Vec::new());
+        let output = draw(Vec::new());
+        let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"Новый стандартный мир"), "{texts:?}");
+        assert!(texts.contains(&"Готов"), "{texts:?}");
+        assert!(texts.contains(&"Выбрать существующее сохранение"), "{texts:?}");
+        assert!(!texts.contains(&"Нет совместимых сохранений."));
+    }
+
+    #[test]
     fn shader_warmup_draws_reported_counts_at_bottom_right() {
         let warmup = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(7, 20, false));
         assert!(warmup.is_running());
@@ -873,7 +903,7 @@ mod tests {
             WorldConfig::default(),
         );
         let ctx = egui::Context::default();
-        for screen in [Screen::Main, Screen::Saves, Screen::New] {
+        for screen in [Screen::Main, Screen::Saves, Screen::New, Screen::Multiplayer] {
             menu.screen = screen;
             let mut output = ctx.run_ui(
                 egui::RawInput {

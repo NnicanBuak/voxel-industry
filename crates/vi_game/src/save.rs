@@ -822,12 +822,18 @@ mod tests {
     fn new_lobby_world_has_a_self_contained_save_image() {
         let config = load_config(640);
         let materials = load_materials();
-        let (game, bytes) = create_lobby_world(config.clone(), materials).unwrap();
+        let (game, bytes) = create_lobby_world(config.clone(), materials.clone()).unwrap();
         let (header, _) = file::decode(&bytes).unwrap();
         assert_eq!(header.config.as_ref(), Some(&config));
         assert_eq!(header.save_id, game.save_id);
         assert!(game.machines.cargo_capsule_placement().is_some());
         assert_eq!(header.ticks, 0);
+        let placement = game.machines.cargo_capsule_placement();
+        drop(game);
+        let restored = file::prepare_lobby_game(&bytes, materials).unwrap();
+        assert_eq!(restored.config, config);
+        assert_eq!(restored.save_id, header.save_id);
+        assert_eq!(restored.machines.cargo_capsule_placement(), placement);
     }
 
     #[test]
