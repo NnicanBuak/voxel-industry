@@ -841,7 +841,7 @@ impl LobbyWorker {
                         }
                         let client = client.as_mut().unwrap();
                         match request {
-                            Action::CreateLobby => {
+                            Action::CreateLobby(name) => {
                                 let mut random = [0; 8];
                                 getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("{error}"))?;
                                 let mut number = u64::from_le_bytes(random);
@@ -853,11 +853,14 @@ impl LobbyWorker {
                                 }).collect();
                                 client.create(&new_code)?;
                                 code = new_code;
+                                if !name.is_empty() { client.set_name(&name)?; }
                             }
-                            Action::JoinLobby(new_code) => {
+                            Action::JoinLobby(new_code, name) => {
                                 client.join(&new_code)?;
                                 code = new_code;
+                                if !name.is_empty() { client.set_name(&name)?; }
                             }
+                            Action::SetLobbyName(name) => client.set_name(&name)?,
                             Action::LeaveLobby => {
                                 client.leave()?;
                                 transfer = LobbySaveTransfer::default();
@@ -884,10 +887,10 @@ impl LobbyWorker {
                         owner_id: snapshot.owner_id,
                         save_name: snapshot.save_name,
                         save_verified: transfer.verified,
-                        members: snapshot.members.into_iter().enumerate().map(|(index, id)| LobbyMember {
+                        members: snapshot.members.into_iter().zip(snapshot.member_names).enumerate().map(|(index, (id, name))| LobbyMember {
                             ready: snapshot.ready_ids.contains(&id),
                             id,
-                            name: format!("Игрок {}", index + 1),
+                            name: if name.is_empty() { format!("Игрок {}", index + 1) } else { name },
                         }).collect(),
                     }))
                 })();
@@ -919,7 +922,8 @@ impl App {
         let result: anyhow::Result<()> = {
             use crate::main_menu::Action;
             match action {
-                Action::JoinLobby(code) | Action::KickLobbyMember(code) => drop(code),
+                Action::CreateLobby(name) | Action::SetLobbyName(name) | Action::KickLobbyMember(name) => drop(name),
+                Action::JoinLobby(code, name) => drop((code, name)),
                 Action::ToggleLobbyReady(ready) => { let _ = ready; }
                 Action::SelectLobbySave(entry) => drop(entry),
                 _ => {}
@@ -978,8 +982,9 @@ impl App {
             }
             Action::Settings => self.toggle_graphics_menu(),
             Action::Exit => self.quit_requested = true,
-            action @ (Action::CreateLobby
-            | Action::JoinLobby(_)
+            action @ (Action::CreateLobby(_)
+            | Action::JoinLobby(_, _)
+            | Action::SetLobbyName(_)
             | Action::LeaveLobby
             | Action::ToggleLobbyReady(_)
             | Action::KickLobbyMember(_)
