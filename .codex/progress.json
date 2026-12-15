@@ -2,7 +2,7 @@
   "schema": 1,
   "active": {
     "id": "EOS-LOCKSTEP",
-    "goal": "Join a two-client EOS lobby and play through symmetric deterministic P2P lockstep.",
+    "goal": "Join an EOS lobby and play with up to four clients through symmetric deterministic P2P lockstep.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
@@ -41,6 +41,12 @@
       {
         "id": "C6",
         "requirement": "Single-player and existing save/replay checks pass, and the source index remains current.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C7",
+        "requirement": "Four distinct clients can fill an EOS lobby and start with the same four-player roster. Concurrent attempts to claim the final seat admit exactly one client, and a fifth player cannot join the lobby or participate in simulation.",
         "status": "pending",
         "evidence": []
       }
