@@ -5,11 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 default-run = "voxel-industry"
 
-[features]
-eos = ["dep:cc"]
-
 [build-dependencies]
-cc = { version = "1", optional = true }
+cc = "1"
 
 [[bin]]
 name = "voxel-industry"
