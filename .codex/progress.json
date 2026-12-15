@@ -72,7 +72,7 @@
       },
       {
         "id": "C10",
-        "requirement": "The lobby creator chooses the save to launch. The game starts only when all lobby participants are ready.",
+        "requirement": "The lobby defaults to a new standard world with optional existing save selection by its creator. Changing the world resets readiness; the game starts only when all lobby participants are ready.",
         "status": "pending",
         "evidence": []
       },
@@ -99,8 +99,15 @@
         "requirement": "A Windows release built with all five restricted EOS client settings starts and connects on another machine with only the executable and matching EOS DLL and no developer SDK or environment variables. Runtime development overrides remain possible; credentials are not checked into Git.",
         "status": "pending",
         "evidence": []
+      },
+      {
+        "id": "C15",
+        "requirement": "Multiplayer menu has clear spaced sections, a collapsible optional save list, and a way to restore the new-world default. The host generates a standard world and transfers the identical save image to peers when everyone is ready, without writing a local save.",
+        "status": "pending",
+        "evidence": []
       }
-    ]
+    ],
+    "scope_change": "User requested a roomier multiplayer interface and optional save selection; a new standard world is the default."
   },
   "backlog": [
     {
