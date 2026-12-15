@@ -33,7 +33,7 @@ const LEGACY_FORMAT_VERSION: u32 = 5;
 #[path = "save_file.rs"]
 mod file;
 pub use file::{delete_save, list_saves, load_game, SaveEntry, SaveHeader, SaveId};
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 pub use file::prepare_lobby_game;
 pub(crate) fn file_time() -> u64 {
     std::time::SystemTime::now()
