@@ -12,6 +12,7 @@ pub struct SuitAudio {
     movement: Sink,
     movement_gain: f32,
     sound_events: [SpatialSink; 7],
+    echoes: [Sink; 3],
     tracker: crate::sound_events::Tracker,
     mix: crate::sound_events::Mix,
     impact_position: Option<glam::Vec3>,
@@ -30,6 +31,21 @@ fn decode(bytes: &'static [u8]) -> Result<SamplesBuffer> {
     let source = Decoder::new(Cursor::new(bytes))?;
     let (channels, rate) = (source.channels(), source.sample_rate());
     Ok(SamplesBuffer::new(channels, rate, source.collect::<Vec<f32>>()))
+}
+
+/// Sample a bounded number of points, requiring a local cluster to reject isolated fragments.
+fn acoustic_voxel_hit(world: &vi_world::VoxelWorld, origin: glam::Vec3, dir: glam::Vec3, reach: f32) -> Option<f32> {
+    let step = (1.0 / world.body().voxel_m()).max(reach / 96.0);
+    let mut distance = step;
+    while distance < reach {
+        let cell = (origin + dir * distance).floor().as_ivec3();
+        let occupied = |p| world.in_bounds(p) && world.get(p) != vi_core::AIR && !world.materials().is_machine(world.get(p));
+        if occupied(cell) && [glam::IVec3::X, glam::IVec3::Y, glam::IVec3::Z, glam::IVec3::NEG_X, glam::IVec3::NEG_Y, glam::IVec3::NEG_Z].iter().filter(|&&offset| occupied(cell + offset)).take(2).count() >= 2 {
+            return Some(distance);
+        }
+        distance += step;
+    }
+    None
 }
 
 impl SuitAudio {
@@ -71,10 +87,21 @@ impl SuitAudio {
             sink.pause();
             sink
         });
+        let echoes = [
+            include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
+        ].map(|bytes| {
+            let sink = Sink::connect_new(stream.mixer());
+            sink.append(decode(bytes).expect("embedded sound asset").repeat_infinite().delay(std::time::Duration::from_millis(75)));
+            sink.set_volume(0.0);
+            sink.pause();
+            sink
+        });
         let footsteps = Sink::connect_new(stream.mixer());
         let impacts = Sink::connect_new(stream.mixer());
         log::info!("spatial sound ready");
-        Ok(Self { breathing, movement, movement_gain: 0.0, sound_events, tracker: Default::default(), mix: Default::default(), impact_position: None, footsteps, impacts, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, echo_delay: 0.0, echo_gain: 0.0, _stream: stream })
+        Ok(Self { breathing, movement, movement_gain: 0.0, sound_events, echoes, tracker: Default::default(), mix: Default::default(), impact_position: None, footsteps, impacts, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, echo_delay: 0.0, echo_gain: 0.0, _stream: stream })
     }
 
     pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::sound_events::SoundEvents {
@@ -91,13 +118,16 @@ impl SuitAudio {
             let mut distances = Vec::new();
             for dir in [glam::Vec3::X, glam::Vec3::NEG_X, glam::Vec3::Y, glam::Vec3::NEG_Y, glam::Vec3::Z, glam::Vec3::NEG_Z] {
                 let reach = 20.0 / scale;
-                let voxel = vi_world::raycast(&game.world, eye, dir, reach).map(|h| h.distance);
+                let voxel = acoustic_voxel_hit(&game.world, eye, dir, reach);
                 let model = game.machines.raycast_model(eye, dir, reach).map(|h| h.distance);
                 if let Some(distance) = voxel.into_iter().chain(model).min_by(f32::total_cmp) {
                     distances.push(distance * scale);
                 }
             }
-            if distances.len() >= 3 {
+            let upward = game.world.up_at(eye);
+            let roof = acoustic_voxel_hit(&game.world, eye, upward, 20.0 / scale).is_some()
+                || game.machines.raycast_model(eye, upward, 20.0 / scale).is_some();
+            if roof && distances.len() >= 3 {
                 let distance = distances.iter().sum::<f32>() / distances.len() as f32;
                 self.echo_delay = (distance * 2.0 / 343.0).clamp(0.025, 0.12);
                 self.echo_gain = (distances.len() as f32 / 6.0 * 0.24).clamp(0.0, 0.24);
@@ -111,6 +141,7 @@ impl SuitAudio {
         let targets = self.mix.update(&signal, dt);
         if signal.positions[2].is_some() { self.impact_position = signal.positions[2]; }
         self.sound_events[1].set_speed(self.mix.tool_rate);
+        self.echoes[1].set_speed(self.mix.tool_rate);
         self.step_timer -= dt.max(0.0);
         if moving && game.player.grounded && self.step_timer <= 0.0 {
             self.step_timer = 0.40 + (self.sound_seed % 5) as f32 * 0.012;
@@ -126,7 +157,7 @@ impl SuitAudio {
         let up = game.player.up(&game.world);
         let right = forward.cross(up).normalize_or_zero();
         for (index, (sink, gain)) in self.sound_events.iter().zip(targets).enumerate() {
-            if gain < 0.0001 { sink.set_volume(0.0); continue; }
+            if gain < 0.0001 { sink.set_volume(0.0); if index < 3 { self.echoes[index].set_volume(0.0); } continue; }
             let mut transmission = 1.0;
             let position = if index == 2 { self.impact_position } else { signal.positions[index] };
             if let Some(position) = position {
@@ -135,7 +166,7 @@ impl SuitAudio {
                 if distance > 0.1 && distance * game.world.body().voxel_m() < 100.0 {
                     let direction = delta / distance;
                     let reach = (distance - 1.0 / game.world.body().voxel_m()).max(0.0);
-                    if vi_world::raycast_where(&game.world, listener, direction, reach, |_, material| !game.world.materials().is_granular(material)).is_some()
+                    if acoustic_voxel_hit(&game.world, listener, direction, reach).is_some()
                         || game.machines.raycast_model(listener, direction, reach).is_some() {
                         transmission = 0.25;
                     }
@@ -145,7 +176,8 @@ impl SuitAudio {
             } else {
                 sink.set_emitter_position([0.0, 0.0, -1.0]);
             }
-            sink.set_volume(gain * transmission * volume.clamp(0.0, 1.0));
+            sink.set_volume(gain * transmission * volume);
+            if index < 3 { self.echoes[index].set_volume(gain * transmission * volume * self.echo_gain); self.echoes[index].play(); }
             sink.play();
         }
         // Fade between walking and standing without restarting the recording every frame.
@@ -164,6 +196,7 @@ impl SuitAudio {
         self.breathing.pause();
         self.movement.pause();
         for sink in &self.sound_events { sink.pause(); }
+        for sink in &self.echoes { sink.pause(); sink.set_volume(0.0); }
         self.mix = Default::default();
         for sink in &self.sound_events { sink.set_volume(0.0); }
         self.movement_gain = 0.0;
@@ -187,7 +220,9 @@ fn make_transient(seed: u32, digging: bool, delay: f32, reflection: f32) -> Samp
         filtered += (noise - filtered) * if digging { 0.38 } else { 0.22 };
         let t = i as f32 / length as f32;
         let attack = (t * 35.0).min(1.0);
-        let body = filtered * attack * (1.0 - t).powi(3);
+        let frequency = if digging { 470.0 + (seed % 7) as f32 * 55.0 } else { 145.0 + (seed % 6) as f32 * 23.0 };
+        let tone = (i as f32 * frequency * std::f32::consts::TAU / rate as f32).sin();
+        let body = (filtered * 0.75 + tone * 0.25) * attack * (1.0 - t).powi(3);
         samples[i] += body;
         let offset = (rate as f32 * delay) as usize;
         samples[i + offset] += body * reflection;
