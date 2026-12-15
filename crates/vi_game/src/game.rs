@@ -1120,8 +1120,12 @@ impl Game {
         }
         if matches!(self.tools.tool, Tool::Build(_)) && self.remove_zone.is_none() {
             if let Some(plan) = self.build_plan() {
+                let invalid = plan.in_air || self.build_verdict(&plan.line) == BuildVerdict::Forbidden;
                 for placement in self.machines.line_placements(&plan.line) {
-                    models.extend(self.machine_models.preview(placement));
+                    if let Some(mut model) = self.machine_models.preview(placement) {
+                        if invalid { model.build = Some(vi_render::BuildFx::invalid_preview()); }
+                        models.push(model);
+                    }
                 }
             }
         }
@@ -1148,8 +1152,24 @@ impl Game {
             crate::rail_build::preview_blocked(&self.tools, &self.world, &self.machines, self.target.as_ref(), self.player.eye(&self.world), self.player.view_dir(&self.world))
         } else { Err(crate::rail_build::RailBlocked { error: vi_machines::rail::RailBuildError::InvalidEndpoint, failure: None }) };
         if let Err(blocked) = &rail_preview {
-            let boxes = crate::rail_ghost::ghost_boxes(blocked, vi_core::units::WORLD_VOXEL_SIZE_M, self.tool_palette.rail_ghost_materials());
-            models.extend(self.box_models.instances(boxes));
+            if let Some(failure) = &blocked.failure {
+                let fallback = || {
+                    let (mut a, mut b) = failure.anchors;
+                    let direction = (b.position - a.position).try_normalize()?;
+                    let up = (a.up - direction * a.up.dot(direction)).try_normalize()
+                        .or_else(|| (Vec3::Y - direction * direction.y).try_normalize())
+                        .unwrap_or(Vec3::X);
+                    a.outward = direction; b.outward = -direction;
+                    a.up = up; b.up = up;
+                    vi_machines::rail_geometry::RailPath::diagnose(a, b, vi_machines::rail_geometry::RailMode::Straight, vi_core::units::WORLD_VOXEL_SIZE_M).path
+                };
+                if let Some(path) = failure.diagnosis.path.clone().or_else(fallback) {
+                    models.extend(self.rail_models.path_instances(&path).into_iter().map(|mut model| {
+                        model.build = Some(vi_render::BuildFx::invalid_preview());
+                        model
+                    }));
+                }
+            }
         }
         if let Ok(plan) = rail_preview {
             use vi_machines::rail::{RailBuild, RailCart, RailCartPhase};
@@ -2780,7 +2800,10 @@ impl Game {
             } else {
                 self.target.map(|h| h.cell)
             },
-            preview: if build || self.remove_zone.is_some() { self.preview() } else { None },
+            preview: if self.remove_zone.is_some() || (build && !self.build_plan().is_some_and(|plan| {
+                let placements = self.machines.line_placements(&plan.line);
+                !placements.is_empty() && placements.into_iter().all(|p| self.machine_models.preview(p).is_some())
+            })) { self.preview() } else { None },
             show_flagged_chunks: show_active,
             time: self.time,
             tick_alpha: self.tick_alpha(),
