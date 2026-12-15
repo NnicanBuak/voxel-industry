@@ -856,7 +856,7 @@ impl Toolbelt {
 
     pub fn build_tools(&self) -> impl Iterator<Item = Tool> + '_ {
         vi_machines::BUILDING_ORDER.into_iter().filter(|&kind| self.campaign.unlocked(kind)).map(Tool::Build)
-            .chain([RailTool::Track, RailTool::Support, RailTool::Corner, RailTool::Turnaround, RailTool::Cart].into_iter().map(Tool::Rail))
+            .chain([RailTool::Track, RailTool::Support, RailTool::Corner, RailTool::Cart].into_iter().map(Tool::Rail))
     }
 
     pub fn new() -> Self {

@@ -1138,9 +1138,6 @@ impl Game {
         };
         models.extend(self.machines.rails().supports().iter().map(&support_model));
         for port in self.machines.rail_ports() { models.push(self.rail_models.depot_instance(port.anchor)); }
-        for port in self.machines.rails().turnarounds() {
-            if let Some(anchor) = self.machines.rail_endpoint_anchor(*port) { models.push(self.rail_models.turnaround_instance(anchor)); }
-        }
         for cart in self.machines.rails().carts() {
             if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
             if let Some(pose) = self.machines.rail_cart_pose(cart) {
@@ -1155,20 +1152,11 @@ impl Game {
             models.extend(self.box_models.instances(boxes));
         }
         if let Ok(plan) = rail_preview {
-            use vi_machines::rail::{RailBuild, RailCart, RailCartPhase, RailEndpoint};
-            if let RailBuild::Turnaround { port } = plan.command {
-                if let Some(anchor) = self.machines.rail_endpoint_anchor(port) { models.push(self.rail_models.turnaround_instance(anchor)); }
-            } else if let Some(path) = &plan.path { models.extend(self.rail_models.path_instances(path)); }
-            models.extend(plan.auto_supports.iter().map(&support_model));
-            if let RailBuild::Section { from, to, .. } = plan.command {
-                for port in [from, to] {
-                    if matches!(port, RailEndpoint::Port { .. }) && !self.machines.rails().turnarounds().contains(&port) {
-                        if let Some(anchor) = self.machines.rail_endpoint_anchor(port) {
-                            models.push(self.rail_models.turnaround_instance(anchor));
-                        }
-                    }
-                }
+            use vi_machines::rail::{RailBuild, RailCart, RailCartPhase};
+            if !matches!(plan.command, RailBuild::Turnaround { .. }) {
+                if let Some(path) = &plan.path { models.extend(self.rail_models.path_instances(path)); }
             }
+            models.extend(plan.auto_supports.iter().map(&support_model));
             if let RailBuild::Cart { section, distance_m, lane } = plan.command {
                 let preview_cart = RailCart {
                     id: 0, section, distance_m, lane,
@@ -2437,7 +2425,7 @@ impl Game {
                 }) else { continue };
                 let x = if slot % 2 == 0 { -0.024 } else { 0.024 };
                 let z = -0.075 + (slot / 2) as f32 * 0.045;
-                let local = Vec3::new(x, 0.086, z - 0.097_225) * scale;
+                let local = Vec3::new(x, 0.122, z - 0.097_225) * scale;
                 let center = pose.position + pose.rotation * local;
                 objects.push(ObjectInstance {
                     center: center.to_array(),
