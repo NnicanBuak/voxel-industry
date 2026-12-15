@@ -4,7 +4,7 @@
     "id": "SHADER-CACHE-REUSE",
     "goal": "Fix local persistent shader cache reuse/persistence faults without replacing renderer or invalidating compatible existing caches; diagnose the remaining driver behavior.",
     "status": "blocked",
-    "revision": "d1ba20bd3ccb89be4ae024f34717cc684be94cde",
+    "revision": "e45a5de5e7857ab0d1a106ba04e58b34d79b5212",
     "snapshot": null,
     "criteria": [
       {
@@ -12,7 +12,8 @@
         "requirement": "Same-size changed driver cache data is persisted; unchanged bytes are not rewritten. Existing cache filename/format remains compatible.",
         "status": "pending",
         "evidence": [
-          "Static review of candidate d1ba20bd: save decision now uses SHA-256 of serialized data; filename unchanged; same-length regression test added but not executed."
+          "Static review of candidate d1ba20bd: save decision now uses SHA-256 of serialized data; filename unchanged; same-length regression test added but not executed.",
+          "cargo test --locked -p vi_render shader_cache passed both enabled tests including equal-length digest regression."
         ]
       },
       {
@@ -20,23 +21,28 @@
         "requirement": "Explicitly surface wgpu rejection of stored cache data and fall back safely without claiming a hit. Cache serialization is synchronized with gated pipeline creation on Intel.",
         "status": "pending",
         "evidence": [
-          "Static review of candidate d1ba20bd: strict wgpu cache load captures validation rejection and explicitly creates empty fallback; uses existing Intel pipeline gate for get_data; menu handles rejected state. Runtime validation pending."
+          "Static review of candidate d1ba20bd: strict wgpu cache load captures validation rejection and explicitly creates empty fallback; uses existing Intel pipeline gate for get_data; menu handles rejected state. Runtime validation pending.",
+          "Windows Intel Arc B580 Vulkan headless log game-1797310335590-16784.log recorded wgpu rejection of 245315140 bytes and fallback initialization."
         ]
       },
       {
         "id": "C3",
         "requirement": "Affected Rust tests/build pass; code map check passes.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Windows: cargo test --locked --workspace --all-targets exited 0 after LightCube fixture and egui measurement-frame fixes. python scripts/generate_code_map.py --check passed."
+        ]
       },
       {
         "id": "C4",
         "requirement": "On the affected Windows Vulkan GPU compare completed cold/warm runs and a Rust-only rebuild with identical shader/pipeline inputs; establish whether excessive repeated world pipeline compilation is resolved, or record measured remaining blocker.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Intel Arc B580 Vulkan, isolated VI_SHADER_CACHE_DIR, --scenario monorail --ticks 1 --screenshot PATH --size 640x360 --quality low --no-warmup. Base world pipeline 325.02s cold, 0.08s same binary, 0.10s rebuilt. First two captures did not finish during observation. Rebuilt capture exited normally. This does not measure full menu reuse."
+        ]
       }
     ],
-    "blocker": "Rust toolchain and the affected Windows Vulkan GPU are unavailable in this session. Run affected tests, then compare same-executable warm launch and Rust-only rebuilt launch on the affected adapter; report cache acceptance and world pipeline duration. Do not mark the startup performance issue solved until measured."
+    "blocker": "Full menu warm reuse remains unverified. Intel Arc B580 Vulkan logged 1169.8s for 61 pipelines and a later native exception. The separate low-quality scene measures renderer construction only."
   },
   "backlog": [
     {
