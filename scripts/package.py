@@ -3,8 +3,8 @@
 
 The folder holds the executable, the default assets (also embedded in the executable, which
 restores them on the first launch of a new build, then preserves edits until the next build).
-Windows builds render through Vulkan only; DirectX 12 is not
-supported, so no shader compiler DLLs ship. An archive of the folder is written next to it for
+Windows x64 builds include the EOS runtime DLL next to the executable. Windows builds render
+through Vulkan only; DirectX 12 is not supported, so no shader compiler DLLs ship. An archive of the folder is written next to it for
 transfer and CI artifacts.
 Build natively or with a configured cross-toolchain; macOS packaging requires macOS.
 Use scripts/build-all.py to combine local builds and macOS artifacts from CI.
@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 
 from distribution import distribution_dir
@@ -25,6 +26,8 @@ from distribution import distribution_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = "voxel-industry"
+EOS_DLL = "EOSSDK-Win64-Shipping.dll"
+EOS_TARGET = "x86_64-pc-windows-msvc"
 # Assets the executable embeds and extracts beside itself (see vi_core::assets).
 ASSETS = ("materials.ron",)
 
@@ -68,6 +71,8 @@ def archive_package(package, name):
     executable = package / (BIN + (".exe" if name.startswith("windows-") else ""))
     if not executable.is_file():
         raise SystemExit(f"Executable not found: {executable}")
+    if name == "windows-x64" and not (package / EOS_DLL).is_file():
+        raise SystemExit(f"EOS runtime DLL not found: {package / EOS_DLL}")
     top = f"{BIN}-{name}"
     if name.startswith("windows-"):
         archive = output / f"{top}.zip"
@@ -123,6 +128,17 @@ def main():
     if system == "Darwin" and host_system != "Darwin":
         raise SystemExit("macOS packaging requires Apple's SDK and signing tools; use the macOS workflow.")
 
+    # Support the old optional EOS manifest until the default-EOS integration lands.
+    # New manifests need no feature flag and stage the runtime in the Cargo output.
+    eos = target == EOS_TARGET
+    manifest = tomllib.loads((ROOT / "crates/vi_game/Cargo.toml").read_text(encoding="utf-8"))
+    legacy_eos = eos and "eos" in manifest.get("features", {})
+    sdk = None
+    if legacy_eos:
+        sdk = Path(os.environ.get("VI_EOS_SDK") or r"C:\EOS\SDK").resolve()
+        if not (sdk / "Bin" / EOS_DLL).is_file():
+            raise SystemExit(f"EOS SDK runtime DLL not found: {sdk / 'Bin' / EOS_DLL}")
+
     # Separate target dir keeps packaging independent of the caller's cargo config.
     target_dir = ROOT / "target" / "package"
     if not args.skip_build:
@@ -132,13 +148,21 @@ def main():
             subprocess.run(["xcrun", "--find", "clang"], check=True)
         subprocess.run(["rustup", "target", "add", target], check=True)
         env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-        subprocess.run(
-            ["cargo", "build", "--locked", "--release", "-p", "vi_game", "--target", target],
-            cwd=ROOT, env=env, check=True,
-        )
+        command = ["cargo", "build", "--locked", "--release", "-p", "vi_game",
+                   "--bin", BIN, "--target", target]
+        if legacy_eos:
+            command += ["--features", "eos"]
+            env["VI_EOS_SDK"] = str(sdk)
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
     binary = target_dir / target / "release" / f"{BIN}{suffix}"
     if not binary.is_file():
         raise SystemExit(f"Executable not found: {binary}")
+    eos_runtime = binary.parent / EOS_DLL
+    if legacy_eos and not args.skip_build:
+        # Legacy build.rs links the SDK but does not stage its runtime.
+        shutil.copy2(sdk / "Bin" / EOS_DLL, eos_runtime)
+    if eos and not eos_runtime.is_file():
+        raise SystemExit(f"EOS runtime DLL not found: {eos_runtime}; rebuild the Windows package.")
 
     output = distribution_dir(ROOT)
     package = output / name
@@ -150,6 +174,8 @@ def main():
     executable = package / f"{BIN}{suffix}"
     shutil.copy2(binary, executable)
     executable.chmod(0o755)
+    if eos:
+        shutil.copy2(eos_runtime, package / EOS_DLL)
     for asset in ASSETS:
         shutil.copy2(ROOT / "assets" / asset, package / "assets" / asset)
 
