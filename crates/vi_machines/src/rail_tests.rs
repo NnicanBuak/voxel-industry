@@ -20,14 +20,16 @@ struct Line {
 }
 
 /// Two containers on flat ground facing each other, joined by one straight section.
-fn line() -> Line {
+fn line() -> Line { line_with_length(6.0) }
+
+fn line_with_length(length: f32) -> Line {
     let mut world = small_world(128);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
     let centre = ground_point(&world, IVec3::ZERO);
     level_ground(&mut world, centre, 30.0, centre.y);
     let origin = centre + Vec3::Y * vox(1.0);
-    let spacing_m = MachineKind::Container.size_m(0.0).z + 2.0 * crate::rail_geometry::PORT_REACH_M + 6.0;
+    let spacing_m = MachineKind::Container.size_m(0.0).z + 2.0 * crate::rail_geometry::PORT_REACH_M + length;
     let sink_origin = origin + Vec3::Z * vox(spacing_m);
     let a = machines.place(&mut world, Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
     let b = machines.place(&mut world, Placement::new(MachineKind::Container, sink_origin, Quat::IDENTITY)).unwrap();
@@ -139,9 +141,7 @@ fn several_carts_run_in_both_directions_without_loss() {
     let mut l = line();
     let materials = l.world.materials().clone();
     l.machines.inventory_add(l.a, l.regolith, 400, &materials);
-    for d in [0.0, 3.0, 6.0] { l.place_cart(RailLane::Lower, d).unwrap(); }
-    let end = l.machines.rails().sections()[0].path.len_m();
-    l.place_cart(RailLane::Upper, end - 0.5).unwrap();
+    for d in [0.0, 2.0, 4.0] { l.place_cart(RailLane::Lower, d).unwrap(); }
     let mut upper_seen = false;
     let mut lower_seen = false;
     for _ in 0..6000 {
@@ -159,19 +159,20 @@ fn several_carts_run_in_both_directions_without_loss() {
 }
 
 #[test]
-fn cart_limit_is_seven_per_line_and_depots_hold_four() {
+fn opposing_cart_is_rejected_on_occupied_track() {
     let mut l = line();
-    let mut placed = 0;
-    let mut last = Ok(());
-    for i in 0..20 {
-        last = l.place_cart(if i % 2 == 0 { RailLane::Lower } else { RailLane::Upper }, (i / 2) as f32 * (crate::rail::CART_SPACING_M + 0.05));
-        if last.is_err() { break; }
-        placed += 1;
+    l.place_cart(RailLane::Lower, 0.0).unwrap();
+    assert_eq!(l.place_cart(RailLane::Upper, 3.0), Err(RailBuildError::Occupied));
+}
+
+#[test]
+fn cart_limit_does_not_exceed_depot_capacity() {
+    let mut l = line_with_length(9.0);
+    let spacing = crate::rail::CART_SPACING_M + 0.05;
+    for i in 0..DEPOT_CAPACITY {
+        l.place_cart(RailLane::Lower, i as f32 * spacing).unwrap();
     }
-    assert_eq!(placed, 7);
-    assert!(matches!(last, Err(RailBuildError::CartLimit | RailBuildError::DepotFull)));
-    assert_eq!(l.machines.rails().carts().len(), 7);
-    assert!(DEPOT_CAPACITY * 2 >= 7);
+    assert_eq!(l.place_cart(RailLane::Lower, DEPOT_CAPACITY as f32 * spacing), Err(RailBuildError::CartLimit));
 }
 
 #[test]
