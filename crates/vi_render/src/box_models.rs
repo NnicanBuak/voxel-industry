@@ -12,7 +12,7 @@ use crate::{ModelAsset, ModelInstance, ObjectInstance};
 
 /// Materials the object shader draws with emission.
 fn is_emissive(name: &str) -> bool {
-    matches!(name, "glow" | "spark" | "tool_marker" | "rail_error" | "light_cube_green")
+    matches!(name, "glow" | "spark" | "tool_marker" | "rail_error" | "light_cube_green" | "light_cube_white")
 }
 
 /// GLB of a cube spanning -0.5..0.5 with flat normals and one PBR material.
@@ -92,5 +92,14 @@ mod tests {
         assert_eq!(asset.triangle_count(), 12);
         let (min, max) = asset.bounds().unwrap();
         assert!((min + Vec3::splat(0.5)).length() < 1e-5 && (max - Vec3::splat(0.5)).length() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod beacon_tests {
+    #[test]
+    fn white_beacon_material_is_emissive() {
+        assert!(super::is_emissive("light_cube_white"));
+        assert!(!super::is_emissive("machine_light"));
     }
 }
