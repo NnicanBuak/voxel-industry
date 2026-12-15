@@ -1,40 +1,46 @@
 {
   "schema": 1,
   "active": {
-    "id": "MONORAIL-SINGLE",
-    "goal": "Simplify rail transport, placement and invalid construction previews.",
+    "id": "EOS-LOCKSTEP",
+    "goal": "Join a two-client EOS lobby and play through symmetric deterministic P2P lockstep.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "R1",
-        "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
+        "id": "C1",
+        "requirement": "Two Windows profiles join EOS Connect via Device ID without account UI; the EGS launch path reaches the guest multiplayer flow.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "R2",
-        "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
+        "id": "C2",
+        "requirement": "A client creates an EOS lobby and a second finds and joins it; both establish EOS P2P connections using lobby identities.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "R3",
-        "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
+        "id": "C3",
+        "requirement": "Both running game clients initialize the same world and execute both participants' commands locally in canonical tick order; lobby ownership grants no simulation authority.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "R4",
-        "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
+        "id": "C4",
+        "requirement": "Delayed input stalls the affected tick, reordered input converges, and duplicate batches do not apply twice. Conflicting batches are diagnosed.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "R5",
-        "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
+        "id": "C5",
+        "requirement": "Both running clients produce matching state hashes for the same commands; an injected mismatch stops advancement and identifies the tick, peer and hashes.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C6",
+        "requirement": "Single-player and existing save/replay checks pass, and the source index remains current.",
         "status": "pending",
         "evidence": []
       }
@@ -167,6 +173,46 @@
         }
       ],
       "blocker": "Full menu warm reuse remains unverified. Intel Arc B580 Vulkan logged 1169.8s for 61 pipelines and a later native exception. The separate low-quality scene measures renderer construction only."
+    },
+    {
+      "id": "MONORAIL-SINGLE",
+      "goal": "Simplify rail transport, placement and invalid construction previews.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "R1",
+          "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "R2",
+          "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "R3",
+          "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "R4",
+          "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "R5",
+          "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "model_baseline": {
