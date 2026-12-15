@@ -2653,37 +2653,12 @@ impl MachineSystem {
     pub fn rail_cart_pose(&self, cart: &crate::rail::RailCart) -> Option<crate::rail_geometry::RailPose> {
         use crate::rail::{RailCartPhase, RailEndpoint, RailLane};
         let section = self.rails.sections.iter().find(|s| s.id == cart.section)?;
-        if let RailCartPhase::Parked { .. } = cart.phase {
-            let route = self.rails.route(cart.section)?;
-            let (source, destination) = self.rails.terminals(&route)?;
-            let endpoint = if cart.lane == RailLane::Upper { RailEndpoint::Port { machine: destination, kind: PortKind::Input } }
-                else { RailEndpoint::Port { machine: source, kind: PortKind::Output } };
-            let anchor = self.rail_endpoint_anchor(endpoint)?;
-            let path = crate::rail_geometry::RailPath::turnaround(anchor, self.rates.voxel_m);
-            let pose = if cart.lane == RailLane::Upper { path.sample(crate::rail::PARKING_PROGRESS_M) } else {
-                let mut p = path.sample(path.len_m() - crate::rail::PARKING_PROGRESS_M); p.rotation *= Quat::from_rotation_y(std::f32::consts::PI); p
-            };
-            Some(pose)
-        } else if let RailCartPhase::Turnaround { progress_m } | RailCartPhase::Entering { progress_m } = cart.phase {
-            let route = self.rails.route(cart.section)?;
-            let (source, destination) = self.rails.terminals(&route)?;
-            let endpoint = if cart.lane == RailLane::Upper {
-                RailEndpoint::Port { machine: destination, kind: PortKind::Input }
-            } else { RailEndpoint::Port { machine: source, kind: PortKind::Output } };
-            let path = crate::rail_geometry::RailPath::turnaround(self.rail_endpoint_anchor(endpoint)?, self.rates.voxel_m);
-            if cart.lane == RailLane::Upper { Some(path.sample(progress_m)) } else {
-                let mut pose = path.sample(path.len_m() - progress_m);
-                pose.rotation *= Quat::from_rotation_y(std::f32::consts::PI);
-                Some(pose)
-            }
-        } else {
-            let route = self.rails.route(cart.section)?;
-            let reversed = route.iter().find(|(id, _)| *id == cart.section)?.1;
-            let mut pose = section.path.sample(cart.distance_m);
-            if reversed { pose.rotation *= Quat::from_rotation_y(std::f32::consts::PI); }
-            if cart.lane == RailLane::Lower { pose.rotation *= Quat::from_rotation_x(std::f32::consts::PI); }
-            Some(pose)
-        }
+        let route = self.rails.route(cart.section)?;
+        let reversed = route.iter().find(|(id, _)| *id == cart.section)?.1;
+        let mut pose = section.path.sample(cart.distance_m);
+        if reversed { pose.rotation *= Quat::from_rotation_y(std::f32::consts::PI); }
+        pose.rotation *= Quat::from_rotation_x(std::f32::consts::PI);
+        Some(pose)
     }
 
     pub fn rail_depot_carts(&self, endpoint: crate::rail::RailEndpoint) -> Vec<&crate::rail::RailCart> {
@@ -2804,6 +2779,22 @@ impl MachineSystem {
                 let j = route.iter().position(|(id, _)| *id == c.section)?;
                 Some(lengths[..j].iter().sum::<f32>() + if route[j].1 { lengths[j] - c.distance_m } else { c.distance_m })
             };
+            // Older saves can contain carts travelling in opposite directions on
+            // what is now one physical track. Retire the higher-id direction to
+            // its destination depot before advancing either cart.
+            if matches!(cart.phase, Phase::Travelling) && rails.carts.iter().any(|c| c.id < cart.id && c.lane != cart.lane && matches!(c.phase, Phase::Travelling | Phase::Waiting) && global(c).is_some()) {
+                let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
+                    if c.id == cart.id || c.lane != cart.lane || global(c).is_none() { return None; }
+                    if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
+                }).collect();
+                if let Some(slot) = (0..crate::rail::DEPOT_CAPACITY as u8).find(|s| !occupied.contains(s)) {
+                    let j = if cart.lane == RailLane::Upper { route.len() - 1 } else { 0 };
+                    cart.section = route[j].0;
+                    let end = if cart.lane == RailLane::Upper { lengths[j] } else { 0.0 };
+                    cart.distance_m = if route[j].1 { lengths[j] - end } else { end };
+                    cart.phase = Phase::Parked { slot };
+                }
+            }
             match cart.phase {
                 Phase::Travelling => {
                     let current = global(&cart).unwrap();
@@ -2828,50 +2819,23 @@ impl MachineSystem {
                     }
                     if (forward && next >= total) || (!forward && next <= 0.0) { cart.phase = Phase::Waiting; }
                 }
-                Phase::Waiting => {
-                        let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
-                            if c.id == cart.id || c.lane != cart.lane || !route.iter().any(|(id, _)| *id == c.section) { return None; }
-                            if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
-                        }).collect();
-                        let loop_busy = rails.carts.iter().any(|c| c.id != cart.id && c.lane == cart.lane &&
-                            matches!(c.phase, Phase::Entering { .. } | Phase::Turnaround { .. }) && route.iter().any(|(id, _)| *id == c.section));
-                        if occupied.len() < crate::rail::DEPOT_CAPACITY && !loop_busy { cart.phase = Phase::Entering { progress_m: 0.0 }; }
-                }
-                Phase::Entering { progress_m } => {
-                    if progress_m + speed < crate::rail::PARKING_PROGRESS_M { cart.phase = Phase::Entering { progress_m: progress_m + speed }; }
-                    else {
-                        let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
-                            if c.id == cart.id || c.lane != cart.lane || !route.iter().any(|(id, _)| *id == c.section) { return None; }
-                            if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
-                        }).collect();
-                        if let Some(slot) = (0..crate::rail::DEPOT_CAPACITY as u8).find(|s| !occupied.contains(s)) { cart.phase = Phase::Parked { slot }; }
+                Phase::Waiting | Phase::Entering { .. } => {
+                    let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
+                        if c.id == cart.id || c.lane != cart.lane || !route.iter().any(|(id, _)| *id == c.section) { return None; }
+                        if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
+                    }).collect();
+                    if let Some(slot) = (0..crate::rail::DEPOT_CAPACITY as u8).find(|s| !occupied.contains(s)) {
+                        cart.phase = Phase::Parked { slot };
                     }
                 }
-                Phase::Parked { .. } => {
+                Phase::Parked { .. } | Phase::Turnaround { .. } => {
                     if cart.lane == RailLane::Upper { self.rail_unload(destination, &mut cart.cargo, materials); }
-                    let other_lane = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
-                    let count = rails.carts.iter().filter(|c| c.id != cart.id && route.iter().any(|(id, _)| *id == c.section) &&
-                        ((c.lane == other_lane) != matches!(c.phase, Phase::Turnaround { .. }))).count();
-                    let loop_busy = rails.carts.iter().any(|c| c.id != cart.id && c.lane == cart.lane && matches!(c.phase, Phase::Entering { .. } | Phase::Turnaround { .. }) && route.iter().any(|(id, _)| *id == c.section));
-                    if count < crate::rail::DEPOT_CAPACITY && !loop_busy {
-                        if cart.lane == RailLane::Lower && cart.cargo.is_empty() { self.rail_load(source, destination, &mut cart.cargo, materials); }
-                        let ready = if cart.lane == RailLane::Upper { cart.cargo.is_empty() } else { !cart.cargo.is_empty() };
-                        if ready { cart.phase = Phase::Turnaround { progress_m: crate::rail::PARKING_PROGRESS_M }; }
-                    }
-                }
-                Phase::Turnaround { progress_m } => {
-                    let at = if cart.lane == RailLane::Upper { destination } else { source };
-                    let kind = if cart.lane == RailLane::Upper { PortKind::Input } else { PortKind::Output };
-                    let length = rails.connected_anchor(crate::rail::RailEndpoint::Port { machine: at, kind })
-                        .map(|a| crate::rail_geometry::RailPath::turnaround(a, self.rates.voxel_m).len_m()).unwrap_or(0.0);
-                    if progress_m + speed >= length {
-                        let target_lane = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
-                        let exit = if target_lane == RailLane::Upper { 0.0 } else { total };
-                        let exit_busy = rails.carts.iter().any(|c| c.id != cart.id && c.lane == target_lane &&
-                            !matches!(c.phase, Phase::Parked { .. }) && global(c).is_some_and(|p| (p - exit).abs() < crate::rail::CART_SPACING_M));
-                        if exit_busy { cart.phase = Phase::Turnaround { progress_m: length }; }
-                        else { cart.lane = target_lane; cart.phase = Phase::Travelling; }
-                    } else { cart.phase = Phase::Turnaround { progress_m: progress_m + speed }; }
+                    if cart.lane == RailLane::Lower && cart.cargo.is_empty() { self.rail_load(source, destination, &mut cart.cargo, materials); }
+                    let ready = if cart.lane == RailLane::Upper { cart.cargo.is_empty() } else { !cart.cargo.is_empty() };
+                    let target = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
+                    let exit = if target == RailLane::Upper { 0.0 } else { total };
+                    let blocked = rails.carts.iter().any(|c| c.id != cart.id && !matches!(c.phase, Phase::Parked { .. }) && global(c).is_some_and(|p| c.lane != target || (p - exit).abs() < crate::rail::CART_SPACING_M));
+                    if ready && !blocked { cart.lane = target; cart.phase = Phase::Travelling; }
                 }
             }
             rails.carts[i] = cart;
