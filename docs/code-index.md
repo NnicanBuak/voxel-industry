@@ -49,6 +49,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/cataclysm/geometry.rs`
 - `crates/vi_game/src/cataclysm/physics.rs`
 - `crates/vi_game/src/cataclysm/sand.rs`
+- `crates/vi_game/src/debug_console.rs`
 - `crates/vi_game/src/diagnostics.rs`
 - `crates/vi_game/src/diagnostics/windows.rs`
 - `crates/vi_game/src/drone.rs`

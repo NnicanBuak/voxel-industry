@@ -1510,7 +1510,7 @@ impl Game {
         let (eye, look) = self.aim_eye_look();
         tool_input.player_capsule = (!self.player.noclip)
             .then(|| self.player.collider(&self.world));
-        for action in self.inventory_actions_pending.drain(..) { self.tools.transfer_inventory(action, &mut self.machines, self.world.materials()); }
+        for action in self.inventory_actions_pending.drain(..) { self.tools.apply_inventory_action(action, &mut self.machines, &mut self.world); }
         self.world.advance_flights();
         self.tools.apply_tick(
             &mut self.world,

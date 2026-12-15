@@ -188,7 +188,7 @@ impl AuthoritativeSim {
             machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
             progression.shovel_capacity_voxels, progression.dynamite_energy,
         );
-        for &action in &request.inventory_actions { tools.transfer_inventory(action, machines, world.materials()); }
+        for &action in &request.inventory_actions { tools.apply_inventory_action(action, machines, world); }
         world.advance_flights();
         tools.apply_tick(world, machines, request.target, request.eye, request.look, request.input, 1.0 / SIM_HZ, !request.paused);
         let player_impulse_m_s = if request.paused { Vec3::ZERO } else {

@@ -530,6 +530,8 @@ pub(crate) enum InventoryAction {
     Machine { id: u32, material: MaterialId, count: u32, to_machine: bool, slot: CarrySlot },
     Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
     ControlRig { id: u32, turn: i8, drive: i8, dig: bool },
+    #[cfg(any(debug_assertions, test))]
+    Debug(crate::debug_console::WorldCommand),
 }
 
 impl Toolbelt {
@@ -569,8 +571,19 @@ impl Toolbelt {
         h.write_bool(self.blowing);
     }
 
+    pub(crate) fn apply_inventory_action(&mut self, action: InventoryAction, machines: &mut MachineSystem, world: &mut VoxelWorld) {
+        #[cfg(any(debug_assertions, test))]
+        if let InventoryAction::Debug(command) = action {
+            self.message = Some(command.apply(machines, world));
+            return;
+        }
+        self.transfer_inventory(action, machines, world.materials());
+    }
+
     pub(crate) fn transfer_inventory(&mut self, action: InventoryAction, machines: &mut MachineSystem, materials: &MaterialRegistry) {
         match action {
+            #[cfg(any(debug_assertions, test))]
+            InventoryAction::Debug(_) => unreachable!("debug commands require mutable world access"),
             InventoryAction::DroneFilter { material, allowed } => {
                 if !materials.is_granular(material) { return; }
                 if allowed { self.drone.allowed.insert(material); } else { self.drone.allowed.remove(&material); }

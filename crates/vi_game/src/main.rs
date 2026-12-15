@@ -18,6 +18,8 @@ mod background;
 mod bench_report;
 mod build;
 mod build_pose;
+#[cfg(any(debug_assertions, test))]
+mod debug_console;
 mod diagnostics;
 mod drone;
 mod exposure;

@@ -158,11 +158,7 @@ impl KeyboardState {
             || self.contains(&KeyCode::ControlRight)
     }
 
-    fn shift_pressed(&self) -> bool {
-        self.modifiers.shift_key()
-            || self.contains(&KeyCode::ShiftLeft)
-            || self.contains(&KeyCode::ShiftRight)
-    }
+
 
     fn age(&self, code: KeyCode, now: Instant) -> f32 {
         self.held.get(&code).map_or(f32::INFINITY, |&since| now.duration_since(since).as_secs_f32())
@@ -279,6 +275,8 @@ fn run_with(
         hud: HudState::new(),
         #[cfg(any(debug_assertions, test))]
         recordings: Default::default(),
+        #[cfg(debug_assertions)]
+        console: Default::default(),
         #[cfg(any(debug_assertions, test))]
         replay,
         worldgen,
@@ -312,17 +310,17 @@ fn run_with(
 
 /// Starts a fresh copy of the game with the same arguments, minus `--backend`: the API
 /// comes from the settings file that was just saved.
-/// Whether a build with `debug_build` set handles the debug hotkeys (F7 fly, F12 grant-all).
+/// Whether a build with `debug_build` set handles the debug hotkeys (command console).
 pub(crate) const fn debug_hotkeys_allowed(debug_build: bool) -> bool {
     debug_build
 }
 
-/// F7/F12 exist only in debug builds; release builds neither handle nor show them.
+/// The command console exists only in debug builds.
 pub(crate) const fn debug_hotkeys() -> bool {
     debug_hotkeys_allowed(cfg!(debug_assertions))
 }
 
-/// X-ray through rock needs the debug hotkeys and the F7 fly mode.
+/// X-ray through rock needs the debug hotkeys and debug flight.
 pub(crate) const fn xray_requested(hotkeys: bool, fly: bool) -> bool {
     hotkeys && fly
 }
@@ -446,6 +444,8 @@ struct App {
     /// F6 window for recordings (debug builds only).
     #[cfg(any(debug_assertions, test))]
     recordings: crate::recording::menu::RecordingMenu,
+    #[cfg(debug_assertions)]
+    console: crate::debug_console::Console,
     /// Visible replay in progress: input is off, the recording drives the game.
     #[cfg(any(debug_assertions, test))]
     replay: Option<crate::recording::window::ReplayDriver>,
@@ -791,8 +791,15 @@ impl App {
         { false }
     }
 
+    fn console_open(&self) -> bool {
+        #[cfg(debug_assertions)]
+        { self.console.open }
+        #[cfg(not(debug_assertions))]
+        { false }
+    }
+
     fn set_grab(&mut self, grab: bool) {
-        let grab = grab && !self.replaying() && !self.graphics_menu_open && !self.worldgen.open && !self.recordings_open()
+        let grab = grab && !self.replaying() && !self.graphics_menu_open && !self.worldgen.open && !self.recordings_open() && !self.console_open()
             && !self.main_menu.as_ref().is_some_and(|m| m.active);
         let Some(gfx) = &self.gfx else { return };
         if grab {
@@ -875,6 +882,12 @@ impl App {
                     self.menu_action(action);
                 }
             }
+            return;
+        }
+        #[cfg(any(debug_assertions, test))]
+        if code == KeyCode::Escape && self.recordings.open {
+            self.recordings.open = false;
+            self.set_grab(self.focused && !self.game.menu_open());
             return;
         }
         if code == KeyCode::Escape && !self.graphics_menu_open && !self.game.menu_open() {
@@ -1052,19 +1065,8 @@ impl App {
             KeyCode::KeyX => self.game.tools.select(Tool::Empty),
             KeyCode::KeyF if self.grabbed => self.game.press_remove(),
             KeyCode::KeyB if self.grabbed => self.game.flashlight = !self.game.flashlight,
-            KeyCode::F7 if debug_hotkeys() => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
-            #[cfg(any(debug_assertions, test))]
-            KeyCode::F6 => {
-                self.recordings.open = !self.recordings.open;
-                if self.recordings.open {
-                    self.recordings.refresh();
-                    self.set_grab(false);
-                } else {
-                    self.set_grab(self.focused);
-                }
-            }
             KeyCode::F2 => {
                 self.worldgen.open = !self.worldgen.open;
                 if self.worldgen.open {
@@ -1091,17 +1093,6 @@ impl App {
             KeyCode::F11 => {
                 self.game.graphics.fullscreen = !self.game.graphics.fullscreen;
             }
-            KeyCode::KeyN => {
-                self.game.debug_send_rocket();
-                self.game.tools.message = Some("Test: the rocket launches with what it holds".into());
-            }
-            KeyCode::KeyM => {
-                self.game.debug_ship_mass(0.05);
-                self.game.tools.message =
-                    Some("Test: shipped 5% of the moon's mass off-world".into());
-            }
-            KeyCode::F12 if debug_hotkeys() && self.keys.control_pressed() && self.keys.alt_pressed()
-                && self.keys.shift_pressed() => self.game.debug_grant_all_upgrades_and_buildings(),
             _ => {}
         }
     }
@@ -1336,6 +1327,7 @@ impl App {
 
     fn frame(&mut self) {
         self.sync_quality();
+        let console_open = self.console_open();
         let Some(gfx) = &mut self.gfx else { return };
         match gfx.frame_ready() {
             Ok(true) => {}
@@ -1379,7 +1371,7 @@ impl App {
             self.save_graphics();
         }
         let fly = self.game.player.noclip;
-        let menu_open = self.game.menu_open();
+        let menu_open = self.game.menu_open() || console_open;
         let movement = PlayerInput {
             forward: if menu_open { 0.0 } else { self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS) },
             right: if menu_open { 0.0 } else { self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA) },
@@ -1599,6 +1591,14 @@ impl App {
         self.hud.debug_view = self.debug_view.name();
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+        #[cfg(debug_assertions)]
+        let raw_input = {
+            let mut input = raw_input;
+            if self.console.open {
+                input.events.retain(|event| !matches!(event, egui::Event::Text(text) if text == "`" || text == "~"));
+            }
+            input
+        };
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
         self.hud.upload_detail = upload;
         self.hud.ranges = gfx.renderer.as_ref().map(VoxelRenderer::range_report).unwrap_or_default();
@@ -1610,6 +1610,10 @@ impl App {
         let live_recording = self.game.recorder.as_ref().map(|r| crate::recording::menu::Live {
             name: r.name.clone(), mode: r.mode, elapsed_s: r.elapsed_s(), ticks: r.ticks(), bytes: r.bytes(),
         });
+        #[cfg(debug_assertions)]
+        let console = &mut self.console;
+        #[cfg(debug_assertions)]
+        let mut console_action = None;
         let game = &mut self.game;
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
@@ -1683,6 +1687,8 @@ impl App {
                 show_debug,
                 frametimes_ms,
             );
+            #[cfg(debug_assertions)]
+            { console_action = console.draw(&ctx, game); }
             worldgen.draw(&ctx);
             #[cfg(any(debug_assertions, test))]
             { recording_action = recordings.draw(&ctx, live_recording.as_ref()); }
@@ -1820,7 +1826,13 @@ impl App {
                 self.handle_recording_action(crate::recording::menu::Action::Stop);
             }
         }
-        if !self.graphics_menu_open {
+        #[cfg(debug_assertions)]
+        if let Some(crate::debug_console::LocalCommand::Recordings) = console_action {
+            self.console.open = false;
+            self.recordings.open = true;
+            self.recordings.refresh();
+        }
+        if !self.graphics_menu_open && !self.console_open() {
             for index in actions.reward_toggles.drain(..) {
                 self.game.queue_reward_toggle(index);
             }
@@ -1974,6 +1986,26 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                #[cfg(debug_assertions)]
+                {
+                    if event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
+                        if self.console.open && matches!(code, KeyCode::Backquote | KeyCode::Escape) {
+                            self.console.open = false;
+                            self.set_grab(self.focused && !self.game.menu_open());
+                            return;
+                        }
+                        if code == KeyCode::Backquote && !self.graphics_menu_open && !self.recordings.open
+                            && !self.worldgen.open && !self.main_menu.as_ref().is_some_and(|menu| menu.active)
+                        {
+                            self.console.open = true;
+                            self.reset_frame_input();
+                            self.game.release_remove();
+                            self.set_grab(false);
+                            return;
+                        }
+                    }
+                    if self.console.open { return; }
+                }
                 if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
                     self.on_key_pressed(code);
                     return;
@@ -2124,7 +2156,7 @@ mod input_tests {
     #[test]
     fn debug_hotkeys_follow_the_build_configuration() {
         assert!(debug_hotkeys_allowed(true));
-        assert!(!debug_hotkeys_allowed(false), "release must not handle F7/F12");
+        assert!(!debug_hotkeys_allowed(false), "release must not enable debugging commands");
         assert_eq!(debug_hotkeys(), cfg!(debug_assertions));
     }
 

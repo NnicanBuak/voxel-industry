@@ -1,0 +1,317 @@
+//! Command entry for gameplay diagnostics in debug builds.
+use std::collections::VecDeque;
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use vi_machines::research::ResearchProject;
+use vi_machines::{BUILDING_ORDER, MachineKind, MachineSystem, Placement, Reward};
+use vi_world::VoxelWorld;
+
+use crate::game::Game;
+use crate::tools::InventoryAction;
+
+const UPGRADES: [(&str, Reward); 8] = [
+    ("shovel", Reward::Shovel),
+    ("pickaxe", Reward::Pickaxe),
+    ("vacuum", Reward::Vacuum),
+    ("drill", Reward::Drill),
+    ("backpack", Reward::Backpack),
+    ("dynamite", Reward::Dynamite),
+    ("jetpack", Reward::Jetpack),
+    ("light_cube", Reward::LightCube),
+];
+const BUILDINGS: [(&str, MachineKind); 8] = [
+    ("platform", MachineKind::Platform),
+    ("drill", MachineKind::Drill),
+    ("container", MachineKind::Container),
+    ("compressor", MachineKind::Compressor),
+    ("excavator", MachineKind::Excavator),
+    ("tunnel_drill", MachineKind::TunnelDrill),
+    ("crusher", MachineKind::Crusher),
+    ("collector", MachineKind::Collector),
+];
+const DRONE: [(&str, ResearchProject); 4] = [
+    ("drone", ResearchProject::Drone),
+    ("drone_suction", ResearchProject::DroneSuction),
+    ("drone_storage", ResearchProject::DroneStorage),
+    ("drone_drill", ResearchProject::DroneDrill),
+];
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) enum WorldCommand {
+    Upgrade(Option<Reward>),
+    Research(Option<ResearchProject>),
+    Spawn(MachineKind, Vec3),
+}
+
+impl WorldCommand {
+    pub(crate) fn apply(self, machines: &mut MachineSystem, world: &mut VoxelWorld) -> String {
+        if let Self::Spawn(kind, origin) = self {
+            if !origin.is_finite()
+                || origin.cmplt(Vec3::ZERO).any()
+                || origin.cmpge(Vec3::splat(world.size_voxels() as f32)).any()
+            {
+                return "Координаты за пределами мира".into();
+            }
+            let placement = Placement::new(
+                kind,
+                origin,
+                vi_machines::basis_rotation(world.up_at(origin), Vec3::Z),
+            );
+            return match machines.place(world, placement) {
+                Ok(id) => format!("Постройка №{id} создана в {origin:.2}"),
+                Err(error) => format!("Не удалось разместить постройку ({error:?})"),
+            };
+        }
+        let mut campaign = machines.campaign().clone();
+        match self {
+            Self::Upgrade(Some(reward)) => campaign.grant(reward),
+            Self::Upgrade(None) => {
+                for (_, reward) in UPGRADES {
+                    for _ in 0..4 {
+                        campaign.grant(reward);
+                    }
+                }
+            }
+            Self::Research(Some(ResearchProject::Building(kind))) => {
+                campaign.grant(Reward::Building(kind));
+            }
+            Self::Research(Some(project)) => {
+                campaign.research.drone = 1;
+                let next = |level: u8| level.saturating_add(1).min(4);
+                match project {
+                    ResearchProject::DroneSuction => {
+                        campaign.research.suction = next(campaign.research.suction)
+                    }
+                    ResearchProject::DroneStorage => {
+                        campaign.research.storage = next(campaign.research.storage)
+                    }
+                    ResearchProject::DroneDrill => {
+                        campaign.research.suction = campaign.research.suction.max(1);
+                        campaign.research.drill = next(campaign.research.drill);
+                    }
+                    _ => {}
+                }
+            }
+            Self::Research(None) => {
+                for kind in BUILDING_ORDER {
+                    for _ in 0..4 {
+                        campaign.grant(Reward::Building(kind));
+                    }
+                }
+                campaign.research.drone = 1;
+                campaign.research.suction = 4;
+                campaign.research.storage = 4;
+                campaign.research.drill = 4;
+            }
+            Self::Spawn(..) => unreachable!(),
+        }
+        machines.set_campaign(campaign);
+        "Прогресс обновлён".into()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Console {
+    pub open: bool,
+    input: String,
+    history: VecDeque<String>,
+    history_index: Option<usize>,
+    draft: String,
+    output: VecDeque<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LocalCommand {
+    Recordings,
+}
+
+impl Console {
+    pub fn draw(&mut self, ctx: &egui::Context, game: &mut Game) -> Option<LocalCommand> {
+        if !self.open {
+            return None;
+        }
+        let mut next = None;
+        egui::Modal::new(egui::Id::new("debug_console")).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.heading("Командная консоль");
+            ui.label("/help · Enter выполнить · ↑ ↓ история · Esc закрыть");
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.output {
+                        ui.monospace(line);
+                    }
+                });
+            if let Some(message) = &game.tools.message {
+                ui.label(message);
+            }
+            let (up, down, enter) = ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            });
+            if up && !self.history.is_empty() {
+                if self.history_index.is_none() {
+                    self.draft.clone_from(&self.input);
+                }
+                let index = self
+                    .history_index
+                    .unwrap_or(self.history.len())
+                    .saturating_sub(1);
+                self.history_index = Some(index);
+                self.input.clone_from(&self.history[index]);
+            }
+            if down {
+                if let Some(index) = self.history_index {
+                    self.history_index = (index + 1 < self.history.len()).then_some(index + 1);
+                    self.input
+                        .clone_from(self.history_index.map_or(&self.draft, |i| &self.history[i]));
+                }
+            }
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(256)
+                    .hint_text("/help"),
+            );
+            field.request_focus();
+            if enter && !self.input.trim().is_empty() {
+                let input = std::mem::take(&mut self.input);
+                self.history_index = None;
+                if self.history.len() == 64 {
+                    self.history.pop_front();
+                }
+                self.history.push_back(input.clone());
+                self.say(format!("> {input}"));
+                match self.run(&input, game) {
+                    Ok(action) => next = action,
+                    Err(message) => self.say(message),
+                }
+            }
+        });
+        next
+    }
+
+    fn say(&mut self, message: impl Into<String>) {
+        if self.output.len() == 128 {
+            self.output.pop_front();
+        }
+        self.output.push_back(message.into());
+    }
+
+    fn run(&mut self, input: &str, game: &mut Game) -> Result<Option<LocalCommand>, &'static str> {
+        let input = input.trim().trim_start_matches('/').to_ascii_lowercase();
+        let args: Vec<_> = input.split_whitespace().collect();
+        let command = match args.as_slice() {
+            ["help"] => {
+                for line in [
+                    "/upgrade <id|all>  ·  /research <id|all>",
+                    "/spawn <building> <x> <y> <z>  ·  /pos  ·  /list",
+                    "/fly  ·  /grant all  ·  /launch  ·  /ship  ·  /recordings",
+                ] {
+                    self.say(line);
+                }
+                return Ok(None);
+            }
+            ["list"] => {
+                self.say(format!("Снаряжение: {}", names(&UPGRADES)));
+                self.say(format!("Постройки: {}", names(&BUILDINGS)));
+                self.say(format!("Исследования: постройки, {}", names(&DRONE)));
+                return Ok(None);
+            }
+            ["pos"] => {
+                self.say(format!(
+                    "Позиция в мировых вокселях: {:.2}",
+                    game.player.feet
+                ));
+                return Ok(None);
+            }
+            ["fly"] => {
+                game.player.noclip = !game.player.noclip;
+                self.say(if game.player.noclip {
+                    "Полёт включён"
+                } else {
+                    "Полёт выключен"
+                });
+                return Ok(None);
+            }
+            ["grant", "all"] => {
+                game.debug_grant_all_upgrades_and_buildings();
+                return Ok(None);
+            }
+            ["launch"] => {
+                game.debug_send_rocket();
+                return Ok(None);
+            }
+            ["ship"] => {
+                game.debug_ship_mass(0.05);
+                return Ok(None);
+            }
+            ["recordings"] => return Ok(Some(LocalCommand::Recordings)),
+            ["upgrade", "all"] => WorldCommand::Upgrade(None),
+            ["upgrade", id] => WorldCommand::Upgrade(Some(
+                lookup(&UPGRADES, id).ok_or("Неизвестный апгрейд. См. /list")?,
+            )),
+            ["research", "all"] => WorldCommand::Research(None),
+            ["research", id] => WorldCommand::Research(Some(
+                lookup(&DRONE, id)
+                    .or_else(|| lookup(&BUILDINGS, id).map(ResearchProject::Building))
+                    .ok_or("Неизвестное исследование. См. /list")?,
+            )),
+            ["spawn", id, x, y, z] => WorldCommand::Spawn(
+                lookup(&BUILDINGS, id).ok_or("Неизвестная постройка. См. /list")?,
+                coordinates([x, y, z])?,
+            ),
+            _ => return Err("Неизвестная команда или неверные аргументы. См. /help"),
+        };
+        game.queue_inventory_action(InventoryAction::Debug(command));
+        self.say("Команда поставлена в очередь симуляции");
+        Ok(None)
+    }
+}
+
+fn lookup<T: Copy>(items: &[(&str, T)], name: &str) -> Option<T> {
+    items
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map(|(_, item)| *item)
+}
+
+fn names<T>(items: &[(&str, T)]) -> String {
+    items
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn coordinates([x, y, z]: [&str; 3]) -> Result<Vec3, &'static str> {
+    let parse = |value: &str| {
+        value
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or("Ожидались три конечных числа в мировых вокселях")
+    };
+    Ok(Vec3::new(parse(x)?, parse(y)?, parse(z)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinates_require_finite_numbers() {
+        assert_eq!(
+            coordinates(["2", "-3.5", "10"]),
+            Ok(Vec3::new(2.0, -3.5, 10.0))
+        );
+        assert!(coordinates(["nan", "0", "0"]).is_err());
+        assert!(coordinates(["0", "1e90", "0"]).is_err());
+    }
+}
