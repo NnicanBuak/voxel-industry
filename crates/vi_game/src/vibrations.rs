@@ -1,4 +1,4 @@
-//! Control signals for structure-borne suit audio, shared by both audio backends.
+//! Event signals for spatial sound and captions.
 use crate::{game::Game, tools::Tool};
 
 #[derive(Default)]
@@ -14,6 +14,7 @@ pub struct Vibrations {
     pub suit_hit: f32,
     pub grounded: bool,
     pub tool_rate: f32,
+    pub positions: [Option<glam::Vec3>; 7],
 }
 
 #[derive(Default)]
@@ -29,7 +30,7 @@ impl Tracker {
         self.landing = game.player.landing_count;
         let grounded = game.player.grounded && !game.player.noclip;
         self.support_grace = if grounded { 0.2 } else { (self.support_grace - dt.max(0.0)).max(0.0) };
-        let contacted = self.support_grace > 0.0 && !game.player.noclip;
+
         let suit_hit = if !game.player.noclip && game.tools.suit_hit_count != self.suit_hit {
             suit_hit_strength(game.tools.suit_hit_energy)
         } else { 0.0 };
@@ -38,10 +39,8 @@ impl Tracker {
             match game.tools.tool_contact_kind { Tool::Pickaxe => 0.65, Tool::Shovel => 0.24, _ => 0.0 }
         } else { 0.0 };
         self.tool_contact = game.tools.tool_contact_count;
-        let drill = if grounded {
-            game.machines.vibration_level(game.player.feet, game.world.body().voxel_m())
-        } else { 0.0 };
-        let tool = if grounded && (primary || secondary) {
+        let drill = game.machines.vibration_level(game.player.feet, game.world.body().voxel_m());
+        let tool = if primary || secondary {
             match game.tools.tool {
                 Tool::HandDrill if game.target.is_some() => 0.8,
                 Tool::Vacuum => 0.35,
@@ -56,17 +55,19 @@ impl Tracker {
                 impact_strength(pos.distance(game.player.feet) * voxel_m, energy)
             }).unwrap_or(0.0)
         };
-        if contacted && game.meteors.impacts != self.meteor { impact += attenuation(game.meteors.last_impact); }
+        if game.meteors.impacts != self.meteor { impact += attenuation(game.meteors.last_impact); }
         let dynamite = if game.tools.blast_count != self.blast {
-            dynamite_at_suit(game.tools.last_blast, game.player.feet, voxel_m, contacted, game.player.noclip)
+            game.tools.last_blast.map(|event| impact_strength(event.0.distance(game.player.feet) * voxel_m, event.1)).unwrap_or(0.0)
         } else { 0.0 };
+        let impact_position = if game.tools.blast_count != self.blast { game.tools.last_blast.map(|event| event.0) } else if game.meteors.impacts != self.meteor { game.meteors.last_impact.map(|event| event.0) } else { None };
         self.meteor = game.meteors.impacts;
         self.blast = game.tools.blast_count;
         let tool_rate = match game.tools.tool {
             Tool::HandDrill => 1.5, Tool::Pickaxe => 0.7, Tool::Shovel => 0.9,
             Tool::Vacuum => 1.15, Tool::Build(_) => 1.3, _ => 1.0,
         };
-        Vibrations { drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, grounded, tool_rate }
+        let positions = [game.machines.vibration_origins(game.player.feet)[0], game.target.map(|hit| hit.point), impact_position, None, None, None, None];
+        Vibrations { drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, grounded, tool_rate, positions }
     }
 }
 
@@ -153,8 +154,7 @@ impl Mix {
         self.impact = (self.impact * (-dt / 1.8).exp()).max(signal.impact);
         let rate = if self.tool_rate == 0.0 { signal.tool_rate } else { self.tool_rate };
         self.tool_rate = rate + (signal.tool_rate - rate) * (1.0 - (-dt / 0.18).exp());
-        let contact = if signal.grounded { 1.0 } else { 0.0 };
-        let targets = [signal.drill * contact * 0.48, signal.tool * contact * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0];
+        let targets = [signal.drill * 0.48, signal.tool * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0];
         for (index, (gain, target)) in self.gains.iter_mut().zip(targets).enumerate() {
             let time = if target > *gain { if index == 4 { 0.008 } else if index == 2 { 0.035 } else { 0.09 } } else { 0.22 };
             *gain += (target - *gain) * (1.0 - (-dt / time).exp());

@@ -2,7 +2,7 @@
 use std::io::Cursor;
 
 use anyhow::Result;
-use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, OutputStreamBuilder, Sink, Source, SpatialSink};
 
 const BREATHING: &[u8] = include_bytes!("../../../assets/audio/suit_breathing_loop.ogg");
 const MOVEMENT: &[u8] = include_bytes!("../../../assets/audio/suit_movement_loop.ogg");
@@ -11,9 +11,10 @@ pub struct SuitAudio {
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
-    vibrations: [Sink; 7],
+    vibrations: [SpatialSink; 7],
     tracker: crate::vibrations::Tracker,
     mix: crate::vibrations::Mix,
+    impact_position: Option<glam::Vec3>,
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
     _stream: OutputStream,
 }
@@ -57,14 +58,14 @@ impl SuitAudio {
             include_bytes!("../../../assets/audio/suit_jump.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_landing.ogg").as_slice(),
         ].map(|bytes| {
-            let sink = Sink::connect_new(stream.mixer());
+            let sink = SpatialSink::connect_new(stream.mixer(), [0.0, 0.0, -1.0], [-0.1, 0.0, 0.0], [0.1, 0.0, 0.0]);
             sink.set_volume(0.0);
             sink.append(decode(bytes).expect("embedded vibration asset").repeat_infinite());
             sink.pause();
             sink
         });
         log::info!("default suit breathing and movement loops ready");
-        Ok(Self { breathing, movement, movement_gain: 0.0, vibrations, tracker: Default::default(), mix: Default::default(), _stream: stream })
+        Ok(Self { breathing, movement, movement_gain: 0.0, vibrations, tracker: Default::default(), mix: Default::default(), impact_position: None, _stream: stream })
     }
 
     pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::vibrations::Vibrations {
@@ -76,9 +77,32 @@ impl SuitAudio {
         self.breathing.play();
         let signal = self.tracker.sample(game, primary, secondary, dt);
         let targets = self.mix.update(&signal, dt);
+        if signal.positions[2].is_some() { self.impact_position = signal.positions[2]; }
         self.vibrations[1].set_speed(self.mix.tool_rate);
-        for (sink, gain) in self.vibrations.iter().zip(targets) {
-            sink.set_volume(gain * volume.clamp(0.0, 1.0));
+        let listener = game.player.eye(&game.world);
+        let forward = game.player.view_dir(&game.world);
+        let up = game.player.up(&game.world);
+        let right = forward.cross(up).normalize_or_zero();
+        for (index, (sink, gain)) in self.vibrations.iter().zip(targets).enumerate() {
+            let mut transmission = 1.0;
+            let position = if index == 2 { self.impact_position } else { signal.positions[index] };
+            if let Some(position) = position {
+                let delta = position - listener;
+                let distance = delta.length();
+                if distance > 0.1 && distance * game.world.body().voxel_m() < 100.0 {
+                    let direction = delta / distance;
+                    let reach = (distance - 0.5).max(0.0);
+                    if vi_world::raycast(&game.world, listener, direction, reach).is_some()
+                        || game.machines.raycast_model(listener, direction, reach).is_some() {
+                        transmission = 0.25;
+                    }
+                    let bearing = [direction.dot(right), direction.dot(up), -direction.dot(forward)];
+                    sink.set_emitter_position(bearing);
+                }
+            } else {
+                sink.set_emitter_position([0.0, 0.0, -1.0]);
+            }
+            sink.set_volume(gain * transmission * volume.clamp(0.0, 1.0));
             sink.play();
         }
         // Fade between walking and standing without restarting the recording every frame.
