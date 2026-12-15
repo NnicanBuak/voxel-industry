@@ -27,6 +27,18 @@ pub struct LobbyView {
 
 const LOBBY_CODE_LEN: usize = 6;
 
+pub(crate) fn normalize_lobby_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 fn filter_lobby_code(code: &str) -> String {
     code.chars()
         .filter(char::is_ascii_alphanumeric)
@@ -42,8 +54,9 @@ pub enum Action {
     Load(SaveEntry),
     Delete { root: PathBuf, entry: SaveEntry },
     Create { name: String, config: WorldConfig },
-    CreateLobby,
-    JoinLobby(String),
+    CreateLobby(String),
+    JoinLobby(String, String),
+    SetLobbyName(String),
     LeaveLobby,
     ToggleLobbyReady(bool),
     KickLobbyMember(String),
@@ -175,6 +188,7 @@ pub struct MainMenu {
     delete_target: Option<PathBuf>,
     seed: String,
     join_code: Option<String>,
+    nickname: String,
     lobby: Option<LobbyView>,
     selecting_lobby_save: bool,
 }
@@ -194,6 +208,7 @@ impl MainMenu {
             delete_target: None,
             seed: config.seed.to_string(),
             join_code: None,
+            nickname: String::new(),
             lobby: None,
             selecting_lobby_save: false,
         }
@@ -259,9 +274,11 @@ impl MainMenu {
     fn draw_multiplayer(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         ui.heading("Мультиплеер");
         let Some(lobby) = &self.lobby else {
+            ui.label("Твой ник");
+            ui.add(egui::TextEdit::singleline(&mut self.nickname).hint_text("До 24 символов").char_limit(24));
             if ui.button("Создать лобби").clicked() {
                 self.error = None;
-                return Some(Action::CreateLobby);
+                return Some(Action::CreateLobby(normalize_lobby_name(&self.nickname)));
             }
             if ui.button("Подключиться").clicked() {
                 self.error = None;
@@ -279,6 +296,16 @@ impl MainMenu {
                 ui.ctx().copy_text(lobby.code.clone());
             }
         });
+        let mut apply_name = false;
+        ui.horizontal(|ui| {
+            ui.label("Твой ник");
+            ui.add(egui::TextEdit::singleline(&mut self.nickname).hint_text("До 24 символов").char_limit(24));
+            let name = normalize_lobby_name(&self.nickname);
+            apply_name = ui.add_enabled(!name.is_empty(), egui::Button::new("Сохранить")).clicked();
+        });
+        if apply_name {
+            return Some(Action::SetLobbyName(normalize_lobby_name(&self.nickname)));
+        }
         ui.label(lobby.save_name.as_deref().unwrap_or("Сохранение не выбрано"));
         let ready_count = lobby.members.iter().filter(|member| member.ready).count();
         if lobby.save_name.is_some() {
@@ -635,7 +662,7 @@ impl MainMenu {
             if modal.inner || modal.should_close() {
                 self.join_code = None;
             } else if code.len() == LOBBY_CODE_LEN {
-                action = self.join_code.take().map(Action::JoinLobby);
+                action = self.join_code.take().map(|code| Action::JoinLobby(code, normalize_lobby_name(&self.nickname)));
             }
         }
         if let Some(target) = &self.delete_target {
@@ -688,6 +715,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lobby_names_are_bounded_and_keep_unicode() {
+        assert_eq!(normalize_lobby_name("  Лунный\n шахтёр  "), "Лунный шахтёр");
+        assert_eq!(normalize_lobby_name("  \u{0}\t "), "");
+        assert_eq!(normalize_lobby_name(&"🚀".repeat(30)), "🚀".repeat(24));
+    }
+
+    #[test]
     fn lobby_dialog_submits_once_on_sixth_valid_character() {
         let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
         menu.screen = Screen::Multiplayer;
@@ -703,7 +737,7 @@ mod tests {
         };
         assert!(frame(Vec::new()).is_none());
         assert!(frame(vec![egui::Event::Text(" аa-b!9 c4".into())]).is_none());
-        assert!(matches!(frame(vec![egui::Event::Text("d12".into())]), Some(Action::JoinLobby(code)) if code == "AB9C4D"));
+        assert!(matches!(frame(vec![egui::Event::Text("d12".into())]), Some(Action::JoinLobby(code, name)) if code == "AB9C4D" && name.is_empty()));
         assert!(frame(Vec::new()).is_none());
     }
     #[test]
