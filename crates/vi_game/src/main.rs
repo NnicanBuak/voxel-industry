@@ -1,7 +1,7 @@
 //! Voxel Industry: destructible voxel moon with granular simulation and mining machines.
 
 mod app;
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 mod lobby_transfer;
 mod args;
 // NOTE: not used by the winit shell yet; the `bevy-spike` bin runs it.
@@ -23,7 +23,7 @@ mod build_pose;
 #[cfg(any(debug_assertions, test))]
 mod debug_console;
 mod diagnostics;
-#[cfg(feature = "eos")]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 mod eos;
 mod drone;
 mod exposure;
@@ -88,10 +88,10 @@ fn main() -> Result<()> {
 fn run() -> Result<()> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--eos-connect-check") {
         anyhow::ensure!(std::env::args_os().len() == 2, "--eos-connect-check does not accept additional arguments");
-        #[cfg(feature = "eos")]
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         return eos::connect_check();
-        #[cfg(not(feature = "eos"))]
-        anyhow::bail!("--eos-connect-check requires a build with --features eos");
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        anyhow::bail!("--eos-connect-check is supported on Windows x64 MSVC only");
     }
     #[cfg(any(debug_assertions, test))]
     {
