@@ -3437,8 +3437,12 @@ mod tests {
     fn the_player_starts_with_shovel_hammer_and_no_buildings() {
         let tools = Toolbelt::new();
         assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Pickaxe, Tool::LightCube]);
-        assert_eq!(tools.build_tools().count(), 5, "rail tools are available before an unlock card");
-        assert!(tools.build_tools().all(|tool| matches!(tool, Tool::Rail(_))));
+        assert_eq!(tools.build_tools().collect::<Vec<_>>(), vec![
+            Tool::Rail(RailTool::Track),
+            Tool::Rail(RailTool::Support),
+            Tool::Rail(RailTool::Corner),
+            Tool::Rail(RailTool::Cart),
+        ], "rail tools are available before an unlock card");
         let mut tools = tools;
         tools.select(Tool::Build(MachineKind::Excavator));
         assert_eq!(tools.tool, Tool::Shovel, "locked selection is ignored");
