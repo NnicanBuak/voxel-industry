@@ -6,7 +6,7 @@
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
-    "blocker": null,
+    "blocker": "Live EOS verification requires access to the licensed EOS C SDK for Windows and a Voxel Industry Epic deployment with Device ID, Lobbies and P2P permissions. Game integration still needs per-player state and command application.",
     "criteria": [
       {
         "id": "C1",
@@ -30,25 +30,33 @@
         "id": "C4",
         "requirement": "Delayed input stalls the affected tick, reordered input converges, and duplicate batches do not apply twice. Conflicting batches are diagnosed.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "cargo test --locked -p vi_core: lockstep unit tests cover delayed, reordered, duplicate and conflicting inputs. Running-client transport coverage remains pending."
+        ]
       },
       {
         "id": "C5",
         "requirement": "Both running clients produce matching state hashes for the same commands; an injected mismatch stops advancement and identifies the tick, peer and hashes.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "cargo test --locked -p vi_core: mismatch test checks the affected tick, actor, local and remote hashes and a latched halt. Live game-client verification remains pending."
+        ]
       },
       {
         "id": "C6",
         "requirement": "Single-player and existing save/replay checks pass, and the source index remains current.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "cargo test --locked -p vi_core: 33 passed; python scripts/generate_code_map.py --check passed. Game save/replay verification remains pending."
+        ]
       },
       {
         "id": "C7",
         "requirement": "Four distinct clients can fill an EOS lobby and start with the same four-player roster. Concurrent attempts to claim the final seat admit exactly one client, and a fifth player cannot join the lobby or participate in simulation.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "cargo test --locked -p vi_core: four actors satisfy the barrier; a five-actor roster and commands from outside the four-actor roster are rejected. Live lobby concurrency remains pending."
+        ]
       }
     ]
   },
