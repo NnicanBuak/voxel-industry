@@ -273,36 +273,44 @@
     {
       "id": "PACKAGE-SHADER-CACHE",
       "goal": "Generate and distribute compatible driver pipeline caches during native release packaging.",
-      "status": "in_progress",
-      "revision": null,
+      "status": "implemented",
+      "revision": "67a7ccf1bae9c47a3548c0521b57ccd6378e3648",
       "snapshot": null,
       "criteria": [
         {
           "id": "C1",
           "requirement": "Only --precompile-shaders on build-all.py or package.py runs native Vulkan shader-only mode after building the release executable and before archiving; default builds remain unchanged. The shader-only command does not create a game world or read saves.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Static inspection: build-all forwards opt-in flag to native package.py, which runs the built executable with an isolated cache directory before archiving."
+          ]
         },
         {
           "id": "C2",
           "requirement": "The game seeds a missing player cache from a compatible bundled cache, without replacing an existing local cache, and falls back safely when the driver rejects it.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Static inspection: bundled data is considered only when the matching local file is absent, and the existing strict wgpu cache validation/fallback path is reused."
+          ]
         },
         {
           "id": "C3",
           "requirement": "Cross builds, WSL and remote macOS CI skip the nonportable driver-cache export with an explicit message when requested. Native Vulkan failure is reported rather than silently packaging an incomplete cache.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Static inspection: non-native builds and Metal packaging explicitly skip export; default command paths are unchanged."
+          ]
         },
         {
           "id": "C4",
           "requirement": "Packaging tests, release build and native Vulkan first-launch verification establish correctness; incompatible adapter still starts normally.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Added three packaging regression tests; not executed."
+          ]
         }
       ],
-      "blocker": null,
+      "blocker": "GitHub connector allows source edits but no local checkout, native Windows Vulkan adapter, or build/test execution. Candidate must pass packaging tests, release build and live cache export/import verification before integration.",
       "scope_change": "User explicitly requested shader precompilation as an opt-in build flag, not a default build step."
     }
   ],
