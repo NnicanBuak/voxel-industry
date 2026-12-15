@@ -17,10 +17,15 @@ const CART: &[u8] = include_bytes!("../../../assets/models/Trolley.glb");
 const STRAIGHT_LENGTH_M: f32 = 0.453_864_22 * RAIL_SCALE;
 pub(crate) const SUPPORT_AXIS_M: f32 = 0.302_668_2 * RAIL_SCALE;
 const CART_ANCHOR: Vec3 = Vec3::new(0.0, 0.006_185 * RAIL_SCALE, 0.097_225 * RAIL_SCALE);
+// Scene-space bounds include the GLB node scale and translation.
+const DEPOT_REAR_Z: f32 = -0.417_708_16 * RAIL_SCALE - 0.808_338_76;
+const DEPOT_FRONT_Z: f32 = 0.240_907_76 * RAIL_SCALE - 0.808_338_76;
+const DEPOT_OLD_ANCHOR_Z: f32 = PORT_REACH_M - 0.358_875 * RAIL_SCALE - 0.808_338_76;
+const DEPOT_DEPTH_SCALE: f32 = (DEPOT_OLD_ANCHOR_Z - DEPOT_REAR_Z) / (DEPOT_FRONT_Z - DEPOT_REAR_Z);
 const DEPOT_ANCHOR: Vec3 = Vec3::new(
     0.0,
     PORT_AXIS_M,
-    PORT_REACH_M - 0.358_875 * RAIL_SCALE - 0.808_338_76,
+    DEPOT_FRONT_Z,
 );
 
 pub struct RailModels {
@@ -149,7 +154,7 @@ impl RailModels {
             &self.depot,
             anchor.position,
             rotation,
-            Vec3::ONE,
+            Vec3::new(1.0, 1.0, DEPOT_DEPTH_SCALE),
             DEPOT_ANCHOR,
         )
     }
@@ -211,7 +216,7 @@ fn rigid_rail_models_preserve_authored_dimensions_and_anchors() {
     let support = models.support_instance(pose, SUPPORT_AXIS_M);
     for (model, local_anchor) in [
         (cart, CART_ANCHOR),
-        (depot, DEPOT_ANCHOR),
+
         (turnaround, Vec3::ZERO),
         (corner, Vec3::ZERO),
         (support, Vec3::Y * SUPPORT_AXIS_M),
@@ -220,6 +225,15 @@ fn rigid_rail_models_preserve_authored_dimensions_and_anchors() {
         assert!(scale.abs_diff_eq(Vec3::splat(vi_core::units::VOXELS_PER_METRE), 1e-5));
         assert!(model.transform.transform_point3(local_anchor).abs_diff_eq(position, 1e-5));
     }
+    let (depot_scale, _, _) = depot.transform.to_scale_rotation_translation();
+    assert!(depot_scale.abs_diff_eq(Vec3::new(1.0, 1.0, DEPOT_DEPTH_SCALE) * vi_core::units::VOXELS_PER_METRE, 1e-5));
+    let (depot_min, depot_max) = models.depot.bounds().unwrap();
+    assert!((depot_min.z - DEPOT_REAR_Z).abs() < 1e-5);
+    assert!((depot_max.z - DEPOT_FRONT_Z).abs() < 1e-5);
+    assert!(depot.transform.transform_point3(DEPOT_ANCHOR).abs_diff_eq(position, 1e-5));
+    let rear = depot.transform.transform_point3(Vec3::new(0.0, PORT_AXIS_M, depot_min.z));
+    let expected_rear = position + rotation * Vec3::Z * ((DEPOT_REAR_Z - DEPOT_OLD_ANCHOR_Z) * vi_core::units::VOXELS_PER_METRE);
+    assert!(rear.abs_diff_eq(expected_rear, 1e-5));
     let (min, max) = models.straight.bounds().unwrap();
     assert!(((max.z - min.z) - STRAIGHT_LENGTH_M).abs() < 1e-5);
     let (min, max) = models.cart.bounds().unwrap();
