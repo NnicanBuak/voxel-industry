@@ -50,6 +50,32 @@ fn context() -> StartContext {
 }
 
 #[test]
+fn debug_command_executes_in_game_and_survives_recording() {
+    use crate::debug_console::WorldCommand;
+    use crate::tools::{InventoryAction, ToolInput};
+    let mut game = new_game();
+    let command = InventoryAction::Debug(WorldCommand::Upgrade(Some(vi_machines::Reward::Jetpack)));
+    game.queue_inventory_action(command);
+    game.tick(ToolInput::default());
+    assert_eq!(game.machines.campaign().jetpack, 1);
+    assert_eq!(game.tools.debug_results.len(), 1);
+
+    let (mut original, focus) = scenario();
+    let (mut replayed, _) = scenario();
+    let mut request = crate::replay_tests::command(1, focus, None);
+    request.grant_progression = false;
+    request.inventory_actions.push(command);
+    let json = serde_json::to_string(&TickCommand::from_request(&request)).unwrap();
+    let decoded: TickCommand = serde_json::from_str(&json).unwrap();
+    let direct = original.tick(&request, 0.0);
+    let replay = replayed.tick(&decoded.to_request(), 0.0);
+    assert_eq!(direct.machines.campaign().jetpack, 1);
+    assert_eq!(replay.machines.campaign().jetpack, 1);
+    assert_eq!(original.state_hashes(), replayed.state_hashes());
+    assert_eq!(direct.tools.debug_results, replay.tools.debug_results);
+}
+
+#[test]
 fn tick_commands_survive_json_and_replay_identically() {
     let direct: Vec<_> = {
         let (mut state, focus) = scenario();
