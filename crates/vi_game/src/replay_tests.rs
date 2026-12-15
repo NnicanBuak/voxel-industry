@@ -275,7 +275,7 @@ fn a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count() {
 #[test]
 fn bevy_replays_match_the_reference_ticks() {
     let reference = include_str!("../../../docs/bevy-migration/baseline-hashes.md")
-        .split_once("## Rules v5 reference")
+        .split_once("## Rules v6 reference")
         .expect("Bevy reference section").1;
     let expected: Vec<_> = reference.lines().take_while(|line| !line.starts_with("## "))
         .filter(|line| line.starts_with("HASH ")).collect();
