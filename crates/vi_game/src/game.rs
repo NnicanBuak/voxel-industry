@@ -568,7 +568,10 @@ mod input_tests {
         let mut game = flying_game();
         let before = game.object_instances().len();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
-        game.machines.place(&mut game.world, placement).unwrap();
+        let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
+        let original = game.world.get(inside);
+        assert!(game.world.materials().is_solid(original));
+        let id = game.machines.place(&mut game.world, placement).unwrap();
         assert!(game.machines.visuals(0.0).is_empty(), "compressor has procedural visuals");
         assert!(game.machines.visuals_with_models(0.0).is_empty());
         assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
@@ -580,9 +583,10 @@ mod input_tests {
             let depot = game.rail_models.depot_instance(port.anchor);
             assert!(models.iter().any(|model| std::sync::Arc::ptr_eq(&model.asset, &depot.asset) && model.transform == depot.transform));
         }
-        let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
-        assert_eq!(game.world.get(inside), vi_core::AIR);
+        assert_eq!(game.world.get(inside), original);
         assert_eq!(game.machines.model_colliders().count(), 1);
+        assert!(game.machines.remove_by_id(&mut game.world, id));
+        assert_eq!(game.world.get(inside), original);
     }
 
     #[test]
