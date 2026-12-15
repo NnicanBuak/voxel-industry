@@ -84,7 +84,7 @@ pub fn encode(version: u32, header: &[u8], sections: &[Vec<u8>; 5]) -> Result<Ve
     Ok(out)
 }
 
-fn read_section(reader: &mut impl Read, tag: &[u8; 4]) -> Result<Vec<u8>> {
+fn read_section(reader: &mut impl Read, tag: &[u8; 4], raw_limit: u64) -> Result<Vec<u8>> {
     let mut descriptor = [0; 56];
     reader.read_exact(&mut descriptor)?;
     ensure!(&descriptor[..4] == tag, "missing world.sav section");
@@ -94,7 +94,7 @@ fn read_section(reader: &mut impl Read, tag: &[u8; 4]) -> Result<Vec<u8>> {
     let raw_len = u64::from_le_bytes(descriptor[8..16].try_into()?);
     let packed_len = u64::from_le_bytes(descriptor[16..24].try_into()?);
     ensure!(
-        raw_len <= MAX_SECTION && packed_len <= MAX_SECTION,
+        raw_len <= raw_limit && packed_len <= MAX_SECTION,
         "oversized world.sav section"
     );
     let mut packed = Vec::new();
@@ -120,17 +120,23 @@ fn read_section(reader: &mut impl Read, tag: &[u8; 4]) -> Result<Vec<u8>> {
 pub fn read_configuration(path: &Path) -> Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     header(&mut file)?;
-    let config = read_section(&mut file, b"CONF")?;
+    let config = read_section(&mut file, b"CONF", MAX_HEADER as u64)?;
     ensure!(config.len() <= MAX_HEADER, "oversized World Config");
     Ok(config)
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Document> {
+    decode_bounded(bytes, MAX_SECTION * TAGS.len() as u64)
+}
+
+pub fn decode_bounded(bytes: &[u8], mut remaining_raw: u64) -> Result<Document> {
     let mut cursor = std::io::Cursor::new(bytes);
     let (version, header) = header(&mut cursor)?;
     let mut sections = Vec::new();
     for tag in &TAGS {
-        sections.push(read_section(&mut cursor, tag)?);
+        let section = read_section(&mut cursor, tag, MAX_SECTION.min(remaining_raw))?;
+        remaining_raw -= section.len() as u64;
+        sections.push(section);
     }
     ensure!(
         cursor.position() as usize == bytes.len(),
@@ -151,6 +157,8 @@ mod tests {
         )
         .unwrap();
         let doc = decode(&bytes).unwrap();
+        assert!(decode_bounded(&bytes, 159).is_err());
+        assert!(decode_bounded(&bytes, 160).is_ok());
         assert_eq!(doc.version, VERSION);
         assert_eq!(doc.sections[1], vec![1; 32]);
         assert_eq!(doc.sections[4], vec![4; 32]);

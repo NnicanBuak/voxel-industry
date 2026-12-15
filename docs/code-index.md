@@ -54,6 +54,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/diagnostics.rs`
 - `crates/vi_game/src/diagnostics/windows.rs`
 - `crates/vi_game/src/drone.rs`
+- `crates/vi_game/src/eos/mod.rs`
 - `crates/vi_game/src/exposure.rs`
 - `crates/vi_game/src/game.rs`
 - `crates/vi_game/src/game/rig_control.rs`
@@ -62,6 +63,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/hardware/windows.rs`
 - `crates/vi_game/src/headless.rs`
 - `crates/vi_game/src/hud.rs`
+- `crates/vi_game/src/lobby_transfer.rs`
 - `crates/vi_game/src/locomotion_tests.rs`
 - `crates/vi_game/src/machine_models.rs`
 - `crates/vi_game/src/main.rs`

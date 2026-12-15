@@ -6,7 +6,7 @@
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
-    "blocker": "Live EOS verification requires access to the licensed EOS C SDK for Windows and a Voxel Industry Epic deployment with Device ID, Lobbies and P2P permissions. Game integration still needs per-player state and command application.",
+    "blocker": "Live EOS login and multi-client verification require runtime deployment credentials and separate Windows profiles or devices. Shared world handover, per-player simulation and network command application remain unimplemented.",
     "criteria": [
       {
         "id": "C1",
@@ -57,6 +57,24 @@
         "evidence": [
           "cargo test --locked -p vi_core: four actors satisfy the barrier; a five-actor roster and commands from outside the four-actor roster are rejected. Live lobby concurrency remains pending."
         ]
+      },
+      {
+        "id": "C8",
+        "requirement": "Main menu offers Multiplayer with create lobby and join lobby actions. Joining uses a dialog that filters allowed characters and automatically joins on the sixth character without a confirmation button.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C9",
+        "requirement": "Lobby creator can remove other players from the lobby.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C10",
+        "requirement": "The lobby creator chooses the save to launch. The game starts only when all lobby participants are ready.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },

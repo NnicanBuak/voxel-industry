@@ -291,7 +291,23 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
         let (meta, state) = decode_legacy(bytes)?;
         return Ok((SaveHeader::from_legacy(meta)?, state));
     }
-    let doc = crate::save_container::decode(bytes)?;
+    decode_document(crate::save_container::decode(bytes)?)
+}
+
+#[cfg(feature = "eos")]
+pub fn prepare_lobby_game(
+    bytes: &[u8],
+    materials: std::sync::Arc<vi_core::MaterialRegistry>,
+) -> Result<Game> {
+    // Lobby peers only exchange the sectioned format. Apply a total expansion
+    // budget across all sections before decoding their payloads.
+    let (header, state) =
+        decode_document(crate::save_container::decode_bounded(bytes, 256 * 1024 * 1024)?)?;
+    check_generation(&header)?;
+    restore_game(header, state, None, materials)
+}
+
+fn decode_document(doc: crate::save_container::Document) -> Result<(SaveHeader, SaveState)> {
     let mut header: SaveHeader = serde_json::from_slice(&doc.header)?;
     anyhow::ensure!(header.version == doc.version, "inconsistent save version");
     let config: WorldConfig = serde_json::from_slice(&doc.sections[0])?;
@@ -525,6 +541,12 @@ pub fn load_game(
     }
     header.validate()?;
     // Re-check against the freshly read header: the catalog entry may be stale.
+    check_generation(&header)?;
+    let source = entry.legacy.then(|| entry.path.clone());
+    restore_game(header, state, source, materials)
+}
+
+fn check_generation(header: &SaveHeader) -> Result<()> {
     if let Some(reason) = vi_core::version::incompatibility_reason(
         header.generation_version.as_deref(),
         header.game_version.as_deref(),
@@ -532,6 +554,15 @@ pub fn load_game(
     ) {
         anyhow::bail!("Мир недоступен: {reason}");
     }
+    Ok(())
+}
+
+fn restore_game(
+    header: SaveHeader,
+    state: SaveState,
+    legacy_source: Option<PathBuf>,
+    materials: std::sync::Arc<vi_core::MaterialRegistry>,
+) -> Result<Game> {
     let config = header
         .config
         .clone()
@@ -540,7 +571,7 @@ pub fn load_game(
     game.save_id = header.save_id;
     game.save_name = header.name;
     game.save_created_unix = header.created_unix;
-    game.legacy_save_source = entry.legacy.then(|| entry.path.clone());
+    game.legacy_save_source = legacy_source;
     game.apply_save(state)?;
     game.tick_count = header.meta.ticks;
     Ok(game)

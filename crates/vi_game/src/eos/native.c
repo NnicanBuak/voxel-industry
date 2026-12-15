@@ -1,0 +1,663 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "eos_sdk.h"
+#include "eos_connect.h"
+#include "eos_lobby.h"
+#include "eos_p2p.h"
+
+static const uint8_t gameplay_channel = 17;
+
+typedef struct LobbyClient {
+    EOS_HPlatform platform;
+    EOS_HConnect connect;
+    EOS_HLobby lobby;
+    EOS_HP2P p2p;
+    EOS_ProductUserId user;
+    EOS_P2P_SocketId socket;
+    EOS_NotificationId connection_request;
+    EOS_NotificationId member_status;
+    char lobby_id[EOS_LOBBY_MAX_LOBBYIDOVERRIDE_LENGTH + 1];
+    EOS_EResult result;
+    EOS_Bool done;
+    EOS_Bool timed_out;
+} LobbyClient;
+
+static void close_lobby_socket(LobbyClient *client);
+static EOS_EResult write_id(EOS_ProductUserId id, char *output);
+static void EOS_CALL member_status_changed(const EOS_Lobby_LobbyMemberStatusReceivedCallbackInfo *info);
+
+static void EOS_CALL user_created(const EOS_Connect_CreateUserCallbackInfo *info) {
+    LobbyClient *check = info->ClientData;
+    check->user = info->LocalUserId;
+    check->result = info->ResultCode;
+    check->done = EOS_TRUE;
+}
+
+static void EOS_CALL logged_in(const EOS_Connect_LoginCallbackInfo *info) {
+    LobbyClient *check = info->ClientData;
+    if (info->ResultCode == EOS_InvalidUser) {
+        EOS_Connect_CreateUserOptions options = {0};
+        options.ApiVersion = EOS_CONNECT_CREATEUSER_API_LATEST;
+        options.ContinuanceToken = info->ContinuanceToken;
+        EOS_Connect_CreateUser(check->connect, &options, check, user_created);
+        return;
+    }
+    check->user = info->LocalUserId;
+    check->result = info->ResultCode;
+    check->done = EOS_TRUE;
+}
+
+static void EOS_CALL device_created(const EOS_Connect_CreateDeviceIdCallbackInfo *info) {
+    LobbyClient *check = info->ClientData;
+    if (info->ResultCode != EOS_Success && info->ResultCode != EOS_DuplicateNotAllowed) {
+        check->result = info->ResultCode;
+        check->done = EOS_TRUE;
+        return;
+    }
+
+    EOS_Connect_Credentials credentials = {0};
+    credentials.ApiVersion = EOS_CONNECT_CREDENTIALS_API_LATEST;
+    credentials.Type = EOS_ECT_DEVICEID_ACCESS_TOKEN;
+
+    EOS_Connect_UserLoginInfo user = {0};
+    user.ApiVersion = EOS_CONNECT_USERLOGININFO_API_LATEST;
+    user.DisplayName = "Voxel Industry Guest";
+
+    EOS_Connect_LoginOptions options = {0};
+    options.ApiVersion = EOS_CONNECT_LOGIN_API_LATEST;
+    options.Credentials = &credentials;
+    options.UserLoginInfo = &user;
+    EOS_Connect_Login(check->connect, &options, check, logged_in);
+}
+
+static const char *wait_result(LobbyClient *client) {
+    ULONGLONG started = GetTickCount64();
+    while (!client->done && GetTickCount64() - started < 15000) {
+        EOS_Platform_Tick(client->platform);
+        if (!client->done) {
+            Sleep(10);
+        }
+    }
+    if (!client->done) {
+        client->timed_out = EOS_TRUE;
+        return "EOS request timed out";
+    }
+    client->done = EOS_FALSE;
+    return client->result == EOS_Success ? NULL : EOS_EResult_ToString(client->result);
+}
+
+void vi_eos_stop(LobbyClient *client) {
+    close_lobby_socket(client);
+    if (client->member_status != EOS_INVALID_NOTIFICATIONID) {
+        EOS_Lobby_RemoveNotifyLobbyMemberStatusReceived(client->lobby, client->member_status);
+    }
+    EOS_Platform_Release(client->platform);
+    EOS_Shutdown();
+    free(client);
+}
+
+const char *vi_eos_start(const char *product, const char *sandbox, const char *deployment,
+                        const char *client, const char *secret, LobbyClient **output) {
+    // The SDK forbids calls after EOS_Shutdown, including a second initialization.
+    static volatile LONG sdk_started = 0;
+    if (InterlockedCompareExchange(&sdk_started, 1, 0) != 0) {
+        return "Restart Voxel Industry to initialize EOS again";
+    }
+    EOS_InitializeOptions initialization = {0};
+    initialization.ApiVersion = EOS_INITIALIZE_API_LATEST;
+    initialization.ProductName = "Voxel Industry";
+    initialization.ProductVersion = "1";
+    EOS_EResult result = EOS_Initialize(&initialization);
+    if (result != EOS_Success) {
+        InterlockedExchange(&sdk_started, 0);
+        return EOS_EResult_ToString(result);
+    }
+
+    EOS_Platform_Options options = {0};
+    options.ApiVersion = EOS_PLATFORM_OPTIONS_API_LATEST;
+    options.ProductId = product;
+    options.SandboxId = sandbox;
+    options.DeploymentId = deployment;
+    options.ClientCredentials.ClientId = client;
+    options.ClientCredentials.ClientSecret = secret;
+    options.Flags = EOS_PF_DISABLE_OVERLAY;
+    EOS_HPlatform platform = EOS_Platform_Create(&options);
+    if (platform == NULL) {
+        EOS_Shutdown();
+        return "EOS_Platform_Create returned no platform";
+    }
+
+    LobbyClient *session = calloc(1, sizeof(*session));
+    if (session == NULL) {
+        EOS_Platform_Release(platform);
+        EOS_Shutdown();
+        return "Could not allocate EOS session";
+    }
+    session->platform = platform;
+    session->connect = EOS_Platform_GetConnectInterface(platform);
+    session->lobby = EOS_Platform_GetLobbyInterface(platform);
+    session->p2p = EOS_Platform_GetP2PInterface(platform);
+    if (session->connect == NULL || session->lobby == NULL || session->p2p == NULL) {
+        vi_eos_stop(session);
+        return "EOS Connect, Lobby or P2P interface unavailable";
+    }
+    EOS_Connect_CreateDeviceIdOptions device = {0};
+    device.ApiVersion = EOS_CONNECT_CREATEDEVICEID_API_LATEST;
+    device.DeviceModel = "Windows PC";
+    EOS_Connect_CreateDeviceId(session->connect, &device, session, device_created);
+    const char *failure = wait_result(session);
+    if (failure != NULL || !EOS_ProductUserId_IsValid(session->user)) {
+        vi_eos_stop(session);
+        return failure == NULL ? "EOS returned an invalid player identity" : failure;
+    }
+    EOS_Lobby_AddNotifyLobbyMemberStatusReceivedOptions notify = {0};
+    notify.ApiVersion = EOS_LOBBY_ADDNOTIFYLOBBYMEMBERSTATUSRECEIVED_API_LATEST;
+    session->member_status = EOS_Lobby_AddNotifyLobbyMemberStatusReceived(
+        session->lobby, &notify, session, member_status_changed);
+    if (session->member_status == EOS_INVALID_NOTIFICATIONID) {
+        vi_eos_stop(session);
+        return "EOS lobby member notifications unavailable";
+    }
+    *output = session;
+    return NULL;
+}
+
+static void complete(LobbyClient *client, EOS_EResult result) {
+    client->result = result;
+    client->done = EOS_TRUE;
+}
+
+static EOS_EResult copy_lobby(LobbyClient *client, EOS_HLobbyDetails *details) {
+    EOS_Lobby_CopyLobbyDetailsHandleOptions copy = {0};
+    copy.ApiVersion = EOS_LOBBY_COPYLOBBYDETAILSHANDLE_API_LATEST;
+    copy.LobbyId = client->lobby_id;
+    copy.LocalUserId = client->user;
+    return EOS_Lobby_CopyLobbyDetailsHandle(client->lobby, &copy, details);
+}
+
+static EOS_ProductUserId find_lobby_peer(LobbyClient *client, const char *target) {
+    char local_id[EOS_PRODUCTUSERID_MAX_LENGTH + 1];
+    if (!client->lobby_id[0] || write_id(client->user, local_id) != EOS_Success ||
+        strcmp(target, local_id) == 0) return NULL;
+    EOS_HLobbyDetails details = NULL;
+    if (copy_lobby(client, &details) != EOS_Success) return NULL;
+    EOS_LobbyDetails_GetMemberCountOptions count = {0};
+    count.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERCOUNT_API_LATEST;
+    uint32_t members = EOS_LobbyDetails_GetMemberCount(details, &count);
+    EOS_Bool found_local = EOS_FALSE;
+    EOS_ProductUserId peer = NULL;
+    for (uint32_t i = 0; i < members && i < 4; ++i) {
+        EOS_LobbyDetails_GetMemberByIndexOptions entry = {0};
+        entry.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERBYINDEX_API_LATEST;
+        entry.MemberIndex = i;
+        EOS_ProductUserId id = EOS_LobbyDetails_GetMemberByIndex(details, &entry);
+        char member_id[EOS_PRODUCTUSERID_MAX_LENGTH + 1];
+        if (write_id(id, member_id) != EOS_Success) continue;
+        if (strcmp(member_id, local_id) == 0) found_local = EOS_TRUE;
+        if (strcmp(member_id, target) == 0) peer = id;
+    }
+    EOS_LobbyDetails_Release(details);
+    return found_local ? peer : NULL;
+}
+
+static EOS_Bool is_lobby_peer(LobbyClient *client, EOS_ProductUserId peer) {
+    char id[EOS_PRODUCTUSERID_MAX_LENGTH + 1];
+    return write_id(peer, id) == EOS_Success && find_lobby_peer(client, id) != NULL;
+}
+
+static void EOS_CALL connection_requested(const EOS_P2P_OnIncomingConnectionRequestInfo *info) {
+    LobbyClient *client = info->ClientData;
+    if (info->SocketId == NULL || strcmp(info->SocketId->SocketName, client->socket.SocketName) != 0 ||
+        !is_lobby_peer(client, info->RemoteUserId)) {
+        return;
+    }
+    EOS_P2P_AcceptConnectionOptions accept = {0};
+    accept.ApiVersion = EOS_P2P_ACCEPTCONNECTION_API_LATEST;
+    accept.LocalUserId = client->user;
+    accept.RemoteUserId = info->RemoteUserId;
+    accept.SocketId = &client->socket;
+    EOS_P2P_AcceptConnection(client->p2p, &accept);
+}
+
+static void open_lobby_socket(LobbyClient *client) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const char *id = client->lobby_id; *id; ++id) {
+        hash = (hash ^ (uint8_t)*id) * UINT64_C(1099511628211);
+    }
+    client->socket.ApiVersion = EOS_P2P_SOCKETID_API_LATEST;
+    sprintf_s(client->socket.SocketName, sizeof(client->socket.SocketName), "vi1-%016llx",
+              (unsigned long long)hash);
+    EOS_P2P_AddNotifyPeerConnectionRequestOptions listen = {0};
+    listen.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONREQUEST_API_LATEST;
+    listen.LocalUserId = client->user;
+    listen.SocketId = &client->socket;
+    client->connection_request = EOS_P2P_AddNotifyPeerConnectionRequest(
+        client->p2p, &listen, client, connection_requested);
+}
+
+static void close_lobby_socket(LobbyClient *client) {
+    if (!client->socket.SocketName[0]) return;
+    if (client->connection_request != EOS_INVALID_NOTIFICATIONID) {
+        EOS_P2P_RemoveNotifyPeerConnectionRequest(client->p2p, client->connection_request);
+        client->connection_request = EOS_INVALID_NOTIFICATIONID;
+    }
+    EOS_P2P_CloseConnectionsOptions close = {0};
+    close.ApiVersion = EOS_P2P_CLOSECONNECTIONS_API_LATEST;
+    close.LocalUserId = client->user;
+    close.SocketId = &client->socket;
+    EOS_P2P_CloseConnections(client->p2p, &close);
+    client->socket.SocketName[0] = 0;
+}
+
+static void forget_lobby(LobbyClient *client) {
+    close_lobby_socket(client);
+    client->lobby_id[0] = 0;
+}
+
+static void EOS_CALL member_status_changed(const EOS_Lobby_LobbyMemberStatusReceivedCallbackInfo *info) {
+    LobbyClient *client = info->ClientData;
+    if (info->LobbyId == NULL || strcmp(client->lobby_id, info->LobbyId) != 0) return;
+    switch (info->CurrentStatus) {
+    case EOS_LMS_CLOSED:
+        forget_lobby(client);
+        return;
+    case EOS_LMS_LEFT:
+    case EOS_LMS_DISCONNECTED:
+    case EOS_LMS_KICKED:
+        break;
+    default:
+        return;
+    }
+    char local[EOS_PRODUCTUSERID_MAX_LENGTH + 1];
+    char departed[EOS_PRODUCTUSERID_MAX_LENGTH + 1];
+    if (write_id(client->user, local) != EOS_Success ||
+        write_id(info->TargetUserId, departed) != EOS_Success) return;
+    if (strcmp(departed, local) == 0) {
+        // The SDK marks this event authoritative even while a copied lobby still lists us.
+        forget_lobby(client);
+    } else if (client->socket.SocketName[0]) {
+        EOS_P2P_CloseConnectionOptions close = {0};
+        close.ApiVersion = EOS_P2P_CLOSECONNECTION_API_LATEST;
+        close.LocalUserId = client->user;
+        close.RemoteUserId = info->TargetUserId;
+        close.SocketId = &client->socket;
+        EOS_P2P_CloseConnection(client->p2p, &close);
+    }
+}
+
+static void entered(LobbyClient *client, EOS_EResult result, EOS_LobbyId id) {
+    if (result == EOS_Success) {
+        if (id == NULL || strlen(id) >= sizeof(client->lobby_id)) {
+            result = EOS_UnexpectedError;
+        } else {
+            strcpy_s(client->lobby_id, sizeof(client->lobby_id), id);
+            open_lobby_socket(client);
+        }
+    }
+    complete(client, result);
+}
+
+static void EOS_CALL created(const EOS_Lobby_CreateLobbyCallbackInfo *info) {
+    entered(info->ClientData, info->ResultCode, info->LobbyId);
+}
+
+static void EOS_CALL joined(const EOS_Lobby_JoinLobbyCallbackInfo *info) {
+    entered(info->ClientData, info->ResultCode, info->LobbyId);
+}
+
+static void EOS_CALL found(const EOS_LobbySearch_FindCallbackInfo *info) {
+    complete(info->ClientData, info->ResultCode);
+}
+
+static void EOS_CALL kicked(const EOS_Lobby_KickMemberCallbackInfo *info) {
+    complete(info->ClientData, info->ResultCode);
+}
+
+static void EOS_CALL updated(const EOS_Lobby_UpdateLobbyCallbackInfo *info) {
+    complete(info->ClientData, info->ResultCode);
+}
+
+static void EOS_CALL left(const EOS_Lobby_LeaveLobbyCallbackInfo *info) {
+    LobbyClient *client = info->ClientData;
+    if (info->ResultCode == EOS_Success || info->ResultCode == EOS_NotFound) {
+        forget_lobby(client);
+        complete(client, EOS_Success);
+    } else {
+        complete(client, info->ResultCode);
+    }
+}
+
+static const char *check_lobby(const LobbyClient *client, BOOL requires_lobby) {
+    if (client->timed_out) {
+        return "EOS session must be restarted after a timeout";
+    }
+    if (!!client->lobby_id[0] != requires_lobby) {
+        return requires_lobby ? "No active EOS lobby" : "Leave the current EOS lobby first";
+    }
+    return NULL;
+}
+
+const char *vi_eos_create(LobbyClient *client, const char *bucket) {
+    const char *failure = check_lobby(client, FALSE);
+    if (failure != NULL) return failure;
+    EOS_Lobby_CreateLobbyOptions options = {0};
+    options.ApiVersion = EOS_LOBBY_CREATELOBBY_API_LATEST;
+    options.LocalUserId = client->user;
+    options.MaxLobbyMembers = 4;
+    options.PermissionLevel = EOS_LPL_PUBLICADVERTISED;
+    options.BucketId = bucket;
+    options.bDisableHostMigration = EOS_TRUE;
+    options.bRejoinAfterKickRequiresInvite = EOS_TRUE;
+    EOS_Lobby_CreateLobby(client->lobby, &options, client, created);
+    return wait_result(client);
+}
+
+const char *vi_eos_join(LobbyClient *client, const char *bucket) {
+    const char *failure = check_lobby(client, FALSE);
+    if (failure != NULL) return failure;
+    EOS_Lobby_CreateLobbySearchOptions options = {0};
+    options.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
+    options.MaxResults = 2;
+    EOS_HLobbySearch search = NULL;
+    EOS_EResult result = EOS_Lobby_CreateLobbySearch(client->lobby, &options, &search);
+    if (result != EOS_Success) return EOS_EResult_ToString(result);
+
+    EOS_Lobby_AttributeData bucket_value = {0};
+    bucket_value.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+    bucket_value.Key = EOS_LOBBY_SEARCH_BUCKET_ID;
+    bucket_value.ValueType = EOS_AT_STRING;
+    bucket_value.Value.AsUtf8 = bucket;
+    EOS_LobbySearch_SetParameterOptions parameter = {0};
+    parameter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
+    parameter.Parameter = &bucket_value;
+    parameter.ComparisonOp = EOS_CO_EQUAL;
+    result = EOS_LobbySearch_SetParameter(search, &parameter);
+
+    if (result != EOS_Success) {
+        failure = EOS_EResult_ToString(result);
+    } else {
+        EOS_LobbySearch_FindOptions find = {0};
+        find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
+        find.LocalUserId = client->user;
+        EOS_LobbySearch_Find(search, &find, client, found);
+        failure = wait_result(client);
+    }
+
+    EOS_HLobbyDetails details = NULL;
+    if (failure == NULL) {
+        EOS_LobbySearch_GetSearchResultCountOptions count = {0};
+        count.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
+        switch (EOS_LobbySearch_GetSearchResultCount(search, &count)) {
+        case 0:
+            failure = "No EOS lobby found for that code";
+            break;
+        case 1: {
+            EOS_LobbySearch_CopySearchResultByIndexOptions entry = {0};
+            entry.ApiVersion = EOS_LOBBYSEARCH_COPYSEARCHRESULTBYINDEX_API_LATEST;
+            result = EOS_LobbySearch_CopySearchResultByIndex(search, &entry, &details);
+            if (result != EOS_Success) failure = EOS_EResult_ToString(result);
+            break;
+        }
+        default:
+            failure = "More than one EOS lobby matches that code";
+        }
+    }
+    EOS_LobbySearch_Release(search);
+    if (failure != NULL) return failure;
+
+    EOS_Lobby_JoinLobbyOptions join = {0};
+    join.ApiVersion = EOS_LOBBY_JOINLOBBY_API_LATEST;
+    join.LocalUserId = client->user;
+    join.LobbyDetailsHandle = details;
+    EOS_Lobby_JoinLobby(client->lobby, &join, client, joined);
+    failure = wait_result(client);
+    EOS_LobbyDetails_Release(details);
+    return failure;
+}
+
+const char *vi_eos_kick(LobbyClient *client, const char *target) {
+    const char *failure = check_lobby(client, TRUE);
+    if (failure != NULL) return failure;
+    EOS_ProductUserId target_user = find_lobby_peer(client, target);
+    if (target_user == NULL) {
+        return "Invalid EOS member to kick";
+    }
+    EOS_Lobby_KickMemberOptions options = {0};
+    options.ApiVersion = EOS_LOBBY_KICKMEMBER_API_LATEST;
+    options.LobbyId = client->lobby_id;
+    options.LocalUserId = client->user;
+    options.TargetUserId = target_user;
+    EOS_Lobby_KickMember(client->lobby, &options, client, kicked);
+    return wait_result(client);
+}
+
+const char *vi_eos_leave(LobbyClient *client) {
+    const char *failure = check_lobby(client, TRUE);
+    if (failure != NULL) return failure;
+    EOS_Lobby_LeaveLobbyOptions options = {0};
+    options.ApiVersion = EOS_LOBBY_LEAVELOBBY_API_LATEST;
+    options.LobbyId = client->lobby_id;
+    options.LocalUserId = client->user;
+    EOS_Lobby_LeaveLobby(client->lobby, &options, client, left);
+    return wait_result(client);
+}
+
+typedef struct {
+    char local_id[33];
+    char owner_id[33];
+    char members[4][33];
+    uint32_t count;
+    char save_name[65];
+    char revision[17];
+    uint8_t ready[4];
+} LobbySnapshot;
+
+static const char save_key[] = "vi_save_name";
+static const char revision_key[] = "vi_save_revision";
+static const char ready_key[] = "vi_ready_revision";
+
+static void read_attribute(EOS_Lobby_Attribute *attribute, char *out, size_t capacity) {
+    if (attribute != NULL && attribute->Data->ValueType == EOS_AT_STRING) {
+        strncpy_s(out, capacity, attribute->Data->Value.AsUtf8, _TRUNCATE);
+    }
+}
+
+static void read_lobby_attribute(EOS_HLobbyDetails details, const char *key,
+                                 char *out, size_t capacity) {
+    EOS_LobbyDetails_CopyAttributeByKeyOptions options = {0};
+    options.ApiVersion = EOS_LOBBYDETAILS_COPYATTRIBUTEBYKEY_API_LATEST;
+    options.AttrKey = key;
+    EOS_Lobby_Attribute *attribute = NULL;
+    if (EOS_LobbyDetails_CopyAttributeByKey(details, &options, &attribute) == EOS_Success) {
+        read_attribute(attribute, out, capacity);
+        EOS_Lobby_Attribute_Release(attribute);
+    }
+}
+
+static EOS_Bool member_ready(EOS_HLobbyDetails details, EOS_ProductUserId id, const char *revision) {
+    if (!revision[0]) return EOS_FALSE;
+    EOS_LobbyDetails_CopyMemberAttributeByKeyOptions options = {0};
+    options.ApiVersion = EOS_LOBBYDETAILS_COPYMEMBERATTRIBUTEBYKEY_API_LATEST;
+    options.TargetUserId = id;
+    options.AttrKey = ready_key;
+    EOS_Lobby_Attribute *attribute = NULL;
+    char value[17] = {0};
+    if (EOS_LobbyDetails_CopyMemberAttributeByKey(details, &options, &attribute) == EOS_Success) {
+        read_attribute(attribute, value, sizeof(value));
+        EOS_Lobby_Attribute_Release(attribute);
+    }
+    return strcmp(revision, value) == 0;
+}
+
+static EOS_EResult set_attribute(EOS_HLobbyModification modification, const char *key,
+                                const char *value, BOOL member) {
+    EOS_Lobby_AttributeData attribute = {0};
+    attribute.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+    attribute.Key = key;
+    attribute.ValueType = EOS_AT_STRING;
+    attribute.Value.AsUtf8 = value;
+    if (member) {
+        EOS_LobbyModification_AddMemberAttributeOptions options = {0};
+        options.ApiVersion = EOS_LOBBYMODIFICATION_ADDMEMBERATTRIBUTE_API_LATEST;
+        options.Attribute = &attribute;
+        options.Visibility = EOS_LAT_PUBLIC;
+        return EOS_LobbyModification_AddMemberAttribute(modification, &options);
+    }
+    EOS_LobbyModification_AddAttributeOptions options = {0};
+    options.ApiVersion = EOS_LOBBYMODIFICATION_ADDATTRIBUTE_API_LATEST;
+    options.Attribute = &attribute;
+    options.Visibility = EOS_LAT_PUBLIC;
+    return EOS_LobbyModification_AddAttribute(modification, &options);
+}
+
+static const char *update_attributes(LobbyClient *client, const char *save_name,
+                                     const char *revision, BOOL member) {
+    const char *failure = check_lobby(client, TRUE);
+    if (failure != NULL) return failure;
+    EOS_Lobby_UpdateLobbyModificationOptions begin = {0};
+    begin.ApiVersion = EOS_LOBBY_UPDATELOBBYMODIFICATION_API_LATEST;
+    begin.LocalUserId = client->user;
+    begin.LobbyId = client->lobby_id;
+    EOS_HLobbyModification modification = NULL;
+    EOS_EResult result = EOS_Lobby_UpdateLobbyModification(client->lobby, &begin, &modification);
+    if (result != EOS_Success) return EOS_EResult_ToString(result);
+    result = set_attribute(modification, member ? ready_key : revision_key, revision, member);
+    if (result == EOS_Success && !member) {
+        result = set_attribute(modification, save_key, save_name, FALSE);
+    }
+    if (result == EOS_Success) {
+        EOS_Lobby_UpdateLobbyOptions options = {0};
+        options.ApiVersion = EOS_LOBBY_UPDATELOBBY_API_LATEST;
+        options.LobbyModificationHandle = modification;
+        EOS_Lobby_UpdateLobby(client->lobby, &options, client, updated);
+        failure = wait_result(client);
+    } else {
+        failure = EOS_EResult_ToString(result);
+    }
+    EOS_LobbyModification_Release(modification);
+    return failure;
+}
+
+static EOS_EResult write_id(EOS_ProductUserId id, char *output) {
+    int32_t size = EOS_PRODUCTUSERID_MAX_LENGTH + 1;
+    return EOS_ProductUserId_ToString(id, output, &size);
+}
+
+const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
+    if (client->timed_out) return "EOS session must be restarted after a timeout";
+    EOS_Platform_Tick(client->platform);
+    if (!client->lobby_id[0]) return NULL;
+
+    EOS_HLobbyDetails details = NULL;
+    EOS_EResult result = copy_lobby(client, &details);
+    if (result == EOS_NotFound) {
+        forget_lobby(client);
+        return NULL;
+    }
+    if (result != EOS_Success) return EOS_EResult_ToString(result);
+
+    read_lobby_attribute(details, save_key, snapshot->save_name, sizeof(snapshot->save_name));
+    read_lobby_attribute(details, revision_key, snapshot->revision, sizeof(snapshot->revision));
+    EOS_LobbyDetails_GetMemberCountOptions count = {0};
+    count.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERCOUNT_API_LATEST;
+    uint32_t members = EOS_LobbyDetails_GetMemberCount(details, &count);
+    EOS_LobbyDetails_GetLobbyOwnerOptions owner = {0};
+    owner.ApiVersion = EOS_LOBBYDETAILS_GETLOBBYOWNER_API_LATEST;
+    result = write_id(client->user, snapshot->local_id);
+    if (result == EOS_Success) {
+        result = write_id(EOS_LobbyDetails_GetLobbyOwner(details, &owner), snapshot->owner_id);
+    }
+    EOS_Bool local_found = EOS_FALSE;
+    if (members > 4) result = EOS_UnexpectedError;
+    for (uint32_t i = 0; result == EOS_Success && i < members; ++i) {
+        EOS_LobbyDetails_GetMemberByIndexOptions member = {0};
+        member.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERBYINDEX_API_LATEST;
+        member.MemberIndex = i;
+        EOS_ProductUserId id = EOS_LobbyDetails_GetMemberByIndex(details, &member);
+        result = write_id(id, snapshot->members[i]);
+        snapshot->ready[i] = (uint8_t)member_ready(details, id, snapshot->revision);
+        if (result == EOS_Success && strcmp(snapshot->members[i], snapshot->local_id) == 0) {
+            local_found = EOS_TRUE;
+        }
+    }
+    EOS_LobbyDetails_Release(details);
+    if (result != EOS_Success) return EOS_EResult_ToString(result);
+    if (local_found) {
+        snapshot->count = members;
+    } else {
+        forget_lobby(client);
+    }
+    return NULL;
+}
+
+const char *vi_eos_select_save(LobbyClient *client, const char *name, const char *revision) {
+    return update_attributes(client, name, revision, FALSE);
+}
+
+const char *vi_eos_ready(LobbyClient *client, BOOL ready) {
+    LobbySnapshot snapshot = {0};
+    if (!ready) return update_attributes(client, NULL, "-", TRUE);
+    const char *failure = vi_eos_snapshot(client, &snapshot);
+    if (failure != NULL) return failure;
+    if (!snapshot.count || !snapshot.revision[0]) return "Select a lobby save before getting ready";
+    return update_attributes(client, NULL, snapshot.revision, TRUE);
+}
+
+const char *vi_eos_send(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
+    const char *failure = check_lobby(client, TRUE);
+    if (failure != NULL) return failure;
+    if (client->connection_request == EOS_INVALID_NOTIFICATIONID) return "EOS P2P is unavailable";
+    if (!len || len > EOS_P2P_MAX_PACKET_SIZE) return "Invalid EOS packet length";
+    EOS_ProductUserId peer = find_lobby_peer(client, target);
+    if (peer == NULL) return "EOS peer is not in the active lobby";
+
+    EOS_P2P_SendPacketOptions options = {0};
+    options.ApiVersion = EOS_P2P_SENDPACKET_API_LATEST;
+    options.LocalUserId = client->user;
+    options.RemoteUserId = peer;
+    options.SocketId = &client->socket;
+    options.Channel = gameplay_channel;
+    options.Data = data;
+    options.DataLengthBytes = len;
+    options.bAllowDelayedDelivery = EOS_TRUE;
+    options.Reliability = EOS_PR_ReliableOrdered;
+    EOS_EResult result = EOS_P2P_SendPacket(client->p2p, &options);
+    return result == EOS_Success ? NULL : EOS_EResult_ToString(result);
+}
+
+const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
+    *len = 0;
+    if (client->timed_out) return "EOS session must be restarted after a timeout";
+    EOS_Platform_Tick(client->platform);
+    if (!client->lobby_id[0]) return NULL;
+    if (client->connection_request == EOS_INVALID_NOTIFICATIONID) return "EOS P2P is unavailable";
+    EOS_P2P_ReceivePacketOptions options = {0};
+    options.ApiVersion = EOS_P2P_RECEIVEPACKET_API_LATEST;
+    options.LocalUserId = client->user;
+    options.MaxDataSizeBytes = EOS_P2P_MAX_PACKET_SIZE;
+    options.RequestedChannel = &gameplay_channel;
+    // Discard packets for other sockets and departed peers with bounded work per call.
+    for (int i = 0; i < 8; ++i) {
+        EOS_ProductUserId peer = NULL;
+        EOS_P2P_SocketId socket = {0};
+        socket.ApiVersion = EOS_P2P_SOCKETID_API_LATEST;
+        uint8_t channel = 0;
+        uint32_t size = 0;
+        EOS_EResult result = EOS_P2P_ReceivePacket(client->p2p, &options, &peer, &socket,
+                                                 &channel, data, &size);
+        if (result == EOS_NotFound) return NULL;
+        if (result != EOS_Success) return EOS_EResult_ToString(result);
+        if (channel != gameplay_channel || strcmp(socket.SocketName, client->socket.SocketName) != 0 ||
+            !is_lobby_peer(client, peer)) {
+            continue;
+        }
+        result = write_id(peer, peer_id);
+        if (result != EOS_Success) return EOS_EResult_ToString(result);
+        *len = size;
+        return NULL;
+    }
+    return NULL;
+}

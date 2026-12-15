@@ -288,6 +288,8 @@ fn run_with(
         first_frame_logged: false,
         autosave: saves.map(AutoSaver::new),
         main_menu,
+        #[cfg(feature = "eos")]
+        lobby_worker: None,
         menu_job: None,
         menu_paused: false,
         quit_requested: false,
@@ -410,6 +412,8 @@ fn current_monitor_label(window: &Window) -> Option<String> {
 
 struct App {
     main_menu: Option<crate::main_menu::MainMenu>,
+    #[cfg(feature = "eos")]
+    lobby_worker: Option<LobbyWorker>,
     menu_job: Option<MenuJob>,
     menu_paused: bool,
     quit_requested: bool,
@@ -618,7 +622,349 @@ impl Gfx {
     }
 }
 
+#[cfg(feature = "eos")]
+#[derive(Default)]
+struct LobbySaveTransfer {
+    selected: Option<std::path::PathBuf>,
+    host: Option<HostSaveTransfer>,
+    incoming: Option<crate::lobby_transfer::Incoming>,
+    verified: bool,
+    context: Option<[u8; 32]>,
+    preparation: Option<LobbyPreparation>,
+    prepared_game: Option<Game>,
+    pending_ack: Option<(String, crate::lobby_transfer::Manifest)>,
+    round: u64,
+    preparation_failed: bool,
+}
+
+#[cfg(feature = "eos")]
+struct LobbyPreparation {
+    round: u64,
+    reply: std::sync::mpsc::Receiver<anyhow::Result<Game>>,
+    acknowledgement: Option<(String, crate::lobby_transfer::Manifest)>,
+}
+
+#[cfg(feature = "eos")]
+struct HostSaveTransfer {
+    manifest: crate::lobby_transfer::Manifest,
+    image: std::sync::Arc<Vec<u8>>,
+    peers: std::collections::BTreeMap<String, (Option<usize>, bool)>,
+}
+
+#[cfg(feature = "eos")]
+impl LobbySaveTransfer {
+    fn prepare(
+        &mut self,
+        image: std::sync::Arc<Vec<u8>>,
+        materials: &std::sync::Arc<vi_core::MaterialRegistry>,
+        acknowledgement: Option<(String, crate::lobby_transfer::Manifest)>,
+    ) -> anyhow::Result<()> {
+        let (sender, reply) = std::sync::mpsc::sync_channel(1);
+        let materials = materials.clone();
+        std::thread::Builder::new().name("lobby-world".into()).spawn(move || {
+            let _ = sender.send(crate::save::prepare_lobby_game(&image, materials));
+        })?;
+        self.preparation = Some(LobbyPreparation { round: self.round, reply, acknowledgement });
+        Ok(())
+    }
+
+    fn tick(
+        &mut self,
+        client: &mut crate::eos::LobbyClient,
+        lobby: &crate::eos::LobbySnapshot,
+        materials: &std::sync::Arc<vi_core::MaterialRegistry>,
+    ) -> anyhow::Result<()> {
+        use crate::lobby_transfer::{self, Frame, Incoming, Manifest};
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let ready_revision = lobby.save_revision.as_ref().filter(|_| {
+            lobby.members.len() >= 2 && lobby.ready_ids.len() == lobby.members.len()
+        });
+        let context = ready_revision.map(|revision| {
+            let mut ids = lobby.members.clone();
+            ids.sort_unstable();
+            let mut hash = Sha256::new();
+            hash.update(revision);
+            hash.update(&lobby.owner_id);
+            for id in ids {
+                hash.update(id);
+            }
+            hash.finalize().into()
+        });
+        if self.context != context {
+            self.host = None;
+            self.incoming = None;
+            self.verified = false;
+            self.context = context;
+            self.round = self.round.wrapping_add(1);
+            self.prepared_game = None;
+            self.pending_ack = None;
+            self.preparation_failed = false;
+        }
+        if let Some(preparation) = self.preparation.take() {
+            let result = match preparation.reply.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.preparation = Some(preparation);
+                    return Ok(());
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("Поток подготовки мира завершился."))
+                }
+            };
+            if preparation.round == self.round {
+                self.preparation_failed = result.is_err();
+                self.prepared_game = Some(result?);
+                self.pending_ack = preparation.acknowledgement;
+            }
+        }
+        if let Some((owner, manifest)) = &self.pending_ack {
+            client.send(owner, &manifest.ack())?;
+            self.pending_ack = None;
+            self.verified = true;
+        }
+        if self.preparation_failed {
+            return Ok(());
+        }
+        let Some(context) = context else { return Ok(()) };
+        let is_owner = lobby.local_id == lobby.owner_id;
+        if is_owner && self.host.is_none() {
+            let path = self.selected.as_ref().ok_or_else(|| anyhow::anyhow!("Путь к выбранному сохранению недоступен."))?;
+            let mut image = Vec::new();
+            std::fs::File::open(path)?.take(lobby_transfer::MAX_SAVE as u64 + 1).read_to_end(&mut image)?;
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("{error}"))?;
+            let manifest = Manifest::from_bytes(u64::from_le_bytes(nonce), &image, context)
+                .ok_or_else(|| anyhow::anyhow!("Сохранение пустое или превышает 64 МиБ."))?;
+            let peers = lobby.members.iter().filter(|id| *id != &lobby.local_id)
+                .map(|id| (id.clone(), (None, false))).collect();
+            let image = std::sync::Arc::new(image);
+            self.prepare(image.clone(), materials, None)?;
+            self.host = Some(HostSaveTransfer { manifest, image, peers });
+            return Ok(());
+        }
+        for _ in 0..96 {
+            let Some((sender, packet)) = client.receive()? else { break };
+            match lobby_transfer::decode(&packet) {
+                Some(Frame::Ack { id, hash }) if is_owner => {
+                    if let Some(host) = &mut self.host {
+                        if id == host.manifest.id && hash == host.manifest.hash {
+                            if let Some((offset, verified)) = host.peers.get_mut(&sender) {
+                                if *offset == Some(host.image.len()) {
+                                    *verified = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Frame::Begin(manifest))
+                    if !is_owner && sender == lobby.owner_id && manifest.context == context =>
+                {
+                    self.incoming = Some(Incoming::new(manifest));
+                    self.verified = false;
+                }
+                Some(Frame::Chunk { id, offset, data }) if !is_owner && sender == lobby.owner_id => {
+                    let Some(incoming) = &mut self.incoming else { continue };
+                    if incoming.manifest.id == id && incoming.append(offset, data).map_err(anyhow::Error::msg)? {
+                        let incoming = self.incoming.take().unwrap();
+                        let manifest = incoming.manifest;
+                        self.prepare(std::sync::Arc::new(incoming.into_bytes()), materials, Some((sender, manifest)))?;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(host) = self.host.as_mut().filter(|_| self.prepared_game.is_some()) {
+            for (peer, (offset, _)) in &mut host.peers {
+                if offset.is_none() {
+                    client.send(peer, &host.manifest.begin())?;
+                    *offset = Some(0);
+                }
+                for _ in 0..32 {
+                    let Some((packet, next)) = host.manifest.chunk(&host.image, offset.unwrap()) else { break };
+                    client.send(peer, &packet)?;
+                    *offset = Some(next);
+                }
+            }
+            self.verified = host.peers.values().all(|(_, verified)| *verified);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "eos")]
+struct LobbyWorker {
+    requests: std::sync::mpsc::Sender<crate::main_menu::Action>,
+    updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
+}
+
+#[cfg(feature = "eos")]
+struct LobbyWorkerUpdate {
+    completed_request: bool,
+    session_reset: bool,
+    lobby: anyhow::Result<Option<crate::main_menu::LobbyView>>,
+}
+
+#[cfg(feature = "eos")]
+impl LobbyWorker {
+    fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
+        let (requests, requests_rx) = std::sync::mpsc::channel();
+        let (updates_tx, updates) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
+            use crate::main_menu::{Action, LobbyMember, LobbyView};
+            use std::sync::mpsc::RecvTimeoutError;
+            let mut client = None;
+            let mut code = String::new();
+            let mut transfer = LobbySaveTransfer::default();
+            loop {
+                let request = match requests_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(request) => Some(request),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if let Some(client) = client.as_mut() {
+                            let _ = crate::eos::LobbyClient::leave(client);
+                        }
+                        break;
+                    }
+                };
+                if request.is_none() && client.is_none() {
+                    continue;
+                }
+                let completed_request = request.is_some();
+                let mut session_reset = false;
+                let result = (|| {
+                    if let Some(request) = request {
+                        if client.is_none() {
+                            client = Some(crate::eos::LobbyClient::start()?);
+                        }
+                        let client = client.as_mut().unwrap();
+                        match request {
+                            Action::CreateLobby => {
+                                let mut random = [0; 8];
+                                getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("{error}"))?;
+                                let mut number = u64::from_le_bytes(random);
+                                let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                                let new_code: String = (0..6).map(|_| {
+                                    let symbol = char::from(alphabet[(number % 36) as usize]);
+                                    number /= 36;
+                                    symbol
+                                }).collect();
+                                client.create(&new_code)?;
+                                code = new_code;
+                            }
+                            Action::JoinLobby(new_code) => {
+                                client.join(&new_code)?;
+                                code = new_code;
+                            }
+                            Action::LeaveLobby => {
+                                client.leave()?;
+                                transfer = LobbySaveTransfer::default();
+                            }
+                            Action::KickLobbyMember(id) => client.kick(&id)?,
+                            Action::ToggleLobbyReady(ready) => client.ready(ready)?,
+                            Action::SelectLobbySave(entry) => {
+                                client.select_save(&entry.name)?;
+                                transfer = LobbySaveTransfer { selected: Some(entry.path), ..Default::default() };
+                            }
+                            _ => unreachable!("only lobby actions are sent to the lobby worker"),
+                        }
+                    }
+                    let Some(client) = client.as_mut() else { return Ok(None) };
+                    let snapshot = client.snapshot().inspect_err(|_| session_reset = true)?;
+                    let Some(snapshot) = snapshot else {
+                        transfer = LobbySaveTransfer::default();
+                        return Ok(None);
+                    };
+                    transfer.tick(client, &snapshot, &materials)?;
+                    Ok(Some(LobbyView {
+                        code: code.clone(),
+                        local_id: snapshot.local_id,
+                        owner_id: snapshot.owner_id,
+                        save_name: snapshot.save_name,
+                        save_verified: transfer.verified,
+                        members: snapshot.members.into_iter().enumerate().map(|(index, id)| LobbyMember {
+                            ready: snapshot.ready_ids.contains(&id),
+                            id,
+                            name: format!("Игрок {}", index + 1),
+                        }).collect(),
+                    }))
+                })();
+                if session_reset {
+                    client = None;
+                    transfer = LobbySaveTransfer::default();
+                    code.clear();
+                }
+                if updates_tx.send(LobbyWorkerUpdate { completed_request, session_reset, lobby: result }).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { requests, updates })
+    }
+}
+
 impl App {
+    fn lobby_action(&mut self, action: crate::main_menu::Action) {
+        #[cfg(feature = "eos")]
+        let result = (|| -> anyhow::Result<()> {
+            if self.lobby_worker.is_none() {
+                self.lobby_worker = Some(LobbyWorker::spawn(self.game.materials.clone())?);
+            }
+            self.lobby_worker.as_ref().unwrap().requests.send(action)
+                .map_err(|_| anyhow::anyhow!("Поток Epic Online Services завершился."))
+        })();
+        #[cfg(not(feature = "eos"))]
+        let result: anyhow::Result<()> = {
+            use crate::main_menu::Action;
+            match action {
+                Action::JoinLobby(code) | Action::KickLobbyMember(code) => drop(code),
+                Action::ToggleLobbyReady(ready) => { let _ = ready; }
+                Action::SelectLobbySave(entry) => drop(entry),
+                _ => {}
+            }
+            Err(anyhow::anyhow!("Мультиплеер недоступен в этой сборке."))
+        };
+        if let Some(menu) = &mut self.main_menu {
+            match result {
+                Ok(()) => {
+                    menu.error = None;
+                    menu.loading = Some("Связь с Epic Online Services…".into());
+                }
+                Err(error) => menu.error = Some(error.to_string()),
+            }
+        }
+    }
+
+    #[cfg(feature = "eos")]
+    fn poll_lobby(&mut self) {
+        let (Some(worker), Some(menu)) = (&self.lobby_worker, &mut self.main_menu) else { return };
+        loop {
+            let update = match worker.updates.try_recv() {
+                Ok(update) => update,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    menu.loading = None;
+                    menu.update_lobby(None);
+                    menu.error = Some("Связь с Epic Online Services прервана.".into());
+                    self.lobby_worker = None;
+                    break;
+                }
+            };
+            if update.completed_request || update.session_reset {
+                menu.loading = None;
+            }
+            if update.session_reset {
+                menu.update_lobby(None);
+            }
+            match update.lobby {
+                Ok(lobby) => menu.update_lobby(lobby),
+                Err(error) => menu.error = Some(format!("Ошибка лобби: {error}")),
+            }
+        }
+    }
+
     fn menu_action(&mut self, action: crate::main_menu::Action) {
         use crate::main_menu::Action;
         match action {
@@ -632,6 +978,12 @@ impl App {
             }
             Action::Settings => self.toggle_graphics_menu(),
             Action::Exit => self.quit_requested = true,
+            action @ (Action::CreateLobby
+            | Action::JoinLobby(_)
+            | Action::LeaveLobby
+            | Action::ToggleLobbyReady(_)
+            | Action::KickLobbyMember(_)
+            | Action::SelectLobbySave(_)) => self.lobby_action(action),
             Action::Delete { root, entry } => {
                 if self.menu_job.is_some() || self.handover.is_some() {
                     return;
@@ -1340,6 +1692,8 @@ impl App {
     }
 
     fn frame(&mut self) {
+        #[cfg(feature = "eos")]
+        self.poll_lobby();
         self.sync_quality();
         let console_open = self.console_open();
         let Some(gfx) = &mut self.gfx else { return };

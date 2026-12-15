@@ -1,6 +1,8 @@
 //! Voxel Industry: destructible voxel moon with granular simulation and mining machines.
 
 mod app;
+#[cfg(feature = "eos")]
+mod lobby_transfer;
 mod args;
 // NOTE: not used by the winit shell yet; the `bevy-spike` bin runs it.
 #[allow(dead_code)]
@@ -21,6 +23,8 @@ mod build_pose;
 #[cfg(any(debug_assertions, test))]
 mod debug_console;
 mod diagnostics;
+#[cfg(feature = "eos")]
+mod eos;
 mod drone;
 mod exposure;
 mod game;
@@ -82,6 +86,13 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--eos-connect-check") {
+        anyhow::ensure!(std::env::args_os().len() == 2, "--eos-connect-check does not accept additional arguments");
+        #[cfg(feature = "eos")]
+        return eos::connect_check();
+        #[cfg(not(feature = "eos"))]
+        anyhow::bail!("--eos-connect-check requires a build with --features eos");
+    }
     #[cfg(any(debug_assertions, test))]
     {
         let raw: Vec<String> = std::env::args().skip(1).collect();

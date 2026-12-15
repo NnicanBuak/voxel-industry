@@ -8,7 +8,33 @@ enum Screen {
     Main,
     Saves,
     New,
+    Multiplayer,
 }
+pub struct LobbyMember {
+    pub id: String,
+    pub name: String,
+    pub ready: bool,
+}
+
+pub struct LobbyView {
+    pub code: String,
+    pub local_id: String,
+    pub owner_id: String,
+    pub save_name: Option<String>,
+    pub save_verified: bool,
+    pub members: Vec<LobbyMember>,
+}
+
+const LOBBY_CODE_LEN: usize = 6;
+
+fn filter_lobby_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(LOBBY_CODE_LEN)
+        .map(|symbol| symbol.to_ascii_uppercase())
+        .collect()
+}
+
 pub enum Action {
     Resume,
     Settings,
@@ -16,6 +42,12 @@ pub enum Action {
     Load(SaveEntry),
     Delete { root: PathBuf, entry: SaveEntry },
     Create { name: String, config: WorldConfig },
+    CreateLobby,
+    JoinLobby(String),
+    LeaveLobby,
+    ToggleLobbyReady(bool),
+    KickLobbyMember(String),
+    SelectLobbySave(SaveEntry),
 }
 pub(crate) struct ShaderWarmup {
     progress: std::sync::Arc<vi_render::PrecompileProgress>,
@@ -142,6 +174,9 @@ pub struct MainMenu {
     selected: Option<usize>,
     delete_target: Option<PathBuf>,
     seed: String,
+    join_code: Option<String>,
+    lobby: Option<LobbyView>,
+    selecting_lobby_save: bool,
 }
 impl MainMenu {
     pub fn new(root: PathBuf, config: WorldConfig) -> Self {
@@ -158,6 +193,9 @@ impl MainMenu {
             selected: None,
             delete_target: None,
             seed: config.seed.to_string(),
+            join_code: None,
+            lobby: None,
+            selecting_lobby_save: false,
         }
     }
     pub fn enter_game(&mut self) {
@@ -172,8 +210,18 @@ impl MainMenu {
         self.error = None;
     }
     pub fn back(&mut self) -> Option<Action> {
+        if self.join_code.take().is_some() {
+            return None;
+        }
         if self.loading.is_some() {
             return None;
+        }
+        if self.screen == Screen::Multiplayer && self.lobby.is_some() {
+            if self.selecting_lobby_save {
+                self.selecting_lobby_save = false;
+                return None;
+            }
+            return Some(Action::LeaveLobby);
         }
         if self.screen != Screen::Main {
             self.screen = Screen::Main;
@@ -199,6 +247,91 @@ impl MainMenu {
             Err(error) => self.error = Some(format!("Не удалось удалить сохранение: {error:#}")),
         }
     }
+
+    #[cfg(feature = "eos")]
+    pub fn update_lobby(&mut self, lobby: Option<LobbyView>) {
+        if lobby.as_ref().is_none_or(|view| view.local_id != view.owner_id) {
+            self.selecting_lobby_save = false;
+        }
+        self.lobby = lobby;
+    }
+
+    fn draw_multiplayer(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        ui.heading("Мультиплеер");
+        let Some(lobby) = &self.lobby else {
+            if ui.button("Создать лобби").clicked() {
+                self.error = None;
+                return Some(Action::CreateLobby);
+            }
+            if ui.button("Подключиться").clicked() {
+                self.error = None;
+                self.join_code = Some(String::new());
+            }
+            if ui.button("Назад").clicked() {
+                return self.back();
+            }
+            return None;
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(format!("Код лобби: {}", lobby.code));
+            if ui.button("Копировать код").clicked() {
+                ui.ctx().copy_text(lobby.code.clone());
+            }
+        });
+        ui.label(lobby.save_name.as_deref().unwrap_or("Сохранение не выбрано"));
+        let ready_count = lobby.members.iter().filter(|member| member.ready).count();
+        if lobby.save_name.is_some() {
+            ui.label(format!("Готовы: {} из {}", ready_count, lobby.members.len()));
+        }
+        if lobby.save_verified {
+            ui.label("Копия мира подготовлена.");
+        }
+        let is_owner = lobby.local_id == lobby.owner_id;
+        for member in &lobby.members {
+            let mut action = None;
+            ui.horizontal(|ui| {
+                ui.label(&member.name);
+                if member.id == lobby.owner_id {
+                    ui.label("Создатель");
+                }
+                ui.label(if member.ready { "Готов" } else { "Не готов" });
+                if member.id == lobby.local_id {
+                    if ui.add_enabled(
+                        lobby.save_name.is_some(),
+                        egui::Button::new(if member.ready { "Снять готовность" } else { "Готов" }),
+                    ).clicked() {
+                        action = Some(Action::ToggleLobbyReady(!member.ready));
+                    }
+                } else if is_owner && ui.button("Исключить").clicked() {
+                    action = Some(Action::KickLobbyMember(member.id.clone()));
+                }
+            });
+            if action.is_some() {
+                return action;
+            }
+        }
+        if is_owner && ui.button("Выбрать сохранение").clicked() {
+            self.refresh();
+            self.selecting_lobby_save = self.error.is_none();
+        }
+        if self.selecting_lobby_save && is_owner {
+            let mut available = self.entries.iter()
+                .filter(|entry| entry.error.is_none() && entry.version_block().is_none())
+                .peekable();
+            if available.peek().is_none() {
+                ui.label("Нет совместимых сохранений.");
+            }
+            for entry in available {
+                if ui.button(&entry.name).clicked() {
+                    self.selecting_lobby_save = false;
+                    return Some(Action::SelectLobbySave(entry.clone()));
+                }
+            }
+        }
+        ui.button("Покинуть лобби").clicked().then_some(Action::LeaveLobby)
+    }
+
     pub fn draw(&mut self, root: &mut egui::Ui) -> Option<Action> {
         if !self.active {
             return None;
@@ -210,6 +343,7 @@ impl MainMenu {
             Screen::Main => 360.0_f32,
             Screen::Saves => 800.0,
             Screen::New => 400.0,
+            Screen::Multiplayer => 440.0,
         }
         .min((viewport.width() - 48.0).max(160.0));
         let mut delete_confirmed = false;
@@ -283,12 +417,19 @@ impl MainMenu {
                                     self.refresh();
                                     self.screen = Screen::Saves;
                                 }
+                                if button(ui, "Мультиплеер") {
+                                    self.screen = Screen::Multiplayer;
+                                    self.error = None;
+                                }
                                 if button(ui, "Настройки") {
                                     action = Some(Action::Settings);
                                 }
                                 if button(ui, "Выйти из игры") {
                                     action = Some(Action::Exit);
                                 }
+                            }
+                            Screen::Multiplayer => {
+                                action = self.draw_multiplayer(ui);
                             }
                             Screen::Saves => {
                                 ui.heading("Сохранения");
@@ -478,6 +619,25 @@ impl MainMenu {
                     }
                 });
             });
+        if let Some(code) = self.join_code.as_mut() {
+            let modal = egui::Modal::new(egui::Id::new("lobby code")).show(&ctx, |ui| {
+                ui.heading("Подключиться к лобби");
+                ui.label("Введите код из 6 символов (A–Z, 0–9).");
+                let input = ui.text_edit_singleline(code);
+                if !input.has_focus() {
+                    input.request_focus();
+                }
+                if input.changed() {
+                    *code = filter_lobby_code(code);
+                }
+                ui.button("Отмена").clicked()
+            });
+            if modal.inner || modal.should_close() {
+                self.join_code = None;
+            } else if code.len() == LOBBY_CODE_LEN {
+                action = self.join_code.take().map(Action::JoinLobby);
+            }
+        }
         if let Some(target) = &self.delete_target {
             let name = self
                 .entries
@@ -526,6 +686,26 @@ impl MainMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_dialog_submits_once_on_sixth_valid_character() {
+        let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
+        menu.screen = Screen::Multiplayer;
+        menu.join_code = Some(String::new());
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let mut frame = |events| {
+            let mut action = None;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                action = menu.draw(ui);
+            });
+            action
+        };
+        assert!(frame(Vec::new()).is_none());
+        assert!(frame(vec![egui::Event::Text(" аa-b!9 c4".into())]).is_none());
+        assert!(matches!(frame(vec![egui::Event::Text("d12".into())]), Some(Action::JoinLobby(code)) if code == "AB9C4D"));
+        assert!(frame(Vec::new()).is_none());
+    }
     #[test]
     fn shader_warmup_draws_reported_counts_at_bottom_right() {
         let warmup = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(7, 20, false));
