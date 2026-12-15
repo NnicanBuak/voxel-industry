@@ -279,7 +279,7 @@
       "criteria": [
         {
           "id": "C1",
-          "requirement": "Native local Vulkan packaging runs the newly built release executable in shader-only mode, without generating a game world or reading saves, and includes only its generated cache in the archive.",
+          "requirement": "Only --precompile-shaders on build-all.py or package.py runs native Vulkan shader-only mode after building the release executable and before archiving; default builds remain unchanged. The shader-only command does not create a game world or read saves.",
           "status": "pending",
           "evidence": []
         },
@@ -291,7 +291,7 @@
         },
         {
           "id": "C3",
-          "requirement": "Cross builds, WSL and GPU-less CI remain buildable; explicitly report when driver cache generation is skipped. Mac Metal remains supported.",
+          "requirement": "Cross builds, WSL and remote macOS CI skip the nonportable driver-cache export with an explicit message when requested. Native Vulkan failure is reported rather than silently packaging an incomplete cache.",
           "status": "pending",
           "evidence": []
         },
@@ -302,7 +302,8 @@
           "evidence": []
         }
       ],
-      "blocker": null
+      "blocker": null,
+      "scope_change": "User explicitly requested shader precompilation as an opt-in build flag, not a default build step."
     }
   ],
   "model_baseline": {
