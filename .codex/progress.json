@@ -1,52 +1,42 @@
 {
   "schema": 1,
   "active": {
-    "id": "RIG-BUILD-LIGHT-AUDIO",
-    "goal": "Correct excavation and placement, simplify green beacon and replace contact sound propagation.",
-    "status": "verified",
-    "revision": "51f8efd81256a6aa6872a5d5e1ef8b90abfe35e5",
-    "snapshot": "c127e875c70f3d053282ae4f8a325820234a7cd24f2d16b31ed94cb49ff02cf9",
+    "id": "MONORAIL-SINGLE",
+    "goal": "Simplify rail transport, placement and invalid construction previews.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "C1",
-        "requirement": "Both excavators rotate the bucket wheel in the corrected direction, mine all eligible material types in the scaled bucket-width rim sweep, preserve the center, and collect output. Remove gameplay storage limits for excavators and drill without overflow or lost cargo.",
-        "status": "passed",
-        "evidence": [
-          "Excavator rim, mixed materials, drill storage and machine regressions passed. Rotation sign reviewed. Bucket depth estimated at 0.75 m before scaling."
-        ]
+        "id": "R1",
+        "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "C2",
-        "requirement": "Placement preserves partially intersecting solids through removal and save/load. Hide previews and prevent placement without an in-range surface or object.",
-        "status": "passed",
-        "evidence": [
-          "Compressor original solid preserved through placement and removal. Machine restore and no-hit preview tests passed. Reviewed hull-only cleanup."
-        ]
+        "id": "R2",
+        "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "C3",
-        "requirement": "Simplify held and deployed beacon with a pulsing green monochrome surface and green illumination isolated from other lights.",
-        "status": "passed",
-        "evidence": [
-          "Green propagation and removal tests, model material and shader validation passed. Reviewed local cell pulse and independent green emitter channel."
-        ]
+        "id": "R3",
+        "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "C4",
-        "requirement": "Replace contact vibration propagation with distance and directional audio, coarse voxel and static model occlusion, cave reflections and varied original digging and footstep sounds. Exclude particles and fragments as acoustic obstacles.",
-        "status": "passed",
-        "evidence": [
-          "Isolated voxel vs thin wall, sound event and transient tests passed. Reviewed model ray and roof probes. Loop reflections use a fixed 75 ms delay."
-        ]
+        "id": "R4",
+        "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "C5",
-        "requirement": "Verify combined debug build, regression tests, deterministic rules and navigation. Record limitations of visual and listening checks.",
-        "status": "passed",
-        "evidence": [
-          "Debug build passed. 423 game, 126 machine and 179 render tests passed, 65 ignored. All 13 replay checkpoints passed. Old-cap control reproduced v5 subsystem hashes. Source index current. No in-game visual or listening review."
-        ]
+        "id": "R5",
+        "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
