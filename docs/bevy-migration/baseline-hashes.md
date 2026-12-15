@@ -82,7 +82,7 @@ HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=
 
 ## Rules v6 reference
 
-Placement preserves terrain and excavators sweep the wheel rim. All seven subsystem hashes match v5 at all 13 checkpoints. Only the version included in the total changes.
+Placement preserves terrain and excavators sweep the wheel rim. Removing drill backpressure changes the rail scenario at ticks 100, 150 and 200 as drilling continues. Restoring only the previous buffer limit reproduced all seven v5 subsystem hashes at every checkpoint. The total includes the rules version.
 
 ```text
 HASH scenario_90 tick=30 voxels=a51a9661ce2d38fc granular=f0d9df597d447a31 grains=1eeddb94483008b6 body=c259001e1f8da41c machines=3330b234f1d59ddf tools=a00fe8514cc91b65 meteors=8ab10b85cd895005 total=95ff93b912ffd1cb
@@ -95,9 +95,9 @@ HASH throw_45 tick=15 voxels=b0eb653f3ac01daa granular=4ef1fd092f2899cf grains=1
 HASH throw_45 tick=30 voxels=a51a9661ce2d38fc granular=f0d9df597d447a31 grains=1eeddb94483008b6 body=c259001e1f8da41c machines=3330b234f1d59ddf tools=a00fe8514cc91b65 meteors=8ab10b85cd895005 total=95ff93b912ffd1cb
 HASH throw_45 tick=45 voxels=65eaec19dcea3645 granular=b9953f05b57a70f7 grains=1eeddb94483008b6 body=80b538005702fe01 machines=d25733fa7344b0e8 tools=2bba16d69277e41c meteors=b5edba8ab8c057e9 total=6a67e0e49bccbf3d
 HASH rail_200 tick=50 voxels=d524f9aa7cd39c0d granular=da7276d687dc5eb3 grains=1eeddb94483008b6 body=aab36197766a3b3f machines=83d605408b31f291 tools=87e38968bd5c6c37 meteors=ebc7a95d4d7cbe1a total=4005fe157cbf37d9
-HASH rail_200 tick=100 voxels=f8752343720190a5 granular=902707aeac1e862d grains=1eeddb94483008b6 body=941c251361d48150 machines=76f72f0e104645df tools=a929a77d1d9aa220 meteors=7606f7af841484ae total=bf53b69a10bf5b97
-HASH rail_200 tick=150 voxels=cfb47b86d08dab41 granular=226d265aec0115e2 grains=1eeddb94483008b6 body=f915a6e34ed288ca machines=b4d84859d7235ee8 tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=b05f7e81d0cf8164
-HASH rail_200 tick=200 voxels=02312e52c35c6116 granular=8902e830cdb59e40 grains=22d6744ec5577616 body=cda1be1677fe416f machines=05f24c34cdea232d tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=f13907c71a9a353b
+HASH rail_200 tick=100 voxels=c405350c67ff8441 granular=ca2130ef21762fbe grains=1eeddb94483008b6 body=9344f7fc7b1dd885 machines=c15a11fca49043ee tools=b04588f6352affbe meteors=7606f7af841484ae total=a6166b7cc8b17c4d
+HASH rail_200 tick=150 voxels=4c1dbd526a6ff9e1 granular=4f5d2a87b9abde85 grains=1eeddb94483008b6 body=ccda67cb1f1fe59a machines=46e63911f2dc487b tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=3aab1e0746f0500c
+HASH rail_200 tick=200 voxels=f608e657749390ce granular=d65b1a51535032da grains=6814a0dfdc20e7fb body=1eda983ef78f8851 machines=c8fc542fd9ffb12c tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=eec3dd8f2442d918
 ```
 
 ## Rules v5 reference
