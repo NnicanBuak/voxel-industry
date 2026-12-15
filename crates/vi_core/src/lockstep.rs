@@ -1,0 +1,192 @@
+//! Tick barrier for a fixed roster agreed by all players before the game starts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::determinism::TickId;
+
+pub const MAX_PLAYERS: usize = 4;
+
+const FUTURE_TICKS: u64 = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Input<C> {
+    /// Hash of the simulation immediately before this tick.
+    pub previous_hash: u64,
+    /// Commands in the sender's sequence order. An empty vector is a valid input.
+    pub commands: Vec<C>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    UnknownActor(u32),
+    AheadOfWindow(TickId),
+    ConflictingInput {
+        tick: TickId,
+        actor: u32,
+    },
+    Desync {
+        tick: TickId,
+        actor: u32,
+        local: u64,
+        remote: u64,
+    },
+}
+
+pub struct Lockstep<C> {
+    roster: BTreeSet<u32>,
+    next: TickId,
+    pending: BTreeMap<TickId, BTreeMap<u32, Input<C>>>,
+    fault: Option<Fault>,
+}
+
+impl<C: PartialEq> Lockstep<C> {
+    pub fn new(actors: impl IntoIterator<Item = u32>, completed: TickId) -> Option<Self> {
+        let roster: BTreeSet<_> = actors.into_iter().collect();
+        (2..=MAX_PLAYERS).contains(&roster.len()).then(|| Self {
+            roster,
+            next: completed.next(),
+            pending: BTreeMap::new(),
+            fault: None,
+        })
+    }
+
+    pub fn next_tick(&self) -> TickId {
+        self.next
+    }
+
+    /// The caller resolves the actor from the authenticated transport identity.
+    pub fn submit(&mut self, tick: TickId, actor: u32, input: Input<C>) -> Result<(), Fault> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        if !self.roster.contains(&actor) {
+            return Err(Fault::UnknownActor(actor));
+        }
+        if tick < self.next {
+            return Ok(());
+        }
+        if tick.0 - self.next.0 > FUTURE_TICKS {
+            return Err(Fault::AheadOfWindow(tick));
+        }
+        let inputs = self.pending.entry(tick).or_default();
+        if let Some(previous) = inputs.get(&actor) {
+            if previous == &input {
+                return Ok(());
+            }
+            let fault = Fault::ConflictingInput { tick, actor };
+            self.fault = Some(fault.clone());
+            return Err(fault);
+        }
+        inputs.insert(actor, input);
+        Ok(())
+    }
+
+    /// Call once per simulation step with the local hash for the previous completed tick.
+    /// Returned inputs are sorted by actor; the simulation still resolves edits by CommandKey.
+    pub fn take_ready(
+        &mut self,
+        local_hash: u64,
+    ) -> Result<Option<BTreeMap<u32, Input<C>>>, Fault> {
+        if let Some(fault) = &self.fault {
+            return Err(fault.clone());
+        }
+        let Some(inputs) = self.pending.get(&self.next) else {
+            return Ok(None);
+        };
+        if let Some((&actor, input)) = inputs
+            .iter()
+            .find(|(_, input)| input.previous_hash != local_hash)
+        {
+            let fault = Fault::Desync {
+                tick: TickId(self.next.0 - 1),
+                actor,
+                local: local_hash,
+                remote: input.previous_hash,
+            };
+            self.fault = Some(fault.clone());
+            return Err(fault);
+        }
+        if inputs.len() != self.roster.len() {
+            return Ok(None);
+        }
+        let ready = self.pending.remove(&self.next);
+        self.next = self.next.next();
+        Ok(ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(hash: u64, command: u8) -> Input<u8> {
+        Input {
+            previous_hash: hash,
+            commands: vec![command],
+        }
+    }
+
+    #[test]
+    fn four_players_fill_the_tick_and_a_fifth_cannot_submit() {
+        assert!(Lockstep::<u8>::new(1..=5, TickId::ZERO).is_none());
+        let mut peer = Lockstep::new(1..=4, TickId::ZERO).unwrap();
+        for actor in 1..=3 {
+            peer.submit(TickId(1), actor, input(10, 0)).unwrap();
+        }
+        assert_eq!(
+            peer.submit(TickId(1), 5, input(10, 0)),
+            Err(Fault::UnknownActor(5))
+        );
+        assert_eq!(peer.take_ready(10), Ok(None));
+        peer.submit(TickId(1), 4, input(10, 0)).unwrap();
+        assert_eq!(peer.take_ready(10).unwrap().unwrap().len(), MAX_PLAYERS);
+    }
+
+    #[test]
+    fn peers_wait_and_take_identical_inputs_despite_reordering_and_duplicates() {
+        let mut a = Lockstep::new([2, 1], TickId::ZERO).unwrap();
+        let mut b = Lockstep::new([1, 2], TickId::ZERO).unwrap();
+        a.submit(TickId(2), 1, input(11, 3)).unwrap();
+        a.submit(TickId(1), 2, input(10, 2)).unwrap();
+        assert_eq!(a.take_ready(10), Ok(None));
+        a.submit(TickId(1), 2, input(10, 2)).unwrap();
+        a.submit(TickId(1), 1, input(10, 1)).unwrap();
+        b.submit(TickId(1), 1, input(10, 1)).unwrap();
+        b.submit(TickId(1), 2, input(10, 2)).unwrap();
+        let first = a.take_ready(10).unwrap().unwrap();
+        assert_eq!(Some(first.clone()), b.take_ready(10).unwrap());
+        assert_eq!(first.into_keys().collect::<Vec<_>>(), [1, 2]);
+        a.submit(TickId(1), 2, input(10, 2)).unwrap();
+        assert_eq!(a.take_ready(11), Ok(None));
+        a.submit(TickId(2), 2, input(11, 4)).unwrap();
+        assert!(a.take_ready(11).unwrap().is_some());
+        assert_eq!(a.next_tick(), TickId(3));
+    }
+
+    #[test]
+    fn mismatch_reports_divergent_state_and_stops() {
+        let mut peer = Lockstep::new([1, 2], TickId(8)).unwrap();
+        peer.submit(TickId(9), 2, input(33, 1)).unwrap();
+        let fault = Fault::Desync {
+            tick: TickId(8),
+            actor: 2,
+            local: 32,
+            remote: 33,
+        };
+        assert_eq!(peer.take_ready(32), Err(fault.clone()));
+        assert_eq!(peer.take_ready(33), Err(fault));
+        assert_eq!(peer.next_tick(), TickId(9));
+    }
+
+    #[test]
+    fn competing_inputs_for_one_actor_and_tick_stop_the_session() {
+        let mut peer = Lockstep::new([1, 2], TickId::ZERO).unwrap();
+        peer.submit(TickId(1), 1, input(10, 0)).unwrap();
+        let fault = Fault::ConflictingInput {
+            tick: TickId(1),
+            actor: 1,
+        };
+        assert_eq!(peer.submit(TickId(1), 1, input(10, 1)), Err(fault.clone()));
+        assert_eq!(peer.take_ready(10), Err(fault));
+    }
+}
