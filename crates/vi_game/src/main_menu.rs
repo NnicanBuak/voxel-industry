@@ -559,9 +559,12 @@ mod tests {
         menu.shader_failed = true;
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut draw = || ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert!(menu.draw(ui).is_none());
         });
+        draw().textures_delta.clear();
+        let mut output = draw();
+        output.textures_delta.clear();
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.text() == "Ошибка подготовки шейдеров")));
     }
