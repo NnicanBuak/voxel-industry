@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn monorail_save_restores_a_cart_mid_turnaround() {
+    fn monorail_save_restores_a_loaded_travelling_cart() {
         use vi_machines::rail::{RailBuild, RailCartPhase, RailLane};
 
         let config = load_config(256);
@@ -628,16 +628,16 @@ mod tests {
         crate::scenarios::place_monorail(&mut game, RailBuild::Cart {
             section, distance_m, lane: RailLane::Lower,
         }).unwrap();
-        let mut reached_loop = false;
+        let mut reached_midpoint = false;
         for _ in 0..300 {
             game.machines.tick(&mut game.world);
             let cart = &game.machines.rails().carts()[0];
-            if matches!(cart.phase, RailCartPhase::Turnaround { progress_m } if progress_m > 0.1) {
-                reached_loop = true;
+            if matches!(cart.phase, RailCartPhase::Travelling) && cart.lane == RailLane::Upper && cart.distance_m >= distance_m && !cart.cargo.is_empty() {
+                reached_midpoint = true;
                 break;
             }
         }
-        assert!(reached_loop, "the placed cart must travel into a depot turnaround");
+        assert!(reached_midpoint, "the loaded cart must travel to the midpoint");
         assert_eq!(game.machines.rails().carts()[0].cargo.get(&material), Some(&64));
         assert!((cargo_mass(&game) - original_mass).abs() < 1e-9);
 

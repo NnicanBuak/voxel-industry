@@ -326,8 +326,12 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let path = &game.machines.rails().sections().last().expect("monorail scenario section").path;
             let length = path.len_m();
             let focus = path.sample(length * 0.5).position;
-            place_monorail(game, RailBuild::Cart { section, distance_m: length * 0.36, lane: RailLane::Upper })?;
-            place_monorail(game, RailBuild::Cart { section, distance_m: length * 0.63, lane: RailLane::Lower })?;
+            place_monorail(game, RailBuild::Cart { section, distance_m: 0.0, lane: RailLane::Lower })?;
+            for _ in 0..1000 {
+                game.machines.tick(&mut game.world);
+                let cart = &game.machines.rails().carts()[0];
+                if cart.lane == RailLane::Upper && cart.distance_m >= length * 0.5 && !cart.cargo.is_empty() { break; }
+            }
             game.camera_override = Some(look_at(focus + east * m(3.7) + north * m(0.6) + up * m(1.3), focus, up));
         }
         "cataclysm" => {
