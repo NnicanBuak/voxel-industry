@@ -1,37 +1,42 @@
 {
   "schema": 1,
   "active": {
-    "id": "ENTER-CHAT",
-    "goal": "Replace the modal debug command console with an in-game chat overlay.",
-    "scope_change": "User requested Enter chat in place of the previous console. Preserve pending shader checks separately. User explicitly requested merging all December 14 changes into main.",
-    "status": "verified",
-    "revision": "55645e3dfaa3a4a507910efb4d5b3ffd54b8ddc0",
-    "snapshot": "dd31c45309f239d03acc2582213c3f285ddad07c6ad782cbab3f157f2a99b2b6",
+    "id": "RIG-BUILD-LIGHT-AUDIO",
+    "goal": "Correct excavation and placement, simplify green beacon and replace contact sound propagation.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
     "blocker": null,
     "criteria": [
       {
         "id": "C1",
-        "requirement": "Enter opens in gameplay, next Enter submits once and returns control, Escape cancels. No backquote toggle, gameplay leakage or release entry.",
-        "status": "passed",
-        "evidence": [
-          "chat_input_tests passed. Reviewed app.rs routing before egui and Escape cancellation, debug_assertions gating, mouse restoration. Release cargo check passed."
-        ]
+        "requirement": "Both excavators rotate the bucket wheel in the corrected direction, mine all eligible material types in the scaled bucket-width rim sweep, preserve the center, and collect output. Remove gameplay storage limits for excavators and drill without overflow or lost cargo.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "C2",
-        "requirement": "Bottom-left translucent message history, full-width bottom input, no modal. Retain commands, history and delayed results after submission.",
-        "status": "passed",
-        "evidence": [
-          "Reviewed Console::draw bottom anchors, opacity, scrollback and delayed debug_results drain. debug_console::tests passed. No live visual inspection."
-        ]
+        "requirement": "Placement preserves partially intersecting solids through removal and save/load. Hide previews and prevent placement without an in-range surface or object.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "C3",
-        "requirement": "Integrate all December 14 gameplay and asset updates on main, retaining the new chat and current shader cache fixes. Build playable debug executable.",
-        "status": "passed",
-        "evidence": [
-          "git diff b6942d6 HEAD -- assets/models crates/vi_machines empty. cargo build --locked -p vi_game --bin voxel-industry passed. 39 targeted tests passed with filters chat_input_tests debug_console::tests excavator rail_models both_round_drill drill_heads player_model."
-        ]
+        "requirement": "Simplify held and deployed beacon with a pulsing green monochrome surface and green illumination isolated from other lights.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C4",
+        "requirement": "Replace contact vibration propagation with distance and directional audio, coarse voxel and static model occlusion, cave reflections and varied original digging and footstep sounds. Exclude particles and fragments as acoustic obstacles.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "C5",
+        "requirement": "Verify combined debug build, regression tests, deterministic rules and navigation. Record limitations of visual and listening checks.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
