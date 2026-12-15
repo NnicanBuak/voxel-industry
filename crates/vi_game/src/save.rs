@@ -955,7 +955,9 @@ mod tests {
         game.tools.backpack.insert(sand, 1234);
         game.tools.drone.inventory.insert(sand, 7);
         game.tools.drone.allowed.insert(sand);
-        game.tools.light_cubes.push(crate::tools::LightCube { position: game.player.feet + Vec3::Y * 10.0, velocity: Vec3::ZERO, stuck: true, level: 3 });
+        let mut light_cube = crate::tools::LightCube::new(game.player.feet + Vec3::Y * 10.0, Vec3::ZERO, 3);
+        light_cube.stuck = true;
+        game.tools.light_cubes.push(light_cube);
         game.machines.credits = 777.5;
         let mut campaign = game.machines.campaign().clone();
         campaign.research.drone = 1;
