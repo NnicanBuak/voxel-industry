@@ -90,7 +90,7 @@ pub fn section_hit(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&Ra
         let mut distance = 0.0;
         for (i, pose) in samples.iter().enumerate() {
             if i > 0 { distance += samples[i - 1].position.distance(pose.position) * voxel_m; }
-            for (lane, sign) in [(RailLane::Upper, 1.0), (RailLane::Lower, -1.0)] {
+            for (lane, sign) in [(RailLane::Lower, -1.0)] {
                 let point = pose.position + pose.rotation * Vec3::Y * (sign * 0.06 * RAIL_SCALE / voxel_m);
                 if let Some(t) = ray_point(eye, look, point, limit, 0.14 * RAIL_SCALE / voxel_m) {
                     let error = (eye + look * t).distance_squared(point);
@@ -171,8 +171,7 @@ pub struct RailBlocked {
 pub fn preview_blocked(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, RailBlocked> {
     let command = preview_command(tools, world, machines, hit, eye, look).map_err(|error| RailBlocked { error, failure: None })?;
     machines.rail_plan(world, command).map_err(|error| {
-        use vi_machines::rail::RailBuildError as E;
-        let failure = if matches!(error, E::InvalidGeometry | E::Collision) { machines.rail_failure(world, command) } else { None };
+        let failure = machines.rail_failure(world, command);
         RailBlocked { error, failure }
     })
 }
