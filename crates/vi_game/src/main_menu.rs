@@ -100,6 +100,7 @@ impl ShaderWarmup {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, 560.0));
+                    let popup_top = ui.cursor().top();
                     let heading = if details.error.is_some() { "Ошибка подготовки шейдеров" }
                         else if running { "Подготовка шейдеров" } else { "Шейдеры готовы" };
                     ui.strong(heading);
@@ -121,8 +122,6 @@ impl ShaderWarmup {
                         if let Some(p) = details.pipelines.last().filter(|p| p.elapsed_ms.is_none()) {
                             ui.label(&p.name);
                         }
-                    }
-                    if running {
                         if let Some(reason) = details.cache_diagnostics.first() {
                             ui.label(reason);
                         }
@@ -143,7 +142,7 @@ impl ShaderWarmup {
                         .default_open(false)
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical().id_salt("shader_diagnostics").max_height(shader_details_max_height(
-                                ctx.content_rect().height(), ui.cursor().top() - ui.min_rect().top(),
+                                ctx.content_rect().height(), ui.cursor().top() - popup_top,
                             ))
                                 .show(ui, |ui| {
                                     for reason in &details.cache_diagnostics { ui.label(reason); }
