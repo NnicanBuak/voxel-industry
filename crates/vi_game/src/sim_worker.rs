@@ -175,6 +175,8 @@ impl AuthoritativeSim {
         let mut timings = SimTimings { wait_ms, ..Default::default() };
         tools.copy_controls_from(&request.controls);
         tools.message = None;
+        #[cfg(any(debug_assertions, test))]
+        tools.debug_results.clear();
         if request.capsule_landed { machines.finish_capsule_descent(); }
         if request.grant_progression {
             machines.grant_all_upgrades_and_buildings();

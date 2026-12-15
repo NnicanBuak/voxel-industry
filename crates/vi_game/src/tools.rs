@@ -445,6 +445,8 @@ pub struct Toolbelt {
     voxel_size_m: f32,
     /// Latest notable event for the HUD.
     pub message: Option<String>,
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) debug_results: Vec<String>,
     campaign: CampaignProgress,
     dynamite_energy_scale: f32,
     shovel_capacity: u32,
@@ -574,7 +576,17 @@ impl Toolbelt {
     pub(crate) fn apply_inventory_action(&mut self, action: InventoryAction, machines: &mut MachineSystem, world: &mut VoxelWorld) {
         #[cfg(any(debug_assertions, test))]
         if let InventoryAction::Debug(command) = action {
-            self.message = Some(command.apply(machines, world));
+            if let crate::debug_console::WorldCommand::SpawnLight(position) = command {
+                self.message = Some(if position.is_finite() && world.in_bounds(position.floor().as_ivec3()) && self.light_cubes.len() < 64 {
+                    self.light_cubes.push(LightCube::new(position, Vec3::ZERO, self.campaign.light_cube.clamp(1, 4)));
+                    "Фонарь создан".into()
+                } else {
+                    "Не удалось создать фонарь".into()
+                });
+                self.debug_results.push(self.message.take().unwrap());
+                return;
+            }
+            self.debug_results.push(command.apply(machines, world));
             return;
         }
         self.transfer_inventory(action, machines, world.materials());
@@ -905,6 +917,8 @@ impl Toolbelt {
                 cooldown: 0,
             voxel_size_m,
             message: None,
+            #[cfg(any(debug_assertions, test))]
+            debug_results: Vec::new(),
             campaign: CampaignProgress::default(),
             dynamite_energy_scale: 0.0,
             shovel_capacity: 100,

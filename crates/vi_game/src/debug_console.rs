@@ -42,6 +42,7 @@ pub(crate) enum WorldCommand {
     Upgrade(Option<Reward>),
     Research(Option<ResearchProject>),
     Spawn(MachineKind, Vec3),
+    SpawnLight(Vec3),
 }
 
 impl WorldCommand {
@@ -104,7 +105,7 @@ impl WorldCommand {
                 campaign.research.storage = 4;
                 campaign.research.drill = 4;
             }
-            Self::Spawn(..) => unreachable!(),
+            Self::Spawn(..) | Self::SpawnLight(..) => unreachable!(),
         }
         machines.set_campaign(campaign);
         "Прогресс обновлён".into()
@@ -128,6 +129,9 @@ pub(crate) enum LocalCommand {
 
 impl Console {
     pub fn draw(&mut self, ctx: &egui::Context, game: &mut Game) -> Option<LocalCommand> {
+        for message in game.tools.debug_results.drain(..) {
+            self.say(message);
+        }
         if !self.open {
             return None;
         }
@@ -144,9 +148,6 @@ impl Console {
                         ui.monospace(line);
                     }
                 });
-            if let Some(message) = &game.tools.message {
-                ui.label(message);
-            }
             let (up, down, enter) = ui.input_mut(|input| {
                 (
                     input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
@@ -211,7 +212,8 @@ impl Console {
             ["help"] => {
                 for line in [
                     "/upgrade <id|all>  ·  /research <id|all>",
-                    "/spawn <building> <x> <y> <z>  ·  /pos  ·  /list",
+                    "/spawn <building|light_cube> <x> <y> <z>  ·  /pos  ·  /list",
+                    "Координаты с ~ задаются относительно игрока",
                     "/fly  ·  /grant all  ·  /launch  ·  /ship  ·  /recordings",
                 ] {
                     self.say(line);
@@ -263,9 +265,12 @@ impl Console {
                     .or_else(|| lookup(&BUILDINGS, id).map(ResearchProject::Building))
                     .ok_or("Неизвестное исследование. См. /list")?,
             )),
+            ["spawn", "light_cube", x, y, z] => WorldCommand::SpawnLight(
+                coordinates_at([x, y, z], game.player.feet)?,
+            ),
             ["spawn", id, x, y, z] => WorldCommand::Spawn(
                 lookup(&BUILDINGS, id).ok_or("Неизвестная постройка. См. /list")?,
-                coordinates([x, y, z])?,
+                coordinates_at([x, y, z], game.player.feet)?,
             ),
             _ => return Err("Неизвестная команда или неверные аргументы. См. /help"),
         };
@@ -290,6 +295,22 @@ fn names<T>(items: &[(&str, T)]) -> String {
         .join(", ")
 }
 
+fn coordinates_at(values: [&str; 3], base: Vec3) -> Result<Vec3, &'static str> {
+    let parse = |value: &str, origin: f32| -> Result<f32, &'static str> {
+        let (relative, number) = match value.strip_prefix('~') {
+            Some(rest) => (true, rest),
+            None => (false, value),
+        };
+        let number = if relative && number.is_empty() { 0.0 } else {
+            number.parse::<f32>().map_err(|_| "Ожидались координаты в мировых вокселях")?
+        };
+        let result = if relative { origin + number } else { number };
+        if result.is_finite() { Ok(result) } else { Err("Ожидались конечные координаты") }
+    };
+    Ok(Vec3::new(parse(values[0], base.x)?, parse(values[1], base.y)?, parse(values[2], base.z)?))
+}
+
+#[cfg(test)]
 fn coordinates([x, y, z]: [&str; 3]) -> Result<Vec3, &'static str> {
     let parse = |value: &str| {
         value
@@ -304,6 +325,15 @@ fn coordinates([x, y, z]: [&str; 3]) -> Result<Vec3, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_coordinates_resolve_against_player_position() {
+        assert_eq!(
+            coordinates_at(["~", "~2.5", "-3"], Vec3::new(10.0, 20.0, 30.0)),
+            Ok(Vec3::new(10.0, 22.5, -3.0)),
+        );
+        assert!(coordinates_at(["~nan", "0", "0"], Vec3::ZERO).is_err());
+    }
 
     #[test]
     fn coordinates_require_finite_numbers() {

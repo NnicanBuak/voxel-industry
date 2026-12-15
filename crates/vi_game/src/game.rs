@@ -1393,7 +1393,14 @@ impl Game {
             self.background_grains = result.grains;
             self.machines = result.machines;
             let controls = self.tools.clone();
+            #[cfg(any(debug_assertions, test))]
+            let mut debug_results = std::mem::take(&mut self.tools.debug_results);
             self.tools = result.tools;
+            #[cfg(any(debug_assertions, test))]
+            {
+                debug_results.append(&mut self.tools.debug_results);
+                self.tools.debug_results = debug_results;
+            }
             self.tools.copy_controls_from(&controls);
             self.meteors = result.meteors;
             self.sim.stats = result.stats;
@@ -2321,6 +2328,40 @@ impl Game {
                 rotation: v.obb.rotation.to_array(),
             })
             .collect();
+        for cart in self.machines.rails().carts() {
+            if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
+            let Some(pose) = self.machines.rail_cart_pose(cart) else { continue };
+            let scale = vi_core::units::RAIL_SCALE * vi_core::units::VOXELS_PER_METRE;
+            let total: u32 = cart.cargo.values().copied().sum();
+            let slots = total.div_ceil(8).min(8) as usize;
+            let wrap = self.world.materials().id("machine_dark").map(u32::from).unwrap_or(0);
+            for slot in 0..slots {
+                let sample = ((slot as u32 * 2 + 1) * total) / (slots as u32 * 2);
+                let mut cumulative = 0u32;
+                let Some((&material, _)) = cart.cargo.iter().find(|(_, count)| {
+                    cumulative += **count;
+                    sample < cumulative
+                }) else { continue };
+                let x = if slot % 2 == 0 { -0.024 } else { 0.024 };
+                let z = -0.075 + (slot / 2) as f32 * 0.045;
+                let local = Vec3::new(x, 0.086, z - 0.097_225) * scale;
+                let center = pose.position + pose.rotation * local;
+                objects.push(ObjectInstance {
+                    center: center.to_array(),
+                    half_extents: (Vec3::new(0.021, 0.022, 0.020) * scale).to_array(),
+                    rotation: pose.rotation.to_array(),
+                    material: material as u32,
+                    block: 0.0,
+                });
+                objects.push(ObjectInstance {
+                    center: (center + pose.rotation * Vec3::Y * (0.0221 * scale)).to_array(),
+                    half_extents: (Vec3::new(0.0211, 0.0004, 0.002) * scale).to_array(),
+                    rotation: pose.rotation.to_array(),
+                    material: wrap,
+                    block: 0.0,
+                });
+            }
+        }
         if let Some((center, rotation, half)) = self.research_table() {
             if let Some(material) = self.world.materials().id("machine_frame") {
                 objects.push(ObjectInstance { center: center.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: rotation.to_array(), material: material as u32, block: 0.0 });
