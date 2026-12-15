@@ -12,7 +12,7 @@ use crate::rail_geometry::{RailAnchor, RailMode, RailPath};
 pub const CART_CAPACITY: u32 = 64;
 pub const CART_SPEED_M_S: f32 = 2.0;
 pub const CART_SPACING_M: f32 = 0.35 * RAIL_SCALE;
-pub const DEPOT_CAPACITY: usize = 4;
+pub const DEPOT_CAPACITY: usize = 7;
 pub const PARKING_PROGRESS_M: f32 = 0.38 * RAIL_SCALE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -329,7 +329,7 @@ impl RailSystem {
             head = (id, 1 - end);
         }
         let terminal = self.end(head.0, head.1)?;
-        if !matches!(terminal, RailEndpoint::Port { .. }) || !self.turnarounds.contains(&terminal) { return None; }
+        if !matches!(terminal, RailEndpoint::Port { .. }) { return None; }
         let mut route = Vec::new();
         let mut current = head;
         loop {
@@ -340,7 +340,6 @@ impl RailSystem {
                 Some(next) => current = next,
                 None => {
                     let other = self.end(current.0, out)?;
-                    if !self.turnarounds.contains(&other) { return None; }
                     match (terminal, other) {
                         (RailEndpoint::Port { kind: PortKind::Output, .. }, RailEndpoint::Port { kind: PortKind::Input, .. }) => return Some(route),
                         (RailEndpoint::Port { kind: PortKind::Input, .. }, RailEndpoint::Port { kind: PortKind::Output, .. }) => {
