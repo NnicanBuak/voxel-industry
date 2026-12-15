@@ -453,11 +453,13 @@ typedef struct {
     char save_name[65];
     char revision[17];
     uint8_t ready[4];
+    char member_names[4][97];
 } LobbySnapshot;
 
 static const char save_key[] = "vi_save_name";
 static const char revision_key[] = "vi_save_revision";
 static const char ready_key[] = "vi_ready_revision";
+static const char name_key[] = "vi_player_name";
 
 static void read_attribute(EOS_Lobby_Attribute *attribute, char *out, size_t capacity) {
     if (attribute != NULL && attribute->Data->ValueType == EOS_AT_STRING) {
@@ -477,18 +479,23 @@ static void read_lobby_attribute(EOS_HLobbyDetails details, const char *key,
     }
 }
 
-static EOS_Bool member_ready(EOS_HLobbyDetails details, EOS_ProductUserId id, const char *revision) {
-    if (!revision[0]) return EOS_FALSE;
+static void read_member_attribute(EOS_HLobbyDetails details, EOS_ProductUserId id,
+                                  const char *key, char *out, size_t capacity) {
     EOS_LobbyDetails_CopyMemberAttributeByKeyOptions options = {0};
     options.ApiVersion = EOS_LOBBYDETAILS_COPYMEMBERATTRIBUTEBYKEY_API_LATEST;
     options.TargetUserId = id;
-    options.AttrKey = ready_key;
+    options.AttrKey = key;
     EOS_Lobby_Attribute *attribute = NULL;
-    char value[17] = {0};
     if (EOS_LobbyDetails_CopyMemberAttributeByKey(details, &options, &attribute) == EOS_Success) {
-        read_attribute(attribute, value, sizeof(value));
+        read_attribute(attribute, out, capacity);
         EOS_Lobby_Attribute_Release(attribute);
     }
+}
+
+static EOS_Bool member_ready(EOS_HLobbyDetails details, EOS_ProductUserId id, const char *revision) {
+    if (!revision[0]) return EOS_FALSE;
+    char value[17] = {0};
+    read_member_attribute(details, id, ready_key, value, sizeof(value));
     return strcmp(revision, value) == 0;
 }
 
@@ -514,7 +521,8 @@ static EOS_EResult set_attribute(EOS_HLobbyModification modification, const char
 }
 
 static const char *update_attributes(LobbyClient *client, const char *save_name,
-                                     const char *revision, BOOL member) {
+                                     const char *revision, const char *member_key) {
+    BOOL member = member_key != NULL;
     const char *failure = check_lobby(client, TRUE);
     if (failure != NULL) return failure;
     EOS_Lobby_UpdateLobbyModificationOptions begin = {0};
@@ -524,7 +532,7 @@ static const char *update_attributes(LobbyClient *client, const char *save_name,
     EOS_HLobbyModification modification = NULL;
     EOS_EResult result = EOS_Lobby_UpdateLobbyModification(client->lobby, &begin, &modification);
     if (result != EOS_Success) return EOS_EResult_ToString(result);
-    result = set_attribute(modification, member ? ready_key : revision_key, revision, member);
+    result = set_attribute(modification, member ? member_key : revision_key, revision, member);
     if (result == EOS_Success && !member) {
         result = set_attribute(modification, save_key, save_name, FALSE);
     }
@@ -579,6 +587,7 @@ const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
         EOS_ProductUserId id = EOS_LobbyDetails_GetMemberByIndex(details, &member);
         result = write_id(id, snapshot->members[i]);
         snapshot->ready[i] = (uint8_t)member_ready(details, id, snapshot->revision);
+        read_member_attribute(details, id, name_key, snapshot->member_names[i], sizeof(snapshot->member_names[i]));
         if (result == EOS_Success && strcmp(snapshot->members[i], snapshot->local_id) == 0) {
             local_found = EOS_TRUE;
         }
@@ -594,16 +603,21 @@ const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
 }
 
 const char *vi_eos_select_save(LobbyClient *client, const char *name, const char *revision) {
-    return update_attributes(client, name, revision, FALSE);
+    return update_attributes(client, name, revision, NULL);
 }
 
 const char *vi_eos_ready(LobbyClient *client, BOOL ready) {
     LobbySnapshot snapshot = {0};
-    if (!ready) return update_attributes(client, NULL, "-", TRUE);
+    if (!ready) return update_attributes(client, NULL, "-", ready_key);
     const char *failure = vi_eos_snapshot(client, &snapshot);
     if (failure != NULL) return failure;
     if (!snapshot.count || !snapshot.revision[0]) return "Select a lobby save before getting ready";
-    return update_attributes(client, NULL, snapshot.revision, TRUE);
+    return update_attributes(client, NULL, snapshot.revision, ready_key);
+}
+
+const char *vi_eos_set_name(LobbyClient *client, const char *name) {
+    if (!name || !name[0] || strlen(name) > 96) return "Invalid player name";
+    return update_attributes(client, NULL, name, name_key);
 }
 
 const char *vi_eos_send(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
