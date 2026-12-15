@@ -570,7 +570,7 @@ mod input_tests {
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
         let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
         let original = game.world.get(inside);
-        assert!(game.world.materials().is_solid(original));
+        assert_eq!(game.world.materials().get(original).state, vi_core::MaterialState::Solid);
         let id = game.machines.place(&mut game.world, placement).unwrap();
         assert!(game.machines.visuals(0.0).is_empty(), "compressor has procedural visuals");
         assert!(game.machines.visuals_with_models(0.0).is_empty());
