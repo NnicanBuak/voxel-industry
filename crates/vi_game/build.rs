@@ -7,8 +7,9 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    #[cfg(feature = "eos")]
-    build_eos();
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+        build_eos();
+    }
     let build_id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     println!("cargo:rustc-env=VI_ASSET_BUILD_ID={build_id}");
 
@@ -27,21 +28,36 @@ fn main() {
     }
 }
 
-#[cfg(feature = "eos")]
 fn build_eos() {
     use std::{env, path::PathBuf};
-
-    assert_eq!(env::var("TARGET").unwrap(), "x86_64-pc-windows-msvc", "EOS currently supports Windows x64 MSVC");
     println!("cargo:rerun-if-env-changed=VI_EOS_SDK");
-    let sdk = PathBuf::from(env::var_os("VI_EOS_SDK").expect("Set VI_EOS_SDK to the extracted EOS SDK directory"));
+    let sdk = env::var_os("VI_EOS_SDK").filter(|path| !path.is_empty())
+        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\EOS\SDK"));
     let include = sdk.join("Include");
     let lib = sdk.join("Lib");
     let dll = sdk.join("Bin/EOSSDK-Win64-Shipping.dll");
-    assert!(include.join("eos_sdk.h").is_file() && lib.join("EOSSDK-Win64-Shipping.lib").is_file() && dll.is_file(), "VI_EOS_SDK must contain the Windows x64 EOS headers, import library and DLL");
+    assert!(include.join("eos_sdk.h").is_file() && lib.join("EOSSDK-Win64-Shipping.lib").is_file() && dll.is_file(), "EOS SDK not found or incomplete at {}. Install the Windows x64 SDK there or set VI_EOS_SDK to its root.", sdk.display());
     println!("cargo:rerun-if-changed={}", include.display());
     println!("cargo:rerun-if-changed={}", lib.display());
     println!("cargo:rerun-if-changed={}", dll.display());
     cc::Build::new().file("src/eos/native.c").include(include).warnings(true).compile("vi_eos_native");
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=EOSSDK-Win64-Shipping");
+
+    // Cargo sets OUT_DIR to <target>/<profile>/build/<package-hash>/out,
+    // also for custom target directories and explicit target triples.
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let profile = out.ancestors().nth(3).expect("Cargo profile directory");
+    let contents = std::fs::read(&dll).expect("Read EOS runtime DLL");
+    for directory in [profile.to_path_buf(), profile.join("deps")] {
+        std::fs::create_dir_all(&directory).expect("Create Cargo output directory");
+        let destination = directory.join("EOSSDK-Win64-Shipping.dll");
+        if std::fs::read(&destination).ok().as_deref() != Some(contents.as_slice()) {
+            std::fs::copy(&dll, &destination).unwrap_or_else(|error| {
+                panic!("Copy EOS DLL to {}: {error}", destination.display())
+            });
+        }
+        // A deleted runtime DLL also invalidates this build script's fingerprint.
+        println!("cargo:rerun-if-changed={}", destination.display());
+    }
 }
