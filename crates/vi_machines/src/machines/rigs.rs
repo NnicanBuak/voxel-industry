@@ -11,7 +11,9 @@ pub const EXCAVATOR_INNER_RADIUS_M: f32 = 23.75;
 const OUTER: f32 = EXCAVATOR_OUTER_RADIUS_M;
 const INNER: f32 = EXCAVATOR_INNER_RADIUS_M;
 pub(super) const EXCAVATOR_DEPTH_M: f32 = 15.0;
-pub(super) const EXCAVATOR_CUTTER_HALF_M: f32 = 2.25;
+pub(super) const EXCAVATOR_CUTTER_HALF_M: f32 = 2.128_893;
+const EXCAVATOR_WHEEL_RADIUS_M: f32 = 6.807_535;
+const EXCAVATOR_BUCKET_DEPTH_M: f32 = 0.75;
 const EXCAVATOR_RAISE_M: f32 = 6.0;
 const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
 // One full revolution per simulated minute.
@@ -194,7 +196,7 @@ impl Machine {
         let input = r.input.take();
         let p = self.placement;
         let x = Xform::new(&p, voxel);
-        let budget = (128 * level).min(r.room());
+        let budget = if p.kind.is_excavator() { 128 * level } else { (128 * level).min(r.room()) };
         let was_working = std::mem::take(&mut r.working);
         match p.kind {
             MachineKind::Excavator | MachineKind::MiniExcavator => {
@@ -285,6 +287,7 @@ impl Rig {
         occupied: &Occupancy,
         cell: IVec3,
         loose_only: bool,
+        ignore_hardness: bool,
         room: u32,
     ) -> Option<u32> {
         if occupied.contains_key(&cell) {
@@ -295,7 +298,7 @@ impl Rig {
         let m = materials.get(id);
         let (product, amount) = match m.state {
             MaterialState::Granular => (id, 1),
-            MaterialState::Solid if !loose_only && m.hardness <= DRILL_MAX_HARDNESS => {
+            MaterialState::Solid if !loose_only && (ignore_hardness || m.hardness <= DRILL_MAX_HARDNESS) => {
                 let product = m.fracture_product;
                 if !materials.is_granular(product) {
                     return Some(0);
@@ -314,7 +317,7 @@ impl Rig {
             }
             _ => return Some(0),
         };
-        if amount > room {
+        if amount > room || self.items.get(&product).copied().unwrap_or(0).checked_add(amount).is_none() {
             return None;
         }
         if !world.set(cell, AIR) {
@@ -366,13 +369,20 @@ impl Rig {
         }
         self.working = true;
         x.rotation *= Quat::from_rotation_y(self.yaw);
-        let centre = Vec3::new(0.0, -self.depth_m, -self.radius_m);
-        let cutter = EXCAVATOR_CUTTER_HALF_M * scale;
-        let lo = centre - Vec3::new(cutter, voxel, cutter);
-        let hi = centre + Vec3::new(cutter, 0.0, cutter);
-        for c in obb_cells(&x.obb(lo, hi)) {
-            let Some(mined) = self.harvest(world, occupied, c, false, budget) else {
-                return;
+        let centre = Vec3::new(0.0, 5.94 * scale - self.depth_m, -self.radius_m);
+        let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
+        let outer_radius = EXCAVATOR_WHEEL_RADIUS_M * scale;
+        let inner_radius = (outer_radius - EXCAVATOR_BUCKET_DEPTH_M * scale).max(0.0);
+        let lo = centre - Vec3::new(half_width, outer_radius, outer_radius);
+        let hi = centre + Vec3::new(half_width, outer_radius, outer_radius);
+        for c in iter_obb_cells(&x.obb(lo, hi)) {
+            let local = x.to_local(c.as_vec3() + Vec3::splat(0.5)) - centre;
+            let radius_sq = local.y * local.y + local.z * local.z;
+            if local.x.abs() > half_width || radius_sq < inner_radius * inner_radius || radius_sq > outer_radius * outer_radius {
+                continue;
+            }
+            let Some(mined) = self.harvest(world, occupied, c, false, true, budget) else {
+                continue;
             };
             budget -= mined;
             if budget == 0 {
@@ -435,7 +445,7 @@ impl Rig {
                 .to_world((local + Vec3::splat(0.5)) * voxel + Vec3::new(-3.3, 6.0, -3.3))
                 .floor()
                 .as_ivec3();
-            if self.harvest(world, occupied, c, true, budget) == Some(1) {
+            if self.harvest(world, occupied, c, true, false, budget) == Some(1) {
                 self.working = true;
                 budget -= 1;
             }
@@ -462,7 +472,7 @@ impl Rig {
             if world.get(c) == AIR {
                 continue;
             }
-            let mined = self.harvest(world, occupied, c, false, left).unwrap_or(0);
+            let mined = self.harvest(world, occupied, c, false, false, left).unwrap_or(0);
             clear &= mined != 0;
             left -= mined;
         }

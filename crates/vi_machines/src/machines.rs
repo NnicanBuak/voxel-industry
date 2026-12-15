@@ -116,7 +116,6 @@ const DRILL_CHIP_SPEED_M_S: f32 = 1.5;
 /// Loose matter the drill can suck up and push out of its port, m³/s.
 const SUCTION_M3: f32 = 0.3;
 /// Drill buffer, m³.
-const DRILL_BUFFER_M3: f32 = 0.5;
 /// Most bore layers a rig clears in one tick, bounding its cost in soft rock.
 const DRILL_LAYERS_PER_TICK: usize = 16;
 /// Speed matter rides the auger up the casing to the spout, m/s. A deep rig keeps its
@@ -815,7 +814,6 @@ struct Rates {
     voxel_m: f32,
     drill_work_per_tick: f32,
     suction_per_tick: usize,
-    drill_buffer: usize,
 
 }
 
@@ -904,7 +902,6 @@ impl MachineSystem {
                 voxel_m: voxel_size_m,
                 drill_work_per_tick: DRILL_POWER_M3 / TICK_HZ / voxel_volume,
                 suction_per_tick: ((SUCTION_M3 / TICK_HZ / voxel_volume) as usize).max(1),
-                drill_buffer: ((DRILL_BUFFER_M3 / voxel_volume) as usize).max(8),
 
             },
             machines: Vec::new(),
@@ -1704,7 +1701,9 @@ impl MachineSystem {
             // determinism: ok — each distinct cell is placed independently
             for cell in new_cells {
                 if self.occupied.get(&cell).is_none() {
-                    world.set(cell, self.palette.hull);
+                    if world.get(cell) == AIR {
+                        world.set(cell, self.palette.hull);
+                    }
                     Arc::make_mut(&mut self.occupied).insert(cell, id);
                 }
                 if self.occupied.get(&cell) == Some(&id) {
@@ -1947,13 +1946,6 @@ impl MachineSystem {
         self.next_id += 1;
         // Terrain under the building is pushed aside, not deleted.
         let mut displaced: Vec<(IVec3, MaterialId)> = Vec::new();
-        for &c in layout.clear.iter().filter(|_| !preserve_terrain) {
-            let m = world.get(c);
-            if m != AIR && Some(m) != foundation && !self.occupied.contains_key(&c) && !world.materials().is_granular(m) {
-                displaced.push((c, m));
-                world.set(c, AIR);
-            }
-        }
         let mut bricks = HashSet::new();
         // determinism: ok — `layout.hull` is a Vec in layout order
         for &c in &layout.hull {
@@ -1963,10 +1955,12 @@ impl MachineSystem {
             // Modelled bodies and the launch site keep ownership but write no voxel geometry.
             if !preserve_terrain {
                 let m = world.get(c);
-                if m != AIR && Some(m) != foundation {
+                if m != AIR && Some(m) != foundation && world.materials().is_granular(m) {
                     displaced.push((c, m));
+                    world.set(c, if voxel_hull(placement.kind) { self.palette.hull } else { AIR });
+                } else if m == AIR && voxel_hull(placement.kind) {
+                    world.set(c, self.palette.hull);
                 }
-                world.set(c, if voxel_hull(placement.kind) { self.palette.hull } else { AIR });
             }
             Arc::make_mut(&mut self.occupied).insert(c, id);
             bricks.insert(Occupancy::address(c).0);
@@ -2206,7 +2200,7 @@ impl MachineSystem {
                         let p = origin + IVec3::new(x, y, z);
                         if self.occupied.get(&p) == Some(&id) {
                             Arc::make_mut(&mut self.occupied).remove(&p);
-                            if voxel_hull(machine.placement.kind) || world.get(p) == self.palette.hull {
+                            if world.get(p) == self.palette.hull {
                                 world.set(p, AIR);
                             }
                         }
@@ -3025,11 +3019,10 @@ impl MachineSystem {
         }
         Some(match (&m.state, m.function.as_ref()) {
             (State::Drill { buffer, depth, status, lift_held, .. }, _) => format!(
-                "{name}: depth {:.1} m, lifting {:.2} m3, buffer {}/{}, {status:?}, power {:.0}%",
+                "{name}: depth {:.1} m, lifting {:.2} m3, buffer {}/∞, {status:?}, power {:.0}%",
                 *depth as f32 * v,
                 *lift_held as f32 * v.powi(3),
                 buffer.len(),
-                self.rates.drill_buffer,
                 drill_efficiency(world, m.placement.origin) * 100.0
             ),
 
@@ -3112,11 +3105,11 @@ impl MachineSystem {
             State::Drill { buffer, .. } => {
                 let mut output = BTreeMap::new();
                 for &material in buffer { *output.entry(material).or_default() += 1; }
-                (BTreeMap::new(), output, self.rates.drill_buffer as u32, false)
+                (BTreeMap::new(), output, u32::MAX, false)
             }
             State::Compressor { input, output, .. } => (input.clone(), output.clone(), 500, false),
             State::Storage(items) => (items.clone(), BTreeMap::new(), 20_000, false),
-            State::Rig(rig) => (BTreeMap::new(), rig.items.clone(), rigs::CAPACITY, false),
+            State::Rig(rig) => (BTreeMap::new(), rig.items.clone(), if machine.placement.kind.is_excavator() { u32::MAX } else { rigs::CAPACITY }, false),
 
             _ => return None,
         };
@@ -3132,7 +3125,7 @@ impl MachineSystem {
                 accepted
             }
             State::Drill { buffer, .. } if materials.is_granular(material) => {
-                let accepted = count.min((self.rates.drill_buffer as u32).saturating_sub(buffer.len() as u32));
+                let accepted = count.min(100_000).min(u32::MAX.saturating_sub(buffer.len().min(u32::MAX as usize) as u32));
                 buffer.extend(std::iter::repeat_n(material, accepted as usize)); accepted
             }
             State::Storage(items) if material != AIR && !materials.is_machine(material) => {
@@ -3455,7 +3448,7 @@ impl MachineSystem {
                         if batch.arrival > *clock {
                             break;
                         }
-                        let room = rates.drill_buffer.saturating_sub(buffer.len()).min(batch.count as usize);
+                        let room = batch.count as usize;
                         buffer.extend(std::iter::repeat_n(batch.material, room));
                         batch.count -= room as u32;
                         *lift_held -= room;
@@ -3471,8 +3464,7 @@ impl MachineSystem {
                     // The auger holds what a full-rate dig puts on it on the way up.
                     let bore_m = DRILL_BORE_M;
                     let lift_height = drill_port_m(machine.legacy_drill, machine.drill_scale);
-                    let capacity = rates.drill_buffer + rates.suction_per_tick * lift_ticks(rates, *front, lift_height) as usize;
-                    let room = if *turning { capacity.saturating_sub(buffer.len() + *lift_held) } else { 0 };
+                    let room = if *turning { usize::MAX.saturating_sub(buffer.len().saturating_add(*lift_held)) } else { 0 };
                     // Nowhere to put matter: the whole rig waits, it does not even grind.
                     if room == 0 {
                         *status = DrillStatus::Backed;

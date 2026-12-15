@@ -398,7 +398,7 @@ impl ExcavatorRig {
         let pitch = Quat::from_rotation_arc(source.normalize(), dest.normalize());
         let turn = |q| yaw * q * yaw.inverse();
         model.pose_tweak = Some(Arc::new(PoseTweak {
-            turns: vec![(self.turret, yaw), (self.arm, turn(pitch)), (self.wheel, turn(Quat::from_rotation_x(spin)))],
+            turns: vec![(self.turret, yaw), (self.arm, turn(pitch)), (self.wheel, turn(Quat::from_rotation_x(-spin)))],
             shifts: vec![(self.extension, yaw * (dest - pitch * source))],
             ..Default::default()
         }));

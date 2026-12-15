@@ -1788,7 +1788,7 @@ pub fn draw(
         let total: u64 = drone.inventory.values().map(|&count| count as u64).sum();
         egui::Window::new("МУЛ — инвентарь").collapsible(false).resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(format!("Ресурсы: {total} / {capacity}"));
+                ui.label(if capacity == u32::MAX { format!("Ресурсы: {total} / ∞") } else { format!("Ресурсы: {total} / {capacity}") });
                 egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 140.0).max(100.0)).show(ui, |ui| {
                     ui.columns(2, |columns| {
                         let ui = &mut columns[0];

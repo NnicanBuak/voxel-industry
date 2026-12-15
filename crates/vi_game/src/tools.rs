@@ -1216,6 +1216,7 @@ impl Toolbelt {
     /// rotation, autolift, manual offset. Clearance is judged by the caller on the result.
     pub fn build_plan(&self, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<BuildPlan> {
         let Tool::Build(kind) = self.tool else { return None };
+        hit?;
         let length_m = self.length_m(kind);
         let mut aim = aim_building(world, kind, length_m, hit, eye, look, self.adjust);
         let mut snapped_to_building = false;
@@ -2230,6 +2231,18 @@ mod tests {
     use vi_world::test_util::moon_world;
 
     use super::*;
+
+    #[test]
+    fn construction_preview_requires_a_surface_hit() {
+        let world = moon_world(96);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = full_kit();
+        tools.select(Tool::Build(MachineKind::Drill));
+        let (eye, look) = stand(&world);
+        assert!(tools.build_plan(&world, &machines, None, eye, look).is_none());
+        let hit = aim_at(&world, eye, look, 10.0);
+        assert!(tools.build_plan(&world, &machines, hit.as_ref(), eye, look).is_some());
+    }
 
     #[test]
     fn cached_regional_surface_does_not_change_autolift() {

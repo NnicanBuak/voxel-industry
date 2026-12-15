@@ -777,7 +777,7 @@ fn blast_debris_lands_nearby_on_the_intact_moon_and_escapes_from_a_hollow_one() 
 }
 
 #[test]
-fn drill_stops_when_full_even_with_free_space_outside() {
+fn drill_keeps_working_beyond_its_old_buffer_limit() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
@@ -787,11 +787,12 @@ fn drill_stops_when_full_even_with_free_space_outside() {
         machines.tick(&mut world);
     }
     let status = machines.describe(&world, body).unwrap();
-    assert!(status.contains("Backed"), "{status}");
-    for _ in 0..60 {
-        machines.tick(&mut world);
-    }
-    assert_eq!(machines.describe(&world, body).unwrap(), status, "a backed-up rig must not keep digging");
+    assert!(!status.contains("Backed"), "{status}");
+    let before: u32 = machines.inventory_at(body).unwrap().output.values().sum();
+    assert!(before > 499);
+    for _ in 0..60 { machines.tick(&mut world); }
+    let after: u32 = machines.inventory_at(body).unwrap().output.values().sum();
+    assert!(after > before);
 }
 
 #[test]
@@ -1292,7 +1293,7 @@ fn matter_around(world: &VoxelWorld, centre: Vec3) -> (usize, usize) {
 }
 
 #[test]
-fn a_building_pushes_terrain_aside_instead_of_deleting_it() {
+fn a_building_preserves_solid_terrain_through_restore_and_removal() {
     let (mut world, mut machines, ground) = level_scene();
     let rock = world.materials().id("basalt").expect("basalt material");
     let (gx, gy, gz) = (ground.x.floor() as i32, ground.y.floor() as i32, ground.z.floor() as i32);
@@ -1310,9 +1311,14 @@ fn a_building_pushes_terrain_aside_instead_of_deleting_it() {
     let placed = machines.place_line_exact(&mut world, &spec);
     assert_eq!((placed.0.len(), placed.1), (1, None));
     let (solid_after, loose_after) = matter_around(&world, ground);
-    assert!(solid_after < solid_before, "buried rock has to leave the footprint");
-    assert!(loose_after > loose_before, "crushed rock lies beside the building");
-    assert_eq!(solid_after + loose_after, solid_before + loose_before, "no voxel may vanish");
+    assert_eq!((solid_after, loose_after), (solid_before, loose_before));
+    let inside = (ground - Vec3::Y * vox(0.25)).floor().as_ivec3();
+    assert_eq!(world.get(inside), rock);
+    let save = machines.save_state();
+    machines.restore_state(&mut world, save);
+    assert_eq!(world.get(inside), rock);
+    assert!(machines.remove_by_id(&mut world, placed.0[0]));
+    assert_eq!(world.get(inside), rock);
 }
 
 #[test]
