@@ -23,7 +23,7 @@ enum Paint {
     Trim,
     Accent,
     Glow,
-    Green,
+    BeaconGlow,
     Stick,
     Paper,
     Spark,
@@ -286,7 +286,7 @@ pub struct ToolPalette {
     trim: u32,
     accent: u32,
     glow: u32,
-    green: u32,
+    beacon_glow: u32,
     stick: u32,
     paper: u32,
     spark: u32,
@@ -449,7 +449,7 @@ impl ToolPalette {
             trim: id("player_trim", dark),
             accent,
             glow: id("glow", dark),
-            green: id("light_cube_green", id("glow", dark)),
+            beacon_glow: id("light_cube_white", dark),
             stick: id("dynamite", accent),
             paper: id("dynamite_paper", dark),
             spark: id("spark", accent),
@@ -467,7 +467,7 @@ impl ToolPalette {
             Paint::Trim => self.trim,
             Paint::Accent => self.accent,
             Paint::Glow => self.glow,
-            Paint::Green => self.green,
+            Paint::BeaconGlow => self.beacon_glow,
             Paint::Stick => self.stick,
             Paint::Paper => self.paper,
             Paint::Spark => self.spark,
@@ -703,16 +703,16 @@ fn beacon_parts(time: f32, warning: bool) -> [Part; 7] {
         let y = 0.95 + i as f32 * 1.44;
         let phase = (time * 0.75 - i as f32 / 3.0).rem_euclid(1.0);
         let paint = if warning && beacon_dim(-time) { Paint::Dark }
-            else if phase < 0.33 { if warning { Paint::Spark } else { Paint::Glow } }
-            else { Paint::Green };
+            else if phase < 0.33 { Paint::BeaconGlow }
+            else { Paint::Light };
         part([-2.47, y, -2.47], [2.47, y + 1.14, 2.47], paint)
     };
     [
-        part([-3.0, 0.0, -3.0], [3.0, 0.76, 3.0], Paint::Frame),
+        part([-3.0, 0.0, -3.0], [3.0, 0.76, 3.0], Paint::Dark),
         part([-2.27, 0.76, -2.27], [2.27, 5.24, 2.27], Paint::Dark),
         band(0), band(1), band(2),
         part([-3.0, 5.24, -3.0], [3.0, 5.84, 3.0], Paint::Metal),
-        part([-1.45, 5.84, -1.45], [1.45, 6.0, 1.45], if warning { Paint::Spark } else { Paint::Green }),
+        part([-1.45, 5.84, -1.45], [1.45, 6.0, 1.45], Paint::Light),
     ]
 }
 
