@@ -29,9 +29,11 @@ struct ModelOut {
     @location(4) color: vec4f,
     @location(5) tangent: vec4f,
     @location(6) @interpolate(flat) handedness: f32,
+    @location(7) local_position: vec3f,
 };
 @vertex fn vs_model(v: ModelVertex) -> ModelOut {
     var out: ModelOut;
+    out.local_position = v.position;
     out.world = (node.model * vec4f(v.position, 1.0)).xyz;
     out.position = frame.view_proj * vec4f(out.world - frame.cam_pos.xyz, 1.0);
     out.normal = (node.normal * vec4f(v.normal, 0.0)).xyz;
@@ -47,11 +49,20 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let normal_texel = textureSample(normal_map, normal_sampler, model_uv(v, material.uv.z));
     let ao_texel = textureSample(ao_map, ao_sampler, model_uv(v, material.uv.w));
     let emission_texel = textureSample(emission_map, emission_sampler, model_uv(v, u32(material.flags.x)));
-    let base = select(vec4f(1.0),base_texel, (material.switches.x & 1u) != 0u) * material.base * v.color;
+    var base = select(vec4f(1.0),base_texel, (material.switches.x & 1u) != 0u) * material.base * v.color;
     let mr = select(vec4f(1.0),mr_texel, (material.switches.x & 2u) != 0u);
     let nm = select(vec3f(0.0,0.0,1.0),normal_texel.xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
     let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
-    let emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
+    var emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
+    if (material.switches.w == 1u) {
+        let local = v.local_position * 7.0;
+        let cells = floor(local);
+        let detail = hash3f(vec3i(cells));
+        let phase = frame.resolution.z * 1.8 + detail.x * 2.4;
+        let pulse = 0.68 + 0.18 * sin(phase) + 0.14 * detail.y;
+        base = vec4f(base.rgb * pulse, base.a);
+        emission *= pulse;
+    }
     let is_front = front == (v.handedness > 0.0);
     let vertex_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);
     var n = vertex_normal;

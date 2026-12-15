@@ -17,6 +17,10 @@ fn is_emissive(name: &str) -> bool {
 
 /// GLB of a cube spanning -0.5..0.5 with flat normals and one PBR material.
 pub fn unit_box_glb(color: [f32; 3], emissive: bool) -> Vec<u8> {
+    named_unit_box_glb(color, emissive, false)
+}
+
+fn named_unit_box_glb(color: [f32; 3], emissive: bool, beacon: bool) -> Vec<u8> {
     const FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
         ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
         ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
@@ -42,8 +46,9 @@ pub fn unit_box_glb(color: [f32; 3], emissive: bool) -> Vec<u8> {
     for i in &indices { bin.extend(i.to_le_bytes()); }
     while bin.len() % 4 != 0 { bin.push(0); }
     let emission = if emissive { format!(r#","emissiveFactor":[{},{},{}]"#, color[0], color[1], color[2]) } else { String::new() };
+    let material_name = if beacon { "vi_beacon" } else { "vi_box" };
     let json = format!(
-        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"Box"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1],"metallicFactor":0,"roughnessFactor":1}}{emission}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{vertex_bytes},"byteStride":24,"target":34962}},{{"buffer":0,"byteOffset":{vertex_bytes},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"byteOffset":0,"componentType":5126,"count":24,"type":"VEC3","min":[-0.5,-0.5,-0.5],"max":[0.5,0.5,0.5]}},{{"bufferView":0,"byteOffset":12,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}}]}}"#,
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"Box"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"materials":[{{"name":"{material_name}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1],"metallicFactor":0,"roughnessFactor":1}}{emission}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{vertex_bytes},"byteStride":24,"target":34962}},{{"buffer":0,"byteOffset":{vertex_bytes},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"byteOffset":0,"componentType":5126,"count":24,"type":"VEC3","min":[-0.5,-0.5,-0.5],"max":[0.5,0.5,0.5]}},{{"bufferView":0,"byteOffset":12,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}}]}}"#,
         color[0], color[1], color[2], bin.len(), indices.len() * 2,
     );
     let mut json = json.into_bytes();
@@ -65,7 +70,7 @@ impl BoxModels {
     pub fn new(materials: &MaterialRegistry) -> Result<Self> {
         let mut cubes = vec![None; 256];
         for m in materials.iter().filter(|m| m.id != vi_core::AIR && !m.invisible) {
-            let glb = unit_box_glb(m.color, is_emissive(&m.name));
+            let glb = named_unit_box_glb(m.color, is_emissive(&m.name), m.name == "light_cube_green" || m.name == "light_cube_green_dim");
             cubes[m.id as usize] = Some(Arc::new(ModelAsset::from_slice(&glb)?));
         }
         Ok(Self { cubes })

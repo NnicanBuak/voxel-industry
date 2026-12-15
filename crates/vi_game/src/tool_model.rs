@@ -666,7 +666,7 @@ pub fn beacon_dim(seconds: f32) -> bool {
 }
 
 fn beacon_parts(time: f32, warning: bool) -> [Part; 1] {
-    let bright = (time * 1.8).sin() > 0.0 && !(warning && beacon_dim(-time));
+    let bright = !(warning && beacon_dim(-time));
     [part([-3.0, 0.0, -3.0], [3.0, 6.0, 3.0], if bright { Paint::BeaconGlow } else { Paint::GreenDim })]
 }
 
@@ -771,7 +771,7 @@ mod tests {
         assert!(!beacon_dim(14.6));
         let a = beacon_parts(0.0, false);
         let b = beacon_parts(0.5, false);
-        assert!(a.iter().zip(b).any(|(x, y)| x.paint != y.paint));
+        assert_eq!(a[0].paint, b[0].paint);
         assert!(beacon_parts(-14.1, true).iter().all(|p| p.paint == Paint::GreenDim));
     }
 

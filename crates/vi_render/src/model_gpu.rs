@@ -765,7 +765,7 @@ impl ModelRenderer {
             ],
             controls: [0.0; 4],
             lighting: [0.0; 4],
-            switches: [0, 0, normal.is_some() as u32, 0],
+            switches: [0, 0, normal.is_some() as u32, u32::from(m.name() == Some("vi_beacon"))],
         };
         apply_settings(&mut uniform, self.settings);
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1083,7 +1083,7 @@ pub(crate) fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings
             .fold(0, |a, (i, &b)| a | ((b as u32) << i)),
         s.debug_view,
         m.switches[2], // actual normal-map presence, independent of debug switches
-        0,
+        m.switches[3], // immutable generated beacon material tag
     ];
 }
 
