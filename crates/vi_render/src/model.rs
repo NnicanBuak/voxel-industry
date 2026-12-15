@@ -1065,12 +1065,20 @@ pub struct BuildFx {
 }
 
 impl BuildFx {
+    /// Marks an instance as an invalid placement preview without cutting its geometry.
+    pub fn invalid_preview() -> Self {
+        Self { progress: 0.0, base: Vec3::ZERO, up: Vec3::Y, height: -1.0 }
+    }
+
     /// Progress at which the scan plane reaches the top (`BUILD_SCAN_END` in `model_build.wgsl`);
     /// the rest is the finish flash.
     pub const SCAN_END: f32 = 0.9;
 
     /// Layout of `ModelTransform::build` and `build_plane` in `model_build.wgsl`.
     pub fn uniform(&self) -> [[f32; 4]; 2] {
+        if self.height < 0.0 {
+            return [[0.0, -1.0, 0.0, -1.0], [0.0; 4]];
+        }
         let up = self.up.normalize_or(Vec3::Y);
         [[self.progress.clamp(0.0, 1.0), self.height.max(1.0), 0.0, 1.0], [up.x, up.y, up.z, up.dot(self.base)]]
     }
