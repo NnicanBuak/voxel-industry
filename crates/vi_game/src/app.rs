@@ -310,6 +310,20 @@ fn run_with(
 
 /// Starts a fresh copy of the game with the same arguments, minus `--backend`: the API
 /// comes from the settings file that was just saved.
+#[cfg(any(debug_assertions, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ChatEnter { Open, Suppress, Forward }
+
+#[cfg(any(debug_assertions, test))]
+fn chat_enter_route(open: bool, can_open: bool, pressed: bool, repeat: bool, synthetic: bool) -> ChatEnter {
+    if repeat || synthetic {
+        if open { return ChatEnter::Suppress; }
+        return ChatEnter::Forward;
+    }
+    if !open && can_open && pressed { return ChatEnter::Open; }
+    ChatEnter::Forward
+}
+
 /// Whether a build with `debug_build` set handles the debug hotkeys (command console).
 pub(crate) const fn debug_hotkeys_allowed(debug_build: bool) -> bool {
     debug_build
@@ -1590,12 +1604,7 @@ impl App {
         }
         self.hud.debug_view = self.debug_view.name();
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();
-        let mut raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-        #[cfg(debug_assertions)]
-        if self.console.open && self.console.just_opened {
-            raw_input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, .. }));
-            self.console.just_opened = false;
-        }
+        let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
         self.hud.upload_detail = upload;
         self.hud.ranges = gfx.renderer.as_ref().map(VoxelRenderer::range_report).unwrap_or_default();
@@ -1928,6 +1937,25 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        #[cfg(debug_assertions)]
+        if let WindowEvent::KeyboardInput { event: key, is_synthetic, .. } = &event {
+            if key.physical_key == PhysicalKey::Code(KeyCode::Enter) {
+                let can_open = self.focused && self.grabbed && !self.replaying()
+                    && !self.game.menu_open() && !self.graphics_menu_open && !self.recordings.open
+                    && !self.worldgen.open && !self.main_menu.as_ref().is_some_and(|menu| menu.active);
+                match chat_enter_route(self.console.open, can_open, key.state == ElementState::Pressed, key.repeat, *is_synthetic) {
+                    ChatEnter::Open => {
+                        self.console.open = true;
+                        self.reset_frame_input();
+                        self.game.release_remove();
+                        self.set_grab(false);
+                        return;
+                    }
+                    ChatEnter::Suppress => return,
+                    ChatEnter::Forward => {}
+                }
+            }
+        }
         let Some(gfx) = &mut self.gfx else { return };
         let egui_response = gfx.egui_state.on_window_event(&gfx.window, &event);
         let egui_wants_pointer = gfx.egui_ctx.egui_wants_pointer_input();
@@ -1993,16 +2021,6 @@ impl ApplicationHandler for App {
                         if self.console.open && code == KeyCode::Escape {
                             self.console.cancel();
                             self.set_grab(self.focused && !self.game.menu_open());
-                            return;
-                        }
-                        if code == KeyCode::Enter && self.grabbed && !self.game.menu_open() && !self.graphics_menu_open && !self.recordings.open
-                            && !self.worldgen.open && !self.main_menu.as_ref().is_some_and(|menu| menu.active)
-                        {
-                            self.console.open = true;
-                            self.console.just_opened = true;
-                            self.reset_frame_input();
-                            self.game.release_remove();
-                            self.set_grab(false);
                             return;
                         }
                     }
@@ -2232,5 +2250,18 @@ mod input_tests {
         keys.clear();
         assert!(!keys.contains(&KeyCode::KeyD));
         assert!(keys.movement_timing(start + Duration::from_millis(204)).right.is_infinite());
+    }
+}
+
+#[cfg(test)]
+mod chat_input_tests {
+    use super::*;
+    #[test]
+    fn opening_enter_is_suppressed_and_subsequent_submit_is_forwarded_once() {
+        assert_eq!(chat_enter_route(false, true, true, false, false), ChatEnter::Open);
+        assert_eq!(chat_enter_route(true, false, true, true, false), ChatEnter::Suppress);
+        assert_eq!(chat_enter_route(true, false, true, false, true), ChatEnter::Suppress);
+        assert_eq!(chat_enter_route(true, false, true, false, false), ChatEnter::Forward);
+        assert_eq!(chat_enter_route(false, false, true, false, false), ChatEnter::Forward);
     }
 }

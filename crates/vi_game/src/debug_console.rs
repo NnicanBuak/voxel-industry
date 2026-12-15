@@ -120,7 +120,6 @@ fn spawn_rotation(up: Vec3) -> glam::Quat {
 #[derive(Default)]
 pub(crate) struct Console {
     pub open: bool,
-    pub just_opened: bool,
     input: String,
     history: VecDeque<String>,
     history_index: Option<usize>,
