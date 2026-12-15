@@ -32,6 +32,12 @@ Do not create all roles for every task. A localized change may be completed dire
 
 Give each subagent only the goal, relevant files/contracts, criterion IDs, permitted scope and expected concise evidence. Wait for results using the client's native wait mechanism; no repeated polling or duplicate scans. Keep raw logs out of the main context. Run scripts directly instead of spawning an agent for deterministic work. If limits interrupt execution, persist remaining criteria and the candidate branch; resume the same task after restart, not a new task.
 
+- Start with the relevant section of [code-map.md](code-map.md). Locate symbols with `rg -n`, use `rg -l` for paths, and read bounded ranges. Reuse earlier findings. Expand the search only when a dependency or failing check calls for it.
+- Start independently scoped work with a fresh agent context when supported. Keep shared rules in AGENTS.md and this workflow. Pass the current task and links to the relevant contracts in the prompt. After a context reset, recover from the task ledger and candidate revision.
+- Batch related edits before running focused checks. Keep diagnostics in a temporary log and return the failing excerpts, final counts and log path. For visual acceptance, capture the smallest representative scene and send one or two decisive images to the coordinator. Keep additional captures available by path.
+- Use 60–150 tool calls as a planning range for substantial agent tasks. Around 200 calls, or when the next coherent step risks exceeding the available context, reassess scope and hand off a verified checkpoint if needed. These are review points; task acceptance still follows the completion gate.
+- Run `python scripts/codex_stats.py --since YYYY-MM-DD` to establish a baseline. Compare batches of 5–10 similarly scoped agents and track acceptance separately in the ledger. Compare the coordinator, implementation agents and automatic review separately. Use total and uncached input, median and peak input per response, and calls and exploration before the first edit. Cache hits count toward input volume. The logs do not establish monetary cost.
+
 ## Completion gate
 
 The coordinator owns the single active task in .codex/progress.json. Commit the task definition before implementation in its task branch; retain the branch across sessions. Backlog entries are unassigned ideas or deferred work, not accepted features. Do not silently turn unfinished mandatory criteria into backlog entries.
