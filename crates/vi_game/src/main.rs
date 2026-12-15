@@ -7,7 +7,7 @@ mod args;
 mod bevy_render;
 #[cfg(any(debug_assertions, test))]
 mod cataclysm;
-mod vibrations;
+mod sound_events;
 mod vfx;
 mod blast;
 mod body_rig;

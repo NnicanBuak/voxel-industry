@@ -1,7 +1,7 @@
 //! Captions share playback signals; arrows follow world sources as the view turns.
 use egui::{Align2, Color32, RichText};
 use glam::Vec3;
-use crate::{game::Game, tools::Tool, vibrations::Vibrations};
+use crate::{game::Game, tools::Tool, sound_events::SoundEvents};
 
 const LIFETIME: f32 = 2.5;
 const MAX_ROWS: usize = 8;
@@ -20,7 +20,7 @@ impl Captions {
         }
     }
 
-    pub fn update(&mut self, game: &Game, sound: &Vibrations, moving: bool, active: bool, dt: f32) {
+    pub fn update(&mut self, game: &Game, sound: &SoundEvents, moving: bool, active: bool, dt: f32) {
         if !active || game.graphics.sound_volume <= 0.0 { self.rows.clear(); return; }
         for row in &mut self.rows { row.remaining -= dt.max(0.0); }
         self.rows.retain(|row| row.remaining > 0.0);

@@ -98,12 +98,12 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/scene_ecs.rs`
 - `crates/vi_game/src/sim_worker.rs`
 - `crates/vi_game/src/sound_captions.rs`
+- `crates/vi_game/src/sound_events.rs`
 - `crates/vi_game/src/suction.rs`
 - `crates/vi_game/src/tool_model.rs`
 - `crates/vi_game/src/tools.rs`
 - `crates/vi_game/src/tutorial.rs`
 - `crates/vi_game/src/vfx.rs`
-- `crates/vi_game/src/vibrations.rs`
 - `crates/vi_game/src/warmup.rs`
 - `crates/vi_game/src/worldgen.rs`
 - `crates/vi_machines/Cargo.toml`

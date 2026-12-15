@@ -11,10 +11,17 @@ pub struct SuitAudio {
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
-    vibrations: [SpatialSink; 7],
-    tracker: crate::vibrations::Tracker,
-    mix: crate::vibrations::Mix,
+    sound_events: [SpatialSink; 7],
+    tracker: crate::sound_events::Tracker,
+    mix: crate::sound_events::Mix,
     impact_position: Option<glam::Vec3>,
+    footsteps: Sink,
+    impacts: Sink,
+    step_timer: f32,
+    sound_seed: u32,
+    room_timer: f32,
+    echo_delay: f32,
+    echo_gain: f32,
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
     _stream: OutputStream,
 }
@@ -49,7 +56,7 @@ impl SuitAudio {
         movement.set_volume(0.0);
         breathing.append(breathing_source.repeat_infinite());
         movement.append(movement_source.repeat_infinite());
-        let vibrations = [
+        let sound_events = [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
@@ -64,26 +71,62 @@ impl SuitAudio {
             sink.pause();
             sink
         });
-        log::info!("default suit breathing and movement loops ready");
-        Ok(Self { breathing, movement, movement_gain: 0.0, vibrations, tracker: Default::default(), mix: Default::default(), impact_position: None, _stream: stream })
+        let footsteps = Sink::connect_new(stream.mixer());
+        let impacts = Sink::connect_new(stream.mixer());
+        log::info!("spatial sound ready");
+        Ok(Self { breathing, movement, movement_gain: 0.0, sound_events, tracker: Default::default(), mix: Default::default(), impact_position: None, footsteps, impacts, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, echo_delay: 0.0, echo_gain: 0.0, _stream: stream })
     }
 
-    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::vibrations::Vibrations {
+    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::sound_events::SoundEvents {
         if !active {
             self.pause();
             return Default::default();
         }
-        self.breathing.set_volume(0.05625 * volume.clamp(0.0, 1.0));
+        let volume = volume.clamp(0.0, 1.0);
+        self.room_timer -= dt.max(0.0);
+        if self.room_timer <= 0.0 {
+            self.room_timer = 0.4;
+            let eye = game.player.eye(&game.world);
+            let scale = game.world.body().voxel_m();
+            let mut distances = Vec::new();
+            for dir in [glam::Vec3::X, glam::Vec3::NEG_X, glam::Vec3::Y, glam::Vec3::NEG_Y, glam::Vec3::Z, glam::Vec3::NEG_Z] {
+                let reach = 20.0 / scale;
+                let voxel = vi_world::raycast(&game.world, eye, dir, reach).map(|h| h.distance);
+                let model = game.machines.raycast_model(eye, dir, reach).map(|h| h.distance);
+                if let Some(distance) = voxel.into_iter().chain(model).min_by(f32::total_cmp) {
+                    distances.push(distance * scale);
+                }
+            }
+            if distances.len() >= 3 {
+                let distance = distances.iter().sum::<f32>() / distances.len() as f32;
+                self.echo_delay = (distance * 2.0 / 343.0).clamp(0.025, 0.12);
+                self.echo_gain = (distances.len() as f32 / 6.0 * 0.24).clamp(0.0, 0.24);
+            } else {
+                self.echo_gain = 0.0;
+            }
+        }
+        self.breathing.set_volume(0.05625 * volume);
         self.breathing.play();
         let signal = self.tracker.sample(game, primary, secondary, dt);
         let targets = self.mix.update(&signal, dt);
         if signal.positions[2].is_some() { self.impact_position = signal.positions[2]; }
-        self.vibrations[1].set_speed(self.mix.tool_rate);
+        self.sound_events[1].set_speed(self.mix.tool_rate);
+        self.step_timer -= dt.max(0.0);
+        if moving && game.player.grounded && self.step_timer <= 0.0 {
+            self.step_timer = 0.40 + (self.sound_seed % 5) as f32 * 0.012;
+            self.footsteps.append(make_transient(self.sound_seed, false, self.echo_delay, self.echo_gain).amplify(volume * 0.24));
+            self.sound_seed = self.sound_seed.wrapping_add(1);
+        }
+        if signal.tool_contact > 0.0 {
+            self.impacts.append(make_transient(self.sound_seed, true, self.echo_delay, self.echo_gain).amplify(volume * signal.tool_contact * 0.35));
+            self.sound_seed = self.sound_seed.wrapping_add(1);
+        }
         let listener = game.player.eye(&game.world);
         let forward = game.player.view_dir(&game.world);
         let up = game.player.up(&game.world);
         let right = forward.cross(up).normalize_or_zero();
-        for (index, (sink, gain)) in self.vibrations.iter().zip(targets).enumerate() {
+        for (index, (sink, gain)) in self.sound_events.iter().zip(targets).enumerate() {
+            if gain < 0.0001 { sink.set_volume(0.0); continue; }
             let mut transmission = 1.0;
             let position = if index == 2 { self.impact_position } else { signal.positions[index] };
             if let Some(position) = position {
@@ -91,8 +134,8 @@ impl SuitAudio {
                 let distance = delta.length();
                 if distance > 0.1 && distance * game.world.body().voxel_m() < 100.0 {
                     let direction = delta / distance;
-                    let reach = (distance - 0.5).max(0.0);
-                    if vi_world::raycast(&game.world, listener, direction, reach).is_some()
+                    let reach = (distance - 1.0 / game.world.body().voxel_m()).max(0.0);
+                    if vi_world::raycast_where(&game.world, listener, direction, reach, |_, material| !game.world.materials().is_granular(material)).is_some()
                         || game.machines.raycast_model(listener, direction, reach).is_some() {
                         transmission = 0.25;
                     }
@@ -120,12 +163,37 @@ impl SuitAudio {
     pub fn pause(&mut self) {
         self.breathing.pause();
         self.movement.pause();
-        for sink in &self.vibrations { sink.pause(); }
+        for sink in &self.sound_events { sink.pause(); }
         self.mix = Default::default();
-        for sink in &self.vibrations { sink.set_volume(0.0); }
+        for sink in &self.sound_events { sink.set_volume(0.0); }
         self.movement_gain = 0.0;
         self.movement.set_volume(0.0);
+        self.step_timer = 0.0;
+        self.footsteps.clear();
+        self.impacts.clear();
     }
+}
+
+/// A short filtered-noise transient with reflected copies computed outside the audio callback.
+fn make_transient(seed: u32, digging: bool, delay: f32, reflection: f32) -> SamplesBuffer {
+    let rate = 24_000u32;
+    let length = if digging { 2400 } else { 1900 };
+    let mut samples = vec![0.0f32; length + (rate as f32 * delay * 2.0) as usize + 1];
+    let mut rng = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let mut filtered = 0.0;
+    for i in 0..length {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = ((rng >> 8) as f32 / 8_388_608.0) - 1.0;
+        filtered += (noise - filtered) * if digging { 0.38 } else { 0.22 };
+        let t = i as f32 / length as f32;
+        let attack = (t * 35.0).min(1.0);
+        let body = filtered * attack * (1.0 - t).powi(3);
+        samples[i] += body;
+        let offset = (rate as f32 * delay) as usize;
+        samples[i + offset] += body * reflection;
+        samples[i + offset * 2] += body * reflection * reflection * 0.65;
+    }
+    SamplesBuffer::new(1, rate, samples)
 }
 
 #[cfg(test)]
@@ -133,7 +201,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vibration_assets_are_audible_and_decode() {
+    fn spatial_assets_are_audible_and_decode() {
         for bytes in [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
@@ -146,6 +214,17 @@ mod tests {
             let mut source = decode(bytes).unwrap();
             assert!(source.any(|sample| sample.abs() > 0.01));
         }
+    }
+
+    #[test]
+    fn procedural_transients_vary_and_have_reflection_tail() {
+        let dry: Vec<_> = make_transient(1, true, 0.1, 0.0).collect();
+        let other: Vec<_> = make_transient(2, true, 0.1, 0.0).collect();
+        let wet: Vec<_> = make_transient(1, true, 0.1, 0.3).collect();
+        assert_ne!(dry, other);
+        assert!(dry.iter().all(|sample| sample.is_finite()));
+        assert!(wet[2400..].iter().any(|sample| sample.abs() > 0.001));
+        assert!(dry[2400..].iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
