@@ -1922,8 +1922,9 @@ const LIGHT_UNKNOWN: u32 = 4096u;
 // the weight (0..1, w) that the window has at `p`: it fades out over the last cells of its border
 // and by the share of its eight cells whose light is not known yet. `unknown_dark` reads unknown
 // cells as unlit (the last cascade); otherwise they are left out so a coarser window fills in.
-fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: bool) -> vec4f {
-    if (origin.w == 0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+struct LightWindow { levels: vec4f, weight: f32 }
+fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: bool) -> LightWindow {
+    if (origin.w == 0) { return LightWindow(vec4f(1.0, 0.0, 0.0, 0.0), 0.0); }
     let log2n = u32(abs(origin.w));
     let n = i32(1u << log2n);
     let bp = p / cell - vec3f(0.5);
@@ -1933,10 +1934,10 @@ fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: boo
     let inside = min(min(rel.x, rel.y), rel.z);
     let outside = max(max(rel.x, rel.y), rel.z) - f32(n - 1);
     let fade = clamp(min(inside, -outside) / LIGHT_EDGE_FADE, 0.0, 1.0);
-    if (fade <= 0.0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+    if (fade <= 0.0) { return LightWindow(vec4f(1.0, 0.0, 0.0, 0.0), 0.0); }
     // light_params.z: the field holds glowing ore; otherwise the glow channel is not read.
     let glow_on = frame.light_params.z > 0.5;
-    var acc = vec3f(0.0);
+    var acc = vec4f(0.0);
     var known = 0.0;
     for (var k = 0u; k < 8u; k++) {
         let o = vec3i(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
@@ -1948,11 +1949,11 @@ fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: boo
             continue;
         }
         known += w;
-        acc += vec3f(f32(v & 15u), f32((v >> 4u) & 15u), select(0.0, f32((v >> 8u) & 15u), glow_on)) * w;
+        acc += vec4f(f32(v & 15u), f32((v >> 4u) & 15u), select(0.0, f32((v >> 8u) & 15u), glow_on), f32((v >> 13u) & 15u)) * w;
     }
-    if (known <= 0.0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+    if (known <= 0.0) { return LightWindow(vec4f(1.0, 0.0, 0.0, 0.0), 0.0); }
     let share = select(known, 1.0, unknown_dark);
-    return vec4f(acc / (15.0 * known), fade * share);
+    return LightWindow(acc / (15.0 * known), fade * share);
 }
 
 // Interpolated (sky, block) light of a world position, each 0..1. The brick window (0.8 m cells)
@@ -1961,13 +1962,15 @@ fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: boo
 // the legacy "open sky, no lamp" value (1, 0) applies, fading in over the last cells. Cells whose
 // light is still being computed never count as light: the fine window lets the cascade answer
 // there, and the cascade reads them as dark.
-fn light_levels3(p: vec3f) -> vec3f {
+fn light_levels4(p: vec3f) -> vec4f {
     let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
-    if (fine.w >= 1.0) { return fine.xyz; }
+    if (fine.weight >= 1.0) { return fine.levels; }
     let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE, true);
-    let outer = mix(vec3f(1.0, 0.0, 0.0), far.xyz, far.w);
-    return mix(outer, select(vec3f(1.0, 0.0, 0.0), fine.xyz, fine.w > 0.0), fine.w);
+    let fallback = vec4f(1.0, 0.0, 0.0, 0.0);
+    let outer = mix(fallback, far.levels, far.weight);
+    return mix(outer, select(fallback, fine.levels, fine.weight > 0.0), fine.weight);
 }
+fn light_levels3(p: vec3f) -> vec3f { return light_levels4(p).xyz; }
 
 // (sky, block) part of `light_levels3`.
 fn light_levels(p: vec3f) -> vec2f {
@@ -2054,7 +2057,7 @@ fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
         // the fine window holds no finished light: where it does, a cave must keep its dark level.
         let proof = surface_sky_probe(cell);
         let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
-        sky_probe_open = proof == 1u || (proof == 2u && fine.w < 1.0);
+        sky_probe_open = proof == 1u || (proof == 2u && fine.weight < 1.0);
     }
     return select(sky, 1.0, sky_probe_open);
 }
@@ -2071,10 +2074,10 @@ fn sun_sky_access(p: vec3f) -> f32 {
 // so the fog never turns black while light streams in. Known sealed rock and caves stay 0.
 fn fog_sky_access(p: vec3f) -> f32 {
     let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
-    if (fine.w >= 1.0) { return light_curve(fine.x); }
+    if (fine.weight >= 1.0) { return light_curve(fine.levels.x); }
     let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE, false);
-    let outer = mix(1.0, far.x, far.w);
-    return light_curve(mix(outer, select(1.0, fine.x, fine.w > 0.0), fine.w));
+    let outer = mix(1.0, far.levels.x, far.weight);
+    return light_curve(mix(outer, select(1.0, fine.levels.x, fine.weight > 0.0), fine.weight));
 }
 
 // Brightness of a light level: roughly Minecraft's 0.75^(15 - level), 1 at full level.
@@ -2157,7 +2160,8 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     let hemi = 0.55 + 0.45 * dot(n, up);
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
     // Lamps add warm block light. The faint cave floor is a separate layer: `cave_ambient_lift`.
-    let levels3 = light_levels3(p);
+    let levels4 = light_levels4(p);
+    let levels3 = levels4.xyz;
     var block_level = levels3.y;
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
     if ((flags & 1u) != 0u) { block_level = smooth_flash_level(p, block_level); }
@@ -2170,7 +2174,8 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     c.sky_ambient = SKY_FILL_COLOR * hemi * day * ambient_scale * c.sky_visibility
         + NIGHT_FILL_COLOR * mix(AMBIENT_FLOOR, 1.0, c.sky_visibility)
         + earth_light(up) * max(dot(n, frame.earth_dir.xyz), 0.0) * c.sky_visibility;
-    let lamps = LAMP_COLOR * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
+    let green_level = levels4.w;
+    let lamps = vec3f(0.12, 1.0, 0.20) * frame.light_params.y * light_curve(green_level) * select(0.0, 1.0, green_level > 0.0) + LAMP_COLOR * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
         + saturate_color(ORE_LIGHT_COLOR, EMISSIVE_SATURATION) * (1.0 / 0.48) * ORE_FIELD_GAIN * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;

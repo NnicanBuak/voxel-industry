@@ -495,3 +495,26 @@ fn unclassified_bricks_are_never_sampled_as_light() {
     assert_eq!(at(&out, new_x, 12) & 15, 15, "open sky above the ground");
     assert!(out.iter().all(|&v| v as u32 & UNKNOWN_SAMPLE == 0 || v as u32 == UNKNOWN_SAMPLE));
 }
+
+#[test]
+fn green_beacon_propagates_independently_and_is_removed() {
+    let scene = Scene::new();
+    let mut field = settled(&scene, 32, CENTER);
+    let point = IVec3::new(16, 11, 16);
+    field.set_emitters(&[(point, 8)]);
+    field.set_green_emitters(&[(point, 13)]);
+    field.update(&scene, usize::MAX);
+    let nearby = point + IVec3::X;
+    let i = field.index(nearby);
+    assert_eq!(field.level[BLOCK][i], 7);
+    assert_eq!(field.level[GREEN][i], 12);
+    let mut slab = Vec::new();
+    field.slab_samples(nearby.z.rem_euclid(32) as usize, &mut slab);
+    let sample = slab[(nearby.x.rem_euclid(32) + nearby.y.rem_euclid(32) * 32) as usize] as u32;
+    assert_eq!((sample >> 13) & 15, 12);
+    assert_eq!(sample & UNKNOWN_SAMPLE, 0);
+    field.set_green_emitters(&[]);
+    field.update(&scene, usize::MAX);
+    assert_eq!(field.level[GREEN][i], 0);
+    assert_eq!(field.level[BLOCK][i], 7);
+}

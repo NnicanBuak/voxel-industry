@@ -12,7 +12,7 @@ use crate::{ModelAsset, ModelInstance, ObjectInstance};
 
 /// Materials the object shader draws with emission.
 fn is_emissive(name: &str) -> bool {
-    matches!(name, "glow" | "spark" | "tool_marker" | "rail_error" | "light_cube_green" | "light_cube_white")
+    matches!(name, "glow" | "spark" | "tool_marker" | "rail_error" | "light_cube_green" | "light_cube_green_dim" | "light_cube_white")
 }
 
 /// GLB of a cube spanning -0.5..0.5 with flat normals and one PBR material.

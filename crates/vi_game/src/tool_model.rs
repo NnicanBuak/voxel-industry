@@ -24,6 +24,7 @@ enum Paint {
     Accent,
     Glow,
     BeaconGlow,
+    GreenDim,
     Stick,
     Paper,
     Spark,
@@ -257,6 +258,7 @@ pub struct ToolPalette {
     accent: u32,
     glow: u32,
     beacon_glow: u32,
+    green_dim: u32,
     stick: u32,
     paper: u32,
     spark: u32,
@@ -419,7 +421,8 @@ impl ToolPalette {
             trim: id("player_trim", dark),
             accent,
             glow: id("glow", dark),
-            beacon_glow: id("light_cube_white", dark),
+            beacon_glow: id("light_cube_green", dark),
+            green_dim: id("light_cube_green_dim", dark),
             stick: id("dynamite", accent),
             paper: id("dynamite_paper", dark),
             spark: id("spark", accent),
@@ -438,6 +441,7 @@ impl ToolPalette {
             Paint::Accent => self.accent,
             Paint::Glow => self.glow,
             Paint::BeaconGlow => self.beacon_glow,
+            Paint::GreenDim => self.green_dim,
             Paint::Stick => self.stick,
             Paint::Paper => self.paper,
             Paint::Spark => self.spark,
@@ -661,22 +665,9 @@ pub fn beacon_dim(seconds: f32) -> bool {
     seconds <= 15.0 && seconds.rem_euclid(1.0) < 0.25
 }
 
-fn beacon_parts(time: f32, warning: bool) -> [Part; 7] {
-    let band = |i: usize| {
-        let y = 0.95 + i as f32 * 1.44;
-        let phase = (time * 0.75 - i as f32 / 3.0).rem_euclid(1.0);
-        let paint = if warning && beacon_dim(-time) { Paint::Dark }
-            else if phase < 0.33 { Paint::BeaconGlow }
-            else { Paint::Light };
-        part([-2.47, y, -2.47], [2.47, y + 1.14, 2.47], paint)
-    };
-    [
-        part([-3.0, 0.0, -3.0], [3.0, 0.76, 3.0], Paint::Dark),
-        part([-2.27, 0.76, -2.27], [2.27, 5.24, 2.27], Paint::Dark),
-        band(0), band(1), band(2),
-        part([-3.0, 5.24, -3.0], [3.0, 5.84, 3.0], Paint::Metal),
-        part([-1.45, 5.84, -1.45], [1.45, 6.0, 1.45], Paint::Light),
-    ]
+fn beacon_parts(time: f32, warning: bool) -> [Part; 1] {
+    let bright = (time * 1.8).sin() > 0.0 && !(warning && beacon_dim(-time));
+    [part([-3.0, 0.0, -3.0], [3.0, 6.0, 3.0], if bright { Paint::BeaconGlow } else { Paint::GreenDim })]
 }
 
 /// Parts of the held tool in model voxels, including the ones that show its state.
@@ -781,7 +772,7 @@ mod tests {
         let a = beacon_parts(0.0, false);
         let b = beacon_parts(0.5, false);
         assert!(a.iter().zip(b).any(|(x, y)| x.paint != y.paint));
-        assert!(beacon_parts(-14.1, true)[2..5].iter().all(|p| p.paint == Paint::Dark));
+        assert!(beacon_parts(-14.1, true).iter().all(|p| p.paint == Paint::GreenDim));
     }
 
     #[test]

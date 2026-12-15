@@ -218,4 +218,6 @@
      density: 1.0, color: (1.0, 0.68, 0.08)),
     (name: "light_cube_white", display_name: "Light cube", state: Machine,
      density: 1.0, color: (0.85, 0.85, 0.85)),
+    (name: "light_cube_green_dim", display_name: "Dim green light", state: Machine,
+     density: 1.0, color: (0.015, 0.27, 0.025)),
 ]

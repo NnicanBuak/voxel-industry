@@ -80,7 +80,8 @@ const SKY: usize = 0;
 const BLOCK: usize = 1;
 /// Light of glowing ore: its own channel so the shader can tint it with the ore colour.
 const GLOW: usize = 2;
-const CHANNELS: [usize; 3] = [SKY, BLOCK, GLOW];
+const GREEN: usize = 3;
+const CHANNELS: [usize; 4] = [SKY, BLOCK, GLOW, GREEN];
 
 struct FillJob {
     lo: IVec3,
@@ -103,14 +104,15 @@ pub struct LightField {
     mask: i32,
     origin: IVec3,
     kind: Vec<u8>,
-    level: [Vec<u8>; 3],
+    level: [Vec<u8>; 4],
     /// Static block-light emission of an open brick, from `LightSource::glow`.
     glow: Vec<u8>,
     /// Number of bricks with a non-zero `glow`; lets the renderer skip the glow channel.
     glowing: usize,
     emitters: Vec<(IVec3, u8)>,
-    removals: [VecDeque<(IVec3, u8)>; 3],
-    additions: [VecDeque<IVec3>; 3],
+    green_emitters: Vec<(IVec3, u8)>,
+    removals: [VecDeque<(IVec3, u8)>; 4],
+    additions: [VecDeque<IVec3>; 4],
     refresh: Vec<IVec3>,
     refresh_queued: Vec<bool>,
     fills: Vec<FillJob>,
@@ -130,12 +132,13 @@ impl LightField {
             mask: size - 1,
             origin: IVec3::ZERO,
             kind: vec![UNKNOWN; volume],
-            level: [vec![0; volume], vec![0; volume], vec![0; volume]],
+            level: [vec![0; volume], vec![0; volume], vec![0; volume], vec![0; volume]],
             glow: vec![0; volume],
             glowing: 0,
             emitters: Vec::new(),
-            removals: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
-            additions: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            green_emitters: Vec::new(),
+            removals: [VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            additions: [VecDeque::new(), VecDeque::new(), VecDeque::new(), VecDeque::new()],
             refresh: Vec::new(),
             refresh_queued: vec![false; volume],
             fills: Vec::new(),
@@ -272,6 +275,7 @@ impl LightField {
                     self.level[SKY][i] = 0;
                     self.level[BLOCK][i] = 0;
                     self.level[GLOW][i] = 0;
+                    self.level[GREEN][i] = 0;
                     self.set_glow(i, 0);
                     self.refresh_queued[i] = false;
                 }
@@ -295,34 +299,36 @@ impl LightField {
 
     /// Replaces the set of dynamic emitters (brick, level 1..=15). Unchanged emitters cost nothing.
     pub fn set_emitters(&mut self, emitters: &[(IVec3, u8)]) {
-        let old = std::mem::take(&mut self.emitters);
-        let wanted: Vec<(IVec3, u8)> =
-            emitters.iter().map(|&(b, l)| (b, l.min(MAX_LIGHT))).filter(|&(_, l)| l > 0).collect();
+        self.set_channel_emitters(BLOCK, emitters);
+    }
+
+    pub fn set_green_emitters(&mut self, emitters: &[(IVec3, u8)]) {
+        self.set_channel_emitters(GREEN, emitters);
+    }
+
+    fn set_channel_emitters(&mut self, channel: usize, emitters: &[(IVec3, u8)]) {
+        let old = if channel == BLOCK { std::mem::take(&mut self.emitters) } else { std::mem::take(&mut self.green_emitters) };
+        let wanted: Vec<(IVec3, u8)> = emitters.iter().map(|&(b, l)| (b, l.min(MAX_LIGHT))).filter(|&(_, l)| l > 0).collect();
         for &(b, l) in &old {
-            if wanted.contains(&(b, l)) || !self.contains(b) {
-                continue;
-            }
+            if wanted.contains(&(b, l)) || !self.contains(b) { continue; }
             let i = self.index(b);
-            let current = self.level[BLOCK][i];
+            let current = self.level[channel][i];
             if current > 0 {
-                self.level[BLOCK][i] = 0;
+                self.level[channel][i] = 0;
                 self.mark(b);
-                self.removals[BLOCK].push_back((b, current));
+                self.removals[channel].push_back((b, current));
             }
         }
-        self.emitters = wanted;
-        for k in 0..self.emitters.len() {
-            let (b, l) = self.emitters[k];
-            if !self.contains(b) || old.contains(&(b, l)) {
-                continue;
-            }
+        for &(b, l) in &wanted {
+            if !self.contains(b) || old.contains(&(b, l)) { continue; }
             let i = self.index(b);
-            if self.level[BLOCK][i] < l {
-                self.level[BLOCK][i] = l;
+            if self.level[channel][i] < l {
+                self.level[channel][i] = l;
                 self.mark(b);
-                self.additions[BLOCK].push_back(b);
+                self.additions[channel].push_back(b);
             }
         }
+        if channel == BLOCK { self.emitters = wanted; } else { self.green_emitters = wanted; }
     }
 
     fn set_glow(&mut self, i: usize, glow: u8) {
@@ -344,6 +350,8 @@ impl LightField {
             if src.sky_exposed(b) { MAX_LIGHT } else { 0 }
         } else if ch == BLOCK {
             self.emitter_at(b)
+        } else if ch == GREEN {
+            self.green_emitters.iter().filter(|e| e.0 == b).map(|e| e.1).max().unwrap_or(0)
         } else {
             self.glow[self.index(b)]
         }
@@ -417,6 +425,8 @@ impl LightField {
                     self.removals[ch].push_back((b, l));
                 }
             }
+            let green = self.source_level(GREEN, b, src);
+            if green > 0 { self.level[GREEN][i] = green; self.additions[GREEN].push_back(b); }
             let e = self.emitter_at(b);
             if e > 0 {
                 self.level[BLOCK][i] = e;
@@ -594,9 +604,10 @@ impl LightField {
                 let i = self.index(b);
                 let packed: u32 = match self.kind[i] {
                     UNKNOWN => UNKNOWN_SAMPLE,
-                    OPEN => self.level[SKY][i] as u32 | (self.level[BLOCK][i] as u32) << 4 | (self.level[GLOW][i] as u32) << 8,
+                    OPEN => self.level[SKY][i] as u32 | (self.level[BLOCK][i] as u32) << 4 | (self.level[GLOW][i] as u32) << 8 | (self.level[GREEN][i] as u32) << 13,
                     _ => {
                         let (mut sky, mut block, mut glow) = (self.level[SKY][i], self.level[BLOCK][i], self.level[GLOW][i]);
+                        let mut green = self.level[GREEN][i];
                         let mut touches_open = false;
                         for d in DIRS {
                             let m = b + d;
@@ -605,6 +616,7 @@ impl LightField {
                                 sky = sky.max(self.level[SKY][self.index(m)]);
                                 block = block.max(self.level[BLOCK][self.index(m)]);
                                 glow = glow.max(self.level[GLOW][self.index(m)]);
+                                green = green.max(self.level[GREEN][self.index(m)]);
                             }
                         }
                         if !touches_open {
@@ -612,12 +624,13 @@ impl LightField {
                             // of opaque neighbours that touch open air, so unloaded cave chunks
                             // blend into the surrounding cave shading instead of going black.
                             // Deep rock stays unseen, so it costs nothing visible.
-                            let (s, bl, g) = self.borrowed_light(b);
+                            let (s, bl, g, gr) = self.borrowed_light(b);
+                            green = green.max(gr);
                             sky = sky.max(s);
                             block = block.max(bl);
                             glow = glow.max(g);
                         }
-                        sky as u32 | (block as u32) << 4 | (glow as u32) << 8
+                        sky as u32 | (block as u32) << 4 | (glow as u32) << 8 | (green as u32) << 13
                     }
                 };
                 out.push(packed as f32);
@@ -627,8 +640,8 @@ impl LightField {
 
     /// Brightest (sky, block, glow) light, each reduced by `BORROW_FALL_OFF`, that opaque
     /// neighbours of `b` receive from open bricks next to them.
-    fn borrowed_light(&self, b: IVec3) -> (u8, u8, u8) {
-        let mut best = (0u8, 0u8, 0u8);
+    fn borrowed_light(&self, b: IVec3) -> (u8, u8, u8, u8) {
+        let mut best = (0u8, 0u8, 0u8, 0u8);
         for d in DIRS {
             let m = b + d;
             if !self.contains(m) || self.kind[self.index(m)] != OPAQUE {
@@ -643,6 +656,7 @@ impl LightField {
                 best.0 = best.0.max(self.level[SKY][j].saturating_sub(BORROW_FALL_OFF));
                 best.1 = best.1.max(self.level[BLOCK][j].saturating_sub(BORROW_FALL_OFF));
                 best.2 = best.2.max(self.level[GLOW][j].saturating_sub(BORROW_FALL_OFF));
+                best.3 = best.3.max(self.level[GREEN][j].saturating_sub(BORROW_FALL_OFF));
             }
         }
         best

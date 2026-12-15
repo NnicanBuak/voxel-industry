@@ -2872,9 +2872,9 @@ impl VoxelRenderer {
             }
         }
         let mode = self.dynamic_light.effective(self.subvoxel_light);
-        let mut emitters = mode.emitters(light.flashlight, center);
-        emitters.extend_from_slice(&light.extra_emitters);
+        let emitters = mode.emitters(light.flashlight, center);
         light.field.set_emitters(&merge_emitters(emitters));
+        light.field.set_green_emitters(&merge_emitters(light.extra_emitters.clone()));
         let source = WorldLight::new(world, light.top_radius);
         let budget = std::time::Duration::from_secs_f32(LIGHT_BUDGET_MS / 1000.0);
         let mut ops = 0;
@@ -4766,7 +4766,7 @@ fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
 fn material_render_flag(material: &vi_core::Material) -> f32 {
     if material.invisible && material.id != vi_core::AIR {
         2.0
-    } else if matches!(material.name.as_str(), "glow" | "spark" | "tool_marker" | "rail_error" | "light_cube_white") {
+    } else if matches!(material.name.as_str(), "glow" | "spark" | "tool_marker" | "rail_error" | "light_cube_white" | "light_cube_green" | "light_cube_green_dim") {
         1.0
     } else if material.name.starts_with("asteroid_rock") {
         // Objects shader tiles a 4x4-texel rock texture per voxel over it; the albedo stays the base colour.
