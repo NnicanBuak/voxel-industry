@@ -263,7 +263,7 @@ impl MainMenu {
         }
     }
 
-    #[cfg(feature = "eos")]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     pub fn update_lobby(&mut self, lobby: Option<LobbyView>) {
         if lobby.as_ref().is_none_or(|view| view.local_id != view.owner_id) {
             self.selecting_lobby_save = false;
