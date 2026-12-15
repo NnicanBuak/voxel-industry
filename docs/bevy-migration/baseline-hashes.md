@@ -80,6 +80,26 @@ HASH rail_200 tick=150 voxels=60090d44ba12ab91 granular=9f821f59dca4b9ef grains=
 HASH rail_200 tick=200 voxels=f65de5781c5f82cd granular=0fa4d7f20195b42e grains=dfe94d7dafabf334 body=fe09b5623bfe64e3 machines=a75ab6a263f2ffbf tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=dc5a666b507b58d0
 ```
 
+## Rules v7 reference
+
+Single-track carts transfer cargo without turnaround loops. Restoring just tick_rails and rail_cart_pose from v6 reproduced all non-machine subsystem hashes at every checkpoint. Rail machine state also drops automatic loops. Totals include the rules version.
+
+```text
+HASH scenario_90 tick=30 voxels=a51a9661ce2d38fc granular=f0d9df597d447a31 grains=1eeddb94483008b6 body=c259001e1f8da41c machines=3330b234f1d59ddf tools=a00fe8514cc91b65 meteors=8ab10b85cd895005 total=da39e800022f32cc
+HASH scenario_90 tick=60 voxels=23d50cf86ba6b723 granular=a57e53c1069a967e grains=1eeddb94483008b6 body=6e4a2a99576f439e machines=3c4eddbb1478d2d9 tools=150c39c12dcaf085 meteors=cdce56bdac710cf5 total=7f414ab6f660486c
+HASH scenario_90 tick=90 voxels=db456a1f873fb2fa granular=becb679830b96bb8 grains=1eeddb94483008b6 body=3eb599a600651575 machines=f70476712b45b0d8 tools=8547db45b67febb8 meteors=72a4ded2195365bb total=6d043dc58c79d195
+HASH scenario_budget7_60 tick=20 voxels=405ab24fdbc5e577 granular=a713fcbb84f1ed86 grains=1eeddb94483008b6 body=9d1b89e8ce57b565 machines=04e34cc97887ff05 tools=ee8ecf4ad42502b5 meteors=a68829a8a2d2ca72 total=10b66a147960ee75
+HASH scenario_budget7_60 tick=40 voxels=41392d436f5a02b3 granular=a26fd750bbe1edaf grains=1eeddb94483008b6 body=2a113a041c1548a1 machines=f75855048353ce75 tools=356659ac16a132f5 meteors=1f80a543d4dfda57 total=17d3e65e45e2931a
+HASH scenario_budget7_60 tick=60 voxels=3326fd3a1c3d0392 granular=3ea1ecb6aa9e0ed7 grains=1eeddb94483008b6 body=8ad20bd297e66f12 machines=0e530839fd57fda2 tools=c5141a34c5b8c3db meteors=cdce56bdac710cf5 total=b91bfc8015224695
+HASH throw_45 tick=15 voxels=b0eb653f3ac01daa granular=4ef1fd092f2899cf grains=1eeddb94483008b6 body=511fffc4ffdbfe31 machines=bbf45fcb4d851a2c tools=6ed825d09696341f meteors=c96b246aec10dfd7 total=4766910f03eea752
+HASH throw_45 tick=30 voxels=a51a9661ce2d38fc granular=f0d9df597d447a31 grains=1eeddb94483008b6 body=c259001e1f8da41c machines=3330b234f1d59ddf tools=a00fe8514cc91b65 meteors=8ab10b85cd895005 total=da39e800022f32cc
+HASH throw_45 tick=45 voxels=65eaec19dcea3645 granular=b9953f05b57a70f7 grains=1eeddb94483008b6 body=80b538005702fe01 machines=d25733fa7344b0e8 tools=2bba16d69277e41c meteors=b5edba8ab8c057e9 total=cc33bacdd04d1f28
+HASH rail_200 tick=50 voxels=ae9f784d811c834c granular=38d4830c7e613235 grains=1eeddb94483008b6 body=eb47b112df35b611 machines=4c31db0ebf9082e4 tools=326ae43e2d08fac5 meteors=ebc7a95d4d7cbe1a total=df10361808491a72
+HASH rail_200 tick=100 voxels=b06aa123e6798abf granular=702bf7784efbf70a grains=1eeddb94483008b6 body=e66347dd98c50199 machines=8f42c75dbdfa13a9 tools=1453a1fdc32477a0 meteors=7606f7af841484ae total=2f6c73c216b5c250
+HASH rail_200 tick=150 voxels=a89b85d98c9480ed granular=e4fcad7dd6948e79 grains=1eeddb94483008b6 body=1db0913a6d6c5d82 machines=7f6c659e95d686d6 tools=ce3c23e09d928534 meteors=d0f99b7982b2578a total=96dcf9c74bf4f1c4
+HASH rail_200 tick=200 voxels=1119570e231d4fde granular=3e3d11baddbfe67e grains=59d8513fe780c7c2 body=74888475f8d9540a machines=c14739d0aa06b4a4 tools=ce3c23e09d928534 meteors=7d540bea3f04e09a total=9c5377222aa44ded
+```
+
 ## Rules v6 reference
 
 Placement preserves terrain and excavators sweep the wheel rim. Removing drill backpressure changes the rail scenario at ticks 100, 150 and 200 as drilling continues. Restoring only the previous buffer limit reproduced all seven v5 subsystem hashes at every checkpoint. The total includes the rules version.
