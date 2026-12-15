@@ -269,6 +269,40 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "PACKAGE-SHADER-CACHE",
+      "goal": "Generate and distribute compatible driver pipeline caches during native release packaging.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "C1",
+          "requirement": "Native local Vulkan packaging runs the newly built release executable in shader-only mode, without generating a game world or reading saves, and includes only its generated cache in the archive.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C2",
+          "requirement": "The game seeds a missing player cache from a compatible bundled cache, without replacing an existing local cache, and falls back safely when the driver rejects it.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C3",
+          "requirement": "Cross builds, WSL and GPU-less CI remain buildable; explicitly report when driver cache generation is skipped. Mac Metal remains supported.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C4",
+          "requirement": "Packaging tests, release build and native Vulkan first-launch verification establish correctness; incompatible adapter still starts normally.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "blocker": null
     }
   ],
   "model_baseline": {
