@@ -8,6 +8,7 @@ their verified SHA-256 files are kept in dist/ alongside the unpacked folders.
 
     python scripts/build-all.py             # local host + the other platforms from CI
     python scripts/build-all.py --local     # Windows + WSL Linux on Windows
+    python scripts/build-all.py --precompile-shaders  # Native Vulkan driver cache
 """
 import argparse
 import calendar
@@ -135,6 +136,8 @@ def main():
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
     parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
+    parser.add_argument("--precompile-shaders", action="store_true",
+                        help="Export the local native Vulkan driver cache into the package.")
     args = parser.parse_args()
 
     host = host_platform_name()
@@ -161,8 +164,13 @@ def main():
                              "Use --local to build this OS only.")
     done = []
     for name in requested:
+        if args.precompile_shaders and name != host:
+            print(f"Shader cache export skipped for {name}: requires native target GPU and driver.", flush=True)
         if name == host:
-            run(sys.executable, str(ROOT / "scripts" / "package.py"))
+            cmd = [sys.executable, str(ROOT / "scripts" / "package.py")]
+            if args.precompile_shaders:
+                cmd.append("--precompile-shaders")
+            run(*cmd)
         elif name == "linux-x64" and linux_path:
             try:
                 run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",

@@ -217,6 +217,26 @@ fn cache_dir() -> Option<PathBuf> {
     base.is_absolute().then(|| base.join("VoxelIndustry").join("Cache").join(name))
 }
 
+/// Only the normal player cache may be seeded from the release package. Diagnostic
+/// profiles and explicit export directories must remain isolated.
+fn bundled_cache(path: &std::path::Path) -> Option<(PathBuf, Vec<u8>)> {
+    if cfg!(test) || CACHE_PROFILE.get().is_some() ||
+        std::env::var_os("VI_SHADER_CACHE_DIR").is_some_and(|dir| !dir.is_empty()) {
+        return None;
+    }
+    let executable = std::env::current_exe().ok()?;
+    let bundled = executable.parent()?.join("shader-cache").join(path.file_name()?);
+    match std::fs::read(&bundled) {
+        Ok(data) if !data.is_empty() => Some((bundled, data)),
+        Ok(_) => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            log::warn!("bundled shader cache read failed at {}: {error}", bundled.display());
+            None
+        }
+    }
+}
+
 /// Removes temp files left by saves that were interrupted (crash, killed process).
 fn remove_stale_temps(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -263,6 +283,7 @@ impl ShaderCache {
         };
         // The cache is shared by game versions. Discarding it at a size threshold makes
         // switching versions repeatedly recompile every pipeline, including unchanged ones.
+        let mut from_bundle = false;
         let data = path.as_ref().and_then(|path| match std::fs::read(path) {
             Ok(data) => {
                 log::info!("shader cache read {} bytes from {}", data.len(), path.display());
@@ -272,7 +293,14 @@ impl ShaderCache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 log::info!("shader cache cold at {}", path.display());
                 cache_state = DriverCacheState::Cold(path.display().to_string());
-                None
+                if let Some((source, data)) = bundled_cache(path) {
+                    from_bundle = true;
+                    log::info!("shader cache seeded from package: {} bytes at {}", data.len(), source.display());
+                    cache_state = DriverCacheState::Loaded { path: source.display().to_string(), bytes: data.len() };
+                    Some(data)
+                } else {
+                    None
+                }
             }
             Err(error) => {
                 log::warn!("shader cache read failed at {}: {error}", path.display());
@@ -310,7 +338,9 @@ impl ShaderCache {
                 })
             }
         });
-        let saved_digest = Mutex::new(data.as_deref().map(cache_digest));
+        // A bundled blob does not exist in the writable user cache yet. Persist the
+        // driver's resulting data even if its digest is identical to the bundled input.
+        let saved_digest = Mutex::new(if from_bundle { None } else { data.as_deref().map(cache_digest) });
         Some(Arc::new(Self {
             pipeline,
             path,
