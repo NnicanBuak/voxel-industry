@@ -15,3 +15,15 @@ User-approved mechanics are in [FACTORY_DESIGN.md](FACTORY_DESIGN.md). Implement
 Preserve lighting continuity, valid fallback geometry, responsiveness under streaming load and authoritative simulation independence. Prioritize measured bottlenecks over speculative architecture. See [rendering contracts](RENDERING.md) and [performance rules](perf-rules.md). Stable 60 FPS was not established by the last documented migration benchmark; reproduce on matching conditions before claiming progress.
 
 A goal is complete only when its acceptance criteria are demonstrated, remaining limitations are explicit, and the code map reflects the actual result.
+
+## Release plan: shader preparation and startup
+
+Target the first playable frame with responsive controls within **5 seconds on repeat launch**, **10 seconds on first launch with a prepared cache**, and **30 seconds on first launch without a cache**. Measure from process start with automatic entry into the same representative world. These are release targets pending verification.
+
+- **Steam on Windows and Linux (Vulkan):** test Steam Shader Pre-Caching on shipped builds, including background processing where available. Validate Steam Deck separately. Verify actual driver cache reuse with Steam pre-caching enabled and disabled.
+- **Windows (Direct3D 12):** if this backend ships, evaluate [Advanced Shader Delivery](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-shader-delivery) for supported devices and storefronts.
+- **macOS (Metal):** evaluate shipping [Metal binary archives](https://developer.apple.com/documentation/metal/metal-binary-archives) for supported GPU families and measure the download size trade-off.
+
+Prepare only the pipelines required for initial gameplay before world entry. Compile optional variants in the background with working fallbacks. Reuse compatible pipelines across game updates and rebuild missing or rejected entries locally, including offline and after driver changes.
+
+Verify each target on release builds using the [performance rules](perf-rules.md). Record GPU, driver, backend, cache state, time spent preparing shaders before launch, time to first playable frame, and frame-time spikes during first use of optional effects. Include a Rust-only rebuild and a shader change to check cache invalidation.
