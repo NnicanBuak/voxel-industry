@@ -1590,15 +1590,12 @@ impl App {
         }
         self.hud.debug_view = self.debug_view.name();
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();
-        let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+        let mut raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         #[cfg(debug_assertions)]
-        let raw_input = {
-            let mut input = raw_input;
-            if self.console.open {
-                input.events.retain(|event| !matches!(event, egui::Event::Text(text) if text == "`" || text == "~"));
-            }
-            input
-        };
+        if self.console.open && self.console.just_opened {
+            raw_input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, .. }));
+            self.console.just_opened = false;
+        }
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
         self.hud.upload_detail = upload;
         self.hud.ranges = gfx.renderer.as_ref().map(VoxelRenderer::range_report).unwrap_or_default();
@@ -1832,6 +1829,10 @@ impl App {
             self.recordings.open = true;
             self.recordings.refresh();
         }
+        #[cfg(debug_assertions)]
+        if console_open && !self.console.open && console_action.is_none() {
+            self.set_grab(self.focused && !self.game.menu_open());
+        }
         if !self.graphics_menu_open && !self.console_open() {
             for index in actions.reward_toggles.drain(..) {
                 self.game.queue_reward_toggle(index);
@@ -1989,15 +1990,16 @@ impl ApplicationHandler for App {
                 #[cfg(debug_assertions)]
                 {
                     if event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
-                        if self.console.open && matches!(code, KeyCode::Backquote | KeyCode::Escape) {
-                            self.console.open = false;
+                        if self.console.open && code == KeyCode::Escape {
+                            self.console.cancel();
                             self.set_grab(self.focused && !self.game.menu_open());
                             return;
                         }
-                        if code == KeyCode::Backquote && !self.graphics_menu_open && !self.recordings.open
+                        if code == KeyCode::Enter && self.grabbed && !self.game.menu_open() && !self.graphics_menu_open && !self.recordings.open
                             && !self.worldgen.open && !self.main_menu.as_ref().is_some_and(|menu| menu.active)
                         {
                             self.console.open = true;
+                            self.console.just_opened = true;
                             self.reset_frame_input();
                             self.game.release_remove();
                             self.set_grab(false);

@@ -120,11 +120,12 @@ fn spawn_rotation(up: Vec3) -> glam::Quat {
 #[derive(Default)]
 pub(crate) struct Console {
     pub open: bool,
+    pub just_opened: bool,
     input: String,
     history: VecDeque<String>,
     history_index: Option<usize>,
     draft: String,
-    output: VecDeque<String>,
+    output: VecDeque<(String, std::time::Instant)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -133,26 +134,48 @@ pub(crate) enum LocalCommand {
 }
 
 impl Console {
+    pub fn cancel(&mut self) {
+        self.open = false;
+        self.input.clear();
+        self.draft.clear();
+        self.history_index = None;
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context, game: &mut Game) -> Option<LocalCommand> {
         for message in game.tools.debug_results.drain(..) {
             self.say(message);
         }
-        if !self.open {
-            return None;
-        }
         let mut next = None;
-        egui::Modal::new(egui::Id::new("debug_console")).show(ctx, |ui| {
-            ui.set_width(620.0);
-            ui.heading("Командная консоль");
-            ui.label("/help · Enter выполнить · ↑ ↓ история · Esc закрыть");
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.output {
-                        ui.monospace(line);
+        let width = (ctx.content_rect().width() - 24.0).max(100.0);
+        let history_width = width.min(620.0);
+        egui::Area::new(egui::Id::new("chat_history"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -72.0))
+            .order(egui::Order::Foreground).movable(false)
+            .interactable(self.open)
+            .show(ctx, |ui| {
+                ui.set_width(history_width);
+                egui::ScrollArea::vertical().max_height(240.0).stick_to_bottom(true).show(ui, |ui| {
+                    for (line, time) in &self.output {
+                        let age = time.elapsed().as_secs_f32();
+                        let opacity = if self.open { 1.0 } else { (10.0 - age).clamp(0.0, 1.0) };
+                        if opacity <= 0.0 { continue; }
+                        egui::Frame::new().fill(egui::Color32::from_black_alpha((150.0 * opacity) as u8))
+                            .show(ui, |ui| { ui.label(egui::RichText::new(line).monospace()
+                                .color(egui::Color32::from_white_alpha((255.0 * opacity) as u8))); });
                     }
                 });
+            });
+        if !self.open {
+            if self.output.back().is_some_and(|(_, time)| time.elapsed().as_secs_f32() < 10.0) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return None;
+        }
+        egui::Area::new(egui::Id::new("debug_chat_input"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+            .order(egui::Order::Foreground).movable(false)
+            .show(ctx, |ui| {
+            ui.set_width(width);
             let (up, down, enter) = ui.input_mut(|input| {
                 (
                     input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
@@ -182,11 +205,14 @@ impl Console {
                 egui::TextEdit::singleline(&mut self.input)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY)
+                    .background_color(egui::Color32::from_black_alpha(190))
                     .char_limit(256)
                     .hint_text("/help"),
             );
             field.request_focus();
-            if enter && !self.input.trim().is_empty() {
+            if enter {
+                self.open = false;
+                if self.input.trim().is_empty() { self.input.clear(); return; }
                 let input = std::mem::take(&mut self.input);
                 self.history_index = None;
                 if self.history.len() == 64 {
@@ -207,7 +233,7 @@ impl Console {
         if self.output.len() == 128 {
             self.output.pop_front();
         }
-        self.output.push_back(message.into());
+        self.output.push_back((message.into(), std::time::Instant::now()));
     }
 
     fn run(&mut self, input: &str, game: &mut Game) -> Result<Option<LocalCommand>, &'static str> {
