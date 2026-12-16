@@ -72,52 +72,6 @@ class PackagingTests(unittest.TestCase):
             archive = package.archive_package(folder, name)
         return archive
 
-    def test_export_shader_cache_only_bundles_generated_blobs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            executable = root / "voxel-industry"
-            executable.write_bytes(b"fixture")
-            package_dir = root / "package"
-            package_dir.mkdir()
-
-            def fake_run(command, **kwargs):
-                self.assertEqual(command, [str(executable), "--precompile-shaders"])
-                self.assertTrue(kwargs["check"])
-                cache = Path(kwargs["env"]["VI_SHADER_CACHE_DIR"])
-                self.assertNotEqual(cache, package_dir)
-                (cache / "adapter-wgpu30-v1.bin").write_bytes(b"generated")
-                (cache / "ignored.tmp").write_bytes(b"partial")
-                (cache / "other.bin").write_bytes(b"unrelated")
-
-            with patch.object(package.subprocess, "run", side_effect=fake_run):
-                package.export_shader_cache(executable, package_dir)
-            self.assertEqual(list((package_dir / "shader-cache").iterdir()),
-                             [package_dir / "shader-cache/adapter-wgpu30-v1.bin"])
-            self.assertEqual((package_dir / "shader-cache/adapter-wgpu30-v1.bin").read_bytes(),
-                             b"generated")
-
-    def test_export_shader_cache_requires_nonempty_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch.object(package.subprocess, "run"), self.assertRaises(SystemExit):
-                package.export_shader_cache(root / "voxel-industry", root)
-            self.assertFalse((root / "shader-cache").exists())
-
-    def test_build_all_forwards_shader_flag_only_when_requested(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            output = self.versioned_output(root)
-            (output / "windows-x64").mkdir(parents=True)
-            for enabled in (False, True):
-                flags = ["--precompile-shaders"] if enabled else []
-                args = ["build-all.py", "--local", "--platforms", "windows-x64", *flags]
-                with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
-                        patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
-                        patch.object(build_all, "capture", return_value=""), \
-                        patch.object(build_all, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-                    build_all.main()
-                    run.assert_called_once_with(sys.executable, str(root / "scripts/package.py"), *flags)
-
     def test_target_os_controls_filename_and_suffix(self):
         self.assertEqual(package.target_platform("x86_64-unknown-linux-gnu"), ("linux-x64", ""))
         self.assertEqual(package.target_platform("aarch64-apple-darwin"), ("macos-arm64", ""))

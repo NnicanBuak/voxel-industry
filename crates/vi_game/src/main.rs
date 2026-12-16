@@ -85,55 +85,7 @@ fn main() -> Result<()> {
     result
 }
 
-/// Build-time export of the local Vulkan driver cache, without saves or world generation.
-fn precompile_shader_cache() -> Result<()> {
-    use vi_render::{wgpu, Gpu, GraphicsBackend, StartupPreview};
-    let output = std::env::var_os("VI_SHADER_CACHE_DIR")
-        .map(PathBuf::from).context("Set VI_SHADER_CACHE_DIR to an isolated absolute output directory")?;
-    anyhow::ensure!(output.is_absolute(), "VI_SHADER_CACHE_DIR must be absolute");
-    vi_render::ShaderCache::seed_export_from_player_cache();
-    let gpu = pollster::block_on(Gpu::with_ray_tracing(GraphicsBackend::Vulkan.instance(), None))?;
-    anyhow::ensure!(gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE),
-        "The Vulkan adapter does not support persistent pipeline caches");
-    let cache = gpu.pipeline_cache.as_ref().context("Pipeline cache is unavailable")?;
-    // Common desktop Vulkan sRGB swapchain format. Other formats can compile at first launch.
-    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-    let _preview = StartupPreview::new_cached(&gpu.device, format, Some(cache.as_ref()));
-    let progress = cache.precompile_all(&gpu.device, &gpu.queue, format, gpu.ray_tracing)
-        .context("Could not start shader precompilation")?;
-    match progress.details().cache {
-        vi_render::DriverCacheState::Loaded { path, bytes } =>
-            println!("Using compatible shader cache: {path} ({bytes} bytes)"),
-        vi_render::DriverCacheState::Rejected { path, error } =>
-            println!("Shader cache rejected: {path}: {error}. Compiling from scratch."),
-        _ => println!("No compatible existing shader cache found. Compiling from scratch."),
-    }
-    let mut previous = None;
-    while !progress.is_finished() {
-        let counts = progress.counts();
-        let stage = progress.details().stage;
-        let current = (counts, stage);
-        if previous.as_ref() != Some(&current) {
-            println!("Shaders {}/{}: {}", counts.0, counts.1, current.1);
-            previous = Some(current);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-    let details = progress.details();
-    anyhow::ensure!(details.error.is_none(), "Shader precompilation failed: {:?}", details.error);
-    let (done, total) = progress.counts();
-    anyhow::ensure!(done == total && total > 0, "Shader precompilation incomplete: {done}/{total}");
-    anyhow::ensure!(!details.pipelines.iter().any(|pipeline| pipeline.failed),
-        "A shader pipeline failed during preparation");
-    println!("Shaders {done}/{total}: complete");
-    Ok(())
-}
-
 fn run() -> Result<()> {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--precompile-shaders") {
-        anyhow::ensure!(std::env::args_os().len() == 2, "--precompile-shaders does not accept additional arguments");
-        return precompile_shader_cache();
-    }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--eos-connect-check") {
         anyhow::ensure!(std::env::args_os().len() == 2, "--eos-connect-check does not accept additional arguments");
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]

@@ -17,7 +17,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 import tarfile
 import zipfile
 
@@ -107,28 +106,6 @@ def require_linux_audio_development_files():
         )
 
 
-def export_shader_cache(executable, package):
-    """Compile on the build GPU in isolation; never package player data or diagnostics."""
-    with tempfile.TemporaryDirectory(prefix="vi-shaders-") as tmp:
-        scratch = Path(tmp).resolve()
-        cache = scratch / "cache"
-        cache.mkdir()
-        env = dict(os.environ, VI_SHADER_CACHE_DIR=str(cache),
-                   VI_LOG_DIR=str(scratch / "logs"))
-        print("Precompiling Vulkan pipelines on the local GPU (reusing the compatible player cache if available)...", flush=True)
-        subprocess.run([str(executable.resolve()), "--precompile-shaders"],
-                       cwd=scratch, env=env, check=True)
-        blobs = sorted(p for p in cache.glob("*-wgpu30-v1.bin")
-                       if p.is_file() and p.stat().st_size > 0)
-        if not blobs:
-            raise SystemExit("Shader precompilation produced no persistent driver cache.")
-        destination = package / "shader-cache"
-        destination.mkdir()
-        for blob in blobs:
-            shutil.copy2(blob, destination / blob.name)
-            print(f"Bundled shader cache: {blob.name} ({blob.stat().st_size:,} bytes)")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", help="Rust target triple; defaults to the host's native target.")
@@ -136,12 +113,8 @@ def main():
     parser.add_argument("--skip-build", action="store_true", help="Package the existing build output.")
     parser.add_argument("--archive-only", choices=("windows-x64", "linux-x64", "macos-arm64"),
                         help="Archive an existing dist folder without rebuilding or changing its contents.")
-    parser.add_argument("--precompile-shaders", action="store_true",
-                        help="Compile and bundle the native Vulkan driver cache before archiving.")
     args = parser.parse_args()
 
-    if args.archive_only and args.precompile_shaders:
-        parser.error("--precompile-shaders requires a build/package run, not --archive-only")
     if args.archive_only:
         archive_package(distribution_dir(ROOT) / args.archive_only, args.archive_only)
         return
@@ -208,14 +181,6 @@ def main():
         if not shutil.which(strip):
             raise SystemExit(f"Linux strip tool not found: {strip}; configure --strip-tool or build in WSL.")
         subprocess.run([strip, "--strip-debug", str(executable)], check=True)
-
-    if args.precompile_shaders:
-        wsl = system == "Linux" and ("microsoft" in platform.release().lower()
-                                     or bool(os.environ.get("WSL_DISTRO_NAME")))
-        if target != native_target or system == "Darwin" or wsl:
-            print(f"Shader cache export skipped for {name}: requires a native Vulkan GPU and driver.")
-        else:
-            export_shader_cache(executable, package)
 
     archive_package(package, name)
 
