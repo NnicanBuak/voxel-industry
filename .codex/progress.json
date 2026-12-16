@@ -4,34 +4,42 @@
     "id": "LOBBY-UI",
     "goal": "Make multiplayer setup and lobby readable and explain actual readiness and transfer states.",
     "scope_change": "User requested multiplayer UI improvements after completed DEBUG-PLAYTIME. Preserve network behavior. User also requested optional saves and automatic new world generation at readiness.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "verified",
+    "revision": "b8a0ecb2b3d64a7dec7a5657a6ef188a990f485b",
+    "snapshot": "9f17792165f5a47a5cab4c6286a2c99053f9b6a9f21e539193c51c45722dd946",
     "blocker": null,
     "criteria": [
       {
         "id": "UI1",
         "requirement": "Provide readable responsive setup, code, world, player rows and readiness actions.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Headless egui host 1000x1000 and guest 420x900 tests passed after adjusting multiplayer window height. No manual visual inspection of new build."
+        ]
       },
       {
         "id": "UI2",
         "requirement": "Keep existing host and guest actions and communicate transfer and launch limitations accurately.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Reviewed owner-only save switching and kick, member readiness and transfer status. Guest test confirms no kick control and explicit unavailable gameplay notice."
+        ]
       },
       {
         "id": "UI3",
         "requirement": "Run focused egui menu checks including a narrow lobby.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "13 targeted main_menu, lobby_transfer and new lobby world tests passed. Debug executable built successfully. Source index check passed."
+        ]
       },
       {
         "id": "WORLD",
         "requirement": "Default to a generated world on host when all players are ready, allow optional save and switching back, preserve identical transfer and reset readiness.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Verified readiness guard, host-only generation and fresh selection revision by code inspection. New world save image restores config, ID and capsule in test. Ordered transfer hash test passed. Live two-client EOS not exercised."
+        ]
       }
     ]
   },
