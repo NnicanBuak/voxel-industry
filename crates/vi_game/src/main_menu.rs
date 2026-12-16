@@ -742,9 +742,10 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
         let mut frame = |events| {
             let mut action = None;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 action = menu.draw(ui);
             });
+            output.textures_delta.clear();
             action
         };
         assert!(frame(Vec::new()).is_none());
