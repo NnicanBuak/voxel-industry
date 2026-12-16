@@ -146,12 +146,28 @@ impl LobbyClient {
 
     pub fn select_save(&mut self, label: &str) -> Result<()> {
         anyhow::ensure!(!label.trim().is_empty(), "Save name must not be empty");
-        let label = CString::new(&label[..label.floor_char_boundary(64)])?;
+        self.select_world(Some(label))
+    }
+
+    pub fn select_new_world(&mut self) -> Result<()> {
+        self.select_world(None)
+    }
+
+    fn select_world(&mut self, label: Option<&str>) -> Result<()> {
+        // A non-hex revision prefix distinguishes a generated world from any saved name.
+        // Every selection receives a new revision, invalidating prior member readiness.
+        let name = label.unwrap_or("Новый стандартный мир");
+        let name = CString::new(&name[..name.floor_char_boundary(64)])?;
         let mut nonce = [0; 8];
         getrandom::fill(&mut nonce)
-            .map_err(|error| anyhow::anyhow!("Could not generate save revision: {error}"))?;
-        let revision = CString::new(format!("{:016x}", u64::from_le_bytes(nonce)))?;
-        status(unsafe { vi_eos_select_save(self.0.as_ptr(), label.as_ptr(), revision.as_ptr()) })
+            .map_err(|error| anyhow::anyhow!("Could not generate world revision: {error}"))?;
+        let nonce = u64::from_le_bytes(nonce);
+        let revision = CString::new(if label.is_some() {
+            format!("{nonce:016x}")
+        } else {
+            format!("n{:015x}", nonce & 0x0fff_ffff_ffff_ffff)
+        })?;
+        status(unsafe { vi_eos_select_save(self.0.as_ptr(), name.as_ptr(), revision.as_ptr()) })
     }
 
     pub fn ready(&mut self, ready: bool) -> Result<()> {
@@ -240,7 +256,7 @@ impl LobbyClient {
             owner_id: parse_id(&output.owner_id)?,
             members,
             member_names,
-            save_name: (!save_name.is_empty()).then_some(save_name),
+            save_name: (!save_name.is_empty() && !revision.starts_with('n')).then_some(save_name),
             save_revision: (!revision.is_empty()).then_some(revision),
             ready_ids,
         }))
