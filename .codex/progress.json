@@ -4,28 +4,34 @@
     "id": "SHADER-INTEGRATION",
     "goal": "Integrate finished diagnostics and remove machine-specific shader cache exports.",
     "scope_change": "On 2026-12-16 user requested integrating completed work and withdrawing builds-all shader packaging. Preserve unfinished EOS and rail work separately.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "verified",
+    "revision": "364ae10d42080a83a8a5c68a8620c75c096ac92c",
+    "snapshot": "d0df24411e29bd32f586ec354440778494cf25eb6f69b75ab9e3792818c20e90",
     "blocker": null,
     "criteria": [
       {
         "id": "D1",
         "requirement": "Keep cache diagnostics and expanded UI on current main with EOS.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Integrated EOS menu, responsive shader details and provenance. vi_game menu and vi_render diagnostics tests passed. Windows Vulkan empty VI_SHADER_CACHE_DIR run logged fs_world at 327263 ms then 126 ms."
+        ]
       },
       {
         "id": "D2",
         "requirement": "Remove build-all and package native cache export, preserving local runtime caching.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "git diff 95cc550 HEAD -- scripts crates/vi_game/src/main.rs empty. Native package cache export removed; Vulkan local cache saved during run. Python discovery passed 29 tests."
+        ]
       },
       {
         "id": "D3",
         "requirement": "Verify game, renderer, packaging tests and index.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "cargo build --locked -p vi_game --bin voxel-industry passed. cargo test --workspace --locked --no-fail-fast plus full vi_game rerun after fixing discarded egui test texture delta: 991 passed, 70 ignored. generate_code_map.py --check and git diff --check passed."
+        ]
       }
     ]
   },
