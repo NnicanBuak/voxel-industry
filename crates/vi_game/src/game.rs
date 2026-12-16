@@ -743,6 +743,34 @@ mod input_tests {
     }
 }
 
+#[cfg(debug_assertions)]
+#[derive(Default)]
+pub(crate) struct Playtime {
+    accumulated: std::time::Duration,
+    started: Option<Instant>,
+}
+
+#[cfg(debug_assertions)]
+impl Playtime {
+    pub(crate) fn from_elapsed(accumulated: std::time::Duration) -> Self {
+        Self { accumulated, started: None }
+    }
+
+    pub(crate) fn set_running(&mut self, running: bool, now: Instant) {
+        if running {
+            self.started.get_or_insert(now);
+        } else if let Some(started) = self.started.take() {
+            self.accumulated += now.saturating_duration_since(started);
+        }
+    }
+
+    pub(crate) fn elapsed(&self, now: Instant) -> std::time::Duration {
+        self.accumulated + self.started.map_or(std::time::Duration::ZERO, |started| {
+            now.saturating_duration_since(started)
+        })
+    }
+}
+
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
     pub build_menu_open: bool,
@@ -752,6 +780,10 @@ pub struct Game {
     pub save_id: crate::save::SaveId,
     pub save_name: String,
     pub save_created_unix: u64,
+    #[cfg(debug_assertions)]
+    pub(crate) playtime: Playtime,
+    #[cfg(not(debug_assertions))]
+    pub(crate) saved_playtime_ms: Option<u64>,
     pub legacy_save_source: Option<std::path::PathBuf>,
     pub config: WorldConfig,
     pub graphics_backend: GraphicsBackend,
@@ -885,6 +917,10 @@ impl Game {
             save_id: crate::save::SaveId::new()?,
             save_name: "РќРѕРІР°СЏ Р›СѓРЅР°".into(),
             save_created_unix: crate::save::file_time(),
+            #[cfg(debug_assertions)]
+            playtime: Playtime::default(),
+            #[cfg(not(debug_assertions))]
+            saved_playtime_ms: None,
             legacy_save_source: None,
             config: world_config,
             graphics_backend: GraphicsBackend::Auto,

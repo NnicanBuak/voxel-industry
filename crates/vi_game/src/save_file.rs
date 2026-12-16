@@ -38,6 +38,8 @@ pub struct SaveHeader {
     pub simulation_rules_version: u32,
     pub created_unix: u64,
     pub updated_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playtime_ms: Option<u64>,
     #[serde(skip)]
     pub config: Option<WorldConfig>,
     #[serde(skip)]
@@ -72,6 +74,10 @@ impl SaveHeader {
             simulation_rules_version: vi_core::determinism::SIMULATION_RULES_VERSION,
             created_unix: game.save_created_unix,
             updated_unix: file_time(),
+            #[cfg(debug_assertions)]
+            playtime_ms: Some(game.playtime.elapsed(std::time::Instant::now()).as_millis() as u64),
+            #[cfg(not(debug_assertions))]
+            playtime_ms: game.saved_playtime_ms,
             config: Some(game.config.clone()),
             legacy_source: game.legacy_save_source.clone(),
         }
@@ -87,6 +93,7 @@ impl SaveHeader {
             simulation_rules_version: 0,
             created_unix: file_time(),
             updated_unix: file_time(),
+            playtime_ms: None,
             config: None,
             legacy_source: None,
         })
@@ -571,6 +578,12 @@ fn restore_game(
     game.save_id = header.save_id;
     game.save_name = header.name;
     game.save_created_unix = header.created_unix;
+    #[cfg(debug_assertions)]
+    { game.playtime = crate::game::Playtime::from_elapsed(std::time::Duration::from_millis(
+        header.playtime_ms.unwrap_or_default(),
+    )); }
+    #[cfg(not(debug_assertions))]
+    { game.saved_playtime_ms = header.playtime_ms; }
     game.legacy_save_source = legacy_source;
     game.apply_save(state)?;
     game.tick_count = header.meta.ticks;
@@ -668,6 +681,8 @@ mod tests {
         assert_ne!(before, vi_core::AIR);
         first.world.set(p, vi_core::AIR);
         first.time = 123.0;
+        #[cfg(debug_assertions)]
+        { first.playtime = crate::game::Playtime::from_elapsed(std::time::Duration::from_millis(3_661_250)); }
         first.player.pitch = 0.42;
         let material = materials.require("regolith").unwrap();
         first.tools.backpack.insert(material, 42);
@@ -698,6 +713,12 @@ mod tests {
         assert_eq!(restored.tools.backpack.get(&material), Some(&42));
         assert_eq!(restored.player.pitch, 0.42);
         assert_eq!(restored.time, 123.0);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(a.header.as_ref().unwrap().playtime_ms, Some(3_661_250));
+            assert_eq!(restored.playtime.elapsed(std::time::Instant::now()).as_millis(), 3_661_250);
+            assert!(untouched.playtime.elapsed(std::time::Instant::now()).is_zero());
+        }
         assert_eq!(restored.world.export_individual_grains(), grains);
         assert_eq!(serde_json::to_vec(&restored.meteors).unwrap(), meteors);
         assert_eq!(
@@ -811,6 +832,7 @@ mod tests {
             "save_id":"00000000000000000000000000000000","name":"x","generator_version":4,
             "created_unix":0,"updated_unix":0}"#;
         let header: SaveHeader = serde_json::from_str(json).unwrap();
+        assert_eq!(header.playtime_ms, None);
         assert_eq!(header.game_version, None);
         assert_eq!(header.generation_version, None);
     }

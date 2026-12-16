@@ -185,9 +185,37 @@ impl ShaderWarmup {
     }
 }
 
+pub(crate) fn draw_game_version(ctx: &egui::Context) {
+    egui::Area::new(egui::Id::new("game_version_label"))
+        .anchor(egui::Align2::RIGHT_TOP, [-10.0, 3.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.label(egui::RichText::new(vi_core::version::GAME_VERSION).size(12.0).weak());
+        });
+}
+
+#[cfg(debug_assertions)]
+fn playtime_label(elapsed: std::time::Duration) -> String {
+    let minutes = elapsed.as_secs() / 60;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn playtime_formats_elapsed_hours_and_whole_minutes() {
+    use std::time::Duration;
+
+    assert_eq!(playtime_label(Duration::from_secs(59)), "00:00");
+    assert_eq!(playtime_label(Duration::from_secs(3_661)), "01:01");
+    assert_eq!(playtime_label(Duration::from_secs(360_000)), "100:00");
+}
+
 pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
+    #[cfg(debug_assertions)]
+    pub(crate) playtime: std::time::Duration,
     pub loading: Option<String>,
     /// `(done, total)` of shader precompilation while it runs; world buttons stay disabled.
     pub shader_wait: Option<(u32, u32)>,
@@ -209,6 +237,8 @@ impl MainMenu {
         Self {
             active: true,
             in_game: false,
+            #[cfg(debug_assertions)]
+            playtime: std::time::Duration::ZERO,
             loading: None,
             shader_wait: None,
             shader_failed: false,
@@ -387,17 +417,6 @@ impl MainMenu {
         .min((viewport.width() - 48.0).max(160.0));
         let mut delete_confirmed = false;
         let mut delete_cancelled = false;
-        egui::Area::new(egui::Id::new("game_version_label"))
-            .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -10.0])
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(&ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(vi_core::version::version_label(Some(vi_core::version::GAME_VERSION)))
-                        .size(12.0)
-                        .color(egui::Color32::from_rgb(130, 140, 155)),
-                );
-            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(10, 15, 24)))
             .show(root, |_| {});
@@ -445,6 +464,10 @@ impl MainMenu {
                                     )
                                     .clicked()
                                 };
+                                #[cfg(debug_assertions)]
+                                if self.in_game {
+                                    ui.label(format!("Время в мире · {}", playtime_label(self.playtime)));
+                                }
                                 if self.in_game && button(ui, "Продолжить") {
                                     action = Some(Action::Resume);
                                 }
@@ -496,11 +519,13 @@ impl MainMenu {
                                                 .header
                                                 .as_ref()
                                                 .map(|h| {
-                                                    format!(
-                                                        " · {:.0} мин · {}",
-                                                        h.time_s / 60.0,
-                                                        &h.save_id.as_str()[..8]
-                                                    )
+                                                    #[cfg(debug_assertions)]
+                                                    let time = playtime_label(std::time::Duration::from_millis(
+                                                        h.playtime_ms.unwrap_or_default(),
+                                                    ));
+                                                    #[cfg(not(debug_assertions))]
+                                                    let time = format!("{:.0} мин", h.time_s / 60.0);
+                                                    format!(" · {time} · {}", &h.save_id.as_str()[..8])
                                                 })
                                                 .unwrap_or_default();
                                             let label = format!(
@@ -753,6 +778,51 @@ mod tests {
         assert!(matches!(frame(vec![egui::Event::Text("d12".into())]), Some(Action::JoinLobby(code, name)) if code == "AB9C4D" && name.is_empty()));
         assert!(frame(Vec::new()).is_none());
     }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn pause_and_save_list_draw_elapsed_time_and_version() {
+        let config = WorldConfig::default();
+        let mut menu = MainMenu::new(std::env::temp_dir(), config.clone());
+        menu.enter_game();
+        menu.open();
+        menu.playtime = std::time::Duration::from_secs(3_661);
+        let header = serde_json::from_str(r#"{
+            "version":6,"seed":1,"radius_voxels":64,"voxel_m":0.1,"ticks":0,"time_s":0.0,
+            "save_id":"00000000000000000000000000000000","name":"Луна",
+            "created_unix":0,"updated_unix":0,"playtime_ms":7320000
+        }"#).unwrap();
+        menu.entries.push(SaveEntry {
+            path: "moon.sav".into(),
+            name: "Луна".into(),
+            config: Some(config),
+            header: Some(header),
+            error: None,
+            legacy: false,
+        });
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let render = |menu: &mut MainMenu| {
+            let frame = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut draw = || ctx.run_ui(frame(), |ui| {
+                menu.draw(ui);
+                draw_game_version(&ctx);
+            });
+            draw().textures_delta.clear();
+            draw().shapes
+        };
+        let pause = render(&mut menu);
+        assert!(pause.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == "Время в мире · 01:01")));
+        assert!(pause.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == vi_core::version::GAME_VERSION && text.pos.x > 900.0 && text.pos.y < 24.0)));
+
+        menu.screen = Screen::Saves;
+        let saves = render(&mut menu);
+        assert!(saves.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text().contains("02:02"))));
+    }
+
     #[test]
     fn shader_details_height_scales_with_screen() {
         assert_eq!(shader_details_max_height(600.0, 180.0), 380.0);

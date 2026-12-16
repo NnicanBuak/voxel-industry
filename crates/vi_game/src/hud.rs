@@ -1557,7 +1557,7 @@ pub fn draw(
         egui::Window::new("debug [F3]")
             .title_bar(false)
             .resizable(false)
-            .anchor(Align2::RIGHT_TOP, [-10.0, 10.0])
+            .anchor(Align2::RIGHT_TOP, [-10.0, 22.0])
             .fixed_size(egui::vec2(1120.0 * scale, 800.0 * scale))
             .scroll(false)
             .frame(egui::Frame::window(&ctx.global_style()).fill(Color32::from_black_alpha(150)))
@@ -1702,7 +1702,7 @@ pub fn draw(
     egui::Window::new("cargo")
         .title_bar(false)
         .resizable(false)
-        .anchor(Align2::RIGHT_TOP, [-10.0, 10.0])
+        .anchor(Align2::RIGHT_TOP, [-10.0, 22.0])
         .default_width(260.0)
         .show(ctx, |ui| {
             ui.label(

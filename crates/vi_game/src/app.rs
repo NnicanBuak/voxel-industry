@@ -1586,6 +1586,12 @@ impl App {
                 game.save_id = self.game.save_id.clone();
                 game.save_name = self.game.save_name.clone();
                 game.save_created_unix = self.game.save_created_unix;
+                #[cfg(debug_assertions)]
+                {
+                    game.playtime = crate::game::Playtime::from_elapsed(self.game.playtime.elapsed(Instant::now()));
+                }
+                #[cfg(not(debug_assertions))]
+                { game.saved_playtime_ms = self.game.saved_playtime_ms; }
             }
             self.begin_handover(game);
         }
@@ -1662,6 +1668,17 @@ impl App {
         }
     }
 
+    #[cfg(debug_assertions)]
+    fn sync_playtime(&mut self) {
+        let running = self.gfx.is_some()
+            && !self.stand_in
+            && !self.game.paused
+            && self.handover.is_none()
+            && !self.replaying()
+            && !self.main_menu.as_ref().is_some_and(|menu| menu.active);
+        self.game.playtime.set_running(running, Instant::now());
+    }
+
     /// Runs the periodic save while a real moon is being played.
     fn update_autosave(&mut self) {
         if self.stand_in || self.handover.is_some()
@@ -1676,6 +1693,8 @@ impl App {
 
     /// Final save before the window closes; blocks until the file is written. Runs once.
     fn save_on_exit(&mut self) {
+        #[cfg(debug_assertions)]
+        self.game.playtime.set_running(false, Instant::now());
         if self.stand_in {
             return;
         }
@@ -2037,6 +2056,8 @@ impl App {
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
+                #[cfg(debug_assertions)]
+                { menu.playtime = game.playtime.elapsed(Instant::now()); }
                 menu_action = menu.draw(ui);
                 if let (Some(counts), Some(details)) = (shader_progress, shader_details.as_ref()) {
                     crate::main_menu::ShaderWarmup::draw(&ctx, counts, details, shader_running);
@@ -2060,6 +2081,7 @@ impl App {
             #[cfg(any(debug_assertions, test))]
             if let Some(replay) = replay_overlay { replay.draw(&ctx); }
             }
+            crate::main_menu::draw_game_version(&ctx);
             if show_graphics {
                 close_graphics = graphics::draw(
                     &ctx, &mut game.graphics, &graphics::MenuEnv {
@@ -2242,6 +2264,8 @@ impl App {
             self.menu_action(action);
         }
         self.poll_background();
+        #[cfg(debug_assertions)]
+        self.sync_playtime();
         self.update_autosave();
         // Messages are shown once by the HUD; clear so the same text can repeat later.
         self.game.tools.message = None;
@@ -2293,6 +2317,8 @@ impl ApplicationHandler for App {
             }
         }
         self.last_frame = Instant::now();
+        #[cfg(debug_assertions)]
+        self.sync_playtime();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -2387,6 +2413,8 @@ impl ApplicationHandler for App {
                 }
                 if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
                     self.on_key_pressed(code);
+                    #[cfg(debug_assertions)]
+                    self.sync_playtime();
                     return;
                 }
                 if self.graphics_menu_open {
@@ -2448,6 +2476,8 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.frame(),
             _ => {}
         }
+        #[cfg(debug_assertions)]
+        self.sync_playtime();
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -2468,6 +2498,8 @@ impl ApplicationHandler for App {
         }
         if !self.focused {
             self.poll_background();
+            #[cfg(debug_assertions)]
+            self.sync_playtime();
             self.update_autosave();
             let now = Instant::now();
             if now >= self.next_background_simulation {
@@ -2531,6 +2563,23 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_playtime_counts_only_running_intervals() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut playtime = crate::game::Playtime::from_elapsed(Duration::from_secs(60));
+
+        playtime.set_running(true, at(10));
+        playtime.set_running(true, at(20));
+        playtime.set_running(false, at(40));
+        playtime.set_running(false, at(100));
+        assert_eq!(playtime.elapsed(at(120)), Duration::from_secs(90));
+
+        playtime.set_running(true, at(120));
+        assert_eq!(playtime.elapsed(at(150)), Duration::from_secs(120));
+    }
 
     #[test]
     fn debug_hotkeys_follow_the_build_configuration() {
