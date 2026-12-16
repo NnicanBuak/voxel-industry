@@ -1,102 +1,29 @@
 {
   "schema": 1,
   "active": {
-    "id": "EOS-LOCKSTEP",
-    "goal": "Join an EOS lobby and play with up to four clients through symmetric deterministic P2P lockstep.",
+    "id": "SHADER-INTEGRATION",
+    "goal": "Integrate finished diagnostics and remove machine-specific shader cache exports.",
+    "scope_change": "On 2026-12-16 user requested integrating completed work and withdrawing builds-all shader packaging. Preserve unfinished EOS and rail work separately.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
-    "blocker": "Live EOS login and multi-client verification require runtime deployment credentials and separate Windows profiles or devices. Shared world handover, per-player simulation and network command application remain unimplemented.",
+    "blocker": null,
     "criteria": [
       {
-        "id": "C1",
-        "requirement": "Two Windows profiles join EOS Connect via Device ID without account UI; the EGS launch path reaches the guest multiplayer flow.",
+        "id": "D1",
+        "requirement": "Keep cache diagnostics and expanded UI on current main with EOS.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "C2",
-        "requirement": "A client creates an EOS lobby and a second finds and joins it; both establish EOS P2P connections using lobby identities.",
+        "id": "D2",
+        "requirement": "Remove build-all and package native cache export, preserving local runtime caching.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "C3",
-        "requirement": "Both running game clients initialize the same world and execute both participants' commands locally in canonical tick order; lobby ownership grants no simulation authority.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C4",
-        "requirement": "Delayed input stalls the affected tick, reordered input converges, and duplicate batches do not apply twice. Conflicting batches are diagnosed.",
-        "status": "pending",
-        "evidence": [
-          "cargo test --locked -p vi_core: lockstep unit tests cover delayed, reordered, duplicate and conflicting inputs. Running-client transport coverage remains pending."
-        ]
-      },
-      {
-        "id": "C5",
-        "requirement": "Both running clients produce matching state hashes for the same commands; an injected mismatch stops advancement and identifies the tick, peer and hashes.",
-        "status": "pending",
-        "evidence": [
-          "cargo test --locked -p vi_core: mismatch test checks the affected tick, actor, local and remote hashes and a latched halt. Live game-client verification remains pending."
-        ]
-      },
-      {
-        "id": "C6",
-        "requirement": "Single-player and existing save/replay checks pass, and the source index remains current.",
-        "status": "pending",
-        "evidence": [
-          "cargo test --locked -p vi_core: 33 passed; python scripts/generate_code_map.py --check passed. Game save/replay verification remains pending."
-        ]
-      },
-      {
-        "id": "C7",
-        "requirement": "Four distinct clients can fill an EOS lobby and start with the same four-player roster. Concurrent attempts to claim the final seat admit exactly one client, and a fifth player cannot join the lobby or participate in simulation.",
-        "status": "pending",
-        "evidence": [
-          "cargo test --locked -p vi_core: four actors satisfy the barrier; a five-actor roster and commands from outside the four-actor roster are rejected. Live lobby concurrency remains pending."
-        ]
-      },
-      {
-        "id": "C8",
-        "requirement": "Main menu offers Multiplayer with create lobby and join lobby actions. Joining uses a dialog that filters allowed characters and automatically joins on the sixth character without a confirmation button.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C9",
-        "requirement": "Lobby creator can remove other players from the lobby.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C10",
-        "requirement": "The lobby creator chooses the save to launch. The game starts only when all lobby participants are ready.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C11",
-        "requirement": "Every lobby participant can set a bounded Unicode nickname; all participants see the synchronized name associated with the stable EOS player identity. Names do not affect readiness, save transfers or deterministic simulation.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C12",
-        "requirement": "After the multiplayer world handover, each remote player character displays its synchronized nickname as a camera-facing billboard associated with its stable player identity.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C13",
-        "requirement": "A normal Windows x64 MSVC build includes EOS without a Cargo feature flag, locates the SDK using VI_EOS_SDK or C:\\EOS\\SDK, and places the matching runtime DLL beside the game and test executables. Non-supported targets retain offline compilation.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "C14",
-        "requirement": "A Windows release built with all five restricted EOS client settings starts and connects on another machine with only the executable and matching EOS DLL and no developer SDK or environment variables. Runtime development overrides remain possible; credentials are not checked into Git.",
+        "id": "D3",
+        "requirement": "Verify game, renderer, packaging tests and index.",
         "status": "pending",
         "evidence": []
       }
@@ -273,7 +200,7 @@
     {
       "id": "PACKAGE-SHADER-CACHE",
       "goal": "Generate and distribute compatible driver pipeline caches during native release packaging.",
-      "status": "implemented",
+      "status": "cancelled",
       "revision": "2fb6c6ff68112f278b3c9160540cd6a143911b1e",
       "snapshot": null,
       "criteria": [
@@ -319,7 +246,109 @@
         }
       ],
       "blocker": "GitHub connector allows source edits but no local checkout, native Windows Vulkan adapter, or build/test execution. Candidate must pass packaging tests, release build and live cache export/import verification before integration.",
-      "scope_change": "User explicitly requested shader precompilation as an opt-in build flag, not a default build step. User requested reusing the existing compatible player cache from AppData during shader export."
+      "scope_change": "User withdrew native cache distribution on 2026-12-16 because the cache targets the builder hardware."
+    },
+    {
+      "id": "EOS-LOCKSTEP",
+      "goal": "Join an EOS lobby and play with up to four clients through symmetric deterministic P2P lockstep.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Live EOS login and multi-client verification require runtime deployment credentials and separate Windows profiles or devices. Shared world handover, per-player simulation and network command application remain unimplemented.",
+      "criteria": [
+        {
+          "id": "C1",
+          "requirement": "Two Windows profiles join EOS Connect via Device ID without account UI; the EGS launch path reaches the guest multiplayer flow.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C2",
+          "requirement": "A client creates an EOS lobby and a second finds and joins it; both establish EOS P2P connections using lobby identities.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C3",
+          "requirement": "Both running game clients initialize the same world and execute both participants' commands locally in canonical tick order; lobby ownership grants no simulation authority.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C4",
+          "requirement": "Delayed input stalls the affected tick, reordered input converges, and duplicate batches do not apply twice. Conflicting batches are diagnosed.",
+          "status": "pending",
+          "evidence": [
+            "cargo test --locked -p vi_core: lockstep unit tests cover delayed, reordered, duplicate and conflicting inputs. Running-client transport coverage remains pending."
+          ]
+        },
+        {
+          "id": "C5",
+          "requirement": "Both running clients produce matching state hashes for the same commands; an injected mismatch stops advancement and identifies the tick, peer and hashes.",
+          "status": "pending",
+          "evidence": [
+            "cargo test --locked -p vi_core: mismatch test checks the affected tick, actor, local and remote hashes and a latched halt. Live game-client verification remains pending."
+          ]
+        },
+        {
+          "id": "C6",
+          "requirement": "Single-player and existing save/replay checks pass, and the source index remains current.",
+          "status": "pending",
+          "evidence": [
+            "cargo test --locked -p vi_core: 33 passed; python scripts/generate_code_map.py --check passed. Game save/replay verification remains pending."
+          ]
+        },
+        {
+          "id": "C7",
+          "requirement": "Four distinct clients can fill an EOS lobby and start with the same four-player roster. Concurrent attempts to claim the final seat admit exactly one client, and a fifth player cannot join the lobby or participate in simulation.",
+          "status": "pending",
+          "evidence": [
+            "cargo test --locked -p vi_core: four actors satisfy the barrier; a five-actor roster and commands from outside the four-actor roster are rejected. Live lobby concurrency remains pending."
+          ]
+        },
+        {
+          "id": "C8",
+          "requirement": "Main menu offers Multiplayer with create lobby and join lobby actions. Joining uses a dialog that filters allowed characters and automatically joins on the sixth character without a confirmation button.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C9",
+          "requirement": "Lobby creator can remove other players from the lobby.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C10",
+          "requirement": "The lobby creator chooses the save to launch. The game starts only when all lobby participants are ready.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C11",
+          "requirement": "Every lobby participant can set a bounded Unicode nickname; all participants see the synchronized name associated with the stable EOS player identity. Names do not affect readiness, save transfers or deterministic simulation.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C12",
+          "requirement": "After the multiplayer world handover, each remote player character displays its synchronized nickname as a camera-facing billboard associated with its stable player identity.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C13",
+          "requirement": "A normal Windows x64 MSVC build includes EOS without a Cargo feature flag, locates the SDK using VI_EOS_SDK or C:\\EOS\\SDK, and places the matching runtime DLL beside the game and test executables. Non-supported targets retain offline compilation.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C14",
+          "requirement": "A Windows release built with all five restricted EOS client settings starts and connects on another machine with only the executable and matching EOS DLL and no developer SDK or environment variables. Runtime development overrides remain possible; credentials are not checked into Git.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "model_baseline": {
