@@ -3,28 +3,34 @@
   "active": {
     "id": "DEBUG-PLAYTIME",
     "goal": "Show cumulative active world playtime in debug builds and display project version 0.6.1.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "verified",
+    "revision": "23cb82fdfbe08c2b624a1a7c0d127fac5d7b8e53",
+    "snapshot": "d8bed60918ab94afc93bf6d9a9cb7ed4ee87bdffbd1529de69525e37709e2310",
     "blocker": null,
     "criteria": [
       {
         "id": "CLOCK",
         "requirement": "The monotonic debug playtime clock counts active world time and freezes on pause and during loading.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "The debug test binary passes app::input_tests::debug_playtime_counts_only_running_intervals. App synchronizes the monotonic clock on Escape, after other window events, on resume and after background world handover, gating it on pause, stand-in, handover, replay and the main menu."
+        ]
       },
       {
         "id": "SAVES",
         "requirement": "Debug pause and save selection show hours and minutes; new saves restore recorded playtime and older saves still load.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "The debug test binary passes 20 tests filtered by playtime, main_menu::tests and save::file::tests. Current and older save headers, the persistence round trip and painted pause/save-list text were checked."
+        ]
       },
       {
         "id": "VERSION",
         "requirement": "Workspace version is 0.6.1 and the UI shows it in small text in the upper-right corner.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "cargo metadata --format-version 1 --no-deps --locked reports 0.6.1 for all eight workspace packages. The egui test pause_and_save_list_draw_elapsed_time_and_version verifies the version text is painted in the upper-right corner."
+        ]
       }
     ]
   },
