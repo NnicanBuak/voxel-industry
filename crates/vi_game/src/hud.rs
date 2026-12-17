@@ -2136,10 +2136,9 @@ fn rail_wait_label(wait: Option<vi_machines::rail::RailWait>) -> &'static str {
     use vi_machines::rail::RailWait;
     match wait {
         Some(RailWait::DepotFull) => "Ожидает: депо заполнено",
-        Some(RailWait::LoopBusy) => "Ожидает: петля разворота занята",
+        Some(RailWait::TrackBusy) => "Ожидает: путь занят",
         Some(RailWait::NoCargo) => "Ожидает груз",
         Some(RailWait::ReceiverFull) => "Ожидает: приёмник не принимает груз",
-        Some(RailWait::OppositeDepotFull) => "Ожидает: противоположное депо заполнено",
         None => "В движении",
     }
 }

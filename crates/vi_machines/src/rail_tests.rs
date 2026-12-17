@@ -166,6 +166,57 @@ fn opposing_cart_is_rejected_on_occupied_track() {
 }
 
 #[test]
+fn legacy_rail_saves_resume_without_opposing_traffic_or_cargo_loss() {
+    use RailCartPhase::{Entering, Travelling, Turnaround};
+
+    for phase in [Travelling, Entering { progress_m: 0.1 }, Turnaround { progress_m: 0.1 }] {
+        let mut l = line();
+        let materials = l.world.materials().clone();
+        assert_eq!(l.machines.inventory_add(l.a, l.regolith, 13, &materials), 13);
+        l.place_cart(RailLane::Lower, 0.0).unwrap();
+        l.place_cart(RailLane::Lower, 3.0).unwrap();
+        let mut legacy = l.machines.rails().clone();
+        let end = legacy.sections()[0].path.len_m();
+        legacy.carts[0].phase = phase;
+        legacy.carts[0].distance_m = if phase == Travelling { 1.0 } else { 0.0 };
+        legacy.carts[1].phase = phase;
+        legacy.carts[1].lane = RailLane::Upper;
+        legacy.carts[1].distance_m = if phase == Travelling { 3.0 } else { end };
+        legacy.carts[1].cargo.insert(l.regolith, 17);
+        let saved = ron::to_string(&legacy.save()).unwrap();
+        l.machines.restore_rails(ron::from_str(&saved).unwrap()).unwrap();
+
+        for _ in 0..1200 {
+            l.tick(1);
+            let carts = l.machines.rails().carts();
+            assert!(!carts.iter().any(|a| a.phase == Travelling
+                && carts.iter().any(|b| b.phase == Travelling && a.lane != b.lane)));
+            assert_eq!(l.stock(l.a) + l.in_carts() + l.stock(l.b), 30, "{phase:?}");
+            if l.stock(l.b) == 30 { break; }
+        }
+        assert_eq!(l.stock(l.b), 30, "{phase:?}");
+    }
+}
+
+#[test]
+fn loaded_cart_waits_for_opposing_traffic_to_clear() {
+    let mut l = line();
+    l.place_cart(RailLane::Lower, 0.0).unwrap();
+    l.place_cart(RailLane::Lower, 3.0).unwrap();
+    let mut rails = l.machines.rails().clone();
+    rails.carts[0].phase = RailCartPhase::Parked { slot: 0 };
+    rails.carts[0].cargo.insert(l.regolith, 10);
+    l.machines.restore_rails(rails.save()).unwrap();
+
+    let cart = l.machines.rails().carts()[0].clone();
+    assert_eq!(l.machines.rail_cart_wait(&cart), Some(RailWait::TrackBusy));
+    l.tick(1);
+    assert_eq!(l.machines.rails().carts()[0].phase, cart.phase);
+    l.tick(900);
+    assert_eq!(l.stock(l.b), 10);
+}
+
+#[test]
 fn cart_limit_does_not_exceed_depot_capacity() {
     let mut l = line_with_length(9.0);
     let spacing = crate::rail::CART_SPACING_M + 0.05;

@@ -2681,30 +2681,27 @@ impl MachineSystem {
         Some(RailDepotStatus { capacity: crate::rail::DEPOT_CAPACITY, waiting: waiting.len(), reserved, blocked_with_cargo: waiting.iter().any(|c| !c.cargo.is_empty()) })
     }
 
-    /// Reason a cart waits, or `None` while it is moving. Mirrors the conditions in `tick_rails`.
+    /// Reason a cart waits, or `None` while it is moving.
     pub fn rail_cart_wait(&self, cart: &crate::rail::RailCart) -> Option<crate::rail::RailWait> {
         use crate::rail::{RailCartPhase as Phase, RailLane, RailWait};
-        let route = self.rails.route(cart.section)?;
-        let on_line = |c: &crate::rail::RailCart| route.iter().any(|(id, _)| *id == c.section);
-        let loop_busy = self.rails.carts.iter().any(|c| c.id != cart.id && c.lane == cart.lane
-            && matches!(c.phase, Phase::Entering { .. } | Phase::Turnaround { .. }) && on_line(c));
+        let rails = &self.rails;
+        let route = rails.route(cart.section)?;
         match cart.phase {
-            Phase::Waiting => {
-                let parked = self.rails.carts.iter().filter(|c| c.id != cart.id && c.lane == cart.lane && on_line(c) && matches!(c.phase, Phase::Parked { .. })).count();
-                if parked >= crate::rail::DEPOT_CAPACITY { Some(RailWait::DepotFull) } else if loop_busy { Some(RailWait::LoopBusy) } else { None }
+            Phase::Waiting | Phase::Entering { .. } | Phase::Turnaround { .. } => {
+                rails.free_depot_slot(&route, cart).is_none().then_some(RailWait::DepotFull)
             }
             Phase::Parked { .. } => {
-                let other_lane = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
-                let count = self.rails.carts.iter().filter(|c| c.id != cart.id && on_line(c)
-                    && ((c.lane == other_lane) != matches!(c.phase, Phase::Turnaround { .. }))).count();
-                let upper = cart.lane == RailLane::Upper;
-                if upper && !cart.cargo.is_empty() { Some(RailWait::ReceiverFull) }
-                else if count >= crate::rail::DEPOT_CAPACITY { Some(RailWait::OppositeDepotFull) }
-                else if loop_busy { Some(RailWait::LoopBusy) }
-                else if !upper && cart.cargo.is_empty() { Some(RailWait::NoCargo) }
-                else { None }
+                let target = match cart.lane {
+                    RailLane::Upper if !cart.cargo.is_empty() => return Some(RailWait::ReceiverFull),
+                    RailLane::Lower if cart.cargo.is_empty() => return Some(RailWait::NoCargo),
+                    RailLane::Upper => RailLane::Lower,
+                    RailLane::Lower => RailLane::Upper,
+                };
+                let lengths = rails.section_lengths(&route);
+                rails.departure_blocked(&route, &lengths, cart.id, target)
+                    .then_some(RailWait::TrackBusy)
             }
-            _ => None,
+            Phase::Travelling => None,
         }
     }
 
@@ -2765,21 +2762,14 @@ impl MachineSystem {
             let Some(route) = rails.route(cart.section) else { continue };
             let Some((source, destination)) = rails.terminals(&route) else { continue };
             if !route.iter().any(|(id, _)| *id == cart.section) { continue; }
-            let lengths: Vec<f32> = route.iter().map(|(id, _)| rails.sections.iter().find(|s| s.id == *id).unwrap().path.len_m()).collect();
+            let lengths = rails.section_lengths(&route);
             let total: f32 = lengths.iter().sum();
-            let global = |c: &crate::rail::RailCart| -> Option<f32> {
-                let j = route.iter().position(|(id, _)| *id == c.section)?;
-                Some(lengths[..j].iter().sum::<f32>() + if route[j].1 { lengths[j] - c.distance_m } else { c.distance_m })
-            };
+            let global = |c: &crate::rail::RailCart| crate::rail::RailSystem::route_position(&route, &lengths, c);
             // Older saves can contain carts travelling in opposite directions on
             // what is now one physical track. Retire the higher-id direction to
             // its destination depot before advancing either cart.
             if matches!(cart.phase, Phase::Travelling) && rails.carts.iter().any(|c| c.id < cart.id && c.lane != cart.lane && matches!(c.phase, Phase::Travelling | Phase::Waiting) && global(c).is_some()) {
-                let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
-                    if c.id == cart.id || c.lane != cart.lane || global(c).is_none() { return None; }
-                    if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
-                }).collect();
-                if let Some(slot) = (0..crate::rail::DEPOT_CAPACITY as u8).find(|s| !occupied.contains(s)) {
+                if let Some(slot) = rails.free_depot_slot(&route, &cart) {
                     let j = if cart.lane == RailLane::Upper { route.len() - 1 } else { 0 };
                     cart.section = route[j].0;
                     let end = if cart.lane == RailLane::Upper { lengths[j] } else { 0.0 };
@@ -2811,23 +2801,21 @@ impl MachineSystem {
                     }
                     if (forward && next >= total) || (!forward && next <= 0.0) { cart.phase = Phase::Waiting; }
                 }
-                Phase::Waiting | Phase::Entering { .. } => {
-                    let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
-                        if c.id == cart.id || c.lane != cart.lane || !route.iter().any(|(id, _)| *id == c.section) { return None; }
-                        if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
-                    }).collect();
-                    if let Some(slot) = (0..crate::rail::DEPOT_CAPACITY as u8).find(|s| !occupied.contains(s)) {
+                Phase::Waiting | Phase::Entering { .. } | Phase::Turnaround { .. } => {
+                    // Legacy loop phases rejoin the depot queue before departure.
+                    if let Some(slot) = rails.free_depot_slot(&route, &cart) {
                         cart.phase = Phase::Parked { slot };
                     }
                 }
-                Phase::Parked { .. } | Phase::Turnaround { .. } => {
+                Phase::Parked { .. } => {
                     if cart.lane == RailLane::Upper { self.rail_unload(destination, &mut cart.cargo, materials); }
                     if cart.lane == RailLane::Lower && cart.cargo.is_empty() { self.rail_load(source, destination, &mut cart.cargo, materials); }
                     let ready = if cart.lane == RailLane::Upper { cart.cargo.is_empty() } else { !cart.cargo.is_empty() };
                     let target = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
-                    let exit = if target == RailLane::Upper { 0.0 } else { total };
-                    let blocked = rails.carts.iter().any(|c| c.id != cart.id && !matches!(c.phase, Phase::Parked { .. }) && global(c).is_some_and(|p| c.lane != target || (p - exit).abs() < crate::rail::CART_SPACING_M));
-                    if ready && !blocked { cart.lane = target; cart.phase = Phase::Travelling; }
+                    if ready && !rails.departure_blocked(&route, &lengths, cart.id, target) {
+                        cart.lane = target;
+                        cart.phase = Phase::Travelling;
+                    }
                 }
             }
             rails.carts[i] = cart;

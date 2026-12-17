@@ -47,14 +47,12 @@ pub struct RailPort {
 pub enum RailWait {
     /// Cart at the end of the line; all depot places are taken.
     DepotFull,
-    /// The turnaround loop is occupied by another cart.
-    LoopBusy,
+    /// Another cart blocks departure onto the single track.
+    TrackBusy,
     /// Empty cart at the source waits for cargo.
     NoCargo,
     /// Cargo stays in the cart: the receiver is full or refuses it.
     ReceiverFull,
-    /// The opposite depot has no free place for the cart.
-    OppositeDepotFull,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +223,39 @@ impl RailSystem {
         if result.carts.iter().any(|c| result.route(c.section).is_none()) { return Err(RailBuildError::IncompleteLine); }
         Ok(result)
     }
+    pub(crate) fn section_lengths(&self, route: &[(u32, bool)]) -> Vec<f32> {
+        route.iter().map(|(id, _)| self.sections.iter().find(|s| s.id == *id).unwrap().path.len_m()).collect()
+    }
+
+    pub(crate) fn route_position(route: &[(u32, bool)], lengths: &[f32], cart: &RailCart) -> Option<f32> {
+        let i = route.iter().position(|(id, _)| *id == cart.section)?;
+        let offset = if route[i].1 { lengths[i] - cart.distance_m } else { cart.distance_m };
+        Some(lengths[..i].iter().sum::<f32>() + offset)
+    }
+
+    pub(crate) fn departure_blocked(&self, route: &[(u32, bool)], lengths: &[f32], cart_id: u32, target: RailLane) -> bool {
+        let exit = if target == RailLane::Upper { 0.0 } else { lengths.iter().sum() };
+        self.carts.iter().any(|other| {
+            other.id != cart_id
+                && matches!(other.phase, RailCartPhase::Travelling | RailCartPhase::Waiting)
+                && Self::route_position(route, lengths, other)
+                    .is_some_and(|p| other.lane != target || (p - exit).abs() < CART_SPACING_M)
+        })
+    }
+
+    pub(crate) fn free_depot_slot(&self, route: &[(u32, bool)], cart: &RailCart) -> Option<u8> {
+        let mut occupied = [false; DEPOT_CAPACITY];
+        for other in &self.carts {
+            if other.id == cart.id || other.lane != cart.lane || !route.iter().any(|(id, _)| *id == other.section) {
+                continue;
+            }
+            if let RailCartPhase::Parked { slot } = other.phase {
+                occupied[slot as usize] = true;
+            }
+        }
+        occupied.iter().position(|&taken| !taken).map(|slot| slot as u8)
+    }
+
     /// A broken route cannot host carts, including ones hidden in the depot.
     /// Preflight the entire edit before changing endpoints or retiring empty carts.
     pub(crate) fn clear_empty_carts(&mut self, sections: &[u32]) -> Result<(), RailBuildError> {
