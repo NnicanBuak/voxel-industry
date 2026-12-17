@@ -3,40 +3,50 @@
   "active": {
     "id": "MONORAIL-SINGLE",
     "goal": "Simplify rail transport, placement and invalid construction previews.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "verified",
+    "revision": "3a9d691b20c07b13ee6e228145f535897475555f",
+    "snapshot": "bb72463400546475899b47c3d09708feeac961d3dafa2d51b9019bd67ebb3793",
     "blocker": null,
     "criteria": [
       {
         "id": "R1",
         "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "cargo test --locked -p vi_game -p vi_machines --all-targets passed. rail_tests cover conservation, delivery, opposing traffic, TrackBusy and serialized legacy states. Loaded travelling cart round-trip passed. User accepted the interactive monorail scenario on f8d5de1. Follow-up fixes cover legacy states and HUD."
+        ]
       },
       {
         "id": "R2",
         "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "rail_cargo_packages_show_loaded_material_only passed on the integration candidate. User accepted the interactive rail build."
+        ]
       },
       {
         "id": "R3",
         "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Fixed support corner, pivot, auto heading and rail placement tests passed in vi_game. User approved the interactive build."
+        ]
       },
       {
         "id": "R4",
         "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Invalid drill and invalid route tinted preview tests passed in vi_game. User approved the rail build. No separate pixel comparison."
+        ]
       },
       {
         "id": "R5",
         "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "cargo build --locked -p vi_game --bin voxel-industry passed. cargo test --locked -p vi_game -p vi_machines --all-targets passed 568, ignored 9, including 13 v7 replay totals. python scripts/generate_code_map.py --check and 29 Python tests passed."
+        ]
       }
     ]
   },
