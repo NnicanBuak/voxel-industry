@@ -1959,7 +1959,7 @@ impl VoxelRenderer {
             source_layout,
             source_group,
             world_pipeline,
-            full_world_pipeline: None,
+            full_world_pipeline: pipeline_cache.as_ref().and_then(|registry| registry.full_world.get()).cloned(),
             history_seed_pipeline,
             world_progressive_pipeline: None,
             world_direct_pipeline: None,
@@ -2208,10 +2208,10 @@ impl VoxelRenderer {
             registry.mode_pipelines(key, || {
                 let mut pipelines = PreparedModePipelines::default();
                 if full_world {
-                    pipelines.full_world = Some(Self::compile_full_world(device, &base.world_shader, &base.scene_layout, cache));
+                    pipelines.full_world = Some(registry.full_world.get_or_init(|| Self::compile_full_world(device, &base.world_shader, &base.scene_layout, cache)).clone());
                 }
                 if smoke {
-                    pipelines.smoke = Some(Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache));
+                    pipelines.smoke = Some(registry.smoke.get_or_init(|| Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache)).clone());
                 }
                 pipelines
             });
@@ -2438,7 +2438,11 @@ impl VoxelRenderer {
 
                     if full_world {
                         let _stage = crate::ShaderCache::stage(&pipeline_cache, "full world");
-                        pipelines.full_world = Some(Self::compile_full_world(&device, &base_shader, &scene_layout, cache_ref));
+                        let build = || Self::compile_full_world(&device, &base_shader, &scene_layout, cache_ref);
+                        pipelines.full_world = Some(match &pipeline_cache {
+                            Some(registry) => registry.full_world.get_or_init(build).clone(),
+                            None => build(),
+                        });
                     }
 
                     if samples {
@@ -2506,7 +2510,11 @@ impl VoxelRenderer {
                     }
                     if smoke {
                         let _stage = crate::ShaderCache::stage(&pipeline_cache, "smoke");
-                        pipelines.smoke = Some(Self::compile_smoke(&device, &particle_shader, &smoke_layout, cache_ref));
+                        let build = || Self::compile_smoke(&device, &particle_shader, &smoke_layout, cache_ref);
+                        pipelines.smoke = Some(match &pipeline_cache {
+                            Some(registry) => registry.smoke.get_or_init(build).clone(),
+                            None => build(),
+                        });
                     }
                     if split_world {
                         let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples surface buffers");

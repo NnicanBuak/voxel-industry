@@ -203,7 +203,6 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
 // (never the screen), so edges soften over about a voxel and move continuously with the sun.
 // Cost: 4 rays instead of 1. No early-out on agreeing corners: it would make the value jump.
 fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
-    if (frame.params.w < 0.5) { return sun_shadow_surface(setup.surface, setup.start, t_base); }
     let a = abs(setup.face);
     // Tangent axes of the face plane.
     let t1 = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), a.x > 0.5);
@@ -220,21 +219,27 @@ fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
     let fv = qv - floor(qv);
     let du0 = floor(qu) + 0.5 - centre_u;
     let dv0 = floor(qv) + 0.5 - centre_v;
-    let s00 = sun_shadow_cell(setup, t1, t2, du0, dv0, t_base);
-    let s11 = sun_shadow_cell(setup, t1, t2, du0 + 1.0, dv0 + 1.0, t_base);
-    let s10 = sun_shadow_cell(setup, t1, t2, du0 + 1.0, dv0, t_base);
-    let s01 = sun_shadow_cell(setup, t1, t2, du0, dv0 + 1.0, t_base);
-    return mix(mix(s00, s10, fu), mix(s01, s11, fu), fv);
-}
-
-fn sun_shadow_cell(setup: ShadowSetup, t1: vec3f, t2: vec3f, du: f32, dv: f32, t_base: f32) -> f32 {
-    let shift = t1 * du + t2 * dv;
-    // A shifted ray that starts inside a neighbouring solid voxel (step edge, pit wall) would read as
-    // fully shadowed and paint dark specks along the edge; such a cell takes the centre ray instead.
-    if (solid_at(vec3i(floor(setup.start + shift))) > 0.5 || solid_at(vec3i(floor(setup.surface + shift))) > 0.5) {
-        return sun_shadow_surface(setup.surface, setup.start, t_base);
+    let smooth_shadows = frame.params.w >= 0.5;
+    let offsets = array<vec2f, 4>(vec2f(du0, dv0), vec2f(du0 + 1.0, dv0 + 1.0),
+        vec2f(du0 + 1.0, dv0), vec2f(du0, dv0 + 1.0));
+    var samples: array<f32, 4>;
+    // Keep the expensive traversal at one call site for driver compilation.
+    let sample_count = select(1u, 4u, smooth_shadows);
+    for (var i = 0u; i < sample_count; i++) {
+        var shift = vec3f(0.0);
+        if (smooth_shadows) {
+            let offset = offsets[i];
+            shift = t1 * offset.x + t2 * offset.y;
+            // Shifted rays starting inside a neighbouring solid use the centre ray.
+            if (solid_at(vec3i(floor(setup.start + shift))) > 0.5
+                || solid_at(vec3i(floor(setup.surface + shift))) > 0.5) {
+                shift = vec3f(0.0);
+            }
+        }
+        samples[i] = sun_shadow_surface(setup.surface + shift, setup.start + shift, t_base);
     }
-    return sun_shadow_surface(setup.surface + shift, setup.start + shift, t_base);
+    if (!smooth_shadows) { return samples[0]; }
+    return mix(mix(samples[0], samples[2], fu), mix(samples[3], samples[1], fu), fv);
 }
 
 fn world_hit(pos: vec2f) -> Hit {
@@ -499,12 +504,6 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
 @fragment
 fn fs_world_fast(in: FullscreenOut) -> WorldOut {
     normal_pixel_touch(vec2u(in.pos.xy));
-    if (normals_debug()) {
-        let shade = shade_world(in.pos.xy);
-        if (!shade.hit) { discard; }
-        var debug_out: WorldOut; debug_out.color = shade.color; debug_out.depth = shade.depth;
-        return debug_out;
-    }
     let rd = primary_ray(in.pos.xy);
     let hit = world_hit(in.pos.xy);
     let debug = (frame.dims.y & DEBUG_RAY_COST) != 0u;

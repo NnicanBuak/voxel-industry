@@ -210,6 +210,8 @@ pub struct ShaderCache {
     pub(crate) vortex: OnceLock<wgpu::RenderPipeline>,
     pub(crate) taa: OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
     pub(crate) bloom: OnceLock<crate::bloom::BloomPipelines>,
+    pub(crate) full_world: OnceLock<wgpu::RenderPipeline>,
+    pub(crate) smoke: OnceLock<wgpu::RenderPipeline>,
     modes: Mutex<HashMap<u8, Arc<OnceLock<crate::renderer::PreparedModePipelines>>>>,
     pub(crate) shadowed_scene: OnceLock<crate::renderer::ScenePipelines>,
 }
@@ -385,6 +387,8 @@ impl ShaderCache {
             vortex: OnceLock::new(),
             taa: OnceLock::new(),
             bloom: OnceLock::new(),
+            full_world: OnceLock::new(),
+            smoke: OnceLock::new(),
             modes: Mutex::new(HashMap::new()),
             shadowed_scene: OnceLock::new(),
         }))
