@@ -8,7 +8,7 @@ use vi_machines::{
 use vi_world::{RayHit, VoxelWorld};
 
 use crate::tool_model::{self, Basis};
-use crate::build::{aim_building, line_aligned_to, line_to, supports_row, yaw_only, BuildMode, BuildPlan, LineStart, PlatformStage, PLATFORM_STAGE_MAX_RISE_M};
+use crate::build::{aim_building, line_aligned_to, line_to, supports_row, yaw_only, BuildMode, BuildPlan, LineStart};
 use crate::build_pose::BUILD_REACH_M;
 use crate::build_pose::{grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, ManualPose, FOUNDATION_ROTATE_STEP_DEG};
 
@@ -397,8 +397,6 @@ pub struct Toolbelt {
     pub line_start: Option<LineStart>,
     pub rail_start: Option<vi_machines::rail::RailEndpoint>,
     pub rail_mode: vi_machines::rail_geometry::RailMode,
-    /// Foundation (or row) whose position the clicks have fixed; the cursor now picks its height.
-    pub platform_stage: Option<PlatformStage>,
     /// Averaged ground around the player, sampled when building turned on and kept until it turns
     /// off; the hologram is judged against it instead of the voxel grid.
     surface: Option<BuildSurface>,
@@ -879,7 +877,6 @@ impl Toolbelt {
             line_start: None,
             rail_start: None,
             rail_mode: vi_machines::rail_geometry::RailMode::Auto,
-            platform_stage: None,
             surface: None,
             build_menu: false,
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
@@ -1100,7 +1097,6 @@ impl Toolbelt {
         }
         self.rail_start = None;
         self.line_start = None;
-        self.platform_stage = None;
         self.pose.reset();
         self.build_menu = building;
         self.tool = tool;
@@ -1130,7 +1126,6 @@ impl Toolbelt {
         }
         self.build_mode = self.build_mode.toggled();
         self.line_start = None;
-        self.platform_stage = None;
         self.message = Some(format!("Build mode: {}", self.build_mode.label()));
         true
     }
@@ -1233,9 +1228,6 @@ impl Toolbelt {
             aim.grid_aligned = true;
         }
         if kind == MachineKind::Platform {
-            if let Some(stage) = self.platform_stage {
-                return Some(self.staged_platform_plan(stage, eye, look));
-            }
             if let Some(slot) = hit.and_then(|h| machines.platform_aim(world, h.cell, h.point, h.normal)) {
                 aim.origin = slot.origin;
                 aim.rotation = slot.rotation;
@@ -1294,63 +1286,28 @@ impl Toolbelt {
         machines.line_lift_m(world, line)
     }
 
-    /// A foundation (or row) whose slot and heading are fixed: the cursor only picks its height, in
-    /// whole foundation thicknesses above that slot up to [`PLATFORM_STAGE_MAX_RISE_M`], by where the
-    /// view ray passes the slot's vertical axis.
-    fn staged_platform_plan(&self, stage: PlatformStage, eye: Vec3, look: Vec3) -> BuildPlan {
-        let up = stage.rotation * Vec3::Y;
-        let look = look.normalize_or_zero();
-        let along = look.dot(up);
-        let denom = 1.0 - along * along;
-        let rise_m = if denom < 1e-4 {
-            0.0
-        } else {
-            let w = eye - stage.origin;
-            (up.dot(w) - along * look.dot(w)) / denom * self.voxel_m
-        };
-        let step = vi_machines::PLATFORM_HEIGHT_M;
-        let height_m = ((rise_m / step).round() * step).clamp(0.0, PLATFORM_STAGE_MAX_RISE_M);
-        let line = LineSpec {
-            kind: MachineKind::Platform,
-            origin: stage.origin + up * (height_m / self.voxel_m),
-            rotation: stage.rotation,
-            step: stage.step,
-            count: stage.count,
-            height_m: MachineKind::Platform.default_length_m(),
-        };
-        BuildPlan {
-            line,
-            grid_aligned: true,
-            snapped_to_building: true,
-            lift_m: 0.0,
-            #[cfg(test)]
-            autolift: false,
-            held: false,
-            in_air: false,
-        }
-    }
-
     /// H: freeze the hologram at the pose it shows now, or release it.
     pub fn toggle_hold(&mut self, shown: Option<&BuildPlan>) {
         let Some(plan) = shown else { return };
         self.pose.toggle_hold(HeldPose { origin: plan.line.origin, rotation: plan.line.rotation });
         self.pose.kind = Some(plan.line.kind);
-        self.message = Some(if self.pose.is_held() { "Hologram held: arrows move it, Page Up/Down change its height" } else { "Hologram released" }.into());
+        self.message = Some(match (self.pose.is_held(), plan.line.kind) {
+            (false, _) => "Hologram released",
+            (true, MachineKind::Platform) => "Hologram held: arrows move it",
+            _ => "Hologram held: arrows move it, Page Up/Down change its height",
+        }.into());
     }
 
     /// Page Up / Page Down; `fine` (Ctrl) halves the step.
     pub fn nudge_height(&mut self, direction: f32, fine: bool) {
         if let Tool::Build(kind) = self.tool {
-            // Only foundations stand on legs; everything else rests on what is under it.
-            if direction > 0.0 && kind != MachineKind::Platform {
+            if kind == MachineKind::Platform { return; }
+            if direction > 0.0 {
                 self.message = Some("Buildings stand on the ground or a foundation and cannot be raised".into());
                 return;
             }
             self.pose.kind = Some(kind);
             self.pose.nudge_height(direction, fine, self.voxel_m);
-            if kind == MachineKind::Platform && !self.pose.is_held() {
-                self.pose.height_m = self.pose.height_m.min(PLATFORM_STAGE_MAX_RISE_M);
-            }
         }
     }
 
@@ -1360,25 +1317,12 @@ impl Toolbelt {
     }
 
     /// Build tool for one tick. A click builds one building; in row mode the first click picks the
-    /// row's first building and the second one its end. A foundation then waits for a click
-    /// that fixes its height. RMB cancels.
+    /// row's first building and the second one its end. RMB cancels.
+
     #[allow(clippy::too_many_arguments)]
     fn build(&mut self, world: &mut VoxelWorld, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: MachineKind) {
         if self.line_start.is_some_and(|start| start.kind != kind) {
             self.line_start = None;
-        }
-        if kind == MachineKind::Platform && self.platform_stage.is_some() {
-            if input.secondary_pressed {
-                self.platform_stage = None;
-                self.message = Some("Foundation cancelled".into());
-            } else if input.primary_pressed {
-                if let Some(spec) = self.build_line(world, machines, hit, eye, look) {
-                    self.platform_stage = None;
-                    let (built, refused) = machines.place_line_exact(world, &spec);
-                    self.report_build(kind, built.len(), refused);
-                }
-            }
-            return;
         }
         if input.secondary_pressed && self.line_start.take().is_some() {
             self.message = Some("Row cancelled".into());
@@ -1400,11 +1344,6 @@ impl Toolbelt {
         }
         self.line_start = None;
         let spec = plan.line;
-        if kind == MachineKind::Platform {
-            self.platform_stage = Some(PlatformStage { origin: spec.origin, rotation: spec.rotation, step: spec.step, count: spec.count });
-            self.message = Some(format!("Position set: move the cursor along the vertical to pick the height (up to {:.0} m), click to build. RMB cancels", PLATFORM_STAGE_MAX_RISE_M));
-            return;
-        }
         // The plan already clears local voxels; place exactly the previewed collider.
         let (built, refused) = machines.place_line_exact(world, &spec);
         self.report_build(kind, built.len(), refused);
@@ -1491,7 +1430,6 @@ impl Toolbelt {
             self.rail_start = None;
         }
         if self.tool != Tool::Build(MachineKind::Platform) {
-            self.platform_stage = None;
         }
 
         if self.pose.kind.is_some() && self.tool != Tool::Build(self.pose.kind.unwrap_or(MachineKind::Platform)) {
@@ -1647,7 +1585,6 @@ impl Toolbelt {
         self.vacuum_carry = 0.0;
         self.line_start = None;
         self.rail_start = None;
-        self.platform_stage = None;
         self.pose.reset();
         world.touch_fragments();
     }

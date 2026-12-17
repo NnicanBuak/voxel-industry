@@ -58,20 +58,6 @@ pub struct LineStart {
     pub rotation: Quat,
 }
 
-/// Foundation, or a row of them, whose slot and heading are fixed by the clicks; only the height
-/// is still open.
-#[derive(Clone, Copy, Debug)]
-pub struct PlatformStage {
-    pub origin: Vec3,
-    pub rotation: Quat,
-    /// Unit step between foundations along one of the first one's horizontal axes.
-    pub step: IVec3,
-    pub count: usize,
-}
-
-/// Highest a staged foundation may be raised above its slot, metres.
-pub const PLATFORM_STAGE_MAX_RISE_M: f32 = vi_machines::PLATFORM_MAX_RISE_M;
-
 /// Block under the crosshair, with an explicit indication that its pose came from a grid.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockAim {
@@ -455,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_foundation_takes_one_click_for_the_spot_and_one_for_the_height() {
+    fn one_click_places_a_foundation() {
         let (mut world, mut machines, origin) = wide_scene();
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Build(MachineKind::Platform);
@@ -463,30 +449,7 @@ mod tests {
         let eye = origin + Vec3::Y * vox(2.0);
         let dt = 1.0 / 30.0;
         tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), dt);
-        let stage = tools.platform_stage.expect("the first click fixes the spot");
-        assert_eq!((stage.count, machines.count()), (1, 0));
-
-        // The cursor passes the slot vertical axis four metres up.
-        let eye = stage.origin + Vec3::new(vox(3.0), vox(4.0), 0.0);
-        let plan = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_X).unwrap();
-        let up = stage.rotation * Vec3::Y;
-        assert!(((plan.line.origin - stage.origin).dot(up) - vox(4.0)).abs() < 1e-3);
-        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_X, click(), dt);
-        assert!(tools.platform_stage.is_none());
         assert_eq!(machines.count(), 1, "{:?}", tools.message);
-    }
-    #[test]
-    fn a_staged_foundation_rises_ten_metres_at_most() {
-        let (mut world, mut machines, origin) = wide_scene();
-        let mut tools = Toolbelt::new();
-        tools.tool = Tool::Build(MachineKind::Platform);
-        let hit = ground_hit(origin);
-        tools.apply(&mut world, &mut machines, Some(hit), origin + Vec3::Y * vox(2.0), Vec3::NEG_Y, click(), 1.0 / 30.0);
-        let stage = tools.platform_stage.unwrap();
-        let eye = stage.origin + Vec3::new(vox(3.0), vox(30.0), 0.0);
-        let plan = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_X).unwrap();
-        assert!(((plan.line.origin - stage.origin).dot(stage.rotation * Vec3::Y) - vox(10.0)).abs() < 1e-3);
-        assert_eq!(PLATFORM_STAGE_MAX_RISE_M, 10.0);
     }
     #[test]
     fn row_mode_lays_foundations_between_two_clicks_and_never_upwards() {
@@ -500,25 +463,22 @@ mod tests {
 
         let eye = origin + Vec3::Y * vox(3.0);
         tools.apply(&mut world, &mut machines, Some(ground_hit(origin)), eye, Vec3::NEG_Y, click(), dt);
-        assert!(tools.line_start.is_some() && tools.platform_stage.is_none(), "the first click only starts the row");
+        assert!(tools.line_start.is_some() && machines.count() == 0);
 
         // Aiming at the ground two foundations further along: three in a level row.
         let end = origin + Vec3::X * vox(2.0 * vi_machines::PLATFORM_M);
         let eye = end + Vec3::Y * vox(3.0);
+        let stage = tools.build_plan(&world, &machines, Some(&ground_hit(end)), eye, Vec3::NEG_Y).unwrap().line;
         tools.apply(&mut world, &mut machines, Some(ground_hit(end)), eye, Vec3::NEG_Y, click(), dt);
-        let stage = tools.platform_stage.expect("the second click ends the row");
         assert_eq!(stage.count, 3);
         assert_eq!(stage.step.y, 0, "rows stay level");
         let along = (stage.rotation * stage.step.as_vec3()).normalize();
         assert!(along.dot(Vec3::X).abs() > 0.9, "the row runs towards the second click: {along:?}");
         assert!(tools.line_start.is_none());
-
-        let eye = stage.origin + Vec3::new(vox(3.0), 0.0, 0.0);
-        tools.apply(&mut world, &mut machines, Some(ground_hit(end)), eye, Vec3::NEG_X, click(), dt);
         assert_eq!(machines.count(), 3, "{:?}", tools.message);
     }
     #[test]
-    fn rmb_cancels_a_half_made_row_or_height() {
+    fn rmb_cancels_a_half_made_row() {
         let (mut world, mut machines, origin) = wide_scene();
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Build(MachineKind::Platform);
@@ -529,14 +489,9 @@ mod tests {
         tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), 1.0 / 30.0);
         tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, cancel, 1.0 / 30.0);
         assert!(tools.line_start.is_none() && machines.count() == 0);
-        tools.toggle_build_mode();
-        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), 1.0 / 30.0);
-        assert!(tools.platform_stage.is_some());
-        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, cancel, 1.0 / 30.0);
-        assert!(tools.platform_stage.is_none() && machines.count() == 0);
     }
     #[test]
-    fn buildings_other_than_foundations_cannot_be_raised() {
+    fn buildings_cannot_be_raised_and_platforms_ignore_height_keys() {
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Build(MachineKind::Container);
         tools.nudge_height(1.0, false);
@@ -545,10 +500,10 @@ mod tests {
         assert_eq!(tools.pose.height_m, -1.0);
         tools.tool = Tool::Build(MachineKind::Platform);
         tools.pose.reset();
-        for _ in 0..30 {
-            tools.nudge_height(1.0, false);
-        }
-        assert_eq!(tools.pose.height_m, PLATFORM_STAGE_MAX_RISE_M);
+        tools.nudge_height(1.0, false);
+        assert_eq!(tools.pose.height_m, 0.0);
+        tools.nudge_height(-1.0, false);
+        assert_eq!(tools.pose.height_m, 0.0);
     }
     #[test]
     fn the_ground_is_sampled_once_per_building_session_and_dropped_when_it_ends() {

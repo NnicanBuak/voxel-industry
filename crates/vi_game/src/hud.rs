@@ -515,8 +515,7 @@ fn tool_hint(game: &Game) -> String {
         Tool::Vacuum => "ЛКМ  Собрать    ПКМ  Высыпать    Alt + колесо  Ресурс".into(),
         Tool::Dynamite => format!("ЛКМ  Бросить    Активно  {}", game.tools.dynamites.len()),
         Tool::LightCube => "ЛКМ  Бросить световой куб".into(),
-        Tool::Build(MachineKind::Platform) if game.tools.platform_stage.is_some() => "ЛКМ  Подтвердить высоту    ПКМ  Отмена".into(),
-        Tool::Build(MachineKind::Platform) => "ЛКМ  Выбрать место    R  Ряд    Q/E  Поворот".into(),
+        Tool::Build(MachineKind::Platform) => "ЛКМ  Построить    R  Ряд    Q/E  Поворот".into(),
         Tool::Build(_) => "ЛКМ  Построить    Q/E  Поворот    Alt  Шаг 5°    G  Сброс".into(),
         Tool::Rail(RailTool::Track) => {
             let mode = game.tools.rail_mode_label();
@@ -1920,11 +1919,6 @@ pub fn draw(
             let line = plan.line;
             let blocks = line.count;
             let text = match kind {
-
-                _ if kind == vi_machines::MachineKind::Platform && game.tools.platform_stage.is_some() => format!(
-                    "{} x {blocks}   pick the height (max {:.0} m), click to build",
-                    kind.display_name(), crate::build::PLATFORM_STAGE_MAX_RISE_M
-                ),
                 _ if blocks > 1 => {
                     format!("{} x {blocks}   (click to set the end of the row)", kind.display_name())
                 }
@@ -1936,7 +1930,9 @@ pub fn draw(
             let terrain_blocked = check == Err(vi_machines::PlaceError::TooMuchTerrain);
             let air_blocked = check == Err(vi_machines::PlaceError::TooMuchAir);
             let verdict = if plan.in_air { crate::build_pose::BuildVerdict::Forbidden } else { game.build_verdict(&line) };
-            let pose = if plan.held {
+            let pose = if plan.held && kind == vi_machines::MachineKind::Platform {
+                "Held   [H] release  [Arrows] move".to_string()
+            } else if plan.held {
                 "Held   [H] release  [Arrows] move  [PgUp/PgDn] height  (Ctrl: 0.5 m)".to_string()
             } else if plan.snapped_to_building {
                 "Snapped to a building".to_string()

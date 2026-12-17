@@ -2477,7 +2477,7 @@ impl Game {
             self.append_held_tool(&mut objects, None);
         }
         let (eye, look) = self.aim_eye_look();
-        if self.tools.tool == Tool::Build(vi_machines::MachineKind::Platform) && self.tools.platform_stage.is_none() {
+        if self.tools.tool == Tool::Build(vi_machines::MachineKind::Platform) {
             let slot = self.target.as_ref().and_then(|h| self.machines.platform_aim(&self.world, h.cell, h.point, h.normal));
             for v in slot.iter().flat_map(|slot| self.machines.platform_zones(slot)) {
                 objects.push(ObjectInstance {
