@@ -248,6 +248,7 @@ fn base_report(
         .num("object_draw_radius_m", game.graphics.object_draw_radius_m as f64)
         .text("isolation", opts.isolation.map_or_else(|| "none".to_owned(), |i| format!("{i:?}")))
         .flag("flat_shading", renderer.flat_shading)
+        .text("quality", format!("{:?}", game.graphics.quality))
         .text("scenario", opts.scenario.clone())
         .num("scale", opts.scale)
         // World-space camera and sun, so a changed composition shows up in the record.
@@ -266,6 +267,8 @@ fn base_report(
         .text("granular_budget", game.sim_budget.map_or_else(|| "unlimited".to_owned(),
             |budget| format!("{} bricks (work limit, no time limit)", budget.max_bricks)))
         .num("machines", game.machines.count() as f64)
+        .num("rail_sections", game.machines.rails().sections().len() as f64)
+        .num("rail_carts", game.machines.rails().carts().len() as f64)
         .num("resident_regions", game.world.resident_chunks().count() as f64)
         .num("resident_coarse_proxies", game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Coarse(_))).count() as f64)
         .text("ui", "not drawn (offscreen, no vsync)");

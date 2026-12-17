@@ -40,24 +40,36 @@ fn look_at(position: Vec3, target: Vec3, up: Vec3) -> Camera {
 }
 
 pub(crate) fn build_monorail(game: &mut Game) -> Result<(u32, u32, u32)> {
-    use vi_machines::{Placement, PortKind};
     let frame = game.spawn.frame;
-    let vpm = vi_core::units::VOXELS_PER_METRE;
-    let center = game.spawn.feet + frame.east * (14.0 * vpm);
+    let center = game.spawn.feet + frame.east * (14.0 * vi_core::units::VOXELS_PER_METRE);
     let rotation = vi_machines::basis_rotation(frame.up, frame.north);
+    build_monorail_at(game, center, frame.up, rotation, MachineKind::Container)
+}
+
+fn build_monorail_at(
+    game: &mut Game,
+    center: Vec3,
+    up: Vec3,
+    rotation: Quat,
+    receiver: MachineKind,
+) -> Result<(u32, u32, u32)> {
+    use vi_machines::{Placement, PortKind};
+    let vpm = vi_core::units::VOXELS_PER_METRE;
     let forward = rotation * Vec3::Z;
     let half_spacing_m = MachineKind::Container.size_m(0.0).z * 0.5
         + vi_machines::rail_geometry::PORT_REACH_M
         + 1.6;
+    let receiver_spacing_m = half_spacing_m
+        + (receiver.size_m(0.0).z - MachineKind::Container.size_m(0.0).z) * 0.5;
     let level = (-10..=10)
-        .map(|i| ground_point(game, center + forward * (i as f32 * 0.1 * half_spacing_m * vpm)).dot(frame.up))
+        .map(|i| ground_point(game, center + forward * (i as f32 * 0.1 * half_spacing_m * vpm)).dot(up))
         .fold(f32::NEG_INFINITY, f32::max) + 0.06 * vpm;
-    let origin = center + frame.up * (level - center.dot(frame.up));
+    let origin = center + up * (level - center.dot(up));
     let source = game.machines.place(&mut game.world, Placement::new(
         MachineKind::Container, origin - forward * (half_spacing_m * vpm), rotation,
     )).map_err(|error| anyhow::anyhow!("monorail source: {error:?}"))?;
     let sink = game.machines.place(&mut game.world, Placement::new(
-        MachineKind::Container, origin + forward * (half_spacing_m * vpm), rotation,
+        receiver, origin + forward * (receiver_spacing_m * vpm), rotation,
     )).map_err(|error| anyhow::anyhow!("monorail sink: {error:?}"))?;
     place_monorail(game, RailBuild::Section {
         from: RailEndpoint::Port { machine: source, kind: PortKind::Output },
@@ -106,6 +118,53 @@ fn belts_from(game: &mut Game, source: u32, count: usize) -> Result<(Vec3, Quat)
     let (start, rot) = game.machines.output_block(source).context("source has no output")?;
     row(game, MachineKind::Conveyor, start, rot, IVec3::Z, count)?;
     Ok((block_from(start, rot, Vec3::Z, count as f32), rot))
+}
+
+/// A dense field of active monorail lines, with enough buffered ore for the full benchmark.
+fn build_industrial_factory(game: &mut Game, scale: u32) -> Result<Vec<u32>> {
+    anyhow::ensure!((1..=8).contains(&scale), "factory scale must be between 1 and 8");
+    let line_count = 16 * scale;
+    let mut drills = 0;
+    let columns = (line_count as f32).sqrt().ceil() as u32;
+    let rows = line_count.div_ceil(columns);
+    let vpm = vi_core::units::VOXELS_PER_METRE;
+    let frame = game.spawn.frame;
+    let site = game.spawn.feet + frame.east * 22.0 * vpm;
+    let ore = game.world.materials().require("regolith")?;
+    let mut receivers = Vec::with_capacity(line_count as usize);
+
+    for index in 0..line_count {
+        let lateral = (index % columns) as f32 - (columns - 1) as f32 * 0.5;
+        let longitudinal = (index / columns) as f32 - (rows - 1) as f32 * 0.5;
+        let center = ground_point(game, site
+            + frame.east * (lateral * 12.0 * vpm)
+            + frame.north * (longitudinal * 20.0 * vpm));
+        let up = game.world.up_at(center);
+        let rotation = vi_machines::basis_rotation(up, frame.north);
+        let receiver = if index % 4 == 0 { MachineKind::Compressor } else { MachineKind::Container };
+        let (source, sink, section) = build_monorail_at(game, center, up, rotation, receiver)
+            .map_err(|error| anyhow::anyhow!("factory line {index}: {error:#}"))?;
+        let stocked = game.machines.inventory_add(source, ore, 12_000, game.world.materials());
+        anyhow::ensure!(stocked == 12_000, "industrial factory line {index} not fully stocked");
+        let length = game.machines.rails().sections().last().unwrap().path.len_m();
+        place_monorail(game, RailBuild::Cart { section, distance_m: length * 0.3, lane: RailLane::Lower })?;
+        receivers.push(sink);
+        if index % 2 == 0 {
+            let origin = ground_point(game, center - (rotation * Vec3::X) * (5.5 * vpm));
+            let rotation = vi_machines::basis_rotation(game.world.up_at(origin), frame.north);
+            game.machines.place(&mut game.world, vi_machines::Placement::new(MachineKind::Drill, origin, rotation))
+                .map_err(|error| anyhow::anyhow!("factory drill {index}: {error:?}"))?;
+            drills += 1;
+        }
+    }
+
+    let focus = ground_point(game, site);
+    game.player.feet = focus;
+    let approach = ground_point(game, focus - frame.north * (20.0 * vpm));
+    game.camera_override = Some(look_at(approach + frame.up * (17.0 * vpm), focus, frame.up));
+    log::info!("factory x{scale}: {} active lines, {} buildings including {drills} drills, {} carts",
+        receivers.len(), receivers.len() * 2 + drills, receivers.len());
+    Ok(receivers)
 }
 
 /// Production lines in a factory of the given scale.
@@ -286,7 +345,6 @@ pub fn run_with_progress(game: &mut Game, name: &str, ticks: u32, scale: u32, pr
 }
 
 fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Option<&std::sync::atomic::AtomicU32>) -> Result<()> {
-    let _ = scale; // Retained CLI parameter for the factory scenario's future adaptation.
     let v = vi_core::units::WORLD_VOXEL_SIZE_M;
     // Metres to voxels.
     let m = |metres: f32| metres / v;
@@ -302,7 +360,8 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
     let mut churn: Option<(u32, u32, Vec<Vec3>)> = None;
 
     match name {
-        "transport" | "visual" | "chain" | "pit" | "factory" => bail!("scenario '{name}' awaits adaptation after conveyor and elevator removal"),
+        "transport" | "visual" | "chain" | "pit" => bail!("scenario '{name}' awaits adaptation after conveyor and elevator removal"),
+        "factory" => { build_industrial_factory(game, scale)?; }
         "excavators" => {
             let rotation = vi_machines::basis_rotation(up, north);
             let centre = game.spawn.feet + east * m(48.0);
@@ -834,7 +893,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             game.camera_override = Some(look_at(focus + up * m(9.0) + east * m(10.0) - north * m(6.0), focus, up));
         }
         #[cfg(any())] // Retained for adaptation.
-        "factory" => {
+        "factory-legacy" => {
             build_factory(game, site, scale)?;
             let spread = factory_extent(scale);
             let spots: Vec<Vec3> = (0..(12 * scale) as usize)
@@ -1015,6 +1074,25 @@ mod tests {
     use vi_world::test_util::{load_config, load_materials};
 
     use super::*;
+
+    #[test]
+    fn industrial_factory_builds_scaled_lines_and_delivers_ore() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        let receivers = build_industrial_factory(&mut game, 2).unwrap();
+        let ore = game.world.materials().require("regolith").unwrap();
+        assert_eq!(receivers.len(), 32);
+        assert_eq!(game.machines.rails().sections().len(), receivers.len());
+        assert_eq!(game.machines.rails().carts().len(), receivers.len());
+        for _ in 0..360 { game.machines.tick(&mut game.world); }
+        let active_drills = game.machines.drill_placements().filter(|(_, _, depth, _)| *depth > 0.0).count();
+        assert!(active_drills > 0, "the industrial stress scene must change terrain");
+        let compressed = game.world.materials().compressed(ore).unwrap();
+        for (index, receiver) in receivers.into_iter().enumerate() {
+            let product = if index % 4 == 0 { compressed } else { ore };
+            assert!(game.machines.inventory_take(receiver, product, u32::MAX) > 0,
+                "receiver {receiver} produced or received no cargo");
+        }
+    }
 
     #[test]
     fn distant_factory_cells_find_the_actual_planet_surface() {
