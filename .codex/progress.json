@@ -1,21 +1,42 @@
 {
   "schema": 1,
   "active": {
-    "id": "PLATFORM-DIRECT",
-    "goal": "Remove platform height selection",
-    "scope_change": "User requested direct platform placement after verified LOBBY-UI.",
-    "status": "implemented",
+    "id": "MONORAIL-SINGLE",
+    "goal": "Simplify rail transport, placement and invalid construction previews.",
+    "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "P1",
-        "requirement": "Place preview on first click or row end, retain row cancellation, remove height controls and prompts.",
+        "id": "R1",
+        "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
         "status": "pending",
-        "evidence": [
-          "cargo test --locked -p vi_game build:: passed 24 tests including direct placement, row completion, cancellation and height keys. Source index check passed. Uncommitted local changes, no manual playtest."
-        ]
+        "evidence": []
+      },
+      {
+        "id": "R2",
+        "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "R3",
+        "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "R4",
+        "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "R5",
+        "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
