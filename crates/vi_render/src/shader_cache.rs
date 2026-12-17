@@ -184,13 +184,19 @@ impl PrecompileProgress {
     pub fn is_finished(&self) -> bool { self.finished.load(Ordering::Acquire) }
 }
 
+#[derive(Default)]
+struct SavedCache {
+    digest: Option<[u8; 32]>,
+    pipeline_count: Option<usize>,
+}
+
 pub struct ShaderCache {
     pub(crate) pipeline: Option<wgpu::PipelineCache>,
     path: Option<PathBuf>,
     cache_state: DriverCacheState,
     /// Fingerprint of the actual on-disk blob, protected by the save lock. Drivers may
     /// replace or evict entries without changing the serialized size.
-    saved_digest: Mutex<Option<[u8; 32]>>,
+    saved: Mutex<SavedCache>,
     cache_diagnostics: Vec<String>,
     provenance_adapter: String,
     provenance_profile: String,
@@ -292,9 +298,10 @@ impl ShaderCache {
         };
         // The cache is shared by game versions. Discarding it at a size threshold makes
         // switching versions repeatedly recompile every pipeline, including unchanged ones.
+        let read_started = Instant::now();
         let data = path.as_ref().and_then(|path| match std::fs::read(path) {
             Ok(data) => {
-                log::info!("shader cache read {} bytes from {}", data.len(), path.display());
+                log::info!("shader cache read {} bytes in {} ms from {}", data.len(), read_started.elapsed().as_millis(), path.display());
                 cache_state = DriverCacheState::Loaded { path: path.display().to_string(), bytes: data.len() };
                 Some(data)
             }
@@ -314,6 +321,7 @@ impl ShaderCache {
         // SAFETY: this file is populated only by PipelineCache::get_data().
         let pipeline = path.as_ref().map(|path| {
             if let Some(bytes) = data.as_deref() {
+                let accept_started = Instant::now();
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let candidate = unsafe {
                     device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
@@ -324,10 +332,10 @@ impl ShaderCache {
                 };
                 if let Some(error) = pollster::block_on(scope.pop()) {
                     let error = error.to_string();
-                    log::warn!("shader cache rejected at {}: {error}", path.display());
+                    log::warn!("shader cache rejected at {} after {} ms: {error}", path.display(), accept_started.elapsed().as_millis());
                     cache_state = DriverCacheState::Rejected { path: path.display().to_string(), error };
                 } else {
-                    log::info!("shader cache accepted by wgpu: {} bytes from {}", bytes.len(), path.display());
+                    log::info!("shader cache accepted by wgpu in {} ms: {} bytes from {}", accept_started.elapsed().as_millis(), bytes.len(), path.display());
                     return candidate;
                 }
             }
@@ -343,11 +351,18 @@ impl ShaderCache {
         let provenance_profile = if cfg!(test) { "test".to_owned() } else { CACHE_PROFILE.get().cloned().unwrap_or_else(|| "default".into()) };
         let mut metadata_current = false;
         let mut cache_diagnostics = Vec::new();
-        let loaded_digest = data.as_deref().map(cache_digest);
+        let loaded_digest = data.as_deref().filter(|_| matches!(cache_state, DriverCacheState::Loaded { .. })).map(|bytes| {
+            let started = Instant::now();
+            let digest = cache_digest(bytes);
+            log::info!("shader cache loaded digest in {} ms", started.elapsed().as_millis());
+            digest
+        });
         if let (Some(path), Some(digest)) = (&path, &loaded_digest) {
             let current = provenance::Provenance::current(digest, provenance_adapter.clone(), provenance_profile.clone());
+            let metadata_started = Instant::now();
             let reasons = provenance::compare(&path.with_extension("json"), &current);
-            metadata_current = reasons.is_empty() && matches!(cache_state, DriverCacheState::Loaded { .. });
+            log::info!("shader cache metadata compared in {} ms", metadata_started.elapsed().as_millis());
+            metadata_current = reasons.is_empty();
             if reasons.is_empty() { log::info!("shader cache provenance matches; driver hits remain unknown"); }
             for reason in &reasons { log::info!("shader cache provenance: {reason}"); }
             cache_diagnostics = reasons.into_iter().map(|reason| {
@@ -358,16 +373,20 @@ impl ShaderCache {
             if metadata_current {
                 cache_diagnostics.push("Шейдеры, исходный код конвейеров и устройство совпадают с последним сохранением; драйвер всё ещё может выполнять компиляцию".into());
             }
-            if matches!(cache_state, DriverCacheState::Rejected { .. }) {
-                cache_diagnostics.push("кэш отклонён драйвером или wgpu".into());
-            }
         }
-        let saved_digest = Mutex::new(if metadata_current { loaded_digest } else { None });
+        if matches!(cache_state, DriverCacheState::Rejected { .. }) {
+            cache_diagnostics.push("кэш отклонён драйвером или wgpu".into());
+        }
+        let saved = Mutex::new(if metadata_current {
+            SavedCache { digest: loaded_digest, pipeline_count: Some(crate::cache_pipelines_completed()) }
+        } else {
+            SavedCache::default()
+        });
         Some(Arc::new(Self {
             pipeline,
             path,
             cache_state,
-            saved_digest,
+            saved,
             cache_diagnostics,
             provenance_adapter,
             provenance_profile,
@@ -619,24 +638,36 @@ impl ShaderCache {
     /// Called by compilation workers; keep the previous file on a failed write.
     pub(crate) fn save(&self) {
         let (Some(path), Some(pipeline)) = (&self.path, &self.pipeline) else { return };
-        let Ok(mut saved_digest) = self.saved_digest.lock() else { return };
+        let Ok(mut saved) = self.saved.lock() else { return };
         if self.write_denied.load(Ordering::Relaxed) { return; }
-        // On Intel, serialize cache extraction against pipeline creation as well.
-        // Release the driver gate before hashing or doing disk I/O.
+        // Read the completed count before extracting bytes. A pipeline created during
+        // extraction on an ungated driver is picked up by the next save.
+        let pipeline_count = crate::cache_pipelines_completed();
+        if saved.pipeline_count == Some(pipeline_count) { return; }
+        let extract_started = Instant::now();
+        // On Intel, serialize extraction against creation and release the gate before hashing.
         let data = {
             let _gate = crate::pipeline_gate();
-            pipeline.get_data()
+            let extract = Instant::now();
+            let data = pipeline.get_data();
+            log::info!("shader cache driver extraction took {} ms (gate wait {} ms)",
+                extract.elapsed().as_millis(), (extract - extract_started).as_millis());
+            data
         };
         let Some(data) = data else { return };
+        let hash_started = Instant::now();
         let digest = cache_digest(&data);
-        if *saved_digest == Some(digest) {
-            // Identical serialized bytes do not need another disk write.
+        log::info!("shader cache save digest took {} ms", hash_started.elapsed().as_millis());
+        if saved.digest == Some(digest) {
+            // Equal-length blobs can contain changed entries. Skip writes only for equal digests.
+            saved.pipeline_count = Some(pipeline_count);
             return;
         }
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let temp = path.with_extension(format!("{}.{}.{}.tmp", std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        let write_started = Instant::now();
         let result = (|| -> io::Result<bool> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
             file.write_all(&data)?;
@@ -664,8 +695,10 @@ impl ShaderCache {
         })();
         match result {
             Ok(metadata_saved) => {
-                *saved_digest = metadata_saved.then_some(digest);
-                log::info!("shader cache saved {} bytes to {}", data.len(), path.display());
+                saved.digest = metadata_saved.then_some(digest);
+                saved.pipeline_count = metadata_saved.then_some(pipeline_count);
+                log::info!("shader cache saved {} bytes in {} ms to {}", data.len(),
+                    write_started.elapsed().as_millis(), path.display());
             }
             Err(error) => {
                 let _ = std::fs::remove_file(&temp);

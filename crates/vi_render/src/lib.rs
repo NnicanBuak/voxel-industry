@@ -130,10 +130,15 @@ fn pipeline_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
 
 /// Set once start-up precompilation has finished; later pipeline creation is a regression.
 static PIPELINES_FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CACHE_PIPELINES_COMPLETED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PIPELINES_CREATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PIPELINES_AFTER_FREEZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Number of `create_*_pipeline` calls made through the gate since start (or the last test reset).
+pub(crate) fn cache_pipelines_completed() -> usize {
+    CACHE_PIPELINES_COMPLETED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn pipelines_created() -> usize { PIPELINES_CREATED.load(std::sync::atomic::Ordering::Acquire) }
 
 /// Pipelines created after [`freeze_pipelines`]; the game expects zero.
@@ -172,14 +177,22 @@ impl PipelineGate for wgpu::Device {
             desc.fragment.as_ref().and_then(|f| f.entry_point).unwrap_or("none")), desc.cache.is_some());
         note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
-        self.create_render_pipeline(desc)
+        let pipeline = self.create_render_pipeline(desc);
+        if desc.cache.is_some() {
+            CACHE_PIPELINES_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        pipeline
     }
     fn create_compute_pipeline_gated(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
         let _trace = shader_cache::PipelineTrace::begin(format!("{} [compute: {}]",
             desc.label.unwrap_or("unlabeled"), desc.entry_point.unwrap_or("auto")), desc.cache.is_some());
         note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
-        self.create_compute_pipeline(desc)
+        let pipeline = self.create_compute_pipeline(desc);
+        if desc.cache.is_some() {
+            CACHE_PIPELINES_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        pipeline
     }
 }
 
