@@ -82,6 +82,7 @@ const MIN_SAMPLES: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Preset {
+    Potato,
     Low,
     Medium,
     High,
@@ -89,11 +90,12 @@ pub enum Preset {
 }
 
 impl Preset {
-    /// Ascending cost.
+    /// Measured presets eligible for automatic selection, in ascending cost.
     pub const ALL: [Preset; 4] = [Preset::Low, Preset::Medium, Preset::High, Preset::Ultra];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Potato => "Potato",
             Self::Low => "Low",
             Self::Medium => "Medium",
             Self::High => "High",
@@ -101,8 +103,8 @@ impl Preset {
         }
     }
 
-    /// The options a preset stands for. Resolution, fog, sound, window, API and voxel memory are
-    /// not quality options: a preset never changes them.
+    /// Options set when a preset is applied. Potato also caps internal resolution and streaming
+    /// range while selected.
     pub fn options(self) -> QualityOptions {
         // NOTE: sun shadows of models cost 30+ ms in the spawn scene at any resolution, so they
         // only come with High.
@@ -111,13 +113,14 @@ impl Preset {
         // the same traversal plus more LOD switching), and High normals cost +74 ms at 1080p. So
         // presets keep High detail up to High and never pick High normals; Ultra buys finer cells.
         let (voxel_detail, smoothness, shadows, gi, reflections, models, dust) = match self {
+            Self::Potato => (VoxelDetail::High, SmoothnessQuality::Off, ShadowMode::Off, false, false, ModelQuality::Low, false),
             Self::Low => (VoxelDetail::High, SmoothnessQuality::Screen, ShadowMode::Off, false, false, ModelQuality::Low, false),
             Self::Medium => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Off, false, false, ModelQuality::Medium, true),
             Self::High => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Hard, false, true, ModelQuality::High, true),
             Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowMode::Hard, true, true, ModelQuality::High, true),
         };
         let lighting = match self {
-            Self::Low | Self::Medium => vi_render::LightingQuality::Low,
+            Self::Potato | Self::Low | Self::Medium => vi_render::LightingQuality::Low,
             Self::High => vi_render::LightingQuality::Medium,
             Self::Ultra => vi_render::LightingQuality::High,
         };

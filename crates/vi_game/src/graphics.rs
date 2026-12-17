@@ -12,6 +12,9 @@ use crate::quality::{Preset, Quality, QualityOptions};
 
 pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 
+const POTATO_RENDER_HEIGHT: f32 = 480.0;
+const POTATO_STREAM_RADIUS_M: f32 = 38.4;
+
 /// Accepted range of [`GraphicsSettings::voxel_distance_chunks`], 8³ chunks. Matches the former
 /// ×0.25..×4 multiplier at 1080p and 75° FOV, where ×1 reached [`DEFAULT_VOXEL_DISTANCE_CHUNKS`].
 pub const VOXEL_DISTANCE_RANGE: std::ops::RangeInclusive<u32> = 44..=704;
@@ -427,6 +430,10 @@ impl GraphicsSettings {
         self.voxel_lod_pixels_override = args.voxel_lod_pixels;
     }
 
+    fn potato(&self) -> bool {
+        self.quality == Quality::Preset(Preset::Potato)
+    }
+
     /// Fraction of a window `window_height` pixels tall that is rendered, within the supported range.
     pub fn effective_scale(&self, window_height: u32) -> f32 {
         let scale = if self.render_height == 0 {
@@ -434,7 +441,8 @@ impl GraphicsSettings {
         } else {
             self.render_height as f32 / window_height.max(1) as f32
         };
-        scale.clamp(MIN_RENDER_SCALE, 1.0)
+        let ceiling = if self.potato() { POTATO_RENDER_HEIGHT / window_height.max(1) as f32 } else { 1.0 };
+        scale.min(ceiling).clamp(MIN_RENDER_SCALE, 1.0)
     }
 
     /// LOD cell size the renderer enforces: absolute pixels with the `--voxel-lod-pixels` override,
@@ -479,14 +487,21 @@ impl GraphicsSettings {
         renderer.progressive = self.progressive;
         renderer.gi = self.gi;
         renderer.hvic = self.hvic;
-        renderer.taa = self.taa;
+        renderer.taa = !self.potato() && self.taa;
         renderer.shadows = self.shadows;
         renderer.svo = self.svo;
         renderer.hashdag = self.hashdag;
         renderer.set_voxel_detail_budget(self.voxel_budget_bytes());
         renderer.voxel_lod_pixels = self.voxel_lod_pixels();
         renderer.voxel_distance_voxels = self.voxel_distance_voxels();
-        renderer.set_range_overrides(self.ranges.renderer_overrides());
+        let mut ranges = self.ranges.renderer_overrides();
+        if self.potato() {
+            // Keep detailed residency close to the camera. The adaptive stream planner can
+            // still shrink below this cap and smaller configured radii take precedence.
+            let cap = POTATO_STREAM_RADIUS_M * vi_core::units::VOXELS_PER_METRE;
+            ranges.streaming = Some(ranges.streaming.map_or(cap, |radius| radius.min(cap)));
+        }
+        renderer.set_range_overrides(ranges);
         crate::sim_worker::set_simulation_radius_m(self.ranges.simulation_radius());
         renderer.normals.set_settings(vi_render::NormalSettings {
             strength: self.smoothness.strength(),
@@ -498,7 +513,7 @@ impl GraphicsSettings {
         // Material detail rides on the smoothness choice: flat faces (Off) have none.
         renderer.material_detail = self.smoothness != SmoothnessQuality::Off;
         renderer.screen_smoothing = self.smoothness.screen_space();
-        renderer.model_shadows = self.model_shadow_pass;
+        renderer.model_shadows = !self.potato() && self.model_shadow_pass;
         renderer.reflections = self.reflections;
         renderer.reflection_quality = self.reflection_quality;
         renderer.indirect_quality = self.indirect_quality;
@@ -506,11 +521,11 @@ impl GraphicsSettings {
         renderer.fog_color = self.fog_color;
         renderer.space_haze = self.space_haze;
         renderer.lunar_tint = self.lunar_tint;
-        renderer.light_shafts = self.light_shafts;
-        renderer.dust_motes = self.dust_motes;
+        renderer.light_shafts = !self.potato() && self.light_shafts;
+        renderer.dust_motes = !self.potato() && self.dust_motes;
         renderer.cave_ambient = self.cave_light.clamp(0.0, 3.0) * vi_render::CAVE_AMBIENT_UNIT;
         renderer.dynamic_light = self.dynamic_light;
-        renderer.bloom_strength = self.bloom.clamp(0.0, 1.0);
+        renderer.bloom_strength = if self.potato() { 0.0 } else { self.bloom.clamp(0.0, 1.0) };
         renderer.vignette = self.vignette.clamp(0.0, 1.0);
         renderer.saturation = self.saturation.clamp(0.5, 1.5);
     }
@@ -753,14 +768,14 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 if ui.selectable_label(settings.quality == Quality::Auto, "Auto").clicked() {
                     settings.choose_auto_quality();
                 }
-                for preset in Preset::ALL {
+                for preset in [Preset::Potato].into_iter().chain(Preset::ALL) {
                     if ui.selectable_label(settings.quality == Quality::Preset(preset), preset.label()).clicked() {
                         settings.choose_preset(preset);
                     }
                 }
             })
             .response
-            .on_hover_text("Auto measures this GPU while you play and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). A preset sets the quality options below, never the resolution; editing any of them switches to Custom.");
+            .on_hover_text("Auto measures this GPU while you play and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Potato also limits internal resolution and detailed terrain streaming. Editing preset options switches to Custom.");
         ui.end_row();
 
         render_resolution_row(ui, settings, env);
@@ -1272,7 +1287,9 @@ fn resolution_width(height: u32, window: (u32, u32)) -> u32 {
 
 /// The size that is rendered, as `width×height`.
 fn resolution_name(settings: &GraphicsSettings, window: (u32, u32)) -> String {
-    let height = if settings.render_height != 0 {
+    let height = if settings.potato() {
+        (window.1 as f32 * settings.effective_scale(window.1)).round() as u32
+    } else if settings.render_height != 0 {
         settings.render_height.min(window.1)
     } else {
         (window.1 as f32 * settings.render_scale).round() as u32
@@ -1508,6 +1525,19 @@ mod tests {
                 assert_eq!(settings.svo, enabled, "auto calibration also applies these options");
             }
         }
+    }
+
+    #[test]
+    fn potato_round_trips_and_limits_render_height_only_when_selected() {
+        let mut settings = GraphicsSettings { render_height: 720, ..Default::default() };
+        settings.choose_preset(Preset::Potato);
+        let saved = ron::to_string(&settings).unwrap();
+        let mut loaded = GraphicsSettings::from_ron(&saved).unwrap();
+        assert_eq!(loaded.quality, Quality::Preset(Preset::Potato));
+        assert_eq!(loaded.voxel_detail, VoxelDetail::High);
+        assert_eq!(loaded.effective_scale(1080), 480.0 / 1080.0);
+        loaded.choose_preset(Preset::Low);
+        assert_eq!(loaded.effective_scale(1080), 720.0 / 1080.0);
     }
 
     #[test]
