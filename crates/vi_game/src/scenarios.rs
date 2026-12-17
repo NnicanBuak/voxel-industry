@@ -124,7 +124,6 @@ fn belts_from(game: &mut Game, source: u32, count: usize) -> Result<(Vec3, Quat)
 fn build_industrial_factory(game: &mut Game, scale: u32) -> Result<Vec<u32>> {
     anyhow::ensure!((1..=8).contains(&scale), "factory scale must be between 1 and 8");
     let line_count = 16 * scale;
-    let mut drills = 0;
     let columns = (line_count as f32).sqrt().ceil() as u32;
     let rows = line_count.div_ceil(columns);
     let vpm = vi_core::units::VOXELS_PER_METRE;
@@ -138,7 +137,7 @@ fn build_industrial_factory(game: &mut Game, scale: u32) -> Result<Vec<u32>> {
         let longitudinal = (index / columns) as f32 - (rows - 1) as f32 * 0.5;
         let center = ground_point(game, site
             + frame.east * (lateral * 12.0 * vpm)
-            + frame.north * (longitudinal * 20.0 * vpm));
+            + frame.north * (longitudinal * 28.0 * vpm));
         let up = game.world.up_at(center);
         let rotation = vi_machines::basis_rotation(up, frame.north);
         let receiver = if index % 4 == 0 { MachineKind::Compressor } else { MachineKind::Container };
@@ -149,21 +148,25 @@ fn build_industrial_factory(game: &mut Game, scale: u32) -> Result<Vec<u32>> {
         let length = game.machines.rails().sections().last().unwrap().path.len_m();
         place_monorail(game, RailBuild::Cart { section, distance_m: length * 0.3, lane: RailLane::Lower })?;
         receivers.push(sink);
-        if index % 2 == 0 {
-            let origin = ground_point(game, center - (rotation * Vec3::X) * (5.5 * vpm));
-            let rotation = vi_machines::basis_rotation(game.world.up_at(origin), frame.north);
-            game.machines.place(&mut game.world, vi_machines::Placement::new(MachineKind::Drill, origin, rotation))
-                .map_err(|error| anyhow::anyhow!("factory drill {index}: {error:?}"))?;
-            drills += 1;
-        }
+    }
+
+    // Keep drills in their own corridor so the tall rigs cannot overlap adjoining rail terminals
+    // when the local bases tilt towards one another on small moons.
+    let drill_lateral = -((columns - 1) as f32 * 0.5 * 12.0 + 14.0) * vpm;
+    for row in 0..rows {
+        let longitudinal = (row as f32 - (rows - 1) as f32 * 0.5) * 28.0 * vpm;
+        let origin = ground_point(game, site + frame.east * drill_lateral + frame.north * longitudinal);
+        let rotation = vi_machines::basis_rotation(game.world.up_at(origin), frame.north);
+        game.machines.place(&mut game.world, vi_machines::Placement::new(MachineKind::Drill, origin, rotation))
+            .map_err(|error| anyhow::anyhow!("factory drill {row}: {error:?}"))?;
     }
 
     let focus = ground_point(game, site);
     game.player.feet = focus;
     let approach = ground_point(game, focus - frame.north * (20.0 * vpm));
     game.camera_override = Some(look_at(approach + frame.up * (17.0 * vpm), focus, frame.up));
-    log::info!("factory x{scale}: {} active lines, {} buildings including {drills} drills, {} carts",
-        receivers.len(), receivers.len() * 2 + drills, receivers.len());
+    log::info!("factory x{scale}: {} active lines, {} buildings including {rows} drills, {} carts",
+        receivers.len(), receivers.len() * 2 + rows as usize, receivers.len());
     Ok(receivers)
 }
 
@@ -1077,7 +1080,7 @@ mod tests {
 
     #[test]
     fn industrial_factory_builds_scaled_lines_and_delivers_ore() {
-        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        let mut game = Game::new(load_config(1280), load_materials()).unwrap();
         let receivers = build_industrial_factory(&mut game, 2).unwrap();
         let ore = game.world.materials().require("regolith").unwrap();
         assert_eq!(receivers.len(), 32);
