@@ -4,34 +4,42 @@
     "id": "PRODUCTION-GOALS",
     "goal": "Guide players from manual collection through research to working automated extraction and processing.",
     "scope_change": "User requested production missions building on verified PLAYER-GOALS. Preserve ongoing shader work on main.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "verified",
+    "revision": "7edc4866b0725c24e78fd4bf00bf7f7c44612dc6",
+    "snapshot": "4f5dfbbcef94353818724ae2a2a654fd2ecd9a9b5f9f647ab6342d61fc58d0e1",
     "blocker": null,
     "criteria": [
       {
         "id": "FLOW",
         "requirement": "Actionable sequential goals with real prerequisites, benefits, progress, and completed state. Preserve pins and equipment.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "hud::production::tests exercise the seven-stage path using research_purchase, threshold boundaries and prior work. Pin and equipment tests pass. Final cargo test --offline -p vi_game --bin voxel-industry: 497 passed, 8 ignored."
+        ]
       },
       {
         "id": "OUTPUT",
         "requirement": "Credit actual machine work, never idle or merely constructed machines. Preserve earned milestones.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "vi_machines: 131 passed, 1 ignored. Rotated drill, construction, rail transfer, hand-fed compression and full buffer tests cover actual output, idle and partial acceptance."
+        ]
       },
       {
         "id": "SAVE",
         "requirement": "Round-trip progress, handle older saves and preserve deterministic authoritative state.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Production hash sensitivity, v7 reference, save roundtrip and missing-field migration passed. No live multiplayer session exercised."
+        ]
       },
       {
         "id": "HUD",
         "requirement": "Review transparent post-tutorial HUD in a runtime capture and run affected tests.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Reviewed production.png from rocket scenario --radius 160 --size 1152x648 --quality potato --hud: first goal, required sample, equipment and wallet legible over world. python scripts/changed_tests.py --base cf0784e passed 1095 Rust and 43 Python tests, 75 ignored Rust. Rechecked game tests after drone label localization."
+        ]
       }
     ]
   },
