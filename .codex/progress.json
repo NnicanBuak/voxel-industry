@@ -429,6 +429,40 @@
         }
       ],
       "blocker": null
+    },
+    {
+      "id": "MULTIPLAYER-SESSION",
+      "goal": "Start a shared multiplayer game from the lobby and allow participants to play together.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "C1",
+          "requirement": "Host can start once all participants and the shared world are ready; all players enter the same world.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C2",
+          "requirement": "Player actions and world simulation synchronize across participants with appropriate deterministic ordering and compatibility checks.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C3",
+          "requirement": "Handle disconnects and errors explicitly without falsely reporting successful synchronization.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C4",
+          "requirement": "Verify network and simulation tests and an actual two-client session, documenting any limits.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "blocker": null
     }
   ],
   "model_baseline": {
