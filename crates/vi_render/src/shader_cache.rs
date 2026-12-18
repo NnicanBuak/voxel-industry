@@ -233,14 +233,28 @@ impl Drop for RecoveryAttempt {
     fn drop(&mut self) { self.journal.finish(self.token); }
 }
 
-struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool }
+// Reproduced on RTX 5070 / 610.88: the same nvgpucomp64.dll instruction faulted
+// compiling fs_world in cold, warm and serialized attempts. Avoid this entry point
+// from the very first launch on that exact driver; the fast entry point already
+// compiles successfully. Keep every other adapter/driver on the ordinary path.
+fn known_full_world_compiler_failure(vendor: u32, device: u32, driver_info: &str) -> bool {
+    vendor == 0x10de && device == 0x2f04 && driver_info.trim() == "610.88"
+}
+
+struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool, known_fast_world: bool }
 
 fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) -> RecoveryPlan {
     *ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
     FAST_WORLD_RECOVERY.store(false, Ordering::Release);
-    let normal = RecoveryPlan { mode: RecoveryMode::Normal, fingerprint: String::new(), fresh_isolated: false };
+    let mut normal = RecoveryPlan { mode: RecoveryMode::Normal, fingerprint: String::new(), fresh_isolated: false, known_fast_world: false };
     if !cfg!(target_os = "windows") || cfg!(test) || info.backend != wgpu::Backend::Vulkan || CACHE_PROFILE.get().is_some() {
         return normal;
+    }
+    let known_fast_world = known_full_world_compiler_failure(info.vendor, info.device, &info.driver_info);
+    normal.known_fast_world = known_fast_world;
+    if known_fast_world {
+        FAST_WORLD_RECOVERY.store(true, Ordering::Release);
+        log::warn!("shader recovery: known RTX 5070 / 610.88 Vulkan compiler fault; skipping fs_world from startup");
     }
     let Some(path) = path else { return normal };
     // A changed adapter/driver/source contract gets a clean strategy. The primary cache is
@@ -248,8 +262,19 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
     let adapter = format!("{:?} {:04x}:{:04x} {} / {} / {}", info.backend, info.vendor, info.device, info.name, info.driver, info.driver_info);
     let source = provenance::Provenance::current(&[0; 32], adapter, "startup-recovery-v1".into());
     let Ok(bytes) = provenance::serialize(&source) else { return normal };
-    let fingerprint: String = cache_digest(&bytes).iter().take(12).map(|byte| format!("{byte:02x}")).collect();
-    let journal_path = path.with_extension(format!("retry-state-{fingerprint}.json"));
+    // Keep retry history outside Cache/Shaders so clearing shader caches does not
+    // restart the crash loop. Explicit cache-directory overrides retain separate identities.
+    let mut identity = bytes;
+    if std::env::var_os("VI_SHADER_CACHE_DIR").is_some() {
+        identity.extend_from_slice(path.to_string_lossy().as_bytes());
+    }
+    let fingerprint: String = cache_digest(&identity).iter().take(12).map(|byte| format!("{byte:02x}")).collect();
+    let recovery_dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .filter(|root| root.is_absolute()).map(|root| root.join("VoxelIndustry").join("ShaderRecovery"));
+    let journal_path = match recovery_dir {
+        Some(dir) if std::fs::create_dir_all(&dir).is_ok() => dir.join(format!("retry-state-{fingerprint}.json")),
+        _ => path.with_extension(format!("retry-state-{fingerprint}.json")),
+    };
     let reset = std::env::var("VI_SHADER_RECOVERY_RESET").is_ok_and(|value| value == "1");
     let details = format!("type={:?}; vendor=0x{:04x}; device=0x{:04x}; driver={:?}; driver_info={:?}",
         info.device_type, info.vendor, info.device, info.driver, info.driver_info);
@@ -268,9 +293,9 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
         }
     };
     if mode.serial() { crate::enable_pipeline_recovery_serial(); }
-    FAST_WORLD_RECOVERY.store(mode == RecoveryMode::FastWorld, Ordering::Release);
+    FAST_WORLD_RECOVERY.store(known_fast_world || mode == RecoveryMode::FastWorld, Ordering::Release);
     log::info!("shader recovery: {}", mode.description());
-    RecoveryPlan { mode, fingerprint, fresh_isolated }
+    RecoveryPlan { mode, fingerprint, fresh_isolated, known_fast_world }
 }
 
 pub(crate) struct PipelineTrace {
@@ -584,6 +609,9 @@ impl ShaderCache {
         }
         if recovery.mode != RecoveryMode::Normal {
             cache_diagnostics.push(format!("Восстановление после прерванной компиляции: {}", recovery.mode.description()));
+        }
+        if recovery.known_fast_world {
+            cache_diagnostics.push("RTX 5070, драйвер 610.88: режим совместимости fs_world_fast вместо падающего fs_world".into());
         }
         let saved = Mutex::new(if metadata_current {
             SavedCache { digest: loaded_digest, pipeline_count: Some(crate::cache_pipelines_completed()) }
@@ -948,6 +976,15 @@ impl Drop for CompileStage<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn known_bad_driver_workaround_is_exactly_scoped() {
+        use super::known_full_world_compiler_failure as affected;
+        assert!(affected(0x10de, 0x2f04, "610.88"));
+        assert!(!affected(0x10de, 0x2f04, "610.89"));
+        assert!(!affected(0x10de, 0x2f03, "610.88"));
+        assert!(!affected(0x1002, 0x2f04, "610.88"));
+    }
+
     #[test]
     fn recovery_modes_advance_only_after_an_unfinished_driver_call() {
         use super::*;

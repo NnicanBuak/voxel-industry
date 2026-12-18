@@ -2212,7 +2212,14 @@ impl VoxelRenderer {
             registry.mode_pipelines(key, || {
                 let mut pipelines = PreparedModePipelines::default();
                 if full_world {
-                    pipelines.full_world = Some(registry.full_world.get_or_init(|| Self::compile_full_world(device, &base.world_shader, &base.scene_layout, cache)).clone());
+                    pipelines.full_world = Some(registry.full_world.get_or_init(|| {
+                        if crate::shader_cache::use_fast_world_recovery() {
+                            crate::shader_cache::report_registry_reuse("full world compatibility: fs_world_fast");
+                            base.world_pipeline.clone()
+                        } else {
+                            Self::compile_full_world(device, &base.world_shader, &base.scene_layout, cache)
+                        }
+                    }).clone());
                 }
                 if smoke {
                     pipelines.smoke = Some(registry.smoke.get_or_init(|| Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache)).clone());

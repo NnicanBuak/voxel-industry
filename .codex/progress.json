@@ -485,14 +485,15 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Local Windows RTX 5070 / driver 610.88 acceptance pending; native diagnostic confirms identical fs_world crash with serial gate enabled.",
+      "blocker": "Build f5ae6e1 ran on RTX 5070/610.88: Normal -> Serial transition verified in logs; fs_world remained stuck or crashed. Cold restart reset history after cache clearing. Exact device/driver compatibility candidate and independent recovery directory implemented; new runtime verification pending.",
       "criteria": [
         {
           "id": "R1",
           "requirement": "Durable active-driver-call markers survive process termination and automatically choose the next recovery mode with a lock preventing concurrent runs from falsely detecting a crash.",
           "status": "pending",
           "evidence": [
-            "Candidate recovery journal persisted before/after driver calls with mode-transition tests."
+            "Candidate recovery journal persisted before/after driver calls with mode-transition tests.",
+            "Actual 10:03 log confirms Normal -> Serial, prior full world call recorded. New journal path is outside Cache/Shaders to survive cache cleanup."
           ]
         },
         {
@@ -508,7 +509,8 @@
           "requirement": "Repeated fs_world native crash falls back to existing fs_world_fast only after retry strategies fail; surface exhaustion clearly for other pipelines.",
           "status": "pending",
           "evidence": [
-            "Base fast pipeline is known to compile in supplied RTX logs; compatibility path implemented but visual/runtime parity not verified."
+            "Base fast pipeline is known to compile in supplied RTX logs; compatibility path implemented but visual/runtime parity not verified.",
+            "Exact NVIDIA vendor 10de, device 2f04, driver 610.88 now skips fs_world immediately and reuses the already compiled base fs_world_fast pipeline. Other driver/adapter combinations keep their usual full-world behavior. Runtime and visual verification pending."
           ]
         },
         {
