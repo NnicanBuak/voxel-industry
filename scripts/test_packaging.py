@@ -74,6 +74,51 @@ class PackagingTests(unittest.TestCase):
             self.assertIsNone(build_all.choose_drive_folder(args))
             prompt.assert_not_called()
 
+    def test_first_drive_prompt_is_remembered_even_if_build_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            target = root / "Мой диск" / "Voxel Industry"
+            target.mkdir(parents=True)
+            args = ["build-all.py", "--debug", "--platforms", "windows-x64"]
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value=str(target)) as prompt, \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "run_package", side_effect=SystemExit(101)):
+                with self.assertRaises(SystemExit):
+                    build_all.main()
+                self.assertEqual(build_all.load_drive_settings(), {"folder": str(target), "remote": "vi-drive"})
+                prompt.assert_called_once()
+                prompt.reset_mock()
+                # A second failed invocation still reuses the saved setting.
+                with self.assertRaises(SystemExit):
+                    build_all.main()
+                prompt.assert_not_called()
+
+    def test_saved_drive_override_skip_and_forget(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(build_all, "ROOT", root):
+                build_all.save_drive_settings("test-folder", "other-remote")
+                args = Namespace(drive_folder=None, no_drive=False, drive_remote=None)
+                with patch("builtins.input") as prompt:
+                    self.assertEqual(build_all.choose_drive_folder(args), "test-folder")
+                    self.assertEqual(args.drive_remote, "other-remote")
+                    args.no_drive = True
+                    self.assertIsNone(build_all.choose_drive_folder(args))
+                    self.assertEqual(build_all.load_drive_settings()["folder"], "test-folder")
+                    args = Namespace(drive_folder="new-folder", no_drive=False, drive_remote="new-remote")
+                    self.assertEqual(build_all.choose_drive_folder(args), "new-folder")
+                    build_all.save_drive_settings("new-folder", args.drive_remote)
+                    self.assertEqual(build_all.load_drive_settings(), {"folder": "new-folder", "remote": "new-remote"})
+                    prompt.assert_not_called()
+                with patch.object(sys, "argv", ["build-all.py", "--forget-drive-folder"]), \
+                        patch.object(build_all, "host_platform_name") as host:
+                    build_all.main()
+                    self.assertFalse(build_all.drive_settings_path().exists())
+                    host.assert_not_called()
+
     def test_synced_folder_path_requires_no_rclone(self):
         from argparse import Namespace
         with tempfile.TemporaryDirectory() as tmp:

@@ -226,10 +226,49 @@ def drive_folder_id(value):
     raise SystemExit("Use a Google Drive parent folder URL (drive.google.com/drive/folders/...) or a folder ID.")
 
 
+def drive_settings_path():
+    return ROOT / ".build-all.local.json"
+
+
+def load_drive_settings():
+    try:
+        settings = json.loads(drive_settings_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, UnicodeError):
+        raise SystemExit("Invalid saved Drive settings; use --drive-folder to replace them or --forget-drive-folder to clear them.") from None
+    if not isinstance(settings, dict) or not isinstance(settings.get("folder"), str) or not isinstance(settings.get("remote"), str):
+        raise SystemExit("Invalid saved Drive settings; use --drive-folder to replace them or --forget-drive-folder to clear them.")
+    return settings
+
+
+def save_drive_settings(folder, remote):
+    path = drive_settings_path()
+    payload = json.dumps({"folder": str(folder), "remote": remote}, ensure_ascii=False, indent=2) + "\n"
+    try:
+        if path.read_text(encoding="utf-8") == payload:
+            return
+    except (FileNotFoundError, UnicodeError):
+        pass
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ROOT,
+                                     prefix=".build-all.local.", suffix=".tmp", delete=False) as file:
+        temporary = Path(file.name)
+        file.write(payload)
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def choose_drive_folder(args):
     if args.no_drive:
         return None
     value = args.drive_folder
+    saved = load_drive_settings() if value is None else {}
+    if value is None and saved.get("folder"):
+        value = saved["folder"]
+        print("Using saved Google Drive destination. Use --drive-folder to change it or --no-drive to skip.")
+    args.drive_remote = getattr(args, "drive_remote", None) or saved.get("remote") or "vi-drive"
     if value is None and sys.stdin.isatty():
         try:
             value = input("Google Drive parent folder URL, ID or synced folder path (Enter to skip): ")
@@ -420,10 +459,15 @@ def main():
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
     parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
     drive = parser.add_mutually_exclusive_group()
-    drive.add_argument("--drive-folder", help="Google Drive parent folder URL, ID or absolute synced folder path. Prompt if omitted in an interactive terminal.")
+    drive.add_argument("--drive-folder", help="Google Drive parent folder URL, ID or absolute synced path. Remember after validation; prompt only if not saved.")
     drive.add_argument("--no-drive", action="store_true", help="Skip the Google Drive prompt and upload.")
-    parser.add_argument("--drive-remote", default="vi-drive", help="Authenticated rclone Google Drive remote name (default: vi-drive).")
+    drive.add_argument("--forget-drive-folder", action="store_true", help="Clear the saved local Drive destination and exit without building.")
+    parser.add_argument("--drive-remote", help="Authenticated rclone Google Drive remote name (default: saved remote or vi-drive).")
     args = parser.parse_args()
+    if args.forget_drive_folder:
+        drive_settings_path().unlink(missing_ok=True)
+        print("Saved Google Drive destination cleared.")
+        return
     if args.debug and args.release:
         parser.error("--debug cannot be combined with --release.")
     profile = "debug" if args.debug else "release"
@@ -443,6 +487,7 @@ def main():
         if not requested or set(requested) - set(LOCAL_PLATFORMS):
             raise SystemExit("No matching package platforms for upload; select existing archives with --platforms.")
         destination = prepare_drive(folder_id, args.drive_remote)
+        save_drive_settings(folder_id, args.drive_remote)
         if output.name != folder_name:
             upload_drive(destination, output, requested, profile, folder_name=folder_name)
         else:
@@ -472,6 +517,8 @@ def main():
     if remote_debug:
         repo, branch, sha, tag = prepare_remote_debug()
     destination = prepare_drive(folder_id, args.drive_remote) if folder_id else None
+    if destination:
+        save_drive_settings(folder_id, args.drive_remote)
     linux_path = wsl_root(args.wsl_distro) if (
         host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
     ) else None

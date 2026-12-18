@@ -27,3 +27,6 @@ assets/.build-id
 /SDK/
 /eos-sdk/
 /.env
+
+# Per-checkout Google Drive distribution preference (folder path or ID).
+/.build-all.local.*
