@@ -1,89 +1,35 @@
 {
   "schema": 1,
   "active": {
-    "id": "POTATO-SHADER",
-    "goal": "Verify the industrial stress scenario, Potato performance and cold shader preparation on the combined build.",
-    "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria. On 2026-12-18 the user explicitly requested selective startup compilation, split GPU passes, build-time WGSL preparation and isolated preflight. Startup acceptance now measures the active configuration; exhaustive compilation remains a separate verification mode.",
+    "id": "PRODUCTION-GOALS",
+    "goal": "Guide players from manual collection through research to working automated extraction and processing.",
+    "scope_change": "User requested production missions building on verified PLAYER-GOALS. Preserve ongoing shader work on main.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "PARTICLE-NORMAL",
-        "requirement": "Preserve source normals on flying fragments, verify orientation and compare matched particle workload timings.",
-        "status": "pending",
-        "evidence": [
-          "55e7708 carries source normals from intact voxel surfaces and fragment-local rotation into packed GPU flight records. Review corrected flat shading and interpolation of normal strength; fast normal visualization no longer pulls in the full AO/shadow traversal. Benchmark explicitly pins Standard mode, 960x540 native scale, frozen identical 576-submitted-particle workload, validates native GPU timestamps, tests signed source normals and normal strength. Linux exact-text cargo check vi_game and vi_render --tests succeeded with placeholder binary assets; 30 modules/199 SPIR-V stages validated at build time. Native GPU test not run; preserve pending criterion for real matched workload and visual results.",
-          "Actual vi_world crate fracture::tests passed all four (source normal preserved across ticks, adjacent grains sampled intact, mass conservation, bonds). Debug/flat normal render and GPU timings still need hardware."
-        ]
-      },
-      {
-        "id": "SURFACE-STUTTER",
-        "requirement": "Identify contributors to ordinary surface play frame spikes with reproducible frame-time evidence.",
-        "status": "pending",
-        "evidence": [
-          "Live frame reports previously compared the time since the preceding swapchain acquisition with CPU work measured on the following frame. Align window interval to its preceding frame; GPU measurements remain asynchronous. Actual user recording and matching hardware required to identify real stutter causes.",
-          "Cave geometry probes and six neighbor reads per eligible mined voxel are plausible contributors but not measured; no changes to cave/KREEP lighting without a matched replay. F6 report now aligns previous work to the subsequent interval, separates asynchronous simulation/GPU context from attributable CPU timing, reports unattributed time without calling it GPU time. Need user F6 render recording on actual surface path, fixed resolution/preset, adapter and driver.",
-          "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet.",
-          "Actual vi_game presentation_tests passed. Need F6 recording of actual surface stutters; no real user GPU benchmark performed."
-        ]
-      },
-      {
-        "id": "CAVE",
-        "requirement": "Prevent false sky flashes in covered caves during loading and movement while preserving outdoor light. Verify transient and settled lighting.",
-        "status": "passed",
-        "evidence": [
-          "Vulkan light_gpu_tests, serial: far cave/open visibility 0/1 pending and settled. sky_visibility_of_open_ground_ignores_light_settle_state also passed with simulated window shift, unknown fine samples and fully bright coarse samples for primary and indirect sky. Original camera path not replayed."
-        ]
-      },
-      {
-        "id": "KREEP",
-        "requirement": "Keep dense KREEP ore caves dim with visible ore glow and no washout. Verify dense ore lighting.",
-        "status": "passed",
-        "evidence": [
-          "Vulkan dense_ore_keeps_headroom_for_surface_lighting: maximum glow field plus emission RGB (0.144, 0.072, 0.194), blue self-emission 0.091 before postprocessing."
-        ]
-      },
-      {
-        "id": "G1",
-        "requirement": "Selectable persistent Potato preset with lower voxel rendering and LOD update cost, preserving world simulation and existing presets.",
+        "id": "FLOW",
+        "requirement": "Actionable sequential goals with real prerequisites, benefits, progress, and completed state. Preserve pins and equipment.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "G2",
-        "requirement": "Add reproducible modern stress workload with actual buildings, transport and active simulation, verify scale and throughput.",
+        "id": "OUTPUT",
+        "requirement": "Credit actual machine work, never idle or merely constructed machines. Preserve earned milestones.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "G3",
-        "requirement": "Measure warm full-loop performance on user hardware, target at least 60 FPS under stress. Report resolution, frame distribution, GPU and simulation separately.",
+        "id": "SAVE",
+        "requirement": "Round-trip progress, handle older saves and preserve deterministic authoritative state.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "G4",
-        "requirement": "Verify visual usability, tests, index and integration.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "P1",
-        "requirement": "Establish cold and warm timings by named pipeline and document GPU, driver, cache isolation and confounders.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "P2",
-        "requirement": "Measure full selected-mode startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware. Keep all supported modes and features available, and separately measure exhaustive verification.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "P3",
-        "requirement": "Verify output parity, frame cost and regression tests before acceptance. Do not defer pipelines required by the active startup configuration or reduce its quality; other configurations may compile on selection.",
+        "id": "HUD",
+        "requirement": "Review transparent post-tutorial HUD in a runtime capture and run affected tests.",
         "status": "pending",
         "evidence": []
       }
@@ -1211,6 +1157,95 @@
         "evidence": [
           "RUST_TEST_THREADS=4 python scripts/changed_tests.py --base main --verbose: 970 Rust passed, 70 ignored, 29 Python passed, index current. All 13 v5 rows match independent control. Vulkan monorail 1100x620 inspected at tick 2: both depots connect, carts on both sides of rail and support reaches ground."
         ]
+      }
+    ]
+  },
+  "paused_task": {
+    "id": "POTATO-SHADER",
+    "goal": "Verify the industrial stress scenario, Potato performance and cold shader preparation on the combined build.",
+    "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria. On 2026-12-18 the user explicitly requested selective startup compilation, split GPU passes, build-time WGSL preparation and isolated preflight. Startup acceptance now measures the active configuration; exhaustive compilation remains a separate verification mode.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
+    "criteria": [
+      {
+        "id": "PARTICLE-NORMAL",
+        "requirement": "Preserve source normals on flying fragments, verify orientation and compare matched particle workload timings.",
+        "status": "pending",
+        "evidence": [
+          "55e7708 carries source normals from intact voxel surfaces and fragment-local rotation into packed GPU flight records. Review corrected flat shading and interpolation of normal strength; fast normal visualization no longer pulls in the full AO/shadow traversal. Benchmark explicitly pins Standard mode, 960x540 native scale, frozen identical 576-submitted-particle workload, validates native GPU timestamps, tests signed source normals and normal strength. Linux exact-text cargo check vi_game and vi_render --tests succeeded with placeholder binary assets; 30 modules/199 SPIR-V stages validated at build time. Native GPU test not run; preserve pending criterion for real matched workload and visual results.",
+          "Actual vi_world crate fracture::tests passed all four (source normal preserved across ticks, adjacent grains sampled intact, mass conservation, bonds). Debug/flat normal render and GPU timings still need hardware."
+        ]
+      },
+      {
+        "id": "SURFACE-STUTTER",
+        "requirement": "Identify contributors to ordinary surface play frame spikes with reproducible frame-time evidence.",
+        "status": "pending",
+        "evidence": [
+          "Live frame reports previously compared the time since the preceding swapchain acquisition with CPU work measured on the following frame. Align window interval to its preceding frame; GPU measurements remain asynchronous. Actual user recording and matching hardware required to identify real stutter causes.",
+          "Cave geometry probes and six neighbor reads per eligible mined voxel are plausible contributors but not measured; no changes to cave/KREEP lighting without a matched replay. F6 report now aligns previous work to the subsequent interval, separates asynchronous simulation/GPU context from attributable CPU timing, reports unattributed time without calling it GPU time. Need user F6 render recording on actual surface path, fixed resolution/preset, adapter and driver.",
+          "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet.",
+          "Actual vi_game presentation_tests passed. Need F6 recording of actual surface stutters; no real user GPU benchmark performed."
+        ]
+      },
+      {
+        "id": "CAVE",
+        "requirement": "Prevent false sky flashes in covered caves during loading and movement while preserving outdoor light. Verify transient and settled lighting.",
+        "status": "passed",
+        "evidence": [
+          "Vulkan light_gpu_tests, serial: far cave/open visibility 0/1 pending and settled. sky_visibility_of_open_ground_ignores_light_settle_state also passed with simulated window shift, unknown fine samples and fully bright coarse samples for primary and indirect sky. Original camera path not replayed."
+        ]
+      },
+      {
+        "id": "KREEP",
+        "requirement": "Keep dense KREEP ore caves dim with visible ore glow and no washout. Verify dense ore lighting.",
+        "status": "passed",
+        "evidence": [
+          "Vulkan dense_ore_keeps_headroom_for_surface_lighting: maximum glow field plus emission RGB (0.144, 0.072, 0.194), blue self-emission 0.091 before postprocessing."
+        ]
+      },
+      {
+        "id": "G1",
+        "requirement": "Selectable persistent Potato preset with lower voxel rendering and LOD update cost, preserving world simulation and existing presets.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "G2",
+        "requirement": "Add reproducible modern stress workload with actual buildings, transport and active simulation, verify scale and throughput.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "G3",
+        "requirement": "Measure warm full-loop performance on user hardware, target at least 60 FPS under stress. Report resolution, frame distribution, GPU and simulation separately.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "G4",
+        "requirement": "Verify visual usability, tests, index and integration.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "P1",
+        "requirement": "Establish cold and warm timings by named pipeline and document GPU, driver, cache isolation and confounders.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "P2",
+        "requirement": "Measure full selected-mode startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware. Keep all supported modes and features available, and separately measure exhaustive verification.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "P3",
+        "requirement": "Verify output parity, frame cost and regression tests before acceptance. Do not defer pipelines required by the active startup configuration or reduce its quality; other configurations may compile on selection.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   }
