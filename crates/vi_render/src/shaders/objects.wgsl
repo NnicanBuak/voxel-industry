@@ -389,9 +389,9 @@ struct DebrisShade {
 fn debris_ice(in: DebrisOut, h: DebrisHit, rd: vec3f, ns: vec3f, albedo: vec3f, shadow: f32, lit: vec3f, dark: vec3f, dist: f32) -> vec3f {
     let dir = normalize(refract(rd, ns, 0.76) + rd * 0.001);
     let local_dir = quat_rotate(vec4f(-in.rot.xyz, in.rot.w), dir);
-    var transmit = vec3f(1.0);
-    var scatter = vec3f(0.0);
-    var behind = vec3f(0.012, 0.05, 0.095) * (dark + lit * 0.15);
+    var interior: IceInterior;
+    interior.transmit = vec3f(1.0);
+    interior.behind = vec3f(0.012, 0.05, 0.095) * (dark + lit * 0.15);
     for (var i = 0; i < ICE_STEPS; i++) {
         let local = h.local + local_dir * (0.05 + (f32(i) + 0.5) * ICE_STEP);
         let cell = vec3i(floor(local));
@@ -402,19 +402,20 @@ fn debris_ice(in: DebrisOut, h: DebrisHit, rd: vec3f, ns: vec3f, albedo: vec3f, 
             // Air on either side of the grid uses the same world ray. Opaque material
             // inside a fragment supplies its colour directly.
             if (next_mat == 0u) {
-                let world_pos = in.center + quat_rotate(in.rot, local - in.half);
-                behind = reflection_radiance(world_pos, rd, dist + f32(i) * ICE_STEP);
+                interior.trace_exit = true;
+                interior.exit_origin = in.center + quat_rotate(in.rot, local - in.half);
+                interior.exit_distance = dist + f32(i) * ICE_STEP;
             } else {
-                behind = materials[next_mat].rgb * mix(dark, lit, 0.3);
+                interior.behind = materials[next_mat].rgb * mix(dark, lit, 0.3);
             }
             break;
         }
         let inc = ice_inclusion(local);
-        scatter += transmit * inc.rgb * inc.a * lit * 0.55;
-        transmit *= exp(-ICE_ABSORB * ICE_STEP) * (1.0 - inc.a * 0.55);
+        interior.scatter += interior.transmit * inc.rgb * inc.a * lit * 0.55;
+        interior.transmit *= exp(-ICE_ABSORB * ICE_STEP) * (1.0 - inc.a * 0.55);
     }
     let p = in.center + quat_rotate(in.rot, h.local - in.half);
-    return ice_finish(albedo, p, rd, ns, shadow, lit, dark, dist, scatter + transmit * behind);
+    return ice_finish(albedo, p, rd, ns, shadow, lit, dark, dist, interior);
 }
 
 fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade {

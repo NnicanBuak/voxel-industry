@@ -84,16 +84,24 @@ const ICE_STEP: f32 = 0.6;
 // Absorption per voxel: red goes first, so thick ice turns cyan and then deep blue.
 const ICE_ABSORB: vec3f = vec3f(0.085, 0.04, 0.018);
 
+// Result of the ice volume march. A ray beyond the ice is needed only if it exits into air.
+struct IceInterior {
+    scatter: vec3f,
+    transmit: vec3f,
+    behind: vec3f,
+    trace_exit: bool,
+    exit_origin: vec3f,
+    exit_distance: f32,
+};
+
 // Light seen through the surface of ice: a bounded march along the refracted ray, accumulating
 // inclusions with absorption by thickness, then whatever lies behind (rock below the ice, or
 // the cave beyond a thin shell, traced as for reflections). `lit` is the light reaching the
 // surface (sun and ambient), `dark` the ambient only.
-fn ice_interior(p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, lit: vec3f, dark: vec3f, t_cam: f32) -> vec3f {
+fn ice_interior(p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, lit: vec3f, dark: vec3f, t_cam: f32) -> IceInterior {
     let dir = normalize(refract(rd, ns, 0.76) + rd * 0.001);
-    var transmit = vec3f(1.0);
-    var scatter = vec3f(0.0);
-    var behind = vec3f(0.0);
-    var done = false;
+    var interior: IceInterior;
+    interior.transmit = vec3f(1.0);
     var pos = p;
     for (var i = 0; i < ICE_STEPS; i++) {
         pos = p + dir * (0.05 + (f32(i) + 0.5) * ICE_STEP);
@@ -101,37 +109,47 @@ fn ice_interior(p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, lit: vec3f, dark: v
         if (m != mat_id) {
             // Left the ice. Rock below it shows through, tinted by what it travelled through.
             if (m != 0u) {
-                behind = materials[m].rgb * mix(dark, lit, 0.3);
-                if (material_look(materials[m].w) == LOOK_GLOW_ORE) { behind += ore_emission(materials[m].rgb); }
+                interior.behind = materials[m].rgb * mix(dark, lit, 0.3);
+                if (material_look(materials[m].w) == LOOK_GLOW_ORE) { interior.behind += ore_emission(materials[m].rgb); }
             } else {
-                behind = reflection_radiance(pos, rd, t_cam + f32(i) * ICE_STEP);
+                interior.trace_exit = true;
+                interior.exit_origin = pos;
+                interior.exit_distance = t_cam + f32(i) * ICE_STEP;
             }
-            done = true;
-            break;
+            return interior;
         }
         let inc = ice_inclusion(pos);
         // Inclusions are lit by the light that survived the way in.
-        scatter += transmit * inc.rgb * inc.a * lit * 0.55;
-        transmit *= exp(-ICE_ABSORB * ICE_STEP) * (1.0 - inc.a * 0.55);
+        interior.scatter += interior.transmit * inc.rgb * inc.a * lit * 0.55;
+        interior.transmit *= exp(-ICE_ABSORB * ICE_STEP) * (1.0 - inc.a * 0.55);
     }
-    if (!done) {
-        // Thick ice: the far end is deep, dim blue.
-        behind = vec3f(0.012, 0.05, 0.095) * (dark + lit * 0.15);
-    }
-    return scatter + transmit * behind;
+    // Thick ice: the far end is deep, dim blue.
+    interior.behind = vec3f(0.012, 0.05, 0.095) * (dark + lit * 0.15);
+    return interior;
 }
 
 // Final colour of an ice surface point: Fresnel mix of the reflection and the interior, a sun
 // glint, and a faint milky scatter of the surface itself. `lit` / `dark` as in `ice_interior`.
-fn ice_finish(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, shadow: f32, lit: vec3f, dark: vec3f, t_cam: f32, inside: vec3f) -> vec3f {
+fn ice_finish(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, shadow: f32, lit: vec3f, dark: vec3f, t_cam: f32, interior: IceInterior) -> vec3f {
     let cosv = clamp(dot(-rd, ns), 0.0, 1.0);
     let fresnel = 0.03 + 0.97 * pow(1.0 - cosv, 5.0);
     let r = reflect(rd, ns);
     // Sharp mirror images only where the Fresnel term is large enough to be seen.
     var mirror = sky(r) * 0.35 * dark.x;
-    if (fresnel > 0.07) {
-        mirror = reflection_radiance(p + ns * 0.35, r, t_cam);
+    var behind = interior.behind;
+    let trace_mirror = fresnel > 0.07;
+    let ray_count = u32(interior.trace_exit) + u32(trace_mirror);
+    // Air beyond the ice and the surface mirror use the same voxel traversal. Keeping
+    // them at one call site avoids asking the driver to inline that traversal twice.
+    for (var i = 0u; i < ray_count; i++) {
+        let exit_ray = interior.trace_exit && i == 0u;
+        let origin = select(p + ns * 0.35, interior.exit_origin, exit_ray);
+        let direction = select(r, rd, exit_ray);
+        let distance = select(t_cam, interior.exit_distance, exit_ray);
+        let radiance = reflection_radiance(origin, direction, distance);
+        if (exit_ray) { behind = radiance; } else { mirror = radiance; }
     }
+    let inside = interior.scatter + interior.transmit * behind;
     let h = normalize(frame.sun_dir.xyz - rd);
     let glint = pow(max(dot(ns, h), 0.0), 220.0) * shadow * 7.0 * frame.sun_dir.w * SUN_COLOR;
     return mirror * fresnel + glint + inside * (1.0 - fresnel) + albedo * lit * 0.12;
