@@ -323,6 +323,26 @@ fn moving_player_area_resumes_saved_edits_without_catch_up() {
 }
 
 #[test]
+fn shared_focus_union_moves_both_players_loose_matter_once() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let a = sky_point(&world);
+    let b = a + IVec3::X * 16;
+    let excluded = a + IVec3::X * 32;
+    for cell in [a,b,excluded] { world.set(cell, sand); }
+    let before = census(&world, a, 48);
+    let mut sim = GranularSim::new(&world);
+    let focuses = [a.as_vec3(), b.as_vec3()];
+    sim.set_simulation_areas(&world, &focuses, 1.0);
+    sim.step_budgeted_with_focuses(&mut world, &focuses, SimBudget::default(), &[]);
+    assert_eq!(sim.tick_count(), 1);
+    assert_eq!(world.get(a), AIR);
+    assert_eq!(world.get(b), AIR);
+    assert_eq!(world.get(excluded), sand);
+    assert_eq!(before, census(&world,a,48));
+}
+
+#[test]
 fn falling_across_an_area_boundary_does_not_spread_simulation_beyond_it() {
     let mut world = small_world(96);
     let sand = world.materials().require("anorthosite_sand").unwrap();

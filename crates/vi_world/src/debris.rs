@@ -348,22 +348,30 @@ impl VoxelWorld {
     /// Machine colliders stop matter without producing a suit-hit sound.
     pub fn step_debris_with_contacts(&mut self, dt: f32, obstacles: &[vi_core::CollisionShape],
         buildings: &[vi_core::CollisionShape]) -> f32 {
-        self.step_debris_with_collision_sets(dt, obstacles, obstacles, None, buildings)
+        self.step_debris_with_collision_sets(dt, obstacles, obstacles, &[], buildings)
     }
 
     /// Only the whole ball uses the player's single capsule; after impact, grains collide with
     /// terrain and buildings independently and never test against one another or the player.
     pub fn step_debris_with_ball_contacts(&mut self, dt: f32, player: Option<OrientedCapsule>,
         buildings: &[vi_core::CollisionShape]) -> f32 {
-        self.step_debris_with_collision_sets(dt, &[], &[], player, buildings)
+        self.step_debris_with_all_ball_contacts(dt, player.as_slice(), buildings)
+    }
+
+    /// All active player capsules are considered during the same physics step.
+    /// Individual grains keep the existing terrain/building-only semantics;
+    /// coherent sand portions break once when any player capsule is touched.
+    pub fn step_debris_with_all_ball_contacts(&mut self, dt: f32, players: &[OrientedCapsule],
+        buildings: &[vi_core::CollisionShape]) -> f32 {
+        self.step_debris_with_collision_sets(dt, &[], &[], players, buildings)
     }
 
     fn step_debris_with_collision_sets(&mut self, dt: f32,
         grain_obstacles: &[vi_core::CollisionShape], ball_obstacles: &[vi_core::CollisionShape],
-        ball_player: Option<OrientedCapsule>,
+        ball_players: &[OrientedCapsule],
         buildings: &[vi_core::CollisionShape]) -> f32 {
         if self.grains.is_empty() {
-            self.step_sand_balls(dt, ball_player, ball_obstacles, buildings);
+            self.step_sand_balls(dt, ball_players, ball_obstacles, buildings);
             self.debris_stats.flying = self.grain_count();
             return 0.0;
         }
@@ -489,7 +497,7 @@ impl VoxelWorld {
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
         self.record_flights(trail.into_iter().map(|(from, to, m, normal)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m, normal)));
-        self.step_sand_balls(dt, ball_player, ball_obstacles, buildings);
+        self.step_sand_balls(dt, ball_players, ball_obstacles, buildings);
         self.debris_stats.flying = self.grain_count();
         impact_energy
     }

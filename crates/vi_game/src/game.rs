@@ -1829,7 +1829,8 @@ impl Game {
             if let Some(session) = &mut self.network { session.service(worker)?; }
             #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
             let (round_dt, can_submit) = self.network.as_ref().map_or((sim_dt, true), |session| {
-                (sim_dt * session.player_count() as f32, session.can_submit())
+                // Every active player contributes to the same fixed world tick.
+                (sim_dt, session.can_submit())
             });
             #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
             let (round_dt, can_submit) = (sim_dt, true);
@@ -1971,18 +1972,26 @@ impl Game {
             self.world.set_flights(result.flights);
             self.world.set_fragments(result.fragments);
             self.world.set_body(result.body);
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
-            let local_result = result.actor.is_none() || self.network.as_ref().is_some_and(|session| Some(session.local_actor) == result.actor);
-            #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
-            let local_result = true;
-            if local_result { self.player.apply_impulse_m_s(result.player_impulse_m_s); }
             self.background_grains = result.grains;
             self.machines = result.machines;
-            if local_result {
+            let local = if result.network_actors.is_empty() {
+                Some((result.tools, result.player_impulse_m_s))
+            } else {
+                // The shared world snapshot is applied once. Only this client's
+                // actor-local tool/impulse outcome can change its player state.
+                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                { self.network.as_ref().and_then(|session| result.network_actors.into_iter()
+                    .find(|actor| actor.actor == session.local_actor)
+                    .map(|actor| (actor.tools, actor.player_impulse_m_s))) }
+                #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+                { None }
+            };
+            if let Some((tools, impulse)) = local {
+            self.player.apply_impulse_m_s(impulse);
             let controls = self.tools.clone();
             #[cfg(any(debug_assertions, test))]
             let mut debug_results = std::mem::take(&mut self.tools.debug_results);
-            self.tools = result.tools;
+            self.tools = tools;
             #[cfg(any(debug_assertions, test))]
             {
                 debug_results.append(&mut self.tools.debug_results);

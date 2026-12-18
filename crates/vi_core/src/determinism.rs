@@ -14,6 +14,10 @@ use std::cmp::Ordering;
 /// old file is never replayed under different rules without a migration.
 pub const SIMULATION_RULES_VERSION: u32 = 7;
 
+/// Shared-world network rules: one tick for all actors instead of one global
+/// tick per actor. Single-player saves/recordings retain their existing rules.
+pub const NETWORK_SIMULATION_RULES_VERSION: u32 = 8;
+
 /// Authoritative world and machine rate, ticks per second.
 pub const TICKS_PER_SECOND: u32 = 30;
 /// Player physics steps inside one tick; each lasts `1 / (TICKS_PER_SECOND * PHYSICS_SUBSTEPS)` s.

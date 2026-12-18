@@ -1385,6 +1385,32 @@ impl Toolbelt {
         self.apply_tick(world, machines, hit, eye, look, input, dt, true);
     }
 
+    /// A disconnected actor no longer supplies input or collision shapes.
+    /// Preserve its inventory/cargo, release held world matter at its current
+    /// position and continue already launched objects and pending intake.
+    /// Never finish a not-yet-released throw or produce another swing.
+    pub(crate) fn step_disconnected(&mut self, world: &mut VoxelWorld, machines: &mut MachineSystem, dt: f32) {
+        self.blast_events.clear();
+        self.recoil_m_s = Vec3::ZERO;
+        if let Some(id) = self.held_fragment.take() {
+            if let Some(fragment) = world.fragments_mut().iter_mut().find(|f| f.id == id) {
+                fragment.held = false;
+                fragment.wake();
+            }
+            world.touch_fragments();
+            self.restore_stowed();
+        }
+        self.swing = None;
+        self.throw = None;
+        self.throw_tool = None;
+        self.blowing = false;
+        self.vacuum_carry = 0.0;
+        self.step_dynamite(world, machines, dt);
+        self.step_light_cubes(world, machines, dt);
+        self.advance_pending();
+        self.retry_loose(world);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_tick(
         &mut self,

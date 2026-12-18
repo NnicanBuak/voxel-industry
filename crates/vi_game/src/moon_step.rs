@@ -20,12 +20,26 @@ pub(crate) fn step_body(
     dt: f32,
     day_night_cycle: bool,
 ) {
+    step_body_for_actors(world, machines, std::iter::once((tools, position)), generator_revision, dt, day_night_cycle);
+}
+
+/// One shared body update with all players' conserved material at their
+/// respective positions, in canonical actor order. Retired inventories may
+/// remain at their last position until persisted or explicitly handed off.
+pub(crate) fn step_body_for_actors<'a>(
+    world: &mut VoxelWorld,
+    machines: &MachineSystem,
+    actors: impl IntoIterator<Item = (&'a Toolbelt, Vec3)>,
+    generator_revision: &mut u64,
+    dt: f32,
+    day_night_cycle: bool,
+) {
     if *generator_revision != machines.generator_revision() {
         *generator_revision = machines.generator_revision();
         let new = machines.gravity_sources();
         world.body_mut().set_generators(new);
     }
-    refresh_cargo(world, machines, tools, position);
+    refresh_cargo(world, machines, actors);
     if day_night_cycle {
         world.body_mut().tick(dt);
     } else {
@@ -35,16 +49,18 @@ pub(crate) fn step_body(
 
 /// Mass held outside the voxel grid still belongs to the moon: machine buffers, a rocket on
 /// its pad, the backpack, grains that are in flight.
-fn refresh_cargo(world: &mut VoxelWorld, machines: &MachineSystem, tools: &Toolbelt, position: Vec3) {
+fn refresh_cargo<'a>(world: &mut VoxelWorld, machines: &MachineSystem, actors: impl IntoIterator<Item = (&'a Toolbelt, Vec3)>) {
     let mut cargo = machines.cargo(world.materials());
-    let kg = tools.backpack_mass_kg(world);
-    if kg > 0.0 {
-        cargo.push(Cargo { position, mass_kg: kg });
-    }
-    if let Some(position) = tools.drone.position {
-        let voxel = (world.body().voxel_m() as f64).powi(3);
-        let mass_kg: f64 = tools.drone.inventory.iter().map(|(&id, &count)| vi_moon::MassProfile::kg(voxel * count as f64, world.materials().get(id).density)).sum();
-        if mass_kg > 0.0 { cargo.push(Cargo { position, mass_kg }); }
+    for (tools, position) in actors {
+        let kg = tools.backpack_mass_kg(world);
+        if kg > 0.0 {
+            cargo.push(Cargo { position, mass_kg: kg });
+        }
+        if let Some(position) = tools.drone.position {
+            let voxel = (world.body().voxel_m() as f64).powi(3);
+            let mass_kg: f64 = tools.drone.inventory.iter().map(|(&id, &count)| vi_moon::MassProfile::kg(voxel * count as f64, world.materials().get(id).density)).sum();
+            if mass_kg > 0.0 { cargo.push(Cargo { position, mass_kg }); }
+        }
     }
     cargo.extend(world.debris_cargo());
     world.body_mut().set_cargo(cargo);

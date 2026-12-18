@@ -340,7 +340,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendE
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use anyhow::{anyhow, ensure, Context, Result};
-use vi_core::determinism::{TickId, SIMULATION_RULES_VERSION};
+use vi_core::determinism::{TickId, NETWORK_SIMULATION_RULES_VERSION};
 use vi_core::lockstep::{Fault, Input, Lockstep};
 use glam::Vec3;
 use crate::sim_worker::{SimWorker, StateHashes, TickRequest};
@@ -495,7 +495,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire3");
+const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire4");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -967,7 +967,7 @@ impl GameSession {
 
     fn checked_input(bytes: &[u8]) -> Result<(PeerPose, TickRequest)> {
         let input: GameInput = serde_json::from_slice(bytes).context("Invalid network command")?;
-        ensure!(input.version == GAME_WIRE_VERSION, "Different game protocol versions (+wire3 required)");
+        ensure!(input.version == GAME_WIRE_VERSION, "Different game protocol versions (+wire4 required)");
         ensure!(input.pose.valid(), "Invalid player pose");
         let mut request = input.command.to_request();
         ensure!(request.eye.is_finite() && request.focus.is_finite() && request.look.is_finite(), "Invalid player input");
@@ -988,7 +988,7 @@ impl GameSession {
         let number = |a: usize| u64::from_le_bytes(data[a..a+8].try_into().unwrap());
         let short = |a: usize| u32::from_le_bytes(data[a..a+4].try_into().unwrap());
         if number(3) != self.manifest_id { return Ok(()); }
-        ensure!(short(11) == SIMULATION_RULES_VERSION, "Incompatible simulation rules");
+        ensure!(short(11) == NETWORK_SIMULATION_RULES_VERSION, "Incompatible simulation rules");
         let round = number(15);
         let hash = number(23);
         let size = short(31) as usize;
@@ -1017,7 +1017,7 @@ impl GameSession {
         let number = |a: usize| u64::from_le_bytes(data[a..a+8].try_into().unwrap());
         let short = |a: usize| u32::from_le_bytes(data[a..a+4].try_into().unwrap());
         if number(3) != self.manifest_id { return Ok(()); }
-        ensure!(short(11) == SIMULATION_RULES_VERSION, "Incompatible simulation rules");
+        ensure!(short(11) == NETWORK_SIMULATION_RULES_VERSION, "Incompatible simulation rules");
         let round = TickId(number(15));
         if round < self.barrier.next_tick() { return Ok(()); }
         ensure!(round == self.barrier.next_tick(), "Host grant advanced beyond round");
@@ -1086,7 +1086,7 @@ impl GameSession {
             for (index, chunk) in bytes.chunks(GRANT_CHUNK).enumerate() {
                 let mut packet = GRANT_PREFIX.to_vec();
                 packet.extend_from_slice(&self.manifest_id.to_le_bytes());
-                packet.extend_from_slice(&SIMULATION_RULES_VERSION.to_le_bytes());
+                packet.extend_from_slice(&NETWORK_SIMULATION_RULES_VERSION.to_le_bytes());
                 packet.extend_from_slice(&round.0.to_le_bytes());
                 packet.extend_from_slice(&hash.to_le_bytes());
                 packet.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -1160,11 +1160,11 @@ impl GameSession {
             let batch = if self.local_actor == 0 { self.host_batch(hash)? } else { self.guest_batch(hash)? };
             if let Some(batch) = batch {
                 self.report_rounds += 1;
-                self.report_ticks += batch.len() as u32;
+                self.report_ticks += 1;
                 self.report_wait_ms += self.wait_since.elapsed().as_secs_f64() * 1000.0;
                 let report_elapsed = self.report_since.elapsed().as_secs_f64();
                 if report_elapsed >= 2.0 {
-                    log::info!("multiplayer grants: {:.1} rounds/s, {:.1} granted actor ticks/s, {:.1}ms mean wait, {} active actors",
+                    log::info!("multiplayer grants: {:.1} rounds/s, {:.1} granted shared world ticks/s, {:.1}ms mean wait, {} active actors",
                         self.report_rounds as f64 / report_elapsed, self.report_ticks as f64 / report_elapsed,
                         self.report_wait_ms / self.report_rounds as f64, self.player_count());
                     self.report_since = Instant::now();
@@ -1210,7 +1210,7 @@ impl GameSession {
             for (index, chunk) in bytes.chunks(GAME_CHUNK).enumerate() {
                 let mut packet = GAME_PREFIX.to_vec();
                 packet.extend_from_slice(&self.manifest_id.to_le_bytes());
-                packet.extend_from_slice(&SIMULATION_RULES_VERSION.to_le_bytes());
+                packet.extend_from_slice(&NETWORK_SIMULATION_RULES_VERSION.to_le_bytes());
                 packet.extend_from_slice(&round.0.to_le_bytes());
                 packet.extend_from_slice(&hash.to_le_bytes());
                 packet.extend_from_slice(&(bytes.len() as u32).to_le_bytes());

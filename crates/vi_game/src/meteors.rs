@@ -114,6 +114,8 @@ pub struct MeteorSystem {
 }
 
 impl MeteorSystem {
+    #[cfg(test)]
+    pub(crate) fn tick_count(&self) -> u64 { self.tick }
     pub fn new(config: MeteorConfig, seed: u64) -> Self {
         Self { config, rng: SplitMix(seed), seed: Some(seed), tick: 0, active: Vec::new(), impacts: 0, last_impact: None, observer: None }
     }

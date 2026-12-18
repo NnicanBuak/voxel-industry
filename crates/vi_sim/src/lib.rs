@@ -178,27 +178,33 @@ impl Activity {
 /// Bounds and masks use the 8³ storage grid, while work is still batched by 32³ regions.
 #[derive(Clone)]
 struct SimulationArea {
-    center: Vec3,
+    centers: Vec<Vec3>,
     radius_squared: f32,
 }
 
 impl SimulationArea {
     fn mask(&self, world: &VoxelWorld, index: u32) -> u64 {
+        self.centers.iter().copied().fold(0, |mask, center| {
+            if mask == u64::MAX { mask } else { mask | self.sphere_mask(world, index, center) }
+        })
+    }
+
+    fn sphere_mask(&self, world: &VoxelWorld, index: u32, center: Vec3) -> u64 {
         let mut mask = 0;
         let min = (world.chunk_coord(index as usize) * CHUNK_SIZE).as_vec3();
         let max = min + Vec3::splat(CHUNK_SIZE as f32);
-        if self.center.clamp(min, max).distance_squared(self.center) > self.radius_squared {
+        if center.clamp(min, max).distance_squared(center) > self.radius_squared {
             return mask;
         }
-        if (min - self.center).abs().max((max - self.center).abs()).length_squared()
+        if (min - center).abs().max((max - center).abs()).length_squared()
             <= self.radius_squared
         {
             return u64::MAX;
         }
         for b in 0..64 {
             let origin = min + IVec3::new(b % 4, b / 4 % 4, b / 16).as_vec3() * BRICK as f32;
-            if self.center.clamp(origin, origin + Vec3::splat(BRICK as f32))
-                .distance_squared(self.center) <= self.radius_squared
+            if center.clamp(origin, origin + Vec3::splat(BRICK as f32))
+                .distance_squared(center) <= self.radius_squared
             {
                 mask |= 1u64 << b;
             }
@@ -266,13 +272,19 @@ impl GranularSim {
     /// Moving the sphere only resumes saved activity; untouched terrain stays asleep.
     /// Wake masks and timers outside it survive detail eviction, without catch-up ticks.
     pub fn set_simulation_area(&mut self, world: &VoxelWorld, center: Vec3, radius: f32) {
+        self.set_simulation_areas(world, std::slice::from_ref(&center), radius);
+    }
+
+    /// A shared world tick can activate the union of every player's sphere,
+    /// while preserving one set of activity timers and one deterministic step.
+    pub fn set_simulation_areas(&mut self, world: &VoxelWorld, centers: &[Vec3], radius: f32) {
         let radius_squared = radius.max(0.0).powi(2);
         if self.area.as_ref().is_some_and(|a| {
-            a.center == center && a.radius_squared == radius_squared
+            a.centers == centers && a.radius_squared == radius_squared
         }) {
             return;
         }
-        let area = SimulationArea { center, radius_squared };
+        let area = SimulationArea { centers: centers.to_vec(), radius_squared };
         self.active.clear();
         // determinism: ok — the active list is sorted and deduplicated before it is used
         for (&i, a) in &mut self.activity {
@@ -315,7 +327,7 @@ impl GranularSim {
     /// Advances a bounded amount of work around `focus` (world voxel coordinates).
     /// Deferred bricks keep their sleep timers and receive increasing scheduling priority.
     pub fn step_budgeted(&mut self, world: &mut VoxelWorld, focus: Vec3, budget: SimBudget) {
-        self.advance(world, Some((focus, budget)), &[]);
+        self.advance(world, Some((std::slice::from_ref(&focus), budget)), &[]);
     }
 
     /// Advances a bounded step while treating the supplied collision shapes as temporary solids.
@@ -326,7 +338,19 @@ impl GranularSim {
         budget: SimBudget,
         obstacles: &[CollisionShape],
     ) {
-        self.advance(world, Some((focus, budget)), obstacles);
+        self.step_budgeted_with_focuses(world, std::slice::from_ref(&focus), budget, obstacles);
+    }
+
+    /// One global budget; prioritize by the nearest active actor, not by the
+    /// last actor processed. Logical age and chunk-index tie breaks are unchanged.
+    pub fn step_budgeted_with_focuses(
+        &mut self,
+        world: &mut VoxelWorld,
+        focuses: &[Vec3],
+        budget: SimBudget,
+        obstacles: &[CollisionShape],
+    ) {
+        self.advance(world, Some((focuses, budget)), obstacles);
     }
 
     /// Wakes loose matter touching the player, including the physics collision skin.
@@ -371,7 +395,7 @@ impl GranularSim {
     fn advance(
         &mut self,
         world: &mut VoxelWorld,
-        budget: Option<(Vec3, SimBudget)>,
+        budget: Option<(&[Vec3], SimBudget)>,
         obstacles: &[CollisionShape],
     ) {
         let started = Instant::now();
@@ -388,12 +412,13 @@ impl GranularSim {
             .iter()
             .map(|i| (self.activity[i].mask & self.activity[i].allowed).count_ones() as usize)
             .sum();
-        if let Some((focus, _)) = budget {
+        if let Some((focuses, _)) = budget {
             let priority = |index: u32| {
                 let center = (world.chunk_coord(index as usize).as_vec3() + Vec3::splat(0.5))
                     * CHUNK_SIZE as f32;
                 let distance =
-                    center.distance_squared(focus) as f64 / (CHUNK_SIZE * CHUNK_SIZE) as f64;
+                    focuses.iter().map(|&focus| center.distance_squared(focus))
+                        .min_by(f32::total_cmp).unwrap_or(0.0) as f64 / (CHUNK_SIZE * CHUNK_SIZE) as f64;
                 let age = self.tick.saturating_sub(self.activity[&index].last_step) as f64;
                 distance - age * age
             };

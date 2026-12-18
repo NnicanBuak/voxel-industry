@@ -3319,13 +3319,22 @@ impl MachineSystem {
         self.advance(world, None);
     }
 
+    /// Completed production/construction world ticks.
+    pub fn tick_count(&self) -> u64 { self.tick }
+
     /// Like [`Self::tick`], but drills and rockets beyond the budget wait, nearest to `focus`
     /// and longest waiting first.
     pub fn tick_budgeted(&mut self, world: &mut VoxelWorld, focus: Vec3, budget: MachineBudget) {
-        self.advance(world, Some((focus, budget)));
+        self.tick_budgeted_with_focuses(world, std::slice::from_ref(&focus), budget);
     }
 
-    fn advance(&mut self, world: &mut VoxelWorld, budget: Option<(Vec3, MachineBudget)>) {
+    /// Shared-world budget uses the nearest active player; construction timers,
+    /// production and transport still advance only once per world tick.
+    pub fn tick_budgeted_with_focuses(&mut self, world: &mut VoxelWorld, focuses: &[Vec3], budget: MachineBudget) {
+        self.advance(world, Some((focuses, budget)));
+    }
+
+    fn advance(&mut self, world: &mut VoxelWorld, budget: Option<(&[Vec3], MachineBudget)>) {
         let started = Instant::now();
         self.tick += 1;
         let tick = self.tick;
@@ -3346,10 +3355,11 @@ impl MachineSystem {
         let mut order: Vec<usize> = (0..self.machines.len())
             .filter(|&i| !idle[i] && !self.machines[i].placement.kind.is_passive()).collect();
         let active = order.len();
-        if let Some((focus, _)) = budget {
+        if let Some((focuses, _)) = budget {
             let priority = |index: usize| {
                 let machine = &self.machines[index];
-                let distance = machine.placement.origin.distance_squared(focus) as f64 * (rates.voxel_m * rates.voxel_m / 16.0) as f64;
+                let distance = focuses.iter().map(|&focus| machine.placement.origin.distance_squared(focus))
+                    .min_by(f32::total_cmp).unwrap_or(0.0) as f64 * (rates.voxel_m * rates.voxel_m / 16.0) as f64;
                 let age = tick.saturating_sub(machine.last_served) as f64;
                 distance - age * age
             };

@@ -1087,23 +1087,27 @@
         {
           "id": "RULES",
           "requirement": "Run shared world physics, machines and moon advancement once per tick, with deterministic multi-player simulation areas, interactions, and aggregate cargo.",
-          "status": "pending",
+          "status": "passed",
           "evidence": [
-            "Reviewed AuthoritativeSim::tick: current wire3 performs one world substep per actor; batching improved execution but did not change world cadence. Do not remove repeat world steps without replacing the single-focus, single-capsule and single-inventory paths."
+            "Reviewed AuthoritativeSim::tick: current wire3 performs one world substep per actor; batching improved execution but did not change world cadence. Do not remove repeat world steps without replacing the single-focus, single-capsule and single-inventory paths.",
+            "Implemented wire4 and network simulation rules v8: one shared 30 Hz world round per grant, sorted independent actor commands, global simulation area union and nearest-focus budgets, retained actor cargo, all active capsule contacts/blast impulses; singleplayer/replay v7 unchanged. Actual integrated worker suite 14/14 passed, including one vs four actors, inventory/cargo, one flight clock, host checkpoint, blast effects and synchronous parity."
           ]
         },
         {
           "id": "CHECK",
           "requirement": "Version new deterministic rules and verify host/guest parity, all actor world interactions, checkpoints, and one shared TPS on real clients.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Combined exact integration passed Linux worker tests 14/14 and cargo check with Windows multiplayer code paths enabled for debug/tests and release on Linux. Native Windows EOS host/guest tests and measured TPS still required; no macOS CI or paid CI started."
+          ]
         },
         {
           "id": "PREDICTION",
           "requirement": "Render local action consequences without waiting for a network round; reconcile by replaying stable unacknowledged input from a confirmed world snapshot without duplicate effects.",
           "status": "pending",
           "evidence": [
-            "Implemented vi_core PredictionWindow and passed four actual core tests: exact match, restore/replay, stale/order and bound/overflow. Actual vi_game worker test applied two speculative inventory analyses, host rejected the first, the second replayed exactly once, and corrected/confirmed hashes matched a canonical replay. Test-only worker fork preserves sim activity; not connected to gameplay. No runtime wire or timing changes."
+            "Implemented vi_core PredictionWindow and passed four actual core tests: exact match, restore/replay, stale/order and bound/overflow. Actual vi_game worker test applied two speculative inventory analyses, host rejected the first, the second replayed exactly once, and corrected/confirmed hashes matched a canonical replay. Test-only worker fork preserves sim activity; not connected to gameplay. No runtime wire or timing changes.",
+            "Real shared-round reconciliation test restored both independent actor inventories, rejected the first local research command, removed a retired remote actor's commands, replayed only the remaining distinct local sample, and matched confirmed/canonical hashes at tick 3; 14/14 worker tests passed. This remains a test, not the live speculative gameplay path."
           ]
         }
       ],

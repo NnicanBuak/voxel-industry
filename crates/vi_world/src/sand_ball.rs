@@ -126,9 +126,8 @@ fn touches(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[Collision
     hit
 }
 
-/// Exact sphere/capsule contact for the player's single movement collider.
-fn touches_player(center: Vec3, radius: f32, player: Option<OrientedCapsule>) -> bool {
-    let Some(capsule) = player else { return false; };
+/// Exact sphere/capsule contact, evaluated in the supplied stable actor order.
+fn touches_player(center: Vec3, radius: f32, capsule: &OrientedCapsule) -> bool {
     let axis = capsule.axis.normalize_or_zero();
     let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
     let closest = capsule.center + axis * along;
@@ -137,13 +136,13 @@ fn touches_player(center: Vec3, radius: f32, player: Option<OrientedCapsule>) ->
 
 /// Unit direction from the touched surface towards the sphere, averaged over every contact.
 fn contact_normal(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[CollisionShape],
-    player: Option<OrientedCapsule>) -> Option<Vec3> {
+    players: &[OrientedCapsule]) -> Option<Vec3> {
     let mut sum = Vec3::ZERO;
     scan_contacts(world, center, radius, obstacles, &mut |cell| {
         sum += (center - (cell.as_vec3() + Vec3::splat(0.5))).normalize_or_zero();
         false
     });
-    if let Some(capsule) = player.filter(|_| touches_player(center, radius, player)) {
+    for capsule in players.iter().filter(|capsule| touches_player(center, radius, capsule)) {
         let axis = capsule.axis.normalize_or_zero();
         let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
         sum += (center - (capsule.center + axis * along)).normalize_or_zero() * 4.0;
@@ -179,7 +178,7 @@ impl VoxelWorld {
         true
     }
 
-    pub(crate) fn step_sand_balls(&mut self, dt: f32, player: Option<OrientedCapsule>,
+    pub(crate) fn step_sand_balls(&mut self, dt: f32, players: &[OrientedCapsule],
         ball_obstacles: &[CollisionShape], buildings: &[CollisionShape]) {
         let balls = std::mem::take(&mut self.sand_balls);
         for mut ball in balls {
@@ -194,19 +193,19 @@ impl VoxelWorld {
             let step = travel / steps as f32;
             let radius = ball.radius();
             // Where the sphere first touches something: its position at that moment.
-            let mut contact = (touches_player(ball.pos, radius, player)
+            let mut contact = (players.iter().any(|player| touches_player(ball.pos, radius, player))
                 || touches(self, ball.pos, radius, obstacles)).then_some(ball.pos);
             for _ in 0..steps {
                 if contact.is_some() { break; }
                 let next = ball.pos + step;
-                if touches_player(next, radius, player) || touches(self, next, radius, obstacles) {
+                if players.iter().any(|player| touches_player(next, radius, player)) || touches(self, next, radius, obstacles) {
                     contact = Some(next);
                 } else {
                     ball.pos = next;
                 }
             }
             if let Some(at) = contact {
-                let normal = contact_normal(self, at, radius, obstacles, player)
+                let normal = contact_normal(self, at, radius, obstacles, players)
                     .or_else(|| (-ball.vel).try_normalize()).unwrap_or(Vec3::Y);
                 self.fragment_ball(ball, normal, dt);
                 continue;
@@ -415,5 +414,21 @@ mod tests {
         world.step_debris_with_obstacles(1.0 / 30.0, &[CollisionShape::Box(collider)]);
         assert_eq!(world.sand_ball_count(), 0);
         assert_eq!(world.grain_count(), 20, "the full portion becomes independently simulated voxels");
+    }
+
+    #[test]
+    fn shared_ball_step_hits_non_host_capsule_and_conserves_material() {
+        let mut world = small_world(96);
+        let material = world.materials().require("anorthosite_sand").unwrap();
+        let pos = world.center() + Vec3::Y * (world.radius() + 16.0);
+        let host = OrientedCapsule { center: pos - Vec3::X * 60.0, axis: Vec3::Y, radius: 2.0, half_segment: 5.0 };
+        let guest = OrientedCapsule { center: pos + Vec3::X * 8.0, axis: Vec3::Y, radius: 2.0, half_segment: 5.0 };
+        assert!(world.launch_sand_ball(pos, material, 100, Vec3::X * 30.0));
+        let mut host_only = world.simulation_snapshot();
+        host_only.step_debris_with_all_ball_contacts(0.1, &[host], &[]);
+        assert_eq!(host_only.sand_ball_count(), 1);
+        world.step_debris_with_all_ball_contacts(0.1, &[host, guest], &[]);
+        assert_eq!(world.sand_ball_count(), 0, "guest contact must break the same world portion");
+        assert_eq!(world.grain_count(), 100);
     }
 }
