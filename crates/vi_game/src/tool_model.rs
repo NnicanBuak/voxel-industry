@@ -132,6 +132,8 @@ fn vacuum_parts(level: u8) -> Vec<Part> {
 /// Upright hammer: the handle rises from the fist, the head's striking faces point
 /// forward/back along Z so the forward face swings down onto the rock. The head grows with the
 /// level; the handle stays in the palm.
+const HAMMER_MODEL_SCALE: f32 = 2.0;
+
 fn hammer_head(level: u8) -> (f32, f32) {
     let k = tier(level) as f32;
     (3.0 + 0.6 * k, 8.5 + 0.9 * k)
@@ -159,6 +161,12 @@ fn hammer_parts(level: u8) -> Vec<Part> {
     if level >= 4 {
         parts.push(part([-(hw - 1.0), 5.0, -hz - 0.55], [hw - 1.0, top - 1.5, -hz - 0.3], Paint::Glow));
         parts.push(part([-(hw - 1.0), 5.0, hz + 0.3], [hw - 1.0, top - 1.5, hz + 0.55], Paint::Glow));
+    }
+    for piece in &mut parts {
+        for axis in 0..3 {
+            piece.min[axis] *= HAMMER_MODEL_SCALE;
+            piece.max[axis] *= HAMMER_MODEL_SCALE;
+        }
     }
     parts
 }
@@ -318,17 +326,16 @@ fn lerp_pose(a: SwingPose, b: SwingPose, t: f32) -> SwingPose {
     SwingPose { lift: a.lift + (b.lift - a.lift) * t, reach: a.reach + (b.reach - a.reach) * t, pitch: a.pitch + (b.pitch - a.pitch) * t }
 }
 
-/// Hand pose of `tool` at `phase` (0..1) of its cycle. The hammer is raised slowly, comes down
-/// fast and lands at phase 0.5; the shovel is thrust forward and down, drawn up through the
+/// Hand pose of `tool` at `phase` (0..1) of its cycle. The hammer strikes on activation,
+/// then recovers during the cooldown; the shovel is thrust forward and down, drawn up through the
 /// pile (phase 0.3 to 0.55), then lifted and brought back.
 pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
     let rest = SwingPose::default();
     let keys: &[(f32, SwingPose)] = match tool {
         Tool::Pickaxe => &[
-            (0.0, rest),
-            (0.42, SwingPose { lift: 0.30, reach: -0.06, pitch: 0.45 }),
-            (0.5, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
-            (0.62, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
+            (0.0, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
+            (0.06, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
+            (0.48, SwingPose { lift: 0.30, reach: -0.06, pitch: 0.45 }),
             (1.0, rest),
         ],
         Tool::Shovel => &[
@@ -488,11 +495,11 @@ impl ToolPalette {
     /// First-person hammer, with its striking face following the swing around the target.
     pub fn append_aimed_hammer(&self, out: &mut Vec<ObjectInstance>, surface: Basis, held: HeldTool) {
         let motion = held.swing.map(|p| swing_pose(Tool::Pickaxe, p)).unwrap_or_default();
-        let impact = swing_pose(Tool::Pickaxe, 0.5);
+        let impact = swing_pose(Tool::Pickaxe, 0.0);
         let pitch = -std::f32::consts::FRAC_PI_2 + motion.pitch - impact.pitch;
         let mut basis = surface.pitched(pitch);
         let (depth, height) = hammer_head(held.level);
-        let face = Vec3::new(0.0, (4.0 + height) * 0.5, depth + 0.3) * WORLD_PER_MODEL_VOXEL;
+        let face = Vec3::new(0.0, (4.0 + height) * 0.5, depth + 0.3) * (WORLD_PER_MODEL_VOXEL * HAMMER_MODEL_SCALE);
         let lift = (motion.lift - impact.lift).max(0.0);
         let point = surface.origin + surface.up * ((0.05 + lift) * vi_core::units::VOXELS_PER_METRE);
         basis.origin += point - basis.point(face);
@@ -751,7 +758,7 @@ mod tests {
 
     #[test]
     fn hand_smoothing_is_frame_rate_independent_and_recovers_without_a_snap() {
-        let target = swing_pose(Tool::Pickaxe, 0.5);
+        let target = swing_pose(Tool::Pickaxe, 0.0);
         let run = |fps: u32| {
             let mut pose = SwingPose::default();
             for _ in 0..fps { pose = pose.approach(target, 1.0 / fps as f32); }
@@ -764,6 +771,17 @@ mod tests {
         let recovering = target.approach(SwingPose::default(), 1.0 / 240.0);
         assert!(recovering.pitch.abs() > 0.0 && recovering.pitch.abs() < target.pitch.abs());
         assert!((recovering.pitch - target.pitch).abs() < 0.15);
+    }
+
+    #[test]
+    fn hammer_doubles_authored_dimensions_and_begins_at_contact() {
+        let parts = hammer_parts(1);
+        assert_eq!(parts[0].min, [-1.3, -6.0, -1.3]);
+        assert_eq!(parts[0].max, [1.3, 2.0, 1.3]);
+        assert_eq!(parts[3].min, [-3.0, 8.0, -6.0]);
+        assert_eq!(parts[3].max, [3.0, 17.0, 6.0]);
+        assert!(swing_pose(Tool::Pickaxe, 0.0).pitch < 0.0);
+        assert_eq!(swing_pose(Tool::Pickaxe, 1.0).pitch, 0.0);
     }
 
     fn palette() -> ToolPalette {

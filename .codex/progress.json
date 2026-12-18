@@ -1223,6 +1223,49 @@
         "snapshot": "4f5dfbbcef94353818724ae2a2a654fd2ecd9a9b5f9f647ab6342d61fc58d0e1",
         "status": "verified"
       }
+    },
+    {
+      "id": "HAND-TOOL-EJECTION",
+      "goal": "Immediate hammer impact with a larger model, capacity-scaled vacuum ejection, blade-origin shovel ejection and player-pass-through sand balls.",
+      "scope_change": "User requested hammer twice its model dimensions, immediate action then cooldown, vacuum ejection speed scaled to tool capacity, shovel ejection at the model blade, and no sand ball collisions with players.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Linux game test targets type-checked; run the new game tests and native Windows visual/performance playtest. Uploaded logs establish a separate shutdown access violation (0xc0000005 in ntdll.dll after saving) but do not prove a sand-ball crash; the corresponding minidump is needed to diagnose it.",
+      "criteria": [
+        {
+          "id": "HAMMER",
+          "requirement": "Double the rendered model on all axes, preserve the palm and aimed contact alignment, strike on the initial tick including short clicks, and enforce the original recovery interval.",
+          "status": "pending",
+          "evidence": [
+            "Hammer model scales all box parts by 2 and the aimed face by the same factor. Immediate strike accepts primary_pressed, independent cooldown persists across tool selection, starts the visual impact and sound at phase zero. Added immediate-strike, cooldown, model scale and sound regression tests; compile-checked, not executed."
+          ]
+        },
+        {
+          "id": "EJECTION",
+          "requirement": "Scale vacuum launch speed with vacuum tier capacity only; launch shovel portions at the visible blade, never substitute camera origin when blocked; conserve cargo.",
+          "status": "pending",
+          "evidence": [
+            "Launch velocities are 4, 8, 16, 32 m/s using tool capacity tiers, with unchanged ejection cadence and amount. Shovel uses actual animated blade anchor and keeps cargo when blocked; no camera fallback. Added blade anchor/blocked cargo and tier velocity regressions; compile-checked, not executed."
+          ]
+        },
+        {
+          "id": "COLLISION",
+          "requirement": "Coherent sand balls ignore all player capsules in single-player and shared simulation, while terrain/building impacts and material conservation remain intact.",
+          "status": "passed",
+          "evidence": [
+            "Nine actual vi_world sand_ball tests passed, including overlap with shooter and guest, thin terrain contact at 32 m/s, exact repeated-add trajectory with swept air broadphase versus forced exact path, material conservation, model geometry and lazy intake."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Bump authoritative rules, preserve saves and update network compatibility; run targeted tool, world and determinism tests; distinguish native crash-log evidence from the source defect.",
+          "status": "pending",
+          "evidence": [
+            "cargo check --locked -p vi_game --tests --bin voxel-industry passed (Linux; existing warnings); vi_core determinism_lint 2 passed; 48 Python tests passed; code map/index current. Single-player rules 10, network rules 12, unchanged wire layout with rule rejection; v7 historical hash projection unchanged. Completion gate reports existing active POTATO-SHADER in_progress, preserved."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

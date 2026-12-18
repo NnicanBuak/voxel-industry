@@ -349,7 +349,7 @@ fn bevy_replays_match_the_reference_ticks() {
         .filter(|line| line.starts_with("HASH ")).collect();
     assert_eq!(expected.len(), 13);
     // Keep the independent v7 reference for scenes without an impact while hashing
-    // live v9 simulations with their actual rule version.
+    // live simulations with their actual rule version.
     assert_eq!(baseline_hashes(Some(7)), expected);
 }
 

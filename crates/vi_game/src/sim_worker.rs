@@ -54,7 +54,7 @@ fn obstacle(bounds: vi_machines::Obb) -> CollisionShape {
     })
 }
 
-/// Granular voxels collide with terrain/buildings only; player collision is reserved for whole balls.
+/// Granular voxels and coherent portions collide with terrain/buildings only.
 pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape> {
     machines.launch_site_colliders().map(obstacle).collect()
 }
@@ -63,14 +63,14 @@ pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape
 /// same state. Model collision geometry is independent of terrain and never wakes granular
 /// activity.
 pub(crate) fn step_loose_matter(world: &mut VoxelWorld, machines: &MachineSystem, dt: f32,
-    player_capsule: Option<OrientedCapsule>) -> f32 {
+    _player_capsule: Option<OrientedCapsule>) -> f32 {
     if world.grain_count() == 0 && world.fragment_count() == 0 { return 0.0; }
     let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
     if world.fragment_count() > 0 {
         vi_physics::fragments::step_fragments(world, dt, &buildings);
     }
     if world.grain_count() == 0 { return 0.0; }
-    world.step_debris_with_ball_contacts(dt, player_capsule, &buildings)
+    world.step_debris_with_contacts(dt, &[], &buildings)
 }
 
 #[derive(Clone)]
@@ -495,12 +495,9 @@ impl AuthoritativeSim {
             let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
             if world.fragment_count() > 0 { vi_physics::fragments::step_fragments(world, dt, &buildings); }
             if world.grain_count() > 0 {
-                // Preserve ball/capsule contacts for every active physical
-                // player. Loose grains still collide only with terrain/models.
-                let capsules: Vec<_> = requests.iter().filter_map(|(_, request)| {
-                    if request.player_noclip { None } else { request.input.player_capsule }
-                }).collect();
-                world.step_debris_with_all_ball_contacts(dt, &capsules, &buildings);
+                // Do not add actor capsules to loose-matter world geometry: a player
+                // must never burst a coherent sand portion, regardless of prediction.
+                world.step_debris_with_contacts(dt, &[], &buildings);
             }
         }
         timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
@@ -598,7 +595,7 @@ impl AuthoritativeSim {
             machines.write_u64(campaign.production.compressed);
         }
         let mut tools = StateHasher::new();
-        self.tools.hash_state(&mut tools);
+        self.tools.hash_state(&mut tools, rules_version >= 10);
         let meteors = serialized(bincode::serialize(&self.meteors).unwrap_or_default());
         let parts = [voxels.finish(), granular.finish(), grains.finish(), body, machines.finish(), tools.finish(), meteors];
         let mut total = StateHasher::new();
@@ -749,7 +746,7 @@ fn network_hashes(state: &AuthoritativeSim, actor_tools: &BTreeMap<u32, Toolbelt
         let mut h = StateHasher::new();
         for (&actor, tools) in actor_tools {
             h.write_u32(actor);
-            tools.hash_state(&mut h);
+            tools.hash_state(&mut h, true);
             h.write_f32s(&actor_positions[&actor].to_array());
         }
         hashes.tools = h.finish();

@@ -6,7 +6,7 @@
 //! neither changes size nor shape at the moment it breaks.
 use glam::{IVec3, Vec3};
 use vi_core::noise::{hash3, rand3};
-use vi_core::{CollisionShape, MaterialId, OrientedCapsule, AIR};
+use vi_core::{CollisionShape, MaterialId, AIR};
 use vi_moon::{Cargo, MassProfile};
 use crate::{Flight, VoxelWorld};
 
@@ -126,27 +126,32 @@ fn touches(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[Collision
     hit
 }
 
-/// Exact sphere/capsule contact, evaluated in the supplied stable actor order.
-fn touches_player(center: Vec3, radius: f32, capsule: &OrientedCapsule) -> bool {
-    let axis = capsule.axis.normalize_or_zero();
-    let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
-    let closest = capsule.center + axis * along;
-    center.distance_squared(closest) <= (radius + capsule.radius).powi(2)
+/// Conservative swept-volume broadphase. Only proven air qualifies: archived, dense and
+/// unclassified procedural bricks retain the exact voxel sweep. The endpoints are the actual
+/// integrated positions, not an independently rounded estimate of the end of the tick.
+fn swept_air(world: &VoxelWorld, from: Vec3, to: Vec3, radius: f32) -> bool {
+    let brick = IVec3::splat(crate::chunk::BRICK_SIZE);
+    let lo = (from.min(to) - Vec3::splat(radius)).floor().as_ivec3() & -brick;
+    let hi = (from.max(to) + Vec3::splat(radius)).floor().as_ivec3() & -brick;
+    for z in (lo.z..=hi.z).step_by(brick.z as usize) {
+        for y in (lo.y..=hi.y).step_by(brick.y as usize) {
+            for x in (lo.x..=hi.x).step_by(brick.x as usize) {
+                if !matches!(world.brick_view(IVec3::new(x, y, z)), crate::BrickView::Uniform(AIR)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Unit direction from the touched surface towards the sphere, averaged over every contact.
-fn contact_normal(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[CollisionShape],
-    players: &[OrientedCapsule]) -> Option<Vec3> {
+fn contact_normal(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[CollisionShape]) -> Option<Vec3> {
     let mut sum = Vec3::ZERO;
     scan_contacts(world, center, radius, obstacles, &mut |cell| {
         sum += (center - (cell.as_vec3() + Vec3::splat(0.5))).normalize_or_zero();
         false
     });
-    for capsule in players.iter().filter(|capsule| touches_player(center, radius, capsule)) {
-        let axis = capsule.axis.normalize_or_zero();
-        let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
-        sum += (center - (capsule.center + axis * along)).normalize_or_zero() * 4.0;
-    }
     sum.try_normalize()
 }
 
@@ -178,7 +183,7 @@ impl VoxelWorld {
         true
     }
 
-    pub(crate) fn step_sand_balls(&mut self, dt: f32, players: &[OrientedCapsule],
+    pub(crate) fn step_sand_balls(&mut self, dt: f32,
         ball_obstacles: &[CollisionShape], buildings: &[CollisionShape]) {
         let balls = std::mem::take(&mut self.sand_balls);
         for mut ball in balls {
@@ -192,20 +197,29 @@ impl VoxelWorld {
             let steps = (travel.length() / 0.5).ceil().max(1.0) as u32;
             let step = travel / steps as f32;
             let radius = ball.radius();
-            // Where the sphere first touches something: its position at that moment.
-            let mut contact = (players.iter().any(|player| touches_player(ball.pos, radius, player))
-                || touches(self, ball.pos, radius, obstacles)).then_some(ball.pos);
-            for _ in 0..steps {
-                if contact.is_some() { break; }
-                let next = ball.pos + step;
-                if players.iter().any(|player| touches_player(next, radius, player)) || touches(self, next, radius, obstacles) {
-                    contact = Some(next);
-                } else {
-                    ball.pos = next;
+            // Only terrain and world geometry may fragment a portion. Player contacts
+            // must not unleash potentially thousands of grains in a single simulation tick.
+            // High-speed balls otherwise scan every voxel in their volume at every half-voxel
+            // step. Skip that work only when the entire swept AABB is proven air and there
+            // are no candidate model colliders. Preserve the exact repeated-add integration.
+            let end = (0..steps).fold(ball.pos, |pos, _| pos + step);
+            let mut contact = None;
+            if obstacles.is_empty() && swept_air(self, ball.pos, end, radius) {
+                ball.pos = end;
+            } else {
+                contact = touches(self, ball.pos, radius, obstacles).then_some(ball.pos);
+                for _ in 0..steps {
+                    if contact.is_some() { break; }
+                    let next = ball.pos + step;
+                    if touches(self, next, radius, obstacles) {
+                        contact = Some(next);
+                    } else {
+                        ball.pos = next;
+                    }
                 }
             }
             if let Some(at) = contact {
-                let normal = contact_normal(self, at, radius, obstacles, players)
+                let normal = contact_normal(self, at, radius, obstacles)
                     .or_else(|| (-ball.vel).try_normalize()).unwrap_or(Vec3::Y);
                 self.fragment_ball(ball, normal, dt);
                 continue;
@@ -268,11 +282,16 @@ impl VoxelWorld {
         accepts: &mut impl FnMut(Vec3, MaterialId) -> bool) -> Vec<(Vec3, MaterialId)> {
         let mut caught = Vec::new();
         for ball in &mut self.sand_balls {
+            if caught.len() >= limit { break; }
+            // Test the intake before expanding and sorting the potentially huge lattice.
+            // The acceptance predicate may track intake capacity, so use its first accepted
+            // slot for the first voxel rather than evaluating it twice.
+            if ball.count == 0 || !accepts(ball.pos, ball.material) { continue; }
             let before = caught.len();
             // Keep the portion's spatial distribution: a receiver animates the individual
             // grains from the ball instead of collapsing every visible voxel to its centre.
-            for (position, _, material) in ball.grains() {
-                if caught.len() >= limit || !accepts(ball.pos, material) { break; }
+            for (i, (position, _, material)) in ball.grains().enumerate() {
+                if caught.len() >= limit || (i != 0 && !accepts(ball.pos, material)) { break; }
                 caught.push((position, material));
             }
             ball.count -= (caught.len() - before) as u32;
@@ -341,6 +360,25 @@ mod tests {
     }
 
     #[test]
+    fn rejecting_and_full_intakes_do_not_consume_or_double_check_portions() {
+        let mut world = small_world(96);
+        let material = world.materials().require("anorthosite_sand").unwrap();
+        let pos = world.center() + Vec3::Y * (world.radius() + 16.0);
+        assert!(world.launch_sand_ball(pos, material, 100, Vec3::ZERO));
+        assert!(world.launch_sand_ball(pos + Vec3::X * 5.0, material, 100, Vec3::ZERO));
+        let mut calls = 0;
+        assert!(world.catch_grains_matching(0, |_, _| { calls += 1; true }).is_empty());
+        assert_eq!(calls, 0);
+        assert!(world.catch_grains_matching(10, |_, _| { calls += 1; false }).is_empty());
+        assert_eq!(calls, 2, "one rejection per coherent body");
+        calls = 0;
+        assert_eq!(world.catch_grains_matching(12, |_, _| { calls += 1; true }).len(), 12);
+        assert_eq!(calls, 12, "each accepted voxel consumes exactly one intake slot");
+        assert_eq!(world.grain_count(), 188);
+        assert_eq!(world.sand_ball_count(), 2);
+    }
+
+    #[test]
     fn fast_portion_hits_model_geometry_and_fragments_stay_outside_it() {
         let mut world = small_world(96);
         let material = world.materials().require("anorthosite_sand").unwrap();
@@ -398,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_launch_does_not_take_material_and_suit_contact_breaks_the_ball() {
+    fn blocked_launch_does_not_take_material_and_explicit_obstacle_breaks_the_ball() {
         let mut world = small_world(96);
         let material = world.materials().require("anorthosite_sand").unwrap();
         let pos = world.center() + Vec3::Y * (world.radius() + 16.0);
@@ -417,18 +455,57 @@ mod tests {
     }
 
     #[test]
-    fn shared_ball_step_hits_non_host_capsule_and_conserves_material() {
+    fn swept_air_fast_path_matches_exact_high_speed_integration_and_thin_wall_impact() {
+        let mut world = small_world(96);
+        let material = world.materials().require("anorthosite_sand").unwrap();
+        let pos = world.center() + Vec3::Y * (world.radius() + 80.0);
+        assert!(world.launch_sand_ball(pos, material, 1200, Vec3::X * 32.0));
+        let radius = world.sand_ball_radius(1200);
+        assert!(swept_air(&world, pos, pos + Vec3::X * 12.0, radius));
+        let mut exact = world.simulation_snapshot();
+        // Force the exact path via a non-intersecting model collider within broadphase reach.
+        let obstacle = CollisionShape::Box(vi_core::OrientedBox {
+            center: pos + Vec3::Z * (radius + 5.0), half: Vec3::ONE,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z],
+        });
+        world.step_debris(1.0 / 30.0);
+        exact.step_debris_with_contacts(1.0 / 30.0, &[], &[obstacle]);
+        assert_eq!(world.export_sand_balls(), exact.export_sand_balls());
+        let ball = world.sand_balls[0].clone();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let wall = (ball.pos + Vec3::X * (radius + 3.0)).floor().as_ivec3();
+        world.set(wall, rock);
+        assert!(!swept_air(&world, ball.pos, ball.pos + Vec3::X * 12.0, radius));
+        world.step_debris(1.0 / 30.0);
+        assert_eq!(world.sand_ball_count(), 0, "thin terrain must still be hit at full speed");
+        assert_eq!(world.grain_count(), 1200);
+    }
+
+    #[test]
+    fn overlapping_shooter_and_guest_do_not_fragment_or_change_ball_trajectory() {
         let mut world = small_world(96);
         let material = world.materials().require("anorthosite_sand").unwrap();
         let pos = world.center() + Vec3::Y * (world.radius() + 16.0);
-        let host = OrientedCapsule { center: pos - Vec3::X * 60.0, axis: Vec3::Y, radius: 2.0, half_segment: 5.0 };
-        let guest = OrientedCapsule { center: pos + Vec3::X * 8.0, axis: Vec3::Y, radius: 2.0, half_segment: 5.0 };
-        assert!(world.launch_sand_ball(pos, material, 100, Vec3::X * 30.0));
-        let mut host_only = world.simulation_snapshot();
-        host_only.step_debris_with_all_ball_contacts(0.1, &[host], &[]);
-        assert_eq!(host_only.sand_ball_count(), 1);
-        world.step_debris_with_all_ball_contacts(0.1, &[host, guest], &[]);
-        assert_eq!(world.sand_ball_count(), 0, "guest contact must break the same world portion");
+        let shooter = vi_core::OrientedCapsule { center: pos, axis: Vec3::Y, radius: 2.0, half_segment: 5.0 };
+        let guest = vi_core::OrientedCapsule { center: pos + Vec3::X * 8.0, axis: Vec3::Y, radius: 2.0, half_segment: 5.0 };
+        assert!(world.launch_sand_ball(pos, material, 100, Vec3::X * 3.0));
+        let mut no_players = world.simulation_snapshot();
+        for _ in 0..12 {
+            no_players.step_debris_with_all_ball_contacts(1.0 / 30.0, &[], &[]);
+            world.step_debris_with_all_ball_contacts(1.0 / 30.0, &[shooter, guest], &[]);
+            assert_eq!(world.sand_ball_count(), 1);
+            assert_eq!(world.grains.len(), 0);
+            assert_eq!(world.grain_count(), 100);
+            assert_eq!(world.export_sand_balls(), no_players.export_sand_balls());
+        }
+        // The same portion travels through the guest, not just near its capsule.
+        let ball = world.sand_balls[0].clone();
+        assert!(ball.pos.x > guest.center.x);
+        // The very same portion must still break on actual world/model geometry.
+        let rock = world.materials().require("anorthosite").unwrap();
+        world.set((ball.pos + Vec3::X * (ball.radius() - 0.1)).floor().as_ivec3(), rock);
+        world.step_debris_with_all_ball_contacts(1.0 / 30.0, &[shooter, guest], &[]);
+        assert_eq!(world.sand_ball_count(), 0);
         assert_eq!(world.grain_count(), 100);
     }
 }

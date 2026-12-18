@@ -38,7 +38,7 @@ impl Tracker {
         let previous = self.previous;
         self.previous = phase.map(|p| (tool, p));
         let phase = phase?;
-        let onset = match tool { Tool::Pickaxe => 0.35, Tool::Shovel => 0.06, _ => return None };
+        let onset = match tool { Tool::Pickaxe => 0.0, Tool::Shovel => 0.06, _ => return None };
         let fired = previous.is_some_and(|(old, p)| old == tool && p >= onset && p <= phase);
         (phase >= onset && !fired).then_some(tool)
     }
@@ -328,6 +328,14 @@ mod contact_tests {
 #[cfg(test)]
 mod tool_contact_tests {
     use super::*;
+    #[test]
+    fn hammer_audio_starts_with_the_immediate_strike() {
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.swing(Tool::Pickaxe, Some(0.0)), Some(Tool::Pickaxe));
+        assert_eq!(tracker.swing(Tool::Pickaxe, Some(0.2)), None);
+        assert_eq!(tracker.swing(Tool::Pickaxe, Some(0.0)), Some(Tool::Pickaxe));
+    }
+
     #[test]
     fn hand_tools_swing_once_per_cycle_and_scoop_once_per_contact_group() {
         let mut tracker = Tracker::default();
