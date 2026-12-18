@@ -42,7 +42,7 @@ pub struct Lockstep<C> {
 impl<C: PartialEq> Lockstep<C> {
     pub fn new(actors: impl IntoIterator<Item = u32>, completed: TickId) -> Option<Self> {
         let roster: BTreeSet<_> = actors.into_iter().collect();
-        (2..=MAX_PLAYERS).contains(&roster.len()).then(|| Self {
+        (1..=MAX_PLAYERS).contains(&roster.len()).then(|| Self {
             roster,
             next: completed.next(),
             pending: BTreeMap::new(),
@@ -124,6 +124,18 @@ mod tests {
             previous_hash: hash,
             commands: vec![command],
         }
+    }
+
+    #[test]
+    fn solo_lobby_advances_without_remote_input() {
+        assert!(Lockstep::<u8>::new([], TickId::ZERO).is_none());
+        let mut solo = Lockstep::new([0], TickId::ZERO).unwrap();
+        assert_eq!(solo.take_ready(10), Ok(None));
+        solo.submit(TickId(1), 0, input(10, 7)).unwrap();
+        let ready = solo.take_ready(10).unwrap().unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[&0].commands, vec![7]);
+        assert_eq!(solo.next_tick(), TickId(2));
     }
 
     #[test]

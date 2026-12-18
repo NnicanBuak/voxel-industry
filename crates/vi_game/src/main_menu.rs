@@ -423,7 +423,8 @@ impl MainMenu {
                 ui.colored_label(egui::Color32::LIGHT_GREEN, "Копия мира подготовлена.");
             } else {
                 let status = match (member_count, ready_count == member_count, has_save) {
-                    (0 | 1, _, _) => "Пригласите второго игрока по коду лобби.",
+                    (0, _, _) => "Ожидаем подключения к лобби.",
+                    (1, false, _) => "Можно начать одному. Нажмите «Готов» для подготовки мира.",
                     (_, false, false) => "Когда все будут готовы, создадим новую Луну.",
                     (_, false, true) => "Когда все будут готовы, загрузим выбранное сохранение.",
                     (_, true, false) => "Создаём новую Луну и передаём её игрокам…",
@@ -432,7 +433,7 @@ impl MainMenu {
                 ui.label(egui::RichText::new(status).color(muted));
             }
             let shaders_ready = lobby.members.iter().all(|member| member.shaders == LobbyShaders::Ready);
-            let can_start = is_owner && member_count >= 2 && ready_count == member_count
+            let can_start = is_owner && member_count >= 1 && ready_count == member_count
                 && lobby.save_verified && shaders_ready && !self.lobby_selection_pending;
             let play = egui::Button::new(if is_owner { "Играть" } else { "Ожидаем запуска создателем" })
                 .min_size(egui::vec2(ui.available_width(), 38.0));

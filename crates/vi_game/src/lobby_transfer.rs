@@ -260,7 +260,7 @@ impl GameSession {
         roster.remove(owner);
         roster.insert(0, snapshot.owner_id.clone());
         let local_actor = roster.iter().position(|id| id == &snapshot.local_id).context("Local player missing")? as u32;
-        let barrier = Lockstep::new(0..roster.len() as u32, TickId::ZERO).context("A game requires two to four players")?;
+        let barrier = Lockstep::new(0..roster.len() as u32, TickId::ZERO).context("A game requires one to four players")?;
         let (outgoing, bridge_rx) = mpsc::channel();
         let (bridge_tx, incoming) = mpsc::channel();
         let bridge = SessionBridge { roster: roster.clone(), local_id: snapshot.local_id.clone(), outgoing: bridge_rx, incoming: bridge_tx };

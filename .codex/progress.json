@@ -348,7 +348,9 @@
           "id": "C10",
           "requirement": "The lobby creator chooses the save to launch. The game starts only when all lobby participants are ready.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Solo launch allowed when the sole participant is ready; the roster is fixed at launch."
+          ]
         },
         {
           "id": "C11",
@@ -443,10 +445,11 @@
       "criteria": [
         {
           "id": "C1",
-          "requirement": "Host can start once all participants and the shared world are ready; all players enter the same world.",
+          "requirement": "Host can start once all present participants (one to four) and the shared world are ready; all players enter the same world.",
           "status": "pending",
           "evidence": [
-            "Candidate: owner-only StartLobbyGame checks verified save and ready/shader roster; Start frame identifies exact manifest; LobbyWorker hands prepared Game to App::begin_handover on each peer."
+            "Candidate: owner-only StartLobbyGame checks verified save and ready/shader roster; Start frame identifies exact manifest; LobbyWorker hands prepared Game to App::begin_handover on each peer.",
+            "User explicitly requested solo lobby launch. The ready-world gate, Play button, EOS launch and Lockstep now accept a one-actor roster; added a solo barrier test. Live verification pending."
           ]
         },
         {

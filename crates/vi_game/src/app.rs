@@ -706,7 +706,7 @@ impl LobbySaveTransfer {
         use std::io::Read;
 
         let ready_revision = lobby.save_revision.as_ref().filter(|_| {
-            lobby.members.len() >= 2 && lobby.ready_ids.len() == lobby.members.len()
+            !lobby.members.is_empty() && lobby.ready_ids.len() == lobby.members.len()
         });
         let context = ready_revision.map(|revision| {
             let mut ids = lobby.members.clone();
@@ -896,7 +896,14 @@ impl LobbyWorker {
                         let client = client.as_mut().context("EOS session missing")?;
                         if Instant::now() >= next_roster_check {
                             let snapshot = client.snapshot()?.context("Lobby ended")?;
-                            anyhow::ensure!(snapshot.members.len() == bridge.roster.len() && snapshot.members.iter().all(|id| bridge.roster.contains(id)), "A player left the game");
+                            anyhow::ensure!(bridge.roster.iter().all(|id| snapshot.members.contains(id)), "A player left the game");
+                            // Running sessions use the agreed roster. Extra arrivals must not
+                            // stop the current game or be admitted without a synchronized snapshot.
+                            if snapshot.local_id == snapshot.owner_id {
+                                for peer in snapshot.members.iter().filter(|id| !bridge.roster.contains(id)) {
+                                    if let Err(error) = client.kick(peer) { log::warn!("Late lobby join could not be removed: {error:#}"); }
+                                }
+                            }
                             next_roster_check = Instant::now() + Duration::from_secs(2);
                         }
                         bridge.pump(client)
@@ -985,7 +992,7 @@ impl LobbyWorker {
                     transfer.tick(client, &snapshot, &materials)?;
                     if start_requested {
                         anyhow::ensure!(snapshot.local_id == snapshot.owner_id && transfer.verified
-                            && snapshot.members.len() >= 2 && snapshot.ready_ids.len() == snapshot.members.len()
+                            && !snapshot.members.is_empty() && snapshot.ready_ids.len() == snapshot.members.len()
                             && local_status == 2 && snapshot.members.iter().enumerate().all(|(index, id)| id == &snapshot.local_id || snapshot.member_shaders[index] == 2),
                             "Не все игроки готовы к запуску");
                         let manifest = transfer.ready_manifest.context("Подготовленный мир недоступен")?;
