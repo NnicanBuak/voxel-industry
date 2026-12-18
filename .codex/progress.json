@@ -573,7 +573,8 @@
           "status": "pending",
           "evidence": [
             "Exact source Linux cargo check --locked -p vi_game and cargo check --locked -p vi_render --tests completed with existing warnings; 11 focused non-GPU tests passed. Source index rendered from repository file set and crate graph; all navigation links valid. Windows and GPU runtime unverified.",
-            "Also cargo check --locked -p vi_game --tests --bin voxel-industry finished with warnings only. No native Windows or real GPU verification."
+            "Also cargo check --locked -p vi_game --tests --bin voxel-industry finished with warnings only. No native Windows or real GPU verification.",
+            "2026-12-18 user log confirms Windows archive v0.6.3 successfully packaged after CRLF fix; Linux WSL package rejected rustc 1.93.1 before Rust compilation (workspace requires 1.97.1). Packaging now resolves a compatible rustup toolchain, installs the workspace minimum only if necessary, explicitly runs Cargo with that toolchain, and preflights WSL before building Windows. All 13 packaging unit tests passed, including old WSL version and compatible active-toolchain mock fixtures; actual Linux/WSL and GPU runtime pending."
           ]
         }
       ]

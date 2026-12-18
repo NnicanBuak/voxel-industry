@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import sys
+import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
@@ -136,6 +137,63 @@ class PackagingTests(unittest.TestCase):
                 wsl.assert_not_called()
                 run.assert_called_once_with(sys.executable, str(root / "scripts/package.py"),
                                             "--target", "x86_64-unknown-linux-gnu")
+
+    def test_rustup_selects_compatible_active_toolchain_not_path_cargo(self):
+        def command(args, **kwargs):
+            if args[1:3] == ["show", "active-toolchain"]:
+                return subprocess.CompletedProcess(args, 0, "stable-x86_64-unknown-linux-gnu (default)\n", "")
+            if args[1:] == ["run", "stable-x86_64-unknown-linux-gnu", "rustc", "--version"]:
+                return subprocess.CompletedProcess(args, 0, "rustc 1.100.1 (hash date)\n", "")
+            self.fail(f"Unexpected command: {args}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text('[workspace.package]\nrust-version = "1.97.1"\n')
+            with patch.object(package, "ROOT", root), patch.object(package.shutil, "which", return_value="/home/test/.cargo/bin/rustup"), \
+                    patch.object(package.subprocess, "run", side_effect=command):
+                self.assertEqual(package.select_rust_toolchain(),
+                                 ("/home/test/.cargo/bin/rustup", "stable-x86_64-unknown-linux-gnu"))
+
+    def test_old_wsl_rust_installs_required_version_without_changing_default(self):
+        installed = False
+        rustup = "/home/test/.cargo/bin/rustup"
+
+        def command(args, **kwargs):
+            nonlocal installed
+            if args[1:3] == ["show", "active-toolchain"]:
+                return subprocess.CompletedProcess(args, 0, "stable (default)\n", "")
+            if args[1:] == ["run", "stable", "rustc", "--version"]:
+                return subprocess.CompletedProcess(args, 0, "rustc 1.93.1 (hash date)\n", "")
+            if args[1:] == ["run", "1.97.1", "rustc", "--version"]:
+                return subprocess.CompletedProcess(args, 0 if installed else 1,
+                                                   "rustc 1.97.1 (hash date)\n" if installed else "", "")
+            if args[1:] == ["toolchain", "install", "1.97.1", "--profile", "minimal"]:
+                installed = True
+                return subprocess.CompletedProcess(args, 0)
+            if args[1:] == ["target", "add", "--toolchain", "1.97.1", "x86_64-unknown-linux-gnu"]:
+                self.assertTrue(installed)
+                return subprocess.CompletedProcess(args, 0)
+            self.fail(f"Unexpected command: {args}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text('[workspace.package]\nrust-version = "1.97.1"\n')
+            with patch.object(package, "ROOT", root), patch.object(package.shutil, "which", return_value=rustup), \
+                    patch.object(package.subprocess, "run", side_effect=command), \
+                    patch.object(package, "require_linux_audio_development_files"):
+                self.assertEqual(package.prepare_build_toolchain("x86_64-unknown-linux-gnu", "Linux"),
+                                 [rustup, "run", "1.97.1", "cargo"])
+                self.assertTrue(installed)
+                # Subsequent builds reuse the already-installed minimum toolchain.
+                self.assertEqual(package.select_rust_toolchain(), (rustup, "1.97.1"))
+
+    def test_wsl_prepares_toolchain_before_build(self):
+        with patch.object(build_all.shutil, "which", return_value="wsl.exe"), \
+                patch.object(build_all, "capture", return_value="/mnt/c/project"), \
+                patch.object(build_all, "run") as run:
+            self.assertEqual(build_all.wsl_root("Ubuntu"), "/mnt/c/project")
+            run.assert_any_call("wsl", "-d", "Ubuntu", "--cd", "/mnt/c/project", "--exec",
+                                "python3", "scripts/package.py", "--check-toolchain")
 
 
 if __name__ == "__main__":

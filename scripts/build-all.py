@@ -123,7 +123,9 @@ def wsl_root(distro):
     prefix = ("wsl", "-d", distro, "--exec")
     path = capture(*prefix, "wslpath", "-a", str(ROOT))
     run("wsl", "-d", distro, "--cd", path, "--exec", "bash", "-lc",
-        "command -v cargo && command -v python3 && command -v cc && command -v strip")
+        "command -v python3 && command -v cc && command -v strip")
+    run("wsl", "-d", distro, "--cd", path, "--exec",
+        "python3", "scripts/package.py", "--check-toolchain")
     return path
 
 
@@ -170,9 +172,7 @@ def main():
             except subprocess.CalledProcessError as error:
                 raise SystemExit(
                     f"Linux package build failed in WSL (exit code {error.returncode}). "
-                    f"If ALSA development files are missing, run these in PowerShell, one at a time:\n"
-                    f"  wsl -d {args.wsl_distro} -- sudo apt-get update\n"
-                    f"  wsl -d {args.wsl_distro} -- sudo apt-get install -y pkg-config libasound2-dev"
+                    "See the compiler error above; Rust and ALSA prerequisites were checked before the build."
                 ) from None
         elif name == "linux-x64" and host == "windows-x64" and args.linux_builder == "cross":
             cmd = [sys.executable, str(ROOT / "scripts" / "package.py"), "--target", "x86_64-unknown-linux-gnu"]

@@ -14,10 +14,12 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 
 from distribution import distribution_dir
@@ -106,10 +108,68 @@ def require_linux_audio_development_files():
         )
 
 
+def rust_version(version):
+    """Compare numeric Rust releases rather than lexicographic strings."""
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\s|$)", version)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def select_rust_toolchain():
+    """Use one Rustup toolchain for both rustc and Cargo, regardless of PATH."""
+    required = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["rust-version"]
+    minimum = rust_version(required)
+    if minimum is None:
+        raise SystemExit(f"Invalid workspace rust-version: {required}")
+    rustup = shutil.which("rustup")
+    if rustup is None:
+        candidate = Path.home() / ".cargo" / "bin" / ("rustup.exe" if os.name == "nt" else "rustup")
+        if candidate.is_file():
+            rustup = str(candidate)
+        else:
+            raise SystemExit("Install Rustup from https://rustup.rs/ before building packages.")
+
+    def compiler_version(toolchain):
+        result = subprocess.run([rustup, "run", toolchain, "rustc", "--version"],
+                                cwd=ROOT, text=True, capture_output=True, check=False)
+        return rust_version(result.stdout.removeprefix("rustc ")) if result.returncode == 0 else None
+
+    active = subprocess.run([rustup, "show", "active-toolchain"], cwd=ROOT,
+                            text=True, capture_output=True, check=False)
+    toolchain = active.stdout.split()[0] if active.returncode == 0 and active.stdout.split() else None
+    version = compiler_version(toolchain) if toolchain else None
+    if version is None or version < minimum:
+        # Keep the user's default and other projects unchanged. Reuse an installed
+        # minimum-version toolchain, or install just that version when necessary.
+        toolchain = required
+        version = compiler_version(toolchain)
+        if version is None or version < minimum:
+            print(f"Installing Rust {required} for this build (workspace minimum).", flush=True)
+            subprocess.run([rustup, "toolchain", "install", toolchain, "--profile", "minimal"],
+                           cwd=ROOT, check=True)
+            version = compiler_version(toolchain)
+            if version is None or version < minimum:
+                raise SystemExit(f"Rust {required} or newer is required; Rustup installation did not provide it.")
+    print(f"Rust toolchain: {toolchain} ({'.'.join(map(str, version))})", flush=True)
+    return rustup, toolchain
+
+
+def prepare_build_toolchain(target, system):
+    """Check OS dependencies and prepare the target before compiling."""
+    if system == "Linux":
+        require_linux_audio_development_files()
+    if system == "Darwin":
+        subprocess.run(["xcrun", "--find", "clang"], check=True)
+    rustup, toolchain = select_rust_toolchain()
+    subprocess.run([rustup, "target", "add", "--toolchain", toolchain, target],
+                   cwd=ROOT, check=True)
+    return [rustup, "run", toolchain, "cargo"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", help="Rust target triple; defaults to the host's native target.")
     parser.add_argument("--strip-tool", help="Target-compatible strip tool for Linux cross-compilation.")
+    parser.add_argument("--check-toolchain", action="store_true", help="Prepare the Rust toolchain and target, then exit without building.")
     parser.add_argument("--skip-build", action="store_true", help="Package the existing build output.")
     parser.add_argument("--archive-only", choices=("windows-x64", "linux-x64", "macos-arm64"),
                         help="Archive an existing dist folder without rebuilding or changing its contents.")
@@ -133,14 +193,13 @@ def main():
 
     # Separate target dir keeps packaging independent of the caller's cargo config.
     target_dir = ROOT / "target" / "package"
+    if args.check_toolchain:
+        prepare_build_toolchain(target, system)
+        return
     if not args.skip_build:
-        if system == "Linux":
-            require_linux_audio_development_files()
-        if system == "Darwin":
-            subprocess.run(["xcrun", "--find", "clang"], check=True)
-        subprocess.run(["rustup", "target", "add", target], check=True)
+        cargo = prepare_build_toolchain(target, system)
         env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-        command = ["cargo", "build", "--locked", "--release", "-p", "vi_game",
+        command = [*cargo, "build", "--locked", "--release", "-p", "vi_game",
                    "--bin", BIN, "--target", target]
         subprocess.run(command, cwd=ROOT, env=env, check=True)
     binary = target_dir / target / "release" / f"{BIN}{suffix}"
