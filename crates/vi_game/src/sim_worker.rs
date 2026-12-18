@@ -170,6 +170,22 @@ impl AuthoritativeSim {
         Self { world, sim, machines, tools, meteors, generator_revision, tick: TickId(0), network_tick: false }
     }
 
+    /// Fork this worker simulation for deterministic replay, never by mutating
+    /// the confirmed instance or carrying over asynchronous render streaming.
+    #[cfg(test)]
+    fn fork_for_replay(&self) -> Self {
+        Self {
+            world: self.world.simulation_snapshot(),
+            sim: self.sim.clone(),
+            machines: self.machines.clone(),
+            tools: self.tools.clone(),
+            meteors: self.meteors.clone(),
+            generator_revision: self.generator_revision,
+            tick: self.tick,
+            network_tick: self.network_tick,
+        }
+    }
+
     /// Runs one tick. Stage order is the protocol (see `SIMULATION_RULES_VERSION`): commands
     /// and tools, then granular matter, machines, meteors, loose debris, and the moon.
     /// `wait_ms` is profiling only and never read by the rules.
@@ -624,6 +640,53 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn confirmed_simulation_can_fork_and_replay_after_divergent_local_input() {
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * 160.0;
+        let material = world.materials().require("regolith").unwrap();
+        let second = world.materials().require("anorthosite_sand").unwrap();
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.backpack.insert(material, 4);
+        tools.backpack.insert(second, 4);
+        let mut confirmed = AuthoritativeSim::new(world.simulation_snapshot(), sim, machines, tools.clone(), MeteorSystem::quiet(), 0);
+        let neutral = request(focus, false);
+        confirmed.tick(&neutral, 0.0);
+        let checkpoint = confirmed.state_hashes();
+        let mut analyze = neutral.clone();
+        analyze.inventory_actions.push(crate::tools::InventoryAction::Analyze { material });
+        let mut analyze_second = neutral.clone();
+        analyze_second.inventory_actions.push(crate::tools::InventoryAction::Analyze { material: second });
+        let mut reference = confirmed.fork_for_replay();
+        let apply = |state: &mut AuthoritativeSim, command: &u8| {
+            state.tick(match *command { 1 => &analyze, 2 => &analyze_second, _ => &neutral }, 0.0);
+        };
+        use vi_core::prediction::{PredictionWindow, Reconcile};
+        let mut window = PredictionWindow::new(confirmed, checkpoint.tick, AuthoritativeSim::fork_for_replay);
+        assert_eq!(window.predicted().state_hashes(), checkpoint);
+        window.predict(TickId(2), 1, apply).unwrap();
+        window.predict(TickId(3), 2, apply).unwrap();
+        assert_eq!(window.predicted().tools.backpack[&material], 3);
+        assert_eq!(window.predicted().tools.backpack[&second], 3);
+        assert_eq!(window.confirmed().state_hashes(), checkpoint);
+
+        // The host rejected the first local analyze; its inventory edit is
+        // undone, but the second still-pending analyze is replayed exactly once.
+        assert_eq!(window.confirm(TickId(2), 0, AuthoritativeSim::fork_for_replay, apply, |_, _| {}).unwrap(),
+            Reconcile::Corrected { replayed: 1 });
+        assert_eq!(window.confirmed().tools.backpack[&material], 4);
+        assert_eq!(window.predicted().tools.backpack[&material], 4);
+        assert_eq!(window.predicted().tools.backpack[&second], 3);
+        reference.tick(&neutral, 0.0);
+        reference.tick(&analyze_second, 0.0);
+        assert_eq!(window.predicted().state_hashes(), reference.state_hashes());
+        assert_eq!(window.confirm(TickId(3), 2, AuthoritativeSim::fork_for_replay, apply, |_, _| {}).unwrap(),
+            Reconcile::Matched);
+        assert_eq!(window.confirmed().state_hashes(), reference.state_hashes());
     }
 
     #[test]

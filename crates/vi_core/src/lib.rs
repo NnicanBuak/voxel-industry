@@ -4,6 +4,7 @@ pub mod assets;
 pub mod config;
 pub mod determinism;
 pub mod lockstep;
+pub mod prediction;
 #[cfg(test)]
 mod determinism_lint;
 pub mod material;

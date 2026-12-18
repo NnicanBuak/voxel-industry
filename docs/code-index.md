@@ -28,6 +28,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_core/src/lockstep.rs`
 - `crates/vi_core/src/material.rs`
 - `crates/vi_core/src/noise.rs`
+- `crates/vi_core/src/prediction.rs`
 - `crates/vi_core/src/pressure.rs`
 - `crates/vi_core/src/shape.rs`
 - `crates/vi_core/src/units.rs`

@@ -17,6 +17,7 @@ mod footprint;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{IVec3, Vec3};
@@ -69,6 +70,7 @@ impl Default for SimBudget {
 }
 
 /// Material properties flattened into arrays for the hot loop.
+#[derive(Clone)]
 struct Props {
     granular: [bool; 256],
     /// `repose` scaled to the 24-bit random range.
@@ -119,6 +121,7 @@ struct Outcome {
     pending: u64,
 }
 
+#[derive(Clone)]
 struct Activity {
     ttl: [u8; 64],
     mask: u64,
@@ -173,6 +176,7 @@ impl Activity {
 
 /// Player proximity limits work but never creates wake requests.
 /// Bounds and masks use the 8³ storage grid, while work is still batched by 32³ regions.
+#[derive(Clone)]
 struct SimulationArea {
     center: Vec3,
     radius_squared: f32,
@@ -204,8 +208,9 @@ impl SimulationArea {
 }
 
 /// Simulation state: which chunks are awake and the shared lookup tables.
+#[derive(Clone)]
 pub struct GranularSim {
-    gravity: GravityTable,
+    gravity: Arc<GravityTable>,
     /// Radial pull of the intact moon, per voxel.
     sphere: SphereGravity,
     props: Props,
@@ -219,7 +224,7 @@ pub struct GranularSim {
 impl GranularSim {
     pub fn new(world: &VoxelWorld) -> Self {
         Self {
-            gravity: GravityTable::new(64),
+            gravity: Arc::new(GravityTable::new(64)),
             sphere: world.body().sphere_gravity().clone(),
             props: Props::new(world.materials()),
             activity: HashMap::new(),

@@ -1055,7 +1055,8 @@
           "status": "pending",
           "evidence": [
             "Combined vi_game and vi_render test typecheck passed; 30 modules/199 SPIR-V stages validated, five far-shading source/math tests passed. Actual orbit camera replay on hardware not run.",
-            "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending."
+            "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending.",
+            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled × shadows Off/On combinations."
           ]
         }
       ]
@@ -1086,7 +1087,9 @@
           "id": "PREDICTION",
           "requirement": "Render local action consequences without waiting for a network round; reconcile by replaying stable unacknowledged input from a confirmed world snapshot without duplicate effects.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Implemented vi_core PredictionWindow and passed four actual core tests: exact match, restore/replay, stale/order and bound/overflow. Actual vi_game worker test applied two speculative inventory analyses, host rejected the first, the second replayed exactly once, and corrected/confirmed hashes matched a canonical replay. Test-only worker fork preserves sim activity; not connected to gameplay. No runtime wire or timing changes."
+          ]
         }
       ],
       "scope_change": "User also requested immediate local prediction and rollback/resimulation after unconfirmed actions on 2026-12-18; do not treat cosmetic animation smoothing as acceptance."
