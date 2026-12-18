@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import subprocess
 from pathlib import Path
@@ -39,6 +40,25 @@ class PackagingTests(unittest.TestCase):
             self.assertIn("exit code 101", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
             self.assertFalse((root / "dist").exists())
+
+    def test_msvc_packages_disable_incremental_codegen_only_for_msvc(self):
+        targets = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
+        for target in targets:
+            for debug in (False, True):
+                with self.subTest(target=target, debug=debug), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    self.versioned_output(root)
+                    args = ["package.py", "--target", target] + (["--debug"] if debug else [])
+                    with patch.object(package, "ROOT", root), patch.object(sys, "argv", args), \
+                            patch.dict(os.environ, {"CARGO_INCREMENTAL": "1"}), \
+                            patch.object(package, "prepare_build_toolchain", return_value=["cargo"]), \
+                            patch.object(package.subprocess, "run", side_effect=subprocess.CalledProcessError(101, ["cargo"])) as run, \
+                            contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(package.cli(), 101)
+                        env = run.call_args.kwargs["env"]
+                        self.assertEqual(env["CARGO_INCREMENTAL"], "0" if target.endswith("-windows-msvc") else "1")
+                        self.assertEqual(os.environ["CARGO_INCREMENTAL"], "1")
+                        self.assertEqual(env["CARGO_TARGET_DIR"], str(root / "target/package"))
 
     def test_build_all_cli_does_not_repeat_a_failed_child_diagnostic(self):
         # Exercise the actual Python entry point and child process, not just a

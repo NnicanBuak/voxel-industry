@@ -835,6 +835,15 @@
           "evidence": [
             "53 Python tests passed, including real build-all CLI fixture child emitting a compiler error and exit 101 without traceback, native Cargo and WSL status propagation, generic captured diagnostics and no release dispatch following failure. Standard compiler output stays streamed; no Rust source/build profile changed."
           ]
+        },
+        {
+          "id": "MSVC-INCREMENTAL",
+          "requirement": "Windows MSVC package builds disable Rust incremental code generation to avoid missing internal LLVM symbols after incremental reuse; preserve dependency cache, developer Cargo builds and other targets.",
+          "status": "pending",
+          "evidence": [
+            "Windows debug build reported 22 unresolved internal anon.*.llvm.* and internal function symbols across vi_game codegen units, LNK1120; matches rust-lang/rust#86049. Native rebuild needed to verify.",
+            "54 Python tests passed: both release and debug Windows MSVC packaging force CARGO_INCREMENTAL=0 in the child environment, Linux retains the caller setting and parent environment remains unchanged. Cargo target path and dependency reuse unchanged; real Windows link must be verified by rebuilding."
+          ]
         }
       ]
     },

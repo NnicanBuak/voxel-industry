@@ -202,6 +202,11 @@ def main():
     if not args.skip_build:
         cargo = prepare_build_toolchain(target, system)
         env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+        if target.endswith("-windows-msvc"):
+            # Avoid missing internal LLVM symbols when reusing incremental codegen
+            # units on MSVC (rust-lang/rust#86049). Unchanged compiled dependencies
+            # remain cached; ordinary developer cargo builds are unaffected.
+            env["CARGO_INCREMENTAL"] = "0"
         command = [*cargo, "build", "--locked", "-p", "vi_game",
                    "--bin", BIN, "--target", target]
         if not args.debug:
