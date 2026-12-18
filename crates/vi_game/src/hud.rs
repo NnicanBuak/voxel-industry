@@ -1,3 +1,5 @@
+mod production;
+
 use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, Color32, RichText};
@@ -857,17 +859,7 @@ fn goal_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
 }
 
 fn player_objective(ui: &mut egui::Ui, game: &Game, rocket: Option<&RocketStatus>, pinned: ResearchPin) {
-    if let Some(goal) = research_objective(game, pinned) {
-        goal_line(ui, "ИССЛЕДОВАНИЕ", 12., MINT);
-        goal_line(ui, &goal.title, 19., Color32::WHITE);
-        goal_line(ui, &goal.effect, 14., Color32::WHITE);
-        ui.add_space(3.);
-        goal_line(ui, &goal.resource, 15., MINT);
-        goal_bar(ui, goal.progress, MINT);
-        goal_line(ui, &goal.detail, 14., Color32::WHITE);
-    } else {
-        goal_line(ui, "Все исследования завершены", 16., MINT);
-    }
+    production::draw(ui, game, pinned);
     ui.add_space(12.);
     let campaign = game.machines.campaign();
     let equipment_maxed = [
@@ -2001,7 +1993,7 @@ pub fn draw(
                         ui.strong("Груз");
                         for (&id, &count) in &drone.inventory {
                             ui.horizontal(|ui| {
-                                ui.label(format!("{}: {count}", materials.get(id).display_name));
+                                ui.label(format!("{}: {count}", research_resource_name(&materials.get(id).name, &materials, Some(id))));
                                 if ui.button("Забрать").clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::DroneTake { material: id, count: u32::MAX }); }
                             });
                         }
@@ -2009,7 +2001,8 @@ pub fn draw(
                         ui.strong("Разрешить сбор");
                         for material in materials.iter().filter(|material| materials.is_granular(material.id)) {
                             let mut allowed = drone.allowed.contains(&material.id);
-                            if ui.checkbox(&mut allowed, &material.display_name).changed() {
+                            let name = research_resource_name(&material.name, &materials, Some(material.id));
+                            if ui.checkbox(&mut allowed, name).changed() {
                                 actions.inventory_actions.push(crate::tools::InventoryAction::DroneFilter { material: material.id, allowed });
                             }
                         }
