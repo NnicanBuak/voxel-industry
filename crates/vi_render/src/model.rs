@@ -2,11 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::animation::{util::ReadOutputs, Interpolation, Property};
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -52,83 +48,6 @@ pub struct AnimationClip {
     pub name: String,
     pub duration: f32,
     tracks: Vec<Track>,
-}
-
-const UDIM_FIRST_TILE: u32 = 1001;
-
-/// Tile of a glTF UV point as `[column, row]`; `None` outside the 10-column UDIM grid or for non-finite UVs.
-/// glTF's V axis points down while UDIM rows count up, so row = floor(1 - v).
-fn udim_cell(uv: [f32; 2]) -> Option<[u32; 2]> {
-    let (u, v) = (uv[0].floor(), (1.0 - uv[1]).floor());
-    ((0.0..10.0).contains(&u) && (0.0..100.0).contains(&v)).then(|| [u as u32, v as u32])
-}
-
-/// Material holding tile `tile` of `base`. glTF has no UDIM, so tiles are separate materials named
-/// `<stem>.<tile>` (`_` and `-` also accepted); `base` itself is tile 1001 and may carry that suffix.
-fn udim_material(names: &HashMap<&str, usize>, base: &str, tile: u32) -> Option<usize> {
-    let stem = base
-        .strip_suffix("1001")
-        .and_then(|s| s.strip_suffix(['.', '_', '-']))
-        .unwrap_or(base);
-    ['.', '_', '-']
-        .iter()
-        .find_map(|sep| names.get(format!("{stem}{sep}{tile}").as_str()).copied())
-}
-
-/// Splits a primitive whose `uv_set` spans several UDIM tiles into one primitive per tile, with UVs
-/// shifted into 0..1. A triangle belongs to the tile of its UV centroid, so edges on a tile border stay
-/// put. `tile_material` maps a tile number (1001 = first) to a material index; tile 1001 keeps the
-/// primitive's own material. Primitives confined to tile 1001 are returned untouched.
-/// Returns each part with its UDIM number.
-fn split_udim(p: &Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize) -> Vec<(u32, Primitive)> {
-    let uv = |v: &Vertex| if uv_set == 0 { v.uv0 } else { v.uv1 };
-    let cells: Vec<[u32; 2]> = p
-        .indices
-        .chunks_exact(3)
-        .map(|t| {
-            let sum = t.iter().fold([0.0f32; 2], |s, &i| {
-                let c = uv(&p.vertices[i as usize]);
-                [s[0] + c[0], s[1] + c[1]]
-            });
-            udim_cell([sum[0] / 3.0, sum[1] / 3.0]).unwrap_or([0, 0])
-        })
-        .collect();
-    if cells.iter().all(|&c| c == [0, 0]) {
-        return vec![(UDIM_FIRST_TILE, p.clone())];
-    }
-    #[derive(Default)]
-    struct Group {
-        remap: HashMap<u32, u32>,
-        out: Primitive,
-    }
-    let skinned = !p.joints.is_empty();
-    let mut groups: BTreeMap<u32, Group> = BTreeMap::new();
-    for (t, &[col, row]) in p.indices.chunks_exact(3).zip(&cells) {
-        let offset = col + 10 * row;
-        let group = groups.entry(offset).or_insert_with(|| Group {
-            out: Primitive {
-                material: if offset == 0 { p.material } else { tile_material(UDIM_FIRST_TILE + offset) },
-                ..Primitive::default()
-            },
-            ..Group::default()
-        });
-        for &i in t {
-            let next = group.out.vertices.len() as u32;
-            let index = *group.remap.entry(i).or_insert(next);
-            if index == next {
-                let mut vertex = p.vertices[i as usize];
-                let target = if uv_set == 0 { &mut vertex.uv0 } else { &mut vertex.uv1 };
-                *target = [target[0] - col as f32, target[1] + row as f32];
-                group.out.vertices.push(vertex);
-                if skinned {
-                    group.out.joints.push(p.joints[i as usize]);
-                    group.out.weights.push(p.weights[i as usize]);
-                }
-            }
-            group.out.indices.push(index);
-        }
-    }
-    groups.into_iter().map(|(offset, g)| (UDIM_FIRST_TILE + offset, g.out)).collect()
 }
 
 /// CPU asset shared by independently animated instances. Supports glTF JSON and binary GLB.
@@ -231,10 +150,6 @@ impl ModelAsset {
             }
         }
         let data = |b: gltf::Buffer<'_>| Some(buffers[b.index()].0.as_slice());
-        let material_names: HashMap<&str, usize> = document
-            .materials()
-            .filter_map(|m| Some((m.name()?, m.index()?)))
-            .collect();
         let mut meshes = Vec::new();
         for mesh in document.meshes() {
             let mut primitives = Vec::new();
@@ -333,32 +248,15 @@ impl ModelAsset {
                     r.read_joints(1).is_none(),
                     "more than four skin influences per vertex are not supported"
                 );
-                let material = p.material();
-                let base_material = material.index().unwrap_or(document.materials().len());
-                let uv_set = material
-                    .pbr_metallic_roughness()
-                    .base_color_texture()
-                    .map_or(0, |t| t.tex_coord() as usize);
-                let primitive = Primitive {
+                // Keep the glTF primitive and both authored UV sets intact.
+                // Texture wrapping is configured from the material's sampler.
+                primitives.push(Primitive {
                     vertices,
                     indices,
                     joints,
                     weights,
-                    material: base_material,
-                };
-                let base_name = material.name();
-                let parts = split_udim(&primitive, uv_set, |tile| {
-                    base_name
-                        .and_then(|name| udim_material(&material_names, name, tile))
-                        .unwrap_or_else(|| {
-                            log::warn!(
-                                "UDIM tile {tile} has no material named after {base_name:?}; reusing the base material"
-                            );
-                            base_material
-                        })
+                    material: p.material().index().unwrap_or(document.materials().len()),
                 });
-                // One part per tile material.
-                primitives.extend(parts.into_iter().map(|(_, p)| p));
             }
             meshes.push(primitives);
         }
@@ -1264,57 +1162,51 @@ mod tests {
         ));
     }
 
-    fn vertex(u: f32, v: f32) -> Vertex {
-        Vertex { position: [u, v, 0.0], normal: [0.0, 0.0, 1.0], uv0: [u, v], uv1: [0.0; 2],
-            color: [1.0; 4], tangent: [0.0; 4] }
-    }
-
     #[test]
-    fn udim_primitive_splits_per_tile_and_shifts_uvs() {
-        // Triangle in tile 1001 (touching u = 1.0), triangle in 1002 sharing no vertex, one in 1012.
-        let vertices = vec![
-            vertex(0.1, 0.1), vertex(1.0, 0.1), vertex(0.1, 0.9),
-            vertex(1.2, 0.2), vertex(1.8, 0.2), vertex(1.2, 0.8),
-            // glTF V is inverted: UDIM row 1 sits at v in -1..0.
-            vertex(0.2, -0.2), vertex(0.8, -0.2), vertex(0.2, -0.8),
+    fn repeated_texture_coordinates_keep_the_original_primitive_and_material() {
+        // Two triangles, one inside the standard UV range and one outside it.
+        // The second triangle intentionally samples a repeated texture.
+        let positions: [[f32; 3]; 6] = [
+            [0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+            [2., 0., 0.], [3., 0., 0.], [2., 1., 0.],
         ];
-        let weights = vec![[1.0, 0.0, 0.0, 0.0]; 9];
-        let joints = (0..9).map(|i| [i as u16, 0, 0, 0]).collect();
-        let p = Primitive { vertices, indices: (0..9).collect(), material: 3, joints, weights };
-        let parts = split_udim(&p, 0, |tile| tile as usize);
-        assert_eq!(parts.iter().map(|(tile, _)| *tile).collect::<Vec<_>>(), [1001, 1002, 1011]);
-        let parts: Vec<_> = parts.into_iter().map(|(_, p)| p).collect();
-        let materials: Vec<_> = parts.iter().map(|p| p.material).collect();
-        assert_eq!(materials, [3, 1002, 1011]);
-        for part in &parts {
-            assert_eq!(part.indices.len(), 3);
-            assert!(part.vertices.iter().all(|v| v.uv0.iter().all(|c| (0.0..=1.0).contains(c))));
-            assert_eq!(part.joints.len(), part.vertices.len());
+        let uv: [[f32; 2]; 6] = [
+            [0.1, 0.1], [0.9, 0.1], [0.1, 0.9],
+            [1.2, 0.2], [1.8, 0.2], [1.2, 0.8],
+        ];
+        let mut data = Vec::new();
+        for f in positions.into_iter().flatten().chain(uv.into_iter().flatten()) {
+            data.extend(f.to_le_bytes());
         }
-        assert_eq!(parts[0].vertices[1].uv0, [1.0, 0.1]);
-        assert!((parts[1].vertices[0].uv0[0] - 0.2).abs() < 1e-6);
-        assert_eq!(parts[2].joints[0][0], 6);
-    }
-
-    #[test]
-    fn single_tile_primitive_is_left_alone() {
-        let p = Primitive { vertices: vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(0.0, 1.0)],
-            indices: vec![0, 1, 2], material: 7, ..Primitive::default() };
-        let parts = split_udim(&p, 0, |_| unreachable!());
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0, 1001);
-        assert_eq!(parts[0].1.material, 7);
-        assert_eq!(parts[0].1.vertices[1].uv0, [1.0, 0.0]);
-    }
-
-    #[test]
-    fn udim_tile_materials_resolve_by_name() {
-        let names: HashMap<&str, usize> =
-            [("Body", 0), ("Body.1002", 1), ("Head_1001", 2), ("Head_1003", 3)].into();
-        assert_eq!(udim_material(&names, "Body", 1002), Some(1));
-        assert_eq!(udim_material(&names, "Head_1001", 1003), Some(3));
-        assert_eq!(udim_material(&names, "Head_1001", 1002), None);
-        assert_eq!(udim_material(&names, "Body", 1003), None);
+        let mut json = br#"{
+            "asset":{"version":"2.0"},
+            "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
+            "materials":[{"name":"Surface"},{"name":"Surface.1002"}],
+            "buffers":[{"byteLength":120}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":72},{"buffer":0,"byteOffset":72,"byteLength":48}],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[0,0,0],"max":[3,1,0]},
+                {"bufferView":1,"componentType":5126,"count":6,"type":"VEC2"}
+            ]
+        }"#.to_vec();
+        while json.len() % 4 != 0 { json.push(b' '); }
+        let mut glb = b"glTF".to_vec();
+        glb.extend(2u32.to_le_bytes());
+        glb.extend(((12 + 8 + json.len() + 8 + data.len()) as u32).to_le_bytes());
+        glb.extend((json.len() as u32).to_le_bytes());
+        glb.extend(b"JSON");
+        glb.extend(json);
+        glb.extend((data.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.extend(data);
+        let asset = ModelAsset::from_slice(&glb).unwrap();
+        assert_eq!(asset.meshes[0].len(), 1);
+        let primitive = &asset.meshes[0][0];
+        assert_eq!(primitive.material, 0);
+        assert_eq!(primitive.indices, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(primitive.vertices.iter().map(|v| v.uv0).collect::<Vec<_>>(), uv);
+        assert_eq!(primitive.vertices.iter().map(|v| v.position).collect::<Vec<_>>(), positions);
     }
 
     #[test]

@@ -1266,6 +1266,33 @@
           ]
         }
       ]
+    },
+    {
+      "id": "REMOVE-UDIM",
+      "goal": "Remove unused UDIM-specific model import logic; preserve standard glTF primitives and texture coordinates.",
+      "scope_change": "User confirmed no future UDIM use and requested removal. Existing 27 GLB and 2 glTF assets use only tile 1001; do not rename texture files or change UVs/materials.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Full game build and native visual test not run; existing active POTATO-SHADER task remains in_progress.",
+      "criteria": [
+        {
+          "id": "IMPORT",
+          "requirement": "Remove UDIM tile resolution, splitting, UV rebasing and extra cloning, retaining original primitive material and all vertex attributes.",
+          "status": "passed",
+          "evidence": [
+            "Deleted UDIM tile resolution, splitting, rebasing and material-name remapping. Each glTF primitive now moves directly into the mesh with its authored UV0, UV1 and material. No asset files changed."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Verify ordinary and out-of-range glTF UVs remain unchanged and asset loader tests pass; no changes to asset bytes.",
+          "status": "passed",
+          "evidence": [
+            "10 model.rs unit tests passed using the actual source in a standalone Cargo harness with the repository dependency versions, including a new repeated-UV GLB fixture. An independent parity test compared old versus new loading of all 29 tracked models (27 GLB, 2 glTF): vertex bytes including both UV sets, indices, joint and weight arrays, material indices and decoded image pixels were identical. 48 Python tests passed and code index current."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {
