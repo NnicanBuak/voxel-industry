@@ -52,6 +52,112 @@ class PackagingTests(unittest.TestCase):
         (path / runtime).write_bytes(runtime.encode())
         (path / "vi-eos-runtime.txt").write_text(runtime)
 
+    def test_drive_folder_selection(self):
+        for url in ("folder-Ab_12", "https://drive.google.com/drive/folders/folder-Ab_12?usp=sharing",
+                    "https://drive.google.com/drive/u/0/folders/folder-Ab_12/"):
+            self.assertEqual(build_all.drive_folder_id(url), "folder-Ab_12")
+        for value in ("https://other.example/drive/folders/abc", "https://drive.google.com/file/d/abc",
+                      "https://drive.google.com@other.example/drive/folders/abc", "https://["):
+            with self.assertRaises(SystemExit):
+                build_all.drive_folder_id(value)
+        from argparse import Namespace
+        args = Namespace(drive_folder=None, no_drive=False)
+        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="folder1"):
+            self.assertEqual(build_all.choose_drive_folder(args), "folder1")
+        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value=""):
+            self.assertIsNone(build_all.choose_drive_folder(args))
+        with patch.object(sys.stdin, "isatty", return_value=False), patch("builtins.input") as prompt:
+            self.assertIsNone(build_all.choose_drive_folder(args))
+            prompt.assert_not_called()
+        args.no_drive = True
+        with patch("builtins.input") as prompt:
+            self.assertIsNone(build_all.choose_drive_folder(args))
+            prompt.assert_not_called()
+
+    def test_drive_preflight_requires_actual_drive_remote(self):
+        with patch.object(build_all.shutil, "which", return_value="rclone"), \
+                patch.object(build_all, "capture", side_effect=["vi-drive: drive\nother: local", ""]) as capture:
+            self.assertEqual(build_all.prepare_drive("folder1", "vi-drive"), ("vi-drive", "folder1"))
+            capture.assert_has_calls([call("rclone", "listremotes", "--long"),
+                call("rclone", "lsf", "vi-drive:", "--drive-root-folder-id", "folder1", "--max-depth", "1")])
+        with patch.object(build_all.shutil, "which", return_value="rclone"), \
+                patch.object(build_all, "capture", return_value="vi-drive: local"):
+            with self.assertRaises(SystemExit):
+                build_all.prepare_drive("folder1", "vi-drive")
+
+    def test_drive_upload_only_selected_verified_archives_in_profile_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            output = distribution_dir(root, "debug")
+            output.mkdir(parents=True)
+            selected = ("windows-x64", "macos-arm64")
+            for name in (*selected, "linux-x64"):
+                self.make_package(output, name, "debug")
+            with patch.object(build_all, "run") as run:
+                build_all.upload_drive(("vi-drive", "test-folder"), output, selected, "debug")
+                expected = [file for name in selected for file in
+                            build_all.verified_archive(build_all.package_archive(output, name))]
+                self.assertEqual(run.call_args_list, [
+                    call("rclone", "copyto", str(file), "vi-drive:debug-v1.2.3/" + file.name,
+                         "--drive-root-folder-id", "test-folder", "--checksum", "--progress") for file in expected])
+                run.reset_mock()
+                build_all.package_archive(output, "macos-arm64").write_bytes(b"corrupt")
+                with self.assertRaises(SystemExit):
+                    build_all.upload_drive(("vi-drive", "test-folder"), output, selected, "debug")
+                run.assert_not_called()
+
+    def test_drive_transfer_failure_keeps_archive_and_retry_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            output = distribution_dir(root, "debug")
+            archive = self.make_package(output, "macos-arm64", "debug")
+            with patch.object(build_all, "run", side_effect=subprocess.CalledProcessError(5, ["rclone"])), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    build_all.upload_drive(("vi-drive", "folder1"), output, ["macos-arm64"], "debug")
+            self.assertTrue(archive.is_file())
+            self.assertIn("--upload-only --debug --platforms macos-arm64", stderr.getvalue())
+
+    def test_drive_upload_only_bypasses_build_and_ci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            args = ["build-all.py", "--debug", "--upload-only", "--platforms", "macos-arm64",
+                    "--drive-folder", "folder1"]
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(build_all, "prepare_drive", return_value=("vi-drive", "folder1")), \
+                    patch.object(build_all, "upload_drive") as upload, \
+                    patch.object(build_all, "host_platform_name") as host, \
+                    patch.object(build_all, "dispatch_and_wait") as dispatch, patch.object(build_all, "run") as run:
+                build_all.main()
+                upload.assert_called_once_with(("vi-drive", "folder1"), distribution_dir(root, "debug"), ["macos-arm64"], "debug")
+                host.assert_not_called()
+                dispatch.assert_not_called()
+                run.assert_not_called()
+
+    def test_drive_upload_is_after_remote_archive_retention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            output = distribution_dir(root, "debug")
+            (output / "macos-arm64").mkdir(parents=True)
+            args = ["build-all.py", "--debug", "--platforms", "macos-arm64", "--drive-folder", "folder1"]
+            events = []
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "prepare_remote_debug", return_value=("owner/repo", "main", "a" * 40, "v1.2.3")), \
+                    patch.object(build_all, "prepare_drive", return_value=("vi-drive", "folder1")), \
+                    patch.object(build_all, "require_release_checkout"), patch.object(build_all, "require_pushed_revision"), \
+                    patch.object(build_all, "dispatch_and_wait", side_effect=lambda *a: events.append("dispatch") or 42), \
+                    patch.object(build_all, "run"), \
+                    patch.object(build_all, "retain_download", side_effect=lambda *a: events.append("retain")), \
+                    patch.object(build_all, "upload_drive", side_effect=lambda *a: events.append("upload")) as upload:
+                build_all.main()
+                self.assertEqual(events, ["dispatch", "retain", "upload"])
+                upload.assert_called_once_with(("vi-drive", "folder1"), output, ["macos-arm64"], "debug")
+
     def test_cargo_failure_keeps_original_diagnostic_and_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

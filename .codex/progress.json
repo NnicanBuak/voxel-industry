@@ -1501,6 +1501,41 @@
           ]
         }
       ]
+    },
+    {
+      "id": "DRIVE-PACKAGING",
+      "goal": "Optionally upload verified local and downloaded packages to a selected Google Drive parent folder after build-all completes.",
+      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Actual upload requires the owner to authorize an rclone Drive remote on the invoking machine. No Drive files were modified; existing POTATO-SHADER live acceptance remains outstanding.",
+      "criteria": [
+        {
+          "id": "SELECT",
+          "requirement": "Accept a Drive folder URL/ID, prompt or skip safely, require local authenticated Drive remote only when selected.",
+          "status": "passed",
+          "evidence": [
+            "URL/ID validation, interactive prompt, empty/noninteractive skip, explicit opt-out, and remote type preflight tested. No owner folder ID or OAuth credential in code."
+          ]
+        },
+        {
+          "id": "UPLOAD",
+          "requirement": "Only upload verified current profile/version archives and SHA-256 files, including remote macOS, into matching versioned folder; preserve local outputs and recover from upload failure without rebuilding.",
+          "status": "passed",
+          "evidence": [
+            "Real fixture archive/profile/EOS and SHA-256 verification before any copyto; platform selection and exact dist folder naming checked; remote retention precedes upload; failure preserves archive and prints upload-only retry."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Exercise scripts with test fixtures; document one-time authentication and limitations; verify live upload with owner credentials before claiming it.",
+          "status": "pending",
+          "evidence": [
+            "72 Python tests passed, code-map check and diff check passed. Real owner-authenticated Google Drive upload not executed."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

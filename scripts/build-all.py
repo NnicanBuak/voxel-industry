@@ -12,6 +12,8 @@ checksums together as a GitHub Release tagged with the Cargo workspace version.
     python scripts/build-all.py --platforms linux-x64
     python scripts/build-all.py --debug --platforms macos-arm64  # explicit Mac CI debug package; no release
     python scripts/build-all.py --release  # all platforms + GitHub Release
+    python scripts/build-all.py --debug --drive-folder FOLDER_URL  # upload archives
+    python scripts/build-all.py --debug --upload-only --drive-folder FOLDER_URL  # retry
 """
 import argparse
 import hashlib
@@ -28,6 +30,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from urllib.parse import urlparse
 
 from distribution import distribution_dir, release_tag, process_exit_status, report_process_failure
 import eos_sdk
@@ -207,6 +210,73 @@ def verified_profile_archive(archive, name, profile):
     return files
 
 
+def drive_folder_id(value):
+    """Accept only a Google Drive folder URL or its opaque folder ID."""
+    value = value.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        return value
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        raise SystemExit("Invalid Google Drive folder URL.") from None
+    if parsed.scheme == "https" and parsed.netloc == "drive.google.com":
+        match = re.fullmatch(r"/drive/(?:u/[0-9]+/)?folders/([A-Za-z0-9_-]+)/?", parsed.path)
+        if match:
+            return match.group(1)
+    raise SystemExit("Use a Google Drive parent folder URL (drive.google.com/drive/folders/...) or a folder ID.")
+
+
+def choose_drive_folder(args):
+    if args.no_drive:
+        return None
+    value = args.drive_folder
+    if value is None and sys.stdin.isatty():
+        try:
+            value = input("Google Drive parent folder URL or ID (Enter to skip upload): ")
+        except EOFError:
+            value = None
+    return drive_folder_id(value) if value and value.strip() else None
+
+
+def prepare_drive(folder_id, remote):
+    """Check the selected remote and folder before spending time building."""
+    if not shutil.which("rclone"):
+        raise SystemExit("Google Drive upload requires rclone (https://rclone.org/downloads/). "
+                         "Install it, run rclone config, or use --no-drive.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", remote):
+        raise SystemExit("--drive-remote must be a configured rclone remote name without a colon or path.")
+    remotes = capture("rclone", "listremotes", "--long").splitlines()
+    if not any(row.split() == [remote + ":", "drive"] for row in remotes):
+        raise SystemExit(f"Configure a Google Drive rclone remote named {remote!r} with write access using rclone config.")
+    # Resolve the selected folder with the authenticated Google account; do not
+    # print unrelated folder contents or read rclone's credential configuration.
+    capture("rclone", "lsf", remote + ":", "--drive-root-folder-id", folder_id, "--max-depth", "1")
+    return (remote, folder_id)
+
+
+def upload_drive(destination, output, names, profile):
+    """Publish the exact completed packages and checksums, never dist wholesale."""
+    remote, folder_id = destination
+    assets = [file for name in names
+              for file in verified_profile_archive(package_archive(output, name), name, profile)]
+    target = f"{remote}:{output.name}"
+    try:
+        # copyto overwrites the matching name only, preserves unrelated files,
+        # and verifies the uploaded content using Drive's supported checksum.
+        for path in assets:
+            run("rclone", "copyto", str(path), f"{target}/{path.name}",
+                "--drive-root-folder-id", folder_id, "--checksum", "--progress")
+    except (subprocess.CalledProcessError, OSError):
+        retry = "python scripts/build-all.py --upload-only"
+        if profile == "debug":
+            retry += " --debug"
+        retry += " --platforms " + ",".join(names)
+        print(f"Google Drive upload failed; local verified archives remain in {output}. "
+              f"Retry the upload without rebuilding: {retry}", file=sys.stderr)
+        raise
+    print(f"Google Drive upload complete: {output.name} ({len(assets)} files)")
+
+
 def publish_release(repo, tag, sha):
     """Publish one release containing every verified platform package."""
     output = distribution_dir(ROOT)
@@ -296,17 +366,35 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--release", action="store_true", help="Build all three platforms and publish a new GitHub Release.")
     mode.add_argument("--local", action="store_true", help="Explicitly prohibit CI dispatch.")
+    mode.add_argument("--upload-only", action="store_true", help="Upload existing verified archives for the current version without building or dispatching CI.")
     parser.add_argument("--debug", action="store_true", help="Build debug packages instead of release packages; explicitly select macos-arm64 for remote Mac debug packaging.")
     parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to Windows and Linux. Remote macos-arm64 requires explicit --debug or --release.")
     parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
     parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
+    drive = parser.add_mutually_exclusive_group()
+    drive.add_argument("--drive-folder", help="Google Drive parent folder URL or ID. Prompt if omitted in an interactive terminal.")
+    drive.add_argument("--no-drive", action="store_true", help="Skip the Google Drive prompt and upload.")
+    parser.add_argument("--drive-remote", default="vi-drive", help="Authenticated rclone Google Drive remote name (default: vi-drive).")
     args = parser.parse_args()
     if args.debug and args.release:
         parser.error("--debug cannot be combined with --release.")
     profile = "debug" if args.debug else "release"
     profile_args = ["--debug"] if args.debug else []
+
+    folder_id = choose_drive_folder(args)
+    if args.upload_only:
+        if not folder_id:
+            parser.error("--upload-only requires a Google Drive folder.")
+        output = distribution_dir(ROOT, profile)
+        requested = (list(dict.fromkeys(args.platforms.split(","))) if args.platforms else
+                     [name for name in LOCAL_PLATFORMS if package_archive(output, name).is_file()])
+        if not requested or set(requested) - set(LOCAL_PLATFORMS):
+            raise SystemExit("No matching package platforms for upload; select existing archives with --platforms.")
+        destination = prepare_drive(folder_id, args.drive_remote)
+        upload_drive(destination, output, requested, profile)
+        return
 
     host = host_platform_name()
     available = [host] + (["linux-x64"] if host == "windows-x64" else [])
@@ -330,6 +418,7 @@ def main():
                          "for an explicit remote debug artifact or --release on Windows to publish all platforms.")
     if remote_debug:
         repo, branch, sha, tag = prepare_remote_debug()
+    destination = prepare_drive(folder_id, args.drive_remote) if folder_id else None
     linux_path = wsl_root(args.wsl_distro) if (
         host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
     ) else None
@@ -387,6 +476,8 @@ def main():
     print(f"\nBuilds in {output}:")
     for name in done:
         print(f"  {name}/  {', '.join(sorted(p.name for p in (output / name).iterdir()))}")
+    if destination:
+        upload_drive(destination, output, done, profile)
 
 
 def cli():
