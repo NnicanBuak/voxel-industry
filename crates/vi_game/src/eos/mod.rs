@@ -16,6 +16,7 @@ struct NativeSnapshot {
     ready: [u8; 4],
     member_names: [[c_char; 97]; 4],
     shaders: [u8; 4],
+    running: u8,
 }
 
 extern "C" {
@@ -32,6 +33,12 @@ extern "C" {
     fn vi_eos_needs_reset(session: *const c_void) -> i32;
     fn vi_eos_create(session: *mut c_void, bucket: *const c_char) -> *const c_char;
     fn vi_eos_join(session: *mut c_void, bucket: *const c_char) -> *const c_char;
+    fn vi_eos_current_lobby_id(session: *const c_void) -> *const c_char;
+    fn vi_eos_reconnect(
+        session: *mut c_void, bucket: *const c_char, exact_id: *const c_char,
+        owner_id: *const c_char, join: i32, active: *mut i32,
+    ) -> *const c_char;
+    fn vi_eos_set_running(session: *mut c_void, running: i32) -> *const c_char;
     fn vi_eos_kick(session: *mut c_void, target: *const c_char) -> *const c_char;
     fn vi_eos_leave(session: *mut c_void) -> *const c_char;
     fn vi_eos_snapshot(session: *mut c_void, output: *mut NativeSnapshot) -> *const c_char;
@@ -117,6 +124,7 @@ pub fn connect_check() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct LobbySnapshot {
     pub local_id: String,
     pub owner_id: String,
@@ -126,6 +134,7 @@ pub struct LobbySnapshot {
     pub save_name: Option<String>,
     pub save_revision: Option<String>,
     pub ready_ids: Vec<String>,
+    pub running: bool,
 }
 
 // EOS ticks, callbacks and destruction stay on the worker that initialized the platform.
@@ -163,6 +172,39 @@ impl LobbyClient {
     pub fn join(&mut self, code: &str) -> Result<()> {
         let bucket = lobby_bucket(code)?;
         status(unsafe { vi_eos_join(self.0.as_ptr(), bucket.as_ptr()) })
+    }
+
+    pub fn current_lobby_id(&self) -> Result<String> {
+        let id = unsafe { vi_eos_current_lobby_id(self.0.as_ptr()) };
+        anyhow::ensure!(!id.is_null(), "No active EOS lobby");
+        Ok(unsafe { CStr::from_ptr(id) }.to_str()?.to_owned())
+    }
+
+    fn reconnect_exact(&mut self, ticket: &crate::main_menu::ReconnectTicket, join: bool) -> Result<bool> {
+        anyhow::ensure!(ticket.valid(), "Invalid reconnect ticket");
+        let bucket = lobby_bucket(&ticket.code)?;
+        let lobby_id = CString::new(ticket.lobby_id.as_str())?;
+        let owner_id = CString::new(ticket.owner_id.as_str())?;
+        let mut active = 0;
+        status(unsafe { vi_eos_reconnect(
+            self.0.as_ptr(), bucket.as_ptr(), lobby_id.as_ptr(), owner_id.as_ptr(),
+            i32::from(join), &mut active,
+        ) })?;
+        Ok(active != 0)
+    }
+
+    pub fn probe_reconnect(&mut self, ticket: &crate::main_menu::ReconnectTicket) -> Result<bool> {
+        self.reconnect_exact(ticket, false)
+    }
+
+    pub fn join_reconnect(&mut self, ticket: &crate::main_menu::ReconnectTicket) -> Result<()> {
+        anyhow::ensure!(self.reconnect_exact(ticket, true)?, "Прежнее лобби больше не доступно");
+        Ok(())
+    }
+
+    /// Owner-only, independent of world selection and member readiness.
+    pub fn set_running(&mut self, running: bool) -> Result<()> {
+        status(unsafe { vi_eos_set_running(self.0.as_ptr(), i32::from(running)) })
     }
 
     pub fn kick(&mut self, id: &str) -> Result<()> {
@@ -271,6 +313,7 @@ impl LobbyClient {
             ready: [0; 4],
             member_names: [[0; 97]; 4],
             shaders: [0; 4],
+            running: 0,
         };
         status(unsafe { vi_eos_snapshot(self.0.as_ptr(), &mut output) })?;
         if output.count == 0 {
@@ -303,6 +346,7 @@ impl LobbyClient {
             save_name: (!save_name.is_empty() && !revision.starts_with('n')).then_some(save_name),
             save_revision: (!revision.is_empty()).then_some(revision),
             ready_ids,
+            running: output.running != 0,
         }))
     }
 }
@@ -332,5 +376,5 @@ fn lobby_bucket(code: &str) -> Result<CString> {
                 .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase()),
         "An EOS lobby code must be six uppercase letters or digits"
     );
-    Ok(CString::new(format!("voxel-industry-v1-{code}"))?)
+    Ok(CString::new(format!("voxel-industry-v3-{code}"))?)
 }

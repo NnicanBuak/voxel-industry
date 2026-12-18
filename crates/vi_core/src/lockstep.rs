@@ -54,6 +54,28 @@ impl<C: PartialEq> Lockstep<C> {
         self.next
     }
 
+    /// The session authority can shrink the roster at a round boundary. Actor
+    /// IDs are stable; retired actors cannot be reinserted into this barrier.
+    /// No pending command or latched fault from the retired actor survives.
+    pub fn retire_actor(&mut self, actor: u32) -> bool {
+        if self.roster.len() <= 1 || !self.roster.remove(&actor) {
+            return false;
+        }
+        for inputs in self.pending.values_mut() {
+            inputs.remove(&actor);
+        }
+        if matches!(&self.fault, Some(Fault::ConflictingInput { actor: faulty, .. } |
+                                      Fault::Desync { actor: faulty, .. }) if *faulty == actor) {
+            self.fault = None;
+        }
+        true
+    }
+
+    pub fn missing_actors(&self) -> Vec<u32> {
+        let inputs = self.pending.get(&self.next);
+        self.roster.iter().copied().filter(|actor| !inputs.is_some_and(|inputs| inputs.contains_key(actor))).collect()
+    }
+
     /// The caller resolves the actor from the authenticated transport identity.
     pub fn submit(&mut self, tick: TickId, actor: u32, input: Input<C>) -> Result<(), Fault> {
         if let Some(fault) = &self.fault {
@@ -188,6 +210,25 @@ mod tests {
         assert_eq!(peer.take_ready(32), Err(fault.clone()));
         assert_eq!(peer.take_ready(33), Err(fault));
         assert_eq!(peer.next_tick(), TickId(9));
+    }
+
+    #[test]
+    fn authority_can_retire_divergent_or_missing_actor_without_renumbering() {
+        let mut host = Lockstep::new([0, 1, 2, 3], TickId(8)).unwrap();
+        host.submit(TickId(9), 0, input(32, 4)).unwrap();
+        host.submit(TickId(9), 1, input(33, 1)).unwrap();
+        host.submit(TickId(9), 3, input(32, 9)).unwrap();
+        host.submit(TickId(10), 1, input(34, 1)).unwrap();
+        assert_eq!(host.missing_actors(), vec![2]);
+        assert!(matches!(host.take_ready(32), Err(Fault::Desync { actor: 1, .. })));
+        assert!(host.retire_actor(1));
+        assert!(host.retire_actor(2));
+        let batch = host.take_ready(32).unwrap().unwrap();
+        assert_eq!(batch.into_keys().collect::<Vec<_>>(), vec![0, 3]);
+        assert_eq!(host.submit(TickId(10), 1, input(34, 1)), Err(Fault::UnknownActor(1)));
+        assert_eq!(host.missing_actors(), vec![0, 3]);
+        assert!(host.retire_actor(3));
+        assert!(!host.retire_actor(0));
     }
 
     #[test]

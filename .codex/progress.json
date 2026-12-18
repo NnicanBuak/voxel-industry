@@ -945,6 +945,93 @@
           ]
         }
       ]
+    },
+    {
+      "id": "MULTIPLAYER-RESILIENCE",
+      "goal": "Isolate desync/disconnects to one player, reconnect to a still-live lobby, save the host world, and improve multiplayer tick throughput.",
+      "scope_change": "User explicitly requested these four changes and immediate host teleport without recipient approval on 2026-12-18.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Live Windows EOS sessions, crash/rejoin and real TPS measurements remain unverified.",
+      "criteria": [
+        {
+          "id": "AUTHORITY",
+          "requirement": "Host grants canonical validated actor input and the stable active roster; retire missing/divergent guests without ending healthy peers; no speculative authoritative ticks or actor-ID reuse.",
+          "status": "pending",
+          "evidence": [
+            "Actual Linux lobby_transfer unit tests 10 passed including authoritative grant, forged sender rejection, divergent actor and disconnected actor retirement, remaining peer canonical batch equality, retired identity rejoin exclusion and payload bounds. Actual vi_core lockstep tests 6 passed, including clearing only the retired actor fault. Host authority protocol now wire3 with a separate EOS v3 bucket. User logs from 140c019 contain no desync event; do not infer graph crash causes a state mismatch."
+          ]
+        },
+        {
+          "id": "RECONNECT",
+          "requirement": "Persist exact prior lobby/owner; show reconnect only with a fresh live discovery result; join as waiting participant while running and return host to lobby from checkpoint for a new common manifest.",
+          "status": "pending",
+          "evidence": [
+            "Actual Linux 15 main_menu tests passed, including persisted exact ticket, fresh probe TTL, mismatch and waiting menu. Mock native C exact search/join ASan/UBSan tests cover handles, mismatches, timeout and no probe mutation. Frozen preparation roster and host running attribute prevent late waiting guests executing the old match; live EOS callback/search and host return-to-lobby not run."
+          ]
+        },
+        {
+          "id": "PERSISTENCE",
+          "requirement": "Save only host at complete canonical batch boundary, initially, periodically, on actor removal and on final exit/drop; preserve original save and host inventory.",
+          "status": "pending",
+          "evidence": [
+            "Actual integrated host checkpoint worker test (canonical actor zero backpack, unchanged state hash) and host playthrough fork test (real writes, preserved source) passed. 30-second checkpoints and immediate roster change saves, final accepted-batch drain. The standard save format intentionally does not store individual guest inventories; resumed lobby starts a new manifest from the host checkpoint."
+          ]
+        },
+        {
+          "id": "TPS",
+          "requirement": "Remove frame-per-actor worker delays and redundant hash/region compression; demonstrate parity and measure live throughput.",
+          "status": "pending",
+          "evidence": [
+            "Actual integrated four-actor batch equivalence/hash test passed; two actual vi_world raw byte and streaming parity tests passed on candidate. Synthetic 128-region CPU hashing benchmark 18.903 ms old vs 3.968 ms new, same StateHasher f590b054a5ef3223 (4.76x microbenchmark, not live TPS). Grants report actual round/actor grant rates and mean wait every two seconds; live TPS still unmeasured."
+          ]
+        },
+        {
+          "id": "TELEPORT",
+          "requirement": "Host debug teleport runs without target confirmation, retains valid bounds and collision safety.",
+          "status": "pending",
+          "evidence": [
+            "Five actual integrated debug_console parser tests passed. Typed remote player control path automatically applies locally; changed ambiguous request message to immediate command wording. Native peer command not verified."
+          ]
+        },
+        {
+          "id": "BUILD",
+          "requirement": "Pass affected code tests and debug/release network path check without expensive CI.",
+          "status": "pending",
+          "evidence": [
+            "42 actual integrated Linux tests passed (10 lobby, 15 menu, 1 batch, 1 host checkpoint, 1 host fork, 3 presentation, 5 debug console, 6 core lockstep). Forced network Rust debug/release cfg checks on a temporary Linux copy passed; no actual native SDK linkage or Windows gameplay. Source map and generated index current.",
+            "Final integrated vi_world raw-cell and streamed-edits tests also passed (44 targeted actual Rust tests total). Final forced network cfg debug and release checks passed after host return guard fix. Native Windows SDK and real multiplayer remain pending."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "VULKAN-SURFACE-RECOVERY",
+      "goal": "Bound presentation recovery and preserve checkpoint/normal shutdown after repeated Vulkan acquisition timeouts.",
+      "scope_change": "User supplied two crash logs and minidumps on 2026-12-18.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Real Intel Arc B580 driver/overlay reproduction and recovery verification required.",
+      "criteria": [
+        {
+          "id": "CAUSE",
+          "requirement": "Analyze dumps and distinguish renderer failure from EOS/desync.",
+          "status": "pending",
+          "evidence": [
+            "Both exact minidumps from commit 140c019 show ntdll.dll+0x1a12d write access violation 0x24 on main after recurring surface Timeout. Stack address candidates include identical igvk64.dll, RTSSVkLayer64.dll, RTSSHooks64.dll, OBS graphics-hook64.dll, vulkan-1.dll and game executable chain; no symbols, no unique component attribution. Full text logs show successful preflight and no desync event."
+          ]
+        },
+        {
+          "id": "RECOVERY",
+          "requirement": "Bound presentation retries, defer swapchain recreation/configure until safe, avoid occlusion failures, keep simulation/checkpoint servicing, only apply temporary FIFO recovery.",
+          "status": "pending",
+          "evidence": [
+            "Three actual integrated presentation policy tests passed; Linux game typecheck passed. Native hooks logged without disabling user settings. Native driver crash cannot be proven fixed off hardware."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

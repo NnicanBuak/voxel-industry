@@ -1,6 +1,7 @@
 //! Main menu and explicit save selection. Creating a preview never writes a save.
 use crate::save::{self, SaveEntry};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use vi_core::config::WorldConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub struct LobbyMember {
 
 pub struct LobbyView {
     pub code: String,
+    pub lobby_id: String,
+    pub running: bool,
     pub local_id: String,
     pub owner_id: String,
     pub save_name: Option<String>,
@@ -37,6 +40,50 @@ pub struct LobbyView {
 }
 
 const LOBBY_CODE_LEN: usize = 6;
+const RECONNECT_FILE: &str = "last-lobby.json";
+const RECONNECT_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const RECONNECT_CONFIRMATION_TTL: Duration = Duration::from_secs(15);
+
+/// Local, non-secret pointer, never evidence that a session still exists.
+/// The EOS lobby ID is immutable; the short code alone is not unique over time.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReconnectTicket {
+    pub code: String,
+    pub lobby_id: String,
+    pub owner_id: String,
+}
+
+impl ReconnectTicket {
+    pub(crate) fn valid(&self) -> bool {
+        self.code.len() == LOBBY_CODE_LEN && self.code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && (1..=128).contains(&self.lobby_id.len())
+            && self.lobby_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && self.owner_id.len() == 32 && self.owner_id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn read(root: &Path) -> Option<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(root.join(RECONNECT_FILE)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 1024 { return None; }
+        let ticket: Self = serde_json::from_slice(&bytes).ok()?;
+        ticket.valid().then_some(ticket)
+    }
+
+    fn write(&self, root: &Path) -> anyhow::Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(self.valid(), "Invalid reconnect ticket");
+        std::fs::create_dir_all(root)?;
+        let tmp = root.join("last-lobby.json.tmp");
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(tmp, root.join(RECONNECT_FILE))?;
+        Ok(())
+    }
+}
 
 pub(crate) fn normalize_lobby_name(name: &str) -> String {
     name.chars()
@@ -67,6 +114,10 @@ pub enum Action {
     Create { name: String, config: WorldConfig },
     CreateLobby(String),
     JoinLobby(String, String),
+    ProbeReconnect(ReconnectTicket),
+    ReconnectLobby(ReconnectTicket, String),
+    ReturnToLobby,
+    ResumeLobbyFromCheckpoint { path: PathBuf, name: String },
     SetLobbyName(String),
     LeaveLobby,
     ToggleLobbyReady(bool),
@@ -275,6 +326,7 @@ pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
     pub network_active: bool,
+    pub network_host: bool,
     #[cfg(debug_assertions)]
     pub(crate) playtime: std::time::Duration,
     pub loading: Option<String>,
@@ -292,6 +344,10 @@ pub struct MainMenu {
     join_code: Option<String>,
     nickname: String,
     lobby: Option<LobbyView>,
+    reconnect_ticket: Option<ReconnectTicket>,
+    reconnect_confirmed: Option<Instant>,
+    reconnect_next_probe: Instant,
+    reconnect_probe_pending: bool,
     lobby_entries: Vec<SaveEntry>,
     lobby_catalog_requested: bool,
     lobby_save_catalog: Option<std::sync::mpsc::Receiver<anyhow::Result<Vec<SaveEntry>>>>,
@@ -307,10 +363,12 @@ impl MainMenu {
                 String::new()
             }
         };
+        let reconnect_ticket = ReconnectTicket::read(&root);
         Self {
             active: true,
             in_game: false,
             network_active: false,
+            network_host: false,
             #[cfg(debug_assertions)]
             playtime: std::time::Duration::ZERO,
             loading: None,
@@ -327,6 +385,10 @@ impl MainMenu {
             join_code: None,
             nickname,
             lobby: None,
+            reconnect_ticket,
+            reconnect_confirmed: None,
+            reconnect_next_probe: Instant::now(),
+            reconnect_probe_pending: false,
             lobby_entries: Vec::new(),
             lobby_catalog_requested: false,
             lobby_save_catalog: None,
@@ -340,6 +402,54 @@ impl MainMenu {
         }
         name
     }
+    /// Called only on an explicit intentional leave, not after a network fault.
+    pub(crate) fn forget_reconnect(&mut self) {
+        self.reconnect_ticket = None;
+        self.reconnect_confirmed = None;
+        self.reconnect_probe_pending = false;
+        match std::fs::remove_file(self.root.join(RECONNECT_FILE)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => log::warn!("Failed to clear reconnect ticket: {error}"),
+            _ => {}
+        }
+    }
+
+    fn probe_due(&mut self, now: Instant) -> Option<Action> {
+        if self.reconnect_probe_pending || now < self.reconnect_next_probe { return None; }
+        let ticket = self.reconnect_ticket.clone()?;
+        self.reconnect_probe_pending = true;
+        Some(Action::ProbeReconnect(ticket))
+    }
+
+    fn confirmed_reconnect(&self, now: Instant) -> Option<ReconnectTicket> {
+        let confirmed = self.reconnect_confirmed?;
+        if now.saturating_duration_since(confirmed) >= RECONNECT_CONFIRMATION_TTL { return None; }
+        self.reconnect_ticket.clone()
+    }
+
+    pub(crate) fn reconnect_probed(&mut self, ticket: &ReconnectTicket, active: bool, observed: Instant) {
+        if self.reconnect_ticket.as_ref() != Some(ticket) { return; }
+        self.reconnect_probe_pending = false;
+        let now = Instant::now();
+        self.reconnect_confirmed = (active && self.lobby.is_none()
+            && now.saturating_duration_since(observed) < RECONNECT_CONFIRMATION_TTL).then_some(observed);
+        self.reconnect_next_probe = now + RECONNECT_PROBE_INTERVAL;
+    }
+
+    pub(crate) fn reconnect_probe_failed(&mut self) {
+        self.reconnect_probe_pending = false;
+        self.reconnect_confirmed = None;
+        self.reconnect_next_probe = Instant::now() + RECONNECT_PROBE_INTERVAL;
+    }
+
+    pub(crate) fn open_multiplayer_lobby(&mut self) {
+        self.active = true;
+        self.in_game = false;
+        self.screen = Screen::Multiplayer;
+        self.loading = None;
+        self.error = None;
+        self.lobby_selection_pending = false;
+    }
+
     pub fn enter_game(&mut self) {
         self.active = false;
         self.in_game = true;
@@ -350,6 +460,8 @@ impl MainMenu {
         self.active = true;
         self.screen = Screen::Main;
         self.error = None;
+        self.reconnect_confirmed = None;
+        self.reconnect_next_probe = Instant::now();
     }
     pub fn back(&mut self) -> Option<Action> {
         if self.join_code.take().is_some() {
@@ -362,6 +474,8 @@ impl MainMenu {
             return Some(Action::LeaveLobby);
         }
         if self.screen != Screen::Main {
+            self.reconnect_confirmed = None;
+            self.reconnect_next_probe = Instant::now();
             self.screen = Screen::Main;
             None
         } else {
@@ -396,6 +510,24 @@ impl MainMenu {
             self.lobby_entries.clear();
             self.lobby_catalog_requested = false;
             self.lobby_save_catalog = None;
+        }
+        if let Some(view) = &lobby {
+            self.reconnect_confirmed = None;
+            if view.local_id == view.owner_id {
+                if self.reconnect_ticket.is_some() { self.forget_reconnect(); }
+            } else {
+                let ticket = ReconnectTicket {
+                    code: view.code.clone(), lobby_id: view.lobby_id.clone(), owner_id: view.owner_id.clone(),
+                };
+                if ticket.valid() && self.reconnect_ticket.as_ref() != Some(&ticket) {
+                    if let Err(error) = ticket.write(&self.root) { log::warn!("Could not persist reconnect ticket: {error:#}"); }
+                    self.reconnect_ticket = Some(ticket);
+                    self.reconnect_probe_pending = false;
+                }
+            }
+        } else if self.lobby.is_some() {
+            self.reconnect_confirmed = None;
+            self.reconnect_next_probe = Instant::now();
         }
         self.lobby = lobby;
     }
@@ -467,6 +599,16 @@ impl MainMenu {
                     self.save_nickname();
                 }
                 ui.add_space(10.0);
+                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                if let Some(ticket) = self.confirmed_reconnect(Instant::now()) {
+                    ui.label(format!("Предыдущее лобби: {}", ticket.code));
+                    if wide_button(ui, "Переподключиться") {
+                        self.error = None;
+                        self.reconnect_confirmed = None; // subsequent join must revalidate
+                        return Some(Action::ReconnectLobby(ticket, normalize_lobby_name(&self.nickname)));
+                    }
+                    ui.add_space(6.0);
+                }
                 if wide_button(ui, "Создать лобби") {
                     self.error = None;
                     return Some(Action::CreateLobby(normalize_lobby_name(&self.nickname)));
@@ -478,6 +620,10 @@ impl MainMenu {
                 ui.add_space(8.0);
                 if wide_button(ui, "Назад") {
                     return self.back();
+                }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                if self.join_code.is_none() && self.loading.is_none() {
+                    if let Some(action) = self.probe_due(Instant::now()) { return Some(action); }
                 }
                 return None;
             };
@@ -509,6 +655,16 @@ impl MainMenu {
             let is_owner = lobby.local_id == lobby.owner_id;
             let has_save = lobby.save_name.is_some();
             ui.label(lobby.save_name.as_deref().unwrap_or("Новый стандартный мир"));
+            if lobby.running {
+                ui.colored_label(amber, "Игра идёт. Вы в лобби; дождитесь возвращения хоста, чтобы начать новую синхронную сессию.");
+                ui.separator();
+                ui.heading("Игроки");
+                for member in &lobby.members {
+                    ui.label(if member.id == lobby.owner_id { format!("{} · Создатель", member.name) } else { member.name.clone() });
+                }
+                ui.add_space(12.0);
+                return wide_button(ui, "Покинуть лобби").then_some(Action::LeaveLobby);
+            }
             // The owner always sees the same save cards as in the single-player browser.
             // Keep the new standard world selected by default; choosing a save is optional.
             let mut refresh_catalog = false;
@@ -710,6 +866,7 @@ impl MainMenu {
                                     action = Some(Action::Resume);
                                 }
                                 if self.network_active {
+                                    if self.network_host && button(ui, "Вернуться в лобби") { action = Some(Action::ReturnToLobby); }
                                     if button(ui, "Выйти из сетевой игры") { action = Some(Action::LeaveLobby); }
                                 } else {
                                     if button(ui, "Новая игра") {
@@ -723,6 +880,8 @@ impl MainMenu {
                                     if button(ui, "Мультиплеер") {
                                         self.screen = Screen::Multiplayer;
                                         self.error = None;
+                                        self.reconnect_confirmed = None;
+                                        self.reconnect_next_probe = Instant::now();
                                     }
                                 }
                                 if button(ui, "Настройки") {
@@ -944,6 +1103,81 @@ impl MainMenu {
 mod tests {
     use super::*;
 
+    fn reconnect_ticket() -> ReconnectTicket {
+        ReconnectTicket {
+            code: "ABC123".into(),
+            lobby_id: "exact-old-lobby-id".into(),
+            owner_id: "0123456789abcdef0123456789abcdef".into(),
+        }
+    }
+
+    #[test]
+    fn reconnect_ticket_survives_restart_but_is_never_confirmation() {
+        let root = std::env::temp_dir().join(format!("vi-reconnect-ticket-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ticket = reconnect_ticket();
+        ticket.write(&root).unwrap();
+        assert_eq!(ReconnectTicket::read(&root), Some(ticket.clone()));
+        let mut menu = MainMenu::new(root.clone(), WorldConfig::default());
+        let now = Instant::now();
+        assert!(menu.confirmed_reconnect(now).is_none());
+        assert!(matches!(menu.probe_due(now), Some(Action::ProbeReconnect(found)) if found == ticket));
+        assert!(menu.probe_due(now).is_none()); // only one in flight
+        let mut different = ticket.clone();
+        different.lobby_id = "different-instance".into();
+        menu.reconnect_probed(&different, true, Instant::now());
+        assert!(menu.confirmed_reconnect(Instant::now()).is_none());
+        menu.reconnect_probed(&ticket, true, Instant::now());
+        assert_eq!(menu.confirmed_reconnect(Instant::now()), Some(ticket.clone()));
+        assert!(menu.probe_due(Instant::now()).is_none()); // rate limit
+        assert!(menu.confirmed_reconnect(Instant::now() + RECONNECT_CONFIRMATION_TTL).is_none());
+        menu.reconnect_probed(&ticket, true, Instant::now() - RECONNECT_CONFIRMATION_TTL);
+        assert!(menu.confirmed_reconnect(Instant::now()).is_none());
+        menu.reconnect_probed(&ticket, false, Instant::now());
+        assert!(menu.confirmed_reconnect(Instant::now()).is_none());
+        // Missing/failed discovery does not destroy local crash recovery data.
+        assert_eq!(ReconnectTicket::read(&root), Some(ticket.clone()));
+        let mut replacement = ticket.clone();
+        replacement.code = "DEF456".into();
+        replacement.write(&root).unwrap();
+        assert_eq!(ReconnectTicket::read(&root), Some(replacement));
+        menu.forget_reconnect();
+        assert!(ReconnectTicket::read(&root).is_none());
+        std::fs::write(root.join(RECONNECT_FILE), vec![b'x'; 1025]).unwrap();
+        assert!(ReconnectTicket::read(&root).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn running_lobby_guest_shows_waiting_not_world_or_ready_controls() {
+        let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
+        menu.screen = Screen::Multiplayer;
+        menu.lobby = Some(LobbyView {
+            lobby_id: "test-lobby-id".into(), running: true,
+            code: "ABC123".into(), local_id: "guest".into(), owner_id: "owner".into(),
+            save_name: Some("Луна".into()), selected_save_path: None, save_verified: false,
+            members: vec![
+                LobbyMember { id: "owner".into(), name: "Хозяин".into(), ready: true, shaders: LobbyShaders::Ready },
+                LobbyMember { id: "guest".into(), name: "Гость".into(), ready: false, shaders: LobbyShaders::Preparing },
+            ],
+        });
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+        let mut draw = || ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(menu.draw(ui).is_none());
+        });
+        draw().textures_delta.clear();
+        let output = draw();
+        let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()), _ => None,
+        }).collect();
+        assert!(texts.iter().any(|text| text.starts_with("Игра идёт.")), "{texts:?}");
+        assert!(texts.contains(&"Покинуть лобби"));
+        assert!(!texts.contains(&"Готов"));
+        assert!(!texts.contains(&"Играть"));
+        assert!(!texts.contains(&"Исключить"));
+    }
+
     #[test]
     fn lobby_names_are_bounded_and_keep_unicode() {
         assert_eq!(normalize_lobby_name("  Лунный\n шахтёр  "), "Лунный шахтёр");
@@ -1047,6 +1281,7 @@ mod tests {
         menu.screen = Screen::Multiplayer;
         menu.lobby_catalog_requested = true; // avoid asynchronous filesystem work in this UI test
         menu.lobby = Some(LobbyView {
+            lobby_id: "test-lobby-id".into(), running: false,
             code: "ABC123".into(),
             local_id: "owner".into(),
             owner_id: "owner".into(),
@@ -1079,6 +1314,7 @@ mod tests {
         let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
         menu.screen = Screen::Multiplayer;
         menu.lobby = Some(LobbyView {
+            lobby_id: "test-lobby-id".into(), running: false,
             code: "ABC123".into(), local_id: "guest".into(), owner_id: "owner".into(),
             save_name: Some("Луна".into()), selected_save_path: None, save_verified: false,
             members: vec![
@@ -1152,6 +1388,7 @@ mod tests {
         menu.lobby_catalog_requested = true;
         menu.lobby_entries = vec![entry.clone(), invalid];
         menu.lobby = Some(LobbyView {
+            lobby_id: "test-lobby-id".into(), running: false,
             code: "ABC123".into(), local_id: "owner".into(), owner_id: "owner".into(),
             save_name: Some(entry.name.clone()), selected_save_path: Some(entry.path.clone()),
             save_verified: false,

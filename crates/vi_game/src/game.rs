@@ -1103,6 +1103,64 @@ impl Game {
         { false }
     }
 
+    pub fn is_multiplayer_host(&self) -> bool {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        { return self.network.as_ref().is_some_and(|session| session.local_actor == 0); }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        { false }
+    }
+
+    pub fn can_save_world(&self) -> bool {
+        !self.is_multiplayer() || self.is_multiplayer_host()
+    }
+
+    /// The host checkpoints immediately when a canonical roster change removes
+    /// a participant, even if the remaining players keep playing.
+    pub(crate) fn take_multiplayer_roster_changed(&mut self) -> bool {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &mut self.network {
+            if session.local_actor == 0 { return session.take_roster_changed(); }
+        }
+        false
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    pub(crate) fn set_multiplayer_return_pending(&mut self, pending: bool) {
+        if let Some(session) = &mut self.network { session.set_closing(pending); }
+    }
+
+    /// Snapshots occur only between fully applied canonical batches.
+    pub(crate) fn save_boundary(&self) -> bool {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network {
+            return self.is_multiplayer_host()
+                && session.save_boundary()
+                && self.worker.as_ref().is_some_and(|worker| !worker.busy());
+        }
+        true
+    }
+
+    /// Finish already accepted work without receiving any new network input.
+    /// If this fails, the previously published host checkpoint is kept.
+    pub(crate) fn finish_multiplayer_round_for_save(&mut self) -> Result<()> {
+        anyhow::ensure!(self.is_multiplayer_host(), "Only the host can finish a network checkpoint");
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        {
+            let started = std::time::Instant::now();
+            loop {
+                self.poll_simulation()?;
+                let worker = self.worker.as_mut().ok_or_else(|| anyhow::anyhow!("the simulation is not running"))?;
+                let session = self.network.as_mut().ok_or_else(|| anyhow::anyhow!("network session stopped"))?;
+                if session.finish_accepted_round(worker)? { return Ok(()); }
+                anyhow::ensure!(started.elapsed() < std::time::Duration::from_secs(30),
+                    "the last accepted network round did not finish in time");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        anyhow::bail!("network checkpoints require EOS")
+    }
+
     /// Chat is local presentation state, independent of the lockstep simulation.
     pub fn send_chat(&mut self, text: &str) -> Result<()> {
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
@@ -1124,7 +1182,8 @@ impl Game {
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
-    pub fn start_multiplayer(&mut self, session: crate::lobby_transfer::GameSession) {
+    pub fn start_multiplayer(&mut self, session: crate::lobby_transfer::GameSession, resume_host_checkpoint: bool) -> Result<()> {
+        if session.local_actor == 0 && !resume_host_checkpoint { self.fork_multiplayer_save()?; }
         // The owner retains the original spawn. Other actors receive separate
         // physical players near that spawn whenever terrain permits.
         let up = self.player.up(&self.world);
@@ -1139,13 +1198,14 @@ impl Game {
         }
         self.paused = false;
         self.network = Some(session);
+        Ok(())
     }
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn debug_players(&self) -> Vec<String> {
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         if let Some(session) = &self.network {
-            return session.names.iter().enumerate().map(|(index, name)| {
+            return session.names.iter().enumerate().filter(|(index, _)| session.actor_active(*index as u32)).map(|(index, name)| {
                 let actor = index as u32;
                 let tags = match (actor == 0, actor == session.local_actor) {
                     (true, true) => " (хост, вы)",
@@ -1208,7 +1268,7 @@ impl Game {
                 let actor = actor.unwrap();
                 session.send_player_control(actor, control)?;
                 let name = &session.names[actor as usize];
-                return Ok(format!("Запрос для {name} отправлен; действует только в debug-сборке получателя"));
+                return Ok(format!("Команда для {name} отправлена; выполняется автоматически в debug-сборке получателя"));
             }
             return Err("Игрок не найден");
         }
@@ -1891,13 +1951,17 @@ impl Game {
     }
 
     fn poll_simulation(&mut self) -> Result<()> {
-        if let Some(result) = self
+        // A lockstep worker job may finish multiple actor steps between render
+        // frames. Apply them all in order instead of artificially limiting
+        // multiplayer simulation to one result per displayed frame.
+        for _ in 0..vi_core::lockstep::MAX_PLAYERS {
+            let Some(result) = self
             .worker
             .as_mut()
             .map(SimWorker::poll)
             .transpose()?
             .flatten()
-        {
+            else { break };
             #[cfg(any(debug_assertions, test))]
             if let Some(recorder) = &mut self.recorder { recorder.on_result(&result); }
             let apply_started = Instant::now();
@@ -1944,7 +2008,7 @@ impl Game {
     /// Asks the worker for a hash of its state after the tick in flight.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn request_sim_hashes(&mut self) -> Result<std::sync::mpsc::Receiver<crate::sim_worker::StateHashes>> {
-        self.worker.as_mut().context("the simulation is not running")?.request_state_hashes()
+        self.worker.as_mut().ok_or_else(|| anyhow::anyhow!("the simulation is not running"))?.request_state_hashes()
     }
 
     /// Starts an F6 recording into the recordings folder.
@@ -1973,7 +2037,7 @@ impl Game {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn replay_step(&mut self, request: crate::sim_worker::TickRequest) -> Result<()> {
         let before = self.background_ticks;
-        self.worker.as_mut().context("the simulation is not running")?.submit(request)?;
+        self.worker.as_mut().ok_or_else(|| anyhow::anyhow!("the simulation is not running"))?.submit(request)?;
         while self.background_ticks == before {
             self.poll_simulation()?;
             if self.background_ticks == before { std::thread::sleep(std::time::Duration::from_micros(50)); }
@@ -1998,7 +2062,9 @@ impl Game {
     pub(crate) fn capture_world(&mut self) -> Result<std::result::Result<crate::save::WorldCapture, std::sync::mpsc::Receiver<crate::save::WorldCapture>>> {
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
+        let host = self.is_multiplayer_host();
         match &mut self.worker {
+            Some(worker) if host => Ok(Err(worker.request_host_save(eye, look)?)),
             Some(worker) => Ok(Err(worker.request_save(eye, look)?)),
             None => Ok(Ok(crate::save::capture_world(&mut self.world, &mut self.machines, &mut self.tools, eye, look,
                 &self.meteors,

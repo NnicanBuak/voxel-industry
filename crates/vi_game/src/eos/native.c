@@ -371,7 +371,9 @@ const char *vi_eos_create(LobbyClient *client, const char *bucket) {
     return wait_result(client);
 }
 
-const char *vi_eos_join(LobbyClient *client, const char *bucket) {
+static const char *find_lobby(LobbyClient *client, const char *bucket,
+                              const char *exact_id, EOS_HLobbyDetails *output) {
+    *output = NULL;
     const char *failure = check_lobby(client, FALSE);
     if (failure != NULL) return failure;
     EOS_Lobby_CreateLobbySearchOptions options = {0};
@@ -381,16 +383,23 @@ const char *vi_eos_join(LobbyClient *client, const char *bucket) {
     EOS_EResult result = EOS_Lobby_CreateLobbySearch(client->lobby, &options, &search);
     if (result != EOS_Success) return EOS_EResult_ToString(result);
 
-    EOS_Lobby_AttributeData bucket_value = {0};
-    bucket_value.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
-    bucket_value.Key = EOS_LOBBY_SEARCH_BUCKET_ID;
-    bucket_value.ValueType = EOS_AT_STRING;
-    bucket_value.Value.AsUtf8 = bucket;
-    EOS_LobbySearch_SetParameterOptions parameter = {0};
-    parameter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
-    parameter.Parameter = &bucket_value;
-    parameter.ComparisonOp = EOS_CO_EQUAL;
-    result = EOS_LobbySearch_SetParameter(search, &parameter);
+    if (exact_id != NULL) {
+        EOS_LobbySearch_SetLobbyIdOptions id = {0};
+        id.ApiVersion = EOS_LOBBYSEARCH_SETLOBBYID_API_LATEST;
+        id.LobbyId = exact_id;
+        result = EOS_LobbySearch_SetLobbyId(search, &id);
+    } else {
+        EOS_Lobby_AttributeData bucket_value = {0};
+        bucket_value.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+        bucket_value.Key = EOS_LOBBY_SEARCH_BUCKET_ID;
+        bucket_value.ValueType = EOS_AT_STRING;
+        bucket_value.Value.AsUtf8 = bucket;
+        EOS_LobbySearch_SetParameterOptions parameter = {0};
+        parameter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
+        parameter.Parameter = &bucket_value;
+        parameter.ComparisonOp = EOS_CO_EQUAL;
+        result = EOS_LobbySearch_SetParameter(search, &parameter);
+    }
 
     if (result != EOS_Success) {
         failure = EOS_EResult_ToString(result);
@@ -400,6 +409,12 @@ const char *vi_eos_join(LobbyClient *client, const char *bucket) {
         find.LocalUserId = client->user;
         EOS_LobbySearch_Find(search, &find, client, found);
         failure = wait_result(client);
+        // An exact-ID lookup with no result is not a network failure. Distinguish
+        // it from a timeout so the UI can hide the ticket without losing it.
+        if (exact_id != NULL && !client->timed_out && client->result == EOS_NotFound) {
+            EOS_LobbySearch_Release(search);
+            return NULL;
+        }
     }
 
     EOS_HLobbyDetails details = NULL;
@@ -408,7 +423,7 @@ const char *vi_eos_join(LobbyClient *client, const char *bucket) {
         count.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
         switch (EOS_LobbySearch_GetSearchResultCount(search, &count)) {
         case 0:
-            failure = "No EOS lobby found for that code";
+            if (exact_id == NULL) failure = "No EOS lobby found for that code";
             break;
         case 1: {
             EOS_LobbySearch_CopySearchResultByIndexOptions entry = {0};
@@ -422,14 +437,63 @@ const char *vi_eos_join(LobbyClient *client, const char *bucket) {
         }
     }
     EOS_LobbySearch_Release(search);
-    if (failure != NULL) return failure;
+    if (failure != NULL) {
+        if (details != NULL) EOS_LobbyDetails_Release(details);
+        return failure;
+    }
+    *output = details;
+    return NULL;
+}
 
+static const char *join_details(LobbyClient *client, EOS_HLobbyDetails details) {
     EOS_Lobby_JoinLobbyOptions join = {0};
     join.ApiVersion = EOS_LOBBY_JOINLOBBY_API_LATEST;
     join.LocalUserId = client->user;
     join.LobbyDetailsHandle = details;
     EOS_Lobby_JoinLobby(client->lobby, &join, client, joined);
-    failure = wait_result(client);
+    const char *failure = wait_result(client);
+    return failure;
+}
+
+const char *vi_eos_join(LobbyClient *client, const char *bucket) {
+    EOS_HLobbyDetails details = NULL;
+    const char *failure = find_lobby(client, bucket, NULL, &details);
+    if (failure != NULL) return failure;
+    if (details == NULL) return "No EOS lobby found for that code";
+    failure = join_details(client, details);
+    EOS_LobbyDetails_Release(details);
+    return failure;
+}
+
+// The opaque EOS lobby ID is copied immediately by the owning Rust worker.
+const char *vi_eos_current_lobby_id(const LobbyClient *client) {
+    return client->lobby_id[0] ? client->lobby_id : NULL;
+}
+
+// Probe, or revalidate and join from the same exact search handle. Never join
+// the lobby solely from its human-friendly six-character code.
+const char *vi_eos_reconnect(LobbyClient *client, const char *bucket,
+    const char *exact_id, const char *expected_owner, BOOL join, BOOL *active) {
+    *active = FALSE;
+    EOS_HLobbyDetails details = NULL;
+    const char *failure = find_lobby(client, bucket, exact_id, &details);
+    if (failure != NULL || details == NULL) return failure;
+    EOS_LobbyDetails_CopyInfoOptions copy = {0};
+    copy.ApiVersion = EOS_LOBBYDETAILS_COPYINFO_API_LATEST;
+    EOS_LobbyDetails_Info *info = NULL;
+    EOS_EResult result = EOS_LobbyDetails_CopyInfo(details, &copy, &info);
+    if (result == EOS_Success && info != NULL) {
+        char owner[EOS_PRODUCTUSERID_MAX_LENGTH + 1] = {0};
+        result = write_id(info->LobbyOwnerUserId, owner);
+        if (result == EOS_Success && info->LobbyId != NULL && info->BucketId != NULL &&
+            strcmp(info->LobbyId, exact_id) == 0 && strcmp(info->BucketId, bucket) == 0 &&
+            strcmp(owner, expected_owner) == 0) {
+            *active = TRUE;
+            if (join) failure = join_details(client, details);
+        }
+        EOS_LobbyDetails_Info_Release(info);
+    }
+    if (result != EOS_Success) failure = EOS_EResult_ToString(result);
     EOS_LobbyDetails_Release(details);
     return failure;
 }
@@ -473,6 +537,7 @@ typedef struct {
     uint8_t ready[4];
     char member_names[4][97];
     uint8_t shaders[4];
+    uint8_t running;
 } LobbySnapshot;
 
 static const char save_key[] = "vi_save_name";
@@ -480,6 +545,7 @@ static const char revision_key[] = "vi_save_revision";
 static const char ready_key[] = "vi_ready_revision";
 static const char name_key[] = "vi_player_name";
 static const char shaders_key[] = "vi_player_shaders";
+static const char running_key[] = "vi_game_running";
 
 static void read_attribute(EOS_Lobby_Attribute *attribute, char *out, size_t capacity) {
     if (attribute != NULL && attribute->Data->ValueType == EOS_AT_STRING) {
@@ -541,7 +607,7 @@ static EOS_EResult set_attribute(EOS_HLobbyModification modification, const char
 }
 
 static const char *update_attributes(LobbyClient *client, const char *save_name,
-                                     const char *revision, const char *member_key) {
+                                     const char *revision, const char *member_key, const char *lobby_key) {
     BOOL member = member_key != NULL;
     const char *failure = check_lobby(client, TRUE);
     if (failure != NULL) return failure;
@@ -552,8 +618,8 @@ static const char *update_attributes(LobbyClient *client, const char *save_name,
     EOS_HLobbyModification modification = NULL;
     EOS_EResult result = EOS_Lobby_UpdateLobbyModification(client->lobby, &begin, &modification);
     if (result != EOS_Success) return EOS_EResult_ToString(result);
-    result = set_attribute(modification, member ? member_key : revision_key, revision, member);
-    if (result == EOS_Success && !member) {
+    result = set_attribute(modification, member ? member_key : (lobby_key != NULL ? lobby_key : revision_key), revision, member);
+    if (result == EOS_Success && !member && lobby_key == NULL) {
         result = set_attribute(modification, save_key, save_name, FALSE);
     }
     if (result == EOS_Success) {
@@ -589,6 +655,9 @@ const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
 
     read_lobby_attribute(details, save_key, snapshot->save_name, sizeof(snapshot->save_name));
     read_lobby_attribute(details, revision_key, snapshot->revision, sizeof(snapshot->revision));
+    char running[8] = {0};
+    read_lobby_attribute(details, running_key, running, sizeof(running));
+    snapshot->running = (uint8_t)(strcmp(running, "1") == 0);
     EOS_LobbyDetails_GetMemberCountOptions count = {0};
     count.ApiVersion = EOS_LOBBYDETAILS_GETMEMBERCOUNT_API_LATEST;
     uint32_t members = EOS_LobbyDetails_GetMemberCount(details, &count);
@@ -628,27 +697,31 @@ const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
 }
 
 const char *vi_eos_select_save(LobbyClient *client, const char *name, const char *revision) {
-    return update_attributes(client, name, revision, NULL);
+    return update_attributes(client, name, revision, NULL, NULL);
+}
+
+const char *vi_eos_set_running(LobbyClient *client, BOOL running) {
+    return update_attributes(client, NULL, running ? "1" : "0", NULL, running_key);
 }
 
 const char *vi_eos_set_shaders(LobbyClient *client, uint8_t shaders) {
     static const char *const values[] = {"0", "1", "2", "3"};
     if (shaders >= sizeof(values) / sizeof(values[0])) return "Invalid shader status";
-    return update_attributes(client, NULL, values[shaders], shaders_key);
+    return update_attributes(client, NULL, values[shaders], shaders_key, NULL);
 }
 
 const char *vi_eos_ready(LobbyClient *client, BOOL ready) {
     LobbySnapshot snapshot = {0};
-    if (!ready) return update_attributes(client, NULL, "-", ready_key);
+    if (!ready) return update_attributes(client, NULL, "-", ready_key, NULL);
     const char *failure = vi_eos_snapshot(client, &snapshot);
     if (failure != NULL) return failure;
     if (!snapshot.count || !snapshot.revision[0]) return "Lobby world is not initialized yet";
-    return update_attributes(client, NULL, snapshot.revision, ready_key);
+    return update_attributes(client, NULL, snapshot.revision, ready_key, NULL);
 }
 
 const char *vi_eos_set_name(LobbyClient *client, const char *name) {
     if (!name || !name[0] || strlen(name) > 96) return "Invalid player name";
-    return update_attributes(client, NULL, name, name_key);
+    return update_attributes(client, NULL, name, name_key, NULL);
 }
 
 static const char *send_packet(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len, EOS_Bool cosmetic) {

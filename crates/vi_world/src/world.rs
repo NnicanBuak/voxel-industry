@@ -1464,27 +1464,32 @@ impl VoxelWorld {
     /// Every edited 32³ region as raw cells in x-fastest order, for a save file. Untouched
     /// regions are left out: the generator rebuilds them.
     pub fn export_edits(&self) -> Vec<(u32, Vec<MaterialId>)> {
-        let mut out: Vec<(u32, Vec<MaterialId>)> = self
-            .modified
-            .iter()
-            .map(|&i| {
-                let raw = match (self.chunk(i), self.archives.get(&i)) {
-                    (Chunk::Bricked(_) | Chunk::Uniform(_), _) => Archive::new(self.chunk(i)).to_raw(),
-                    (_, Some(archive)) => archive.to_raw(),
+        let mut out = Vec::with_capacity(self.modified.len());
+        self.visit_edits(|index, raw| out.push((index, raw)));
+        out
+    }
+
+    /// Visit the same canonical ordered byte stream as `export_edits`, one
+    /// region at a time. Hashing does not need to retain a whole world's raw edits.
+    pub fn visit_edits(&self, mut visit: impl FnMut(u32, Vec<MaterialId>)) {
+        let mut indices: Vec<_> = self.modified.iter().copied().collect();
+        indices.sort_unstable();
+        for i in indices {
+            let raw = self.chunk(i).raw_cells().unwrap_or_else(|| {
+                match self.archives.get(&i) {
+                    Some(archive) => archive.to_raw(),
                     // NOTE: an edit is never dropped without an archive; fall back to the
                     // generator so a missing archive cannot corrupt the save.
-                    _ => {
+                    None => {
                         let origin = self.chunk_coord(i) * CHUNK_SIZE;
                         (0..32 * 32 * 32)
                             .map(|v| self.generator.voxel(origin + IVec3::new(v % 32, v / 32 % 32, v / 1024)))
                             .collect()
                     }
-                };
-                (i as u32, raw)
-            })
-            .collect();
-        out.sort_unstable_by_key(|&(i, _)| i);
-        out
+                }
+            });
+            visit(i as u32, raw);
+        }
     }
 
     /// Installs regions saved by [`Self::export_edits`] as cold archives behind coarse proxies,
@@ -1581,4 +1586,37 @@ fn measure_profile(
         })
         .collect();
     MassProfile::from_shells(density, STEP, voxel_m)
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    use vi_core::determinism::StateHasher;
+
+    #[test]
+    fn streamed_edits_preserve_the_old_order_and_hash_for_resident_and_cold_regions() {
+        let mut world = crate::test_util::small_world(96);
+        let mut chunk = Chunk::Uniform(3);
+        chunk.set(7, 8, 9, 2);
+        chunk.set(31, 31, 31, 1);
+        let expected = vec![(1, vec![7; 32768]), (3, Archive::new(&chunk).to_raw())];
+        world.chunks.insert(3, chunk);
+        world.modified.insert(3);
+        world.import_edits(vec![expected[0].clone()]);
+        // The cold path must still read the authoritative archive, never the
+        // coarse proxy or the procedural base.
+        assert!(matches!(world.chunk(1), Chunk::Coarse(_)));
+        assert_eq!(world.export_edits(), expected);
+        let mut old = StateHasher::new();
+        for (index, raw) in expected {
+            old.write_u32(index);
+            old.write_bytes(&raw);
+        }
+        let mut streamed = StateHasher::new();
+        world.visit_edits(|index, raw| {
+            streamed.write_u32(index);
+            streamed.write_bytes(&raw);
+        });
+        assert_eq!(old.finish(), streamed.finish());
+    }
 }

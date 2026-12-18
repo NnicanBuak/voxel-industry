@@ -366,6 +366,122 @@ fn relaunch() -> Result<()> {
     Ok(())
 }
 
+// A surface failure is a presentation problem, not an EOS failure. Avoid repeatedly
+// entering a stuck driver/overlay acquisition loop. A healthy acquire clears the
+// failure count; a timeout burst permits one conservative swapchain reconfigure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceFault { Timeout, Outdated, Lost }
+
+#[derive(Debug, Default)]
+struct SurfaceRecovery {
+    failures: u8,
+    retry_at: Option<Instant>,
+    reconfigure: bool,
+    recreate: bool,
+    safe_fifo: bool,
+}
+
+impl SurfaceRecovery {
+    fn ready(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn presented(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+
+    fn occluded(&mut self, now: Instant) {
+        // Occlusion is not a GPU error; it never consumes the failure budget.
+        self.retry_at = Some(now + Duration::from_millis(500));
+    }
+
+    fn failed(&mut self, fault: SurfaceFault, now: Instant) -> Result<()> {
+        self.failures += 1;
+        // A persistent native driver failure must reach normal shutdown/save
+        // rather than keep calling acquire after every one-second driver timeout.
+        anyhow::ensure!(self.failures < 5,
+            "presentation failed five consecutive times ({fault:?}); stop rendering and save; check the GPU driver and disable Vulkan overlay/capture layers");
+        self.retry_at = Some(now + Duration::from_millis(125u64 << self.failures));
+        match fault {
+            SurfaceFault::Timeout if self.failures >= 2 && !self.safe_fifo => {
+                self.safe_fifo = true;
+                self.reconfigure = true;
+            }
+            SurfaceFault::Outdated => self.reconfigure = true,
+            SurfaceFault::Lost => self.recreate = true,
+            SurfaceFault::Timeout => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod presentation_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_backoff_fifo_recovery_and_bounded_shutdown() {
+        let now = Instant::now();
+        let mut recovery = SurfaceRecovery::default();
+        assert!(recovery.ready(now));
+        recovery.failed(SurfaceFault::Timeout, now).unwrap();
+        assert!(!recovery.ready(now));
+        assert!(recovery.ready(now + Duration::from_millis(250)));
+        assert!(!recovery.safe_fifo);
+        recovery.failed(SurfaceFault::Timeout, now).unwrap();
+        assert!(recovery.safe_fifo && recovery.reconfigure);
+        assert!(recovery.ready(now + Duration::from_millis(500)));
+        recovery.reconfigure = false;
+        recovery.failed(SurfaceFault::Timeout, now).unwrap();
+        assert!(!recovery.reconfigure);
+        recovery.failed(SurfaceFault::Timeout, now).unwrap();
+        assert!(recovery.failed(SurfaceFault::Timeout, now).is_err());
+    }
+
+    #[test]
+    fn loss_recreates_surface_while_outdated_only_reconfigures() {
+        let now = Instant::now();
+        let mut recovery = SurfaceRecovery::default();
+        recovery.failed(SurfaceFault::Outdated, now).unwrap();
+        assert!(recovery.reconfigure && !recovery.recreate);
+        recovery.reconfigure = false;
+        recovery.failed(SurfaceFault::Lost, now).unwrap();
+        assert!(recovery.recreate && !recovery.reconfigure);
+    }
+
+    #[test]
+    fn occlusion_does_not_consume_failure_budget_and_success_keeps_safe_fifo() {
+        let now = Instant::now();
+        let mut recovery = SurfaceRecovery::default();
+        for _ in 0..50 { recovery.occluded(now); }
+        assert_eq!(recovery.failures, 0);
+        assert!(!recovery.ready(now));
+        recovery.failed(SurfaceFault::Timeout, now).unwrap();
+        recovery.failed(SurfaceFault::Timeout, now).unwrap();
+        recovery.presented();
+        assert!(recovery.ready(now) && recovery.safe_fifo);
+        assert_eq!(recovery.failures, 0);
+    }
+}
+
+/// Report known presentation hooks in native dumps without changing the loader
+/// environment or blocking the player's overlays. DLL presence is not proof of
+/// a fault; it gives a reproducible clean-layer comparison if acquire stalls.
+#[cfg(windows)]
+fn log_vulkan_presentation_hooks() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let loaded: Vec<_> = ["RTSSVkLayer64.dll", "RTSSHooks64.dll", "graphics-hook64.dll"]
+        .into_iter().filter(|name| {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            // The handle is used only for a presence check, never dereferenced.
+            unsafe { !GetModuleHandleW(wide.as_ptr()).is_null() }
+        }).collect();
+    if !loaded.is_empty() {
+        log::warn!("Vulkan presentation hooks loaded: {}; for a clean comparison disable these overlays/capture hooks and use VK_LOADER_LAYERS_DISABLE=~implicit~", loaded.join(", "));
+    }
+}
+
 struct Gfx {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -380,6 +496,8 @@ struct Gfx {
     /// Set by wgpu when the submitted frame completes; input stays live while it runs.
     frame_done: Arc<AtomicBool>,
     present_modes: Vec<wgpu::PresentMode>,
+    surface_recovery: SurfaceRecovery,
+    window_occluded: bool,
     /// Monitor choice last applied to the window (`GraphicsSettings::monitor`).
     applied_monitor: u32,
 }
@@ -1452,6 +1570,8 @@ impl Gfx {
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
+        #[cfg(windows)]
+        log_vulkan_presentation_hooks();
         log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.effective_scale(config.height) * 100.0);
         let preview = StartupPreview::new_cached(&gpu.device, format, gpu.pipeline_cache.as_deref());
 
@@ -1496,26 +1616,61 @@ impl Gfx {
             egui_renderer,
             frame_done: Arc::new(AtomicBool::new(true)),
             present_modes: caps.present_modes,
+            surface_recovery: SurfaceRecovery::default(),
+            window_occluded: false,
             applied_monitor: game.graphics.monitor,
         })
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.gpu.device, &self.config);
+    fn can_present(&self, now: Instant) -> bool {
+        let size = self.window.inner_size();
+        !self.window_occluded && !self.window.is_minimized().unwrap_or(false)
+            && size.width != 0 && size.height != 0
+            && self.surface_recovery.ready(now)
     }
 
-    /// Called after the preceding frame completes and before acquiring the next image.
-    fn apply_graphics(&mut self, settings: &GraphicsSettings) {
-        let mode = settings.present_mode(&self.present_modes);
-        if self.config.present_mode != mode {
+    /// Called only with a drawable window, no current surface texture and
+    /// after the preceding GPU frame completes.
+    fn apply_graphics(&mut self, settings: &GraphicsSettings) -> Result<bool> {
+        let size = self.window.inner_size();
+        let (width, height) = (size.width, size.height);
+        // Current native size is authoritative (a resize event may be coalesced).
+        // Minimize or resize may race the preceding can_present call.
+        if width == 0 || height == 0 || self.window.is_minimized().unwrap_or(false) {
+            return Ok(false);
+        }
+        let mut configure = std::mem::take(&mut self.surface_recovery.reconfigure);
+        if std::mem::take(&mut self.surface_recovery.recreate) {
+            let surface = self.gpu.instance.create_surface(self.window.clone()).context("recreating lost presentation surface")?;
+            let caps = surface.get_capabilities(&self.gpu.adapter);
+            anyhow::ensure!(caps.formats.contains(&self.config.format) && !caps.alpha_modes.is_empty(),
+                "recreated presentation surface no longer supports the renderer format");
+            self.present_modes = caps.present_modes;
+            self.config.alpha_mode = caps.alpha_modes[0];
+            // Drop old surface before configuring the replacement's swapchain.
+            self.surface = surface;
+            configure = true;
+        }
+        if (self.config.width, self.config.height) != (width, height) {
+            self.config.width = width;
+            self.config.height = height;
+            configure = true;
+        }
+        let mode = if self.surface_recovery.safe_fifo {
+            wgpu::PresentMode::Fifo
+        } else {
+            settings.present_mode(&self.present_modes)
+        };
+        let latency = if self.surface_recovery.safe_fifo { 2 } else { 1 };
+        if self.config.present_mode != mode || self.config.desired_maximum_frame_latency != latency {
             self.config.present_mode = mode;
+            self.config.desired_maximum_frame_latency = latency;
+            configure = true;
+        }
+        if configure {
+            log::info!("configuring presentation: {mode:?}, maximum frame latency={latency}, {width}x{height}, recovery={}",
+                self.surface_recovery.failures);
             self.surface.configure(&self.gpu.device, &self.config);
-            log::info!("presentation mode: {mode:?}");
         }
         let monitor_changed = self.applied_monitor != settings.monitor;
         if monitor_changed {
@@ -1530,6 +1685,9 @@ impl Gfx {
                 self.window.set_outer_position(centered_on(&monitor, size));
             }
         }
+        // Fullscreen/monitor changes above can immediately alter the window.
+        let new_size = self.window.inner_size();
+        Ok(self.can_present(Instant::now()) && (new_size.width, new_size.height) == (width, height))
     }
 
     fn frame_ready(&self) -> Result<bool> {
@@ -1542,6 +1700,8 @@ impl Gfx {
 #[derive(Default)]
 struct LobbySaveTransfer {
     selected: Option<std::path::PathBuf>,
+    resume_host_checkpoint: bool,
+    start_roster: Option<crate::eos::LobbySnapshot>,
     host: Option<HostSaveTransfer>,
     incoming: Option<crate::lobby_transfer::Incoming>,
     verified: bool,
@@ -1635,7 +1795,11 @@ impl LobbySaveTransfer {
             }
             hash.finalize().into()
         });
+        // A running lobby may gain waiting participants between Start being
+        // sent and received. Keep the exact verified preparation roster.
+        let context = if lobby.running && self.verified { self.context } else { context };
         if self.context != context {
+            self.start_roster = context.map(|_| lobby.clone());
             self.host = None;
             self.incoming = None;
             self.verified = false;
@@ -1764,7 +1928,9 @@ impl LobbySaveTransfer {
 struct LobbyWorker {
     requests: Option<std::sync::mpsc::Sender<crate::main_menu::Action>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    returning_to_lobby: std::sync::Arc<std::sync::atomic::AtomicBool>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
+    probes: std::sync::mpsc::Receiver<(crate::main_menu::ReconnectTicket, Instant, anyhow::Result<bool>)>,
     shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
     starts: std::sync::mpsc::Receiver<Game>,
 }
@@ -1798,9 +1964,12 @@ impl LobbyWorker {
     fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (updates_tx, updates) = std::sync::mpsc::channel();
+        let (probes_tx, probes) = std::sync::mpsc::channel();
         let (starts_tx, starts) = std::sync::mpsc::channel();
         let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let local_shaders = shaders.clone();
+        let returning_to_lobby = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let returning = returning_to_lobby.clone();
         let thread = std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
             use crate::main_menu::{Action, LobbyMember, LobbyShaders, LobbyView};
             use std::sync::atomic::Ordering;
@@ -1815,6 +1984,7 @@ impl LobbyWorker {
             let mut shader_retry_at = Instant::now();
             let mut session: Option<crate::lobby_transfer::SessionBridge> = None;
             let mut next_roster_check = Instant::now();
+            let mut observed_running = false;
             // One background recovery attempt per failed session. A later explicit
             // create/join can always retry, without replaying a possibly completed request.
             let mut reconnect_at: Option<Instant> = None;
@@ -1831,23 +2001,44 @@ impl LobbyWorker {
                 };
                 if let Some(bridge) = &session {
                     let requested_leave = matches!(&request, Some(Action::LeaveLobby));
+                    let mut return_ready = false;
                     let result = (|| -> anyhow::Result<()> {
                         if requested_leave { anyhow::bail!("Game session ended"); }
                         let client = client.as_mut().context("EOS session missing")?;
+                        if let Some(Action::ResumeLobbyFromCheckpoint { path, name }) = request.as_ref() {
+                            let snapshot = client.snapshot()?.context("Lobby ended")?;
+                            anyhow::ensure!(snapshot.local_id == snapshot.owner_id, "Only the host can return the world to the lobby");
+                            client.select_save(name)?;
+                            client.set_running(false)?;
+                            transfer = LobbySaveTransfer { selected: Some(path.clone()), resume_host_checkpoint: true, ..Default::default() };
+                            return_ready = true;
+                            return Ok(());
+                        }
                         if Instant::now() >= next_roster_check {
                             let snapshot = client.snapshot()?.context("Lobby ended")?;
-                            anyhow::ensure!(bridge.roster.iter().all(|id| snapshot.members.contains(id)), "A player left the game");
-                            // Running sessions use the agreed roster. Extra arrivals must not
-                            // stop the current game or be admitted without a synchronized snapshot.
-                            if snapshot.local_id == snapshot.owner_id {
-                                for peer in snapshot.members.iter().filter(|id| !bridge.roster.contains(id)) {
-                                    if let Err(error) = client.kick(peer) { log::warn!("Late lobby join could not be removed: {error:#}"); }
-                                }
+                            anyhow::ensure!(bridge.roster.first() == Some(&snapshot.owner_id), "Host left the game");
+                            // Transport reachability may change mid-match. Only the
+                            // host's next grant can retire an actor; new lobby
+                            // arrivals wait and cannot join this lockstep.
+                            bridge.update_presence(&snapshot.members);
+                            if snapshot.running { observed_running = true; }
+                            if snapshot.local_id != snapshot.owner_id && observed_running && !snapshot.running {
+                                transfer = LobbySaveTransfer::default();
+                                return_ready = true;
+                                return Ok(());
                             }
                             next_roster_check = Instant::now() + Duration::from_secs(2);
                         }
                         bridge.pump(client)
                     })();
+                    if return_ready {
+                        // Set the reason before dropping the bridge so the app
+                        // returns to this lobby rather than issuing LeaveLobby.
+                        returning.store(true, Ordering::Release);
+                        session = None;
+                        observed_running = false;
+                        continue;
+                    }
                     if let Err(error) = result {
                         log::warn!("Multiplayer session ended: {error:#}");
                         // Drop the bridge first so the game observes disconnection. Never
@@ -1864,6 +2055,23 @@ impl LobbyWorker {
                             session_reset: true, lobby,
                         }).is_err() { break; }
                     }
+                    continue;
+                }
+                // Exact-ID discovery is read only and has its own reply channel.
+                // It never drives lobby loading state or replays a JOIN request.
+                if let Some(Action::ProbeReconnect(ticket)) = request.as_ref() {
+                    let result = (|| -> anyhow::Result<bool> {
+                        if client.is_none() {
+                            reconnect_at = None;
+                            client = Some(crate::eos::LobbyClient::start()?);
+                        }
+                        client.as_mut().unwrap().probe_reconnect(ticket)
+                    })();
+                    if client.as_ref().is_some_and(|client| client.needs_reset()) {
+                        client.take(); // Timeout: release the poisoned platform before the next probe.
+                        reconnect_at = None;
+                    }
+                    if probes_tx.send((ticket.clone(), Instant::now(), result)).is_err() { break; }
                     continue;
                 }
                 if request.is_none() && client.is_none() {
@@ -1883,7 +2091,7 @@ impl LobbyWorker {
                     continue;
                 }
                 let completed_request = request.is_some();
-                let connect_requested = matches!(&request, Some(Action::CreateLobby(_) | Action::JoinLobby(_, _)));
+                let connect_requested = matches!(&request, Some(Action::CreateLobby(_) | Action::JoinLobby(_, _) | Action::ReconnectLobby(_, _)));
                 let start_requested = matches!(&request, Some(Action::StartLobbyGame));
                 let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_) | Action::SelectLobbyNewWorld));
                 let mut session_reset = false;
@@ -1924,6 +2132,16 @@ impl LobbyWorker {
                                 code = new_code;
                                 if !name.is_empty() { client.set_name(&name)?; }
                             }
+                            Action::ReconnectLobby(ticket, name) => {
+                                // Re-resolve the exact immutable id/owner at click time.
+                                client.join_reconnect(&ticket)?;
+                                published_shaders = 0;
+                                shader_retry_at = Instant::now();
+                                code = ticket.code;
+                                transfer = LobbySaveTransfer::default();
+                                if !name.is_empty() { client.set_name(&name)?; }
+                                client.ready(false)?;
+                            }
                             Action::StartLobbyGame => {},
                             Action::SetLobbyName(name) => client.set_name(&name)?,
                             Action::LeaveLobby => {
@@ -1960,22 +2178,33 @@ impl LobbyWorker {
                         }
                     }
                     anyhow::ensure!(!client.needs_reset(), "EOS request timed out; recovering connection");
-                    transfer.tick(client, &snapshot, &materials)?;
+                    if !snapshot.running || transfer.verified {
+                        transfer.tick(client, &snapshot, &materials)?;
+                    }
                     if start_requested {
-                        anyhow::ensure!(snapshot.local_id == snapshot.owner_id && transfer.verified
+                        anyhow::ensure!(!snapshot.running && snapshot.local_id == snapshot.owner_id && transfer.verified
                             && !snapshot.members.is_empty() && snapshot.ready_ids.len() == snapshot.members.len()
                             && local_status == 2 && snapshot.members.iter().enumerate().all(|(index, id)| id == &snapshot.local_id || snapshot.member_shaders[index] == 2),
                             "Не все игроки готовы к запуску");
                         let manifest = transfer.ready_manifest.context("Подготовленный мир недоступен")?;
-                        for peer in snapshot.members.iter().filter(|id| *id != &snapshot.local_id) {
-                            client.send(peer, &manifest.start())?;
+                        let frozen = transfer.start_roster.as_ref().context("Подготовленный состав игроков недоступен")?;
+                        client.set_running(true)?;
+                        for peer in frozen.members.iter().filter(|id| *id != &frozen.local_id) {
+                            // A departure in the start window cannot cancel a
+                            // game for the host and the remaining players.
+                            if let Err(error) = client.send(peer, &manifest.start()) {
+                                log::warn!("Could not start peer {peer}: {error:#}");
+                            }
                         }
                         transfer.start_manifest = Some(manifest);
                     }
                     if let Some(manifest) = transfer.start_manifest.take() {
                         let mut game = transfer.prepared_game.take().context("Подготовленный мир недоступен")?;
-                        let (game_session, bridge) = crate::lobby_transfer::GameSession::new(manifest, &snapshot)?;
-                        game.start_multiplayer(game_session);
+                        let frozen = transfer.start_roster.as_ref().context("Подготовленный состав игроков недоступен")?;
+                        let (game_session, bridge) = crate::lobby_transfer::GameSession::new(manifest, frozen)?;
+                        game.start_multiplayer(game_session, transfer.resume_host_checkpoint)?;
+                        returning.store(false, Ordering::Release);
+                        observed_running = snapshot.running || snapshot.local_id == snapshot.owner_id;
                         starts_tx.send(game).map_err(|_| anyhow::anyhow!("Поток игры завершился"))?;
                         session = Some(bridge);
                         next_roster_check = Instant::now();
@@ -1985,6 +2214,8 @@ impl LobbyWorker {
                     let member_shaders = snapshot.member_shaders;
                     Ok(Some(LobbyView {
                         code: code.clone(),
+                        lobby_id: client.current_lobby_id()?,
+                        running: snapshot.running,
                         selected_save_path: if snapshot.local_id == snapshot.owner_id { transfer.selected.clone() } else { None },
                         local_id: snapshot.local_id,
                         owner_id: snapshot.owner_id,
@@ -2023,14 +2254,19 @@ impl LobbyWorker {
                 }
             }
         })?;
-        Ok(Self { requests: Some(requests), thread: Some(thread), updates, shaders, starts })
+        Ok(Self { requests: Some(requests), thread: Some(thread), returning_to_lobby, updates, probes, shaders, starts })
     }
 }
 
 impl App {
     fn lobby_action(&mut self, action: crate::main_menu::Action) {
+        let is_probe = matches!(&action, crate::main_menu::Action::ProbeReconnect(_));
+        if matches!(&action, crate::main_menu::Action::LeaveLobby) {
+            if let Some(menu) = &mut self.main_menu { menu.forget_reconnect(); }
+        }
         if self.game.is_multiplayer() {
             if matches!(&action, crate::main_menu::Action::LeaveLobby) { self.end_multiplayer("Вы вышли из сетевой игры".into()); }
+            else if matches!(&action, crate::main_menu::Action::ReturnToLobby) { self.return_world_to_lobby(); }
             else if let Some(menu) = &mut self.main_menu { menu.error = Some("Сначала выйдите из текущей сетевой игры".into()); }
             return;
         }
@@ -2054,13 +2290,23 @@ impl App {
             match action {
                 Action::CreateLobby(name) | Action::SetLobbyName(name) | Action::KickLobbyMember(name) => drop(name),
                 Action::JoinLobby(code, name) => drop((code, name)),
+                Action::ProbeReconnect(ticket) => drop(ticket),
+                Action::ReconnectLobby(ticket, name) => drop((ticket, name)),
                 Action::ToggleLobbyReady(ready) => { let _ = ready; }
                 Action::SelectLobbySave(entry) => drop(entry),
+                Action::ResumeLobbyFromCheckpoint { path, name } => drop((path, name)),
                 _ => {}
             }
             Err(anyhow::anyhow!("EOS-мультиплеер поддерживается только на Windows x64 (MSVC)."))
         };
         if let Some(menu) = &mut self.main_menu {
+            if is_probe {
+                if let Err(error) = result {
+                    log::warn!("Reconnect discovery failed: {error:#}");
+                    menu.reconnect_probe_failed();
+                }
+                return;
+            }
             match result {
                 Ok(()) => {
                     menu.error = None;
@@ -2083,8 +2329,16 @@ impl App {
             self.begin_handover(game);
             return;
         }
+        if self.game.is_multiplayer() && self.lobby_worker.as_ref().is_some_and(|worker|
+            worker.returning_to_lobby.load(std::sync::atomic::Ordering::Acquire)) {
+            self.end_multiplayer("Хост вернул мир в лобби".into());
+        }
         if self.game.is_multiplayer() || self.handover.is_some() { return; }
         let (Some(worker), Some(menu)) = (&self.lobby_worker, &mut self.main_menu) else { return };
+        while let Ok((ticket, observed, result)) = worker.probes.try_recv() {
+            if let Err(error) = &result { log::warn!("Reconnect discovery failed: {error:#}"); }
+            menu.reconnect_probed(&ticket, result.unwrap_or(false), observed);
+        }
         loop {
             let update = match worker.updates.try_recv() {
                 Ok(update) => update,
@@ -2093,6 +2347,7 @@ impl App {
                     menu.loading = None;
                     menu.lobby_selection_pending = false;
                     menu.update_lobby(None);
+                    menu.reconnect_probe_failed();
                     menu.error = Some("Поток EOS аварийно завершился. Перезапустите игру.".into());
                     self.eos_worker_failed = true;
                     self.lobby_worker = None;
@@ -2130,6 +2385,10 @@ impl App {
             Action::Exit => self.quit_requested = true,
             action @ (Action::CreateLobby(_)
             | Action::JoinLobby(_, _)
+            | Action::ProbeReconnect(_)
+            | Action::ReconnectLobby(_, _)
+            | Action::ReturnToLobby
+            | Action::ResumeLobbyFromCheckpoint { .. }
             | Action::SetLobbyName(_)
             | Action::LeaveLobby
             | Action::ToggleLobbyReady(_)
@@ -2803,6 +3062,7 @@ impl App {
                 self.worldgen.set_current(self.game.config.clone());
                 if let Some(autosave) = &mut self.autosave {
                     autosave.reset();
+                    if self.game.is_multiplayer_host() { autosave.checkpoint_soon(); }
                 }
                 self.reset_frame_input();
                 self.set_grab(self.focused);
@@ -2834,12 +3094,62 @@ impl App {
         self.game.playtime.set_running(running, Instant::now());
     }
 
-    fn end_multiplayer(&mut self, reason: String) {
+    fn return_world_to_lobby(&mut self) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(self.game.is_multiplayer_host(), "Только хост может вернуть мир в лобби");
+            let worker = self.lobby_worker.as_ref().context("EOS session missing")?;
+            let autosave = self.autosave.as_mut().context("Сохранение мира недоступно")?;
+            // Stop admitting new local rounds before the final host capture;
+            // otherwise gameplay could advance while EOS changes lobby state.
+            self.game.set_multiplayer_return_pending(true);
+            let result = (|| {
+                let path = autosave.save_multiplayer_now(&mut self.game)?;
+                let name = self.game.save_name.clone();
+                worker.send(crate::main_menu::Action::ResumeLobbyFromCheckpoint { path, name })
+                    .map_err(|_| anyhow::anyhow!("Поток EOS завершился"))?;
+                Ok(())
+            })();
+            if result.is_err() { self.game.set_multiplayer_return_pending(false); }
+            result
+        })();
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        let result: anyhow::Result<()> = Err(anyhow::anyhow!("EOS unavailable"));
+        if let Some(menu) = &mut self.main_menu {
+            match result {
+                Ok(()) => menu.loading = Some("Возвращаем сохранённый мир в лобби…".into()),
+                Err(error) => menu.error = Some(format!("Не удалось вернуться в лобби: {error:#}")),
+            }
+        }
+    }
+
+    fn end_multiplayer(&mut self, mut reason: String) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        let returning = self.lobby_worker.as_ref().is_some_and(|worker|
+            worker.returning_to_lobby.swap(false, std::sync::atomic::Ordering::AcqRel));
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        let returning = false;
+        // Do this while the canonical actor inventory and accepted round are
+        // still accessible, even if the network bridge has already failed.
+        if self.game.is_multiplayer_host() && !returning {
+            if let Some(autosave) = &mut self.autosave {
+                match autosave.save_multiplayer_now(&mut self.game) {
+                    Ok(path) => {
+                        log::info!("multiplayer world checkpoint saved: {}", path.display());
+                        reason.push_str(&format!("\nМир сохранён: {}", self.game.save_name));
+                    }
+                    Err(error) => {
+                        log::error!("multiplayer final checkpoint failed: {error:#}");
+                        reason.push_str(&format!("\nНе удалось сохранить последний раунд: {error:#}. Предыдущее сохранение не удалено."));
+                    }
+                }
+            }
+        }
         self.game.end_multiplayer();
         self.console.reset_session();
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         {
-            if let Some(worker) = &self.lobby_worker {
+            if let Some(worker) = self.lobby_worker.as_ref().filter(|_| !returning) {
                 // Keep the worker alive across gameplay disconnects. Its leave is
                 // idempotent if the session has already been torn down.
                 while worker.updates.try_recv().is_ok() {}
@@ -2848,7 +3158,10 @@ impl App {
         }
         self.stand_in = true;
         if let Some(menu) = &mut self.main_menu {
-            menu.open(); menu.in_game = false; menu.loading = None;
+            if returning { menu.open_multiplayer_lobby(); }
+            else { menu.open(); }
+            menu.in_game = false; menu.loading = None;
+            menu.network_host = false;
             menu.lobby_selection_pending = false;
             #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
             menu.update_lobby(None);
@@ -2859,11 +3172,12 @@ impl App {
 
     /// Runs the periodic save while a real moon is being played.
     fn update_autosave(&mut self) {
-        if self.game.is_multiplayer() || self.stand_in || self.handover.is_some()
-            || self.main_menu.as_ref().is_some_and(|m| m.active) {
+        if !self.game.can_save_world() || self.stand_in || self.handover.is_some()
+            || (!self.game.is_multiplayer_host() && self.main_menu.as_ref().is_some_and(|m| m.active)) {
             return;
         }
         let Some(autosave) = &mut self.autosave else { return };
+        if self.game.take_multiplayer_roster_changed() { autosave.checkpoint_soon(); }
         if let Some(error) = autosave.update(&mut self.game) {
             self.hud.notify(format!("Autosave failed: {error}"), self.game.time);
         }
@@ -2873,7 +3187,7 @@ impl App {
     fn save_on_exit(&mut self) {
         #[cfg(debug_assertions)]
         self.game.playtime.set_running(false, Instant::now());
-        if self.stand_in || self.game.is_multiplayer() {
+        if self.stand_in || !self.game.can_save_world() {
             return;
         }
         let Some(mut autosave) = self.autosave.take() else { return };
@@ -2900,22 +3214,51 @@ impl App {
         let console_open = self.console_open();
         let recordings_open = self.recordings_open();
         let Some(gfx) = &mut self.gfx else { return };
+        if !gfx.can_present(Instant::now()) { return; }
         match gfx.frame_ready() {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => { self.error = Some(error); return; }
         }
-        gfx.apply_graphics(&self.game.graphics);
+        match gfx.apply_graphics(&self.game.graphics) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => { self.error = Some(error); return; }
+        }
         // Acquire before sampling input: the swapchain may wait for presentation/vsync.
         let frame = match gfx.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                let (w, h) = (gfx.config.width, gfx.config.height);
-                gfx.resize(w, h);
+            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                if gfx.surface_recovery.failures != 0 {
+                    log::info!("presentation recovered after {} failures", gfx.surface_recovery.failures);
+                    self.last_frame = Instant::now();
+                }
+                gfx.surface_recovery.presented();
+                frame
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                gfx.surface_recovery.occluded(Instant::now());
+                self.last_frame = Instant::now();
                 return;
             }
             other => {
-                log::warn!("surface error: {other:?}");
+                let fault = match other {
+                    wgpu::CurrentSurfaceTexture::Timeout => SurfaceFault::Timeout,
+                    wgpu::CurrentSurfaceTexture::Outdated => SurfaceFault::Outdated,
+                    wgpu::CurrentSurfaceTexture::Lost => SurfaceFault::Lost,
+                    _ => {
+                        self.error = Some(anyhow::anyhow!("presentation validation failure: {other:?}"));
+                        return;
+                    }
+                };
+                log::warn!("surface error: {fault:?}; consecutive failure {}; mode={:?}",
+                    gfx.surface_recovery.failures + 1, gfx.config.present_mode);
+                #[cfg(windows)]
+                if gfx.surface_recovery.failures == 0 { log_vulkan_presentation_hooks(); }
+                let now = Instant::now();
+                if let Err(error) = gfx.surface_recovery.failed(fault, now) {
+                    self.error = Some(error);
+                }
+                self.last_frame = now;
                 return;
             }
         };
@@ -3243,6 +3586,7 @@ impl App {
         }
         if let Some(menu) = main_menu.as_mut() {
             menu.network_active = game.is_multiplayer();
+            menu.network_host = game.is_multiplayer_host();
             menu.shader_wait = shader_progress.filter(|_| shader_running);
             menu.shader_failed = shader_failed;
         }
@@ -3589,7 +3933,20 @@ impl ApplicationHandler for App {
                 self.save_on_exit();
                 event_loop.exit();
             }
-            WindowEvent::Resized(size) => gfx.resize(size.width, size.height),
+            WindowEvent::Resized(size) => {
+                // Never reconfigure from a window event while a prior GPU
+                // submission is in flight. apply_graphics observes native size.
+                if size.width != 0 && size.height != 0 {
+                    self.last_frame = Instant::now();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                gfx.window_occluded = occluded;
+                if !occluded {
+                    self.last_frame = Instant::now();
+                    gfx.window.request_redraw();
+                }
+            }
             WindowEvent::Focused(false) => {
                 if let Some(audio) = &mut self.audio { audio.pause(); }
                 self.focused = false;
@@ -3729,7 +4086,12 @@ impl ApplicationHandler for App {
         if self.gfx.is_none() {
             return;
         }
-        if !self.focused {
+        // Continue simulation/autosave and lobby work even if the compositor or
+        // driver is temporarily blocking presentation while the window has focus.
+        let drawable = self.gfx.as_ref().is_some_and(|gfx| gfx.can_present(Instant::now()));
+        if !self.focused || !drawable {
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            self.poll_lobby();
             self.poll_background();
             #[cfg(debug_assertions)]
             self.sync_playtime();
@@ -3750,12 +4112,13 @@ impl ApplicationHandler for App {
             }
             if now >= self.next_frame {
                 if let Some(gfx) = &self.gfx {
-                    if gfx.config.width > 0 && gfx.config.height > 0 {
+                    if gfx.can_present(now) {
                         gfx.window.request_redraw();
                     }
                 }
-                self.next_frame = now + BACKGROUND_RENDER_INTERVAL;
+                self.next_frame = now + if drawable { BACKGROUND_RENDER_INTERVAL } else { BACKGROUND_POLL_INTERVAL };
             }
+            if !drawable { self.last_frame = now; }
             let busy = self.worldgen.generating() || self.handover.is_some();
             let background_poll = if busy { BACKGROUND_POLL_INTERVAL } else { BACKGROUND_RENDER_INTERVAL };
             event_loop.set_control_flow(ControlFlow::WaitUntil(

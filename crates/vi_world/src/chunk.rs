@@ -97,6 +97,35 @@ pub fn voxel_index(x: i32, y: i32, z: i32) -> usize {
 }
 
 impl Chunk {
+    /// Exact region bytes in x-fastest order. Copy complete brick rows rather
+    /// than materializing an RLE archive only to decompress it again.
+    pub(crate) fn raw_cells(&self) -> Option<Vec<MaterialId>> {
+        const VOLUME: usize = CHUNK_SIZE as usize * CHUNK_SIZE as usize * CHUNK_SIZE as usize;
+        match self {
+            Self::Uniform(material) => Some(vec![*material; VOLUME]),
+            Self::Bricked(bricks) => {
+                let mut raw = vec![0; VOLUME];
+                for z in 0..CHUNK_SIZE {
+                    for y in 0..CHUNK_SIZE {
+                        for x in (0..CHUNK_SIZE).step_by(BRICK_SIZE as usize) {
+                            let start = (x + y * CHUNK_SIZE + z * CHUNK_SIZE * CHUNK_SIZE) as usize;
+                            let row = &mut raw[start..start + BRICK_SIZE as usize];
+                            match &bricks[brick_index(x, y, z)] {
+                                Brick::Uniform(material) => row.fill(*material),
+                                Brick::Dense(cells) => {
+                                    let offset = voxel_index(x, y, z);
+                                    row.copy_from_slice(&cells[offset..offset + BRICK_SIZE as usize]);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(raw)
+            }
+            Self::Coarse(_) | Self::Procedural => None,
+        }
+    }
+
     /// Coarse silhouette: per 8³ chunk, its dominant non-air material when at least half of
     /// it is filled, otherwise air. A single centre sample flipped between air and a full
     /// block on every surface chunk, which showed as missing chunks in the distance.
@@ -226,5 +255,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raw_cells_match_archive_and_x_fastest_voxel_reads() {
+        let mut chunk = Chunk::Uniform(3);
+        assert_eq!(chunk.raw_cells().unwrap(), vec![3; 32768]);
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    if (x + y + z) % 7 == 0 {
+                        chunk.set(x, y, z, ((x + 5*y + 11*z) % 256) as u8);
+                    }
+                }
+            }
+        }
+        chunk.set(31, 31, 31, 17);
+        let raw = chunk.raw_cells().unwrap();
+        assert_eq!(raw, crate::archive::Archive::new(&chunk).to_raw());
+        for (index, material) in raw.into_iter().enumerate() {
+            assert_eq!(Some(material), chunk.get((index % 32) as i32, (index / 32 % 32) as i32, (index / 1024) as i32));
+        }
+        assert!(Chunk::Procedural.raw_cells().is_none());
+        assert!(Chunk::Coarse(Box::new([1; BRICKS_PER_CHUNK])).raw_cells().is_none());
     }
 }

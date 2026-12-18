@@ -43,6 +43,8 @@ pub(crate) fn file_time() -> u64 {
 }
 /// Time between automatic saves.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
+/// More frequent host checkpoints limit progress lost to a process crash.
+pub const NETWORK_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Saves directory in per-user AppData.
 pub const SAVES_DIR: &str = "saves";
 /// Below this fraction of the intact moon's surface gravity the player is adrift: the save puts
@@ -338,6 +340,13 @@ pub struct WorldCapture {
     light_cubes: Vec<crate::tools::LightCube>,
 }
 
+#[cfg(test)]
+impl WorldCapture {
+    pub(crate) fn saved_backpack_count(&self, material: MaterialId) -> u32 {
+        self.backpack.get(&material).copied().unwrap_or(0)
+    }
+}
+
 /// Captures state between simulation ticks. Tool transit is released first; active physical
 /// grains and coherent portions retain their positions and velocities.
 pub(crate) fn capture_world(
@@ -367,6 +376,23 @@ pub(crate) fn capture_world(
         drone: tools.drone.clone(),
         light_cubes: tools.light_cubes.clone(),
     }
+}
+
+/// The host is the only persistence authority. Saving must never alter the
+/// deterministic simulation (e.g. advancing a throwing tool's cooldown or
+/// depositing suction transit). Normalize transient tool matter in a copy.
+pub(crate) fn capture_host_world(
+    world: &VoxelWorld,
+    machines: &MachineSystem,
+    tools: &Toolbelt,
+    eye: Vec3,
+    look: Vec3,
+    meteors: &crate::meteors::MeteorSystem,
+) -> WorldCapture {
+    let mut world = world.simulation_snapshot();
+    let mut machines = machines.clone();
+    let mut tools = tools.clone();
+    capture_world(&mut world, &mut machines, &mut tools, eye, look, meteors)
 }
 
 /// A save whose world part may still be on its way from the simulation thread.
@@ -605,15 +631,35 @@ pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::Mat
     Ok(game)
 }
 
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+fn fork_multiplayer_identity(name: &str) -> Result<(SaveId, String)> {
+    const SUFFIX: &str = " (сетевая игра)";
+    let name = name.strip_suffix(SUFFIX).unwrap_or(name);
+    let prefix: String = name.chars().take(128 - SUFFIX.chars().count()).collect();
+    Ok((SaveId::new()?, format!("{prefix}{SUFFIX}")))
+}
+
 impl Game {
     /// Starts a save of the current state into `root`; the world part comes from the
     /// simulation thread, see [`PendingSave::try_finish`].
     pub fn begin_save(&mut self, root: &Path) -> Result<PendingSave> {
+        anyhow::ensure!(self.can_save_world(), "Only the multiplayer host can save this world");
+        anyhow::ensure!(self.save_boundary(), "Network round is not fully applied yet");
         let meta = SaveHeader::for_game(self);
         let capture = self.capture_world()?;
         let player = self.player_save();
         Ok(PendingSave::new(
             root.join(self.save_id.as_str()), meta, capture, player, &self.tools, self.time, self.tutorial.clone()))
+    }
+
+    /// Each hosted playthrough owns a new local save; selecting a world in the
+    /// lobby must not overwrite the source single-player save or a guest's file.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    pub(crate) fn fork_multiplayer_save(&mut self) -> Result<()> {
+        (self.save_id, self.save_name) = fork_multiplayer_identity(&self.save_name)?;
+        self.save_created_unix = file_time();
+        self.legacy_save_source = None;
+        Ok(())
     }
 
     /// Where the player is saved: here, or at the rocket while adrift in near-zero gravity.
@@ -714,6 +760,15 @@ impl AutoSaver {
         self.next = Instant::now() + AUTOSAVE_INTERVAL;
     }
 
+    /// Persist the first committed hosted round promptly, then every 30 seconds.
+    pub fn checkpoint_soon(&mut self) {
+        self.next = Instant::now();
+    }
+
+    pub fn checkpoint_path(&self, game: &Game) -> PathBuf {
+        self.root.join(game.save_id.as_str()).join(STATE_FILE)
+    }
+
     /// Advances the background save; cheap enough to call every frame. Errors are logged and
     /// returned for the HUD.
     pub fn update(&mut self, game: &mut Game) -> Option<anyhow::Error> {
@@ -737,8 +792,14 @@ impl AutoSaver {
                 Ok(Err(pending)) => self.pending = Some(pending),
                 Err(error) => return Some(error),
             }
-        } else if self.writer.is_none() && Instant::now() >= self.next {
-            self.next = Instant::now() + AUTOSAVE_INTERVAL;
+        } else if self.writer.is_none() && Instant::now() >= self.next
+            && game.can_save_world() && game.save_boundary()
+        {
+            self.next = Instant::now() + if game.is_multiplayer_host() {
+                NETWORK_AUTOSAVE_INTERVAL
+            } else {
+                AUTOSAVE_INTERVAL
+            };
             match game.begin_save(&self.root) {
                 Ok(pending) => self.pending = Some(pending),
                 Err(error) => return Some(error),
@@ -747,8 +808,30 @@ impl AutoSaver {
         None
     }
 
+    /// Save a fully applied host round before abandoning the session. A pending
+    /// checkpoint is published first, so a failed final capture cannot destroy
+    /// the last safe image. The old lockstep cannot submit more requests here.
+    pub fn save_multiplayer_now(&mut self, game: &mut Game) -> Result<PathBuf> {
+        anyhow::ensure!(game.is_multiplayer_host(), "Only the host can save a network world");
+        if let Some(writer) = self.writer.take() {
+            if let Err(error) = join(writer) { log::warn!("autosave failed: {error:#}"); }
+        }
+        if let Some(pending) = self.pending.take() {
+            if let Err(error) = Self::publish_pending(pending) {
+                log::warn!("previous checkpoint could not be published: {error:#}");
+            }
+        }
+        game.finish_multiplayer_round_for_save()?;
+        Self::publish_pending(game.begin_save(&self.root)?)?;
+        Ok(self.checkpoint_path(game))
+    }
+
     /// Saves now and waits for the file: on exit. A background save in progress finishes first.
     pub fn save_now(&mut self, game: &mut Game) -> Result<()> {
+        if game.is_multiplayer_host() {
+            return self.save_multiplayer_now(game).map(|_| ());
+        }
+        anyhow::ensure!(game.can_save_world(), "Only the host can save a network world");
         if let Some(writer) = self.writer.take() {
             if let Err(error) = join(writer) {
                 log::warn!("autosave failed: {error:#}");
@@ -756,7 +839,10 @@ impl AutoSaver {
         }
         // A capture still on its way is superseded by the fresh one below.
         self.pending = None;
-        let mut pending = game.begin_save(&self.root)?;
+        Self::publish_pending(game.begin_save(&self.root)?)
+    }
+
+    fn publish_pending(mut pending: PendingSave) -> Result<()> {
         let started = Instant::now();
         let (dir, meta, state) = loop {
             match pending.try_finish()? {
@@ -784,6 +870,55 @@ mod tests {
     use vi_world::test_util::{load_config, load_materials};
 
     use super::*;
+
+    #[test]
+    fn host_playthrough_forks_the_source_save() {
+        let root = scratch("network-fork");
+        let config = load_config(96);
+        let materials = load_materials();
+        let (mut world, _) = VoxelWorld::generate(&config, materials.clone()).unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let mut tools = Toolbelt::new();
+        let meteors = crate::meteors::MeteorSystem::quiet();
+        let eye = world.center() + Vec3::Y * 160.0;
+        let player = PlayerSave {
+            feet: eye, velocity: Vec3::ZERO, heading: Vec3::X, pitch: 0.0,
+            noclip: false, jet_heat: 0.0, jet_locked: false,
+        };
+        let old_id = SaveId::new().unwrap();
+        let mut meta = SaveHeader {
+            meta: SaveMeta {
+                version: FORMAT_VERSION, seed: config.seed, radius_voxels: config.radius_voxels,
+                voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M, ticks: 0, time_s: 0.0,
+            },
+            save_id: old_id.clone(), name: "Original world".into(), game_version: None,
+            generation_version: None, simulation_rules_version: 0, created_unix: 0,
+            updated_unix: 0, playtime_ms: None, config: Some(config), legacy_source: None,
+        };
+        let source = root.join(old_id.as_str());
+        let capture = capture_world(&mut world, &mut machines, &mut tools, eye, Vec3::X, &meteors);
+        let pending = PendingSave::new(source.clone(), meta.clone(), Ok(capture), player.clone(), &tools, 0.0, Default::default());
+        let (dir, header, state) = pending.try_finish().unwrap().ok().unwrap();
+        write(&dir, &header, &state).unwrap();
+        let original = std::fs::read(source.join(STATE_FILE)).unwrap();
+
+        (meta.save_id, meta.name) = fork_multiplayer_identity(&meta.name).unwrap();
+        let recovery = root.join(meta.save_id.as_str());
+        assert_ne!(meta.save_id, old_id);
+        assert!(meta.name.ends_with(" (сетевая игра)"));
+        let material = materials.require("regolith").unwrap();
+        let cell = eye.floor().as_ivec3();
+        world.set(cell, material);
+        let capture = capture_host_world(&world, &machines, &tools, eye, Vec3::X, &meteors);
+        let pending = PendingSave::new(recovery.clone(), meta.clone(), Ok(capture), player, &tools, 0.0, Default::default());
+        let (dir, header, state) = pending.try_finish().unwrap().ok().unwrap();
+        write(&dir, &header, &state).unwrap();
+        assert_eq!(std::fs::read(source.join(STATE_FILE)).unwrap(), original);
+        let (restored, state) = decode(&std::fs::read(recovery.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(restored.save_id, meta.save_id);
+        assert!(state.svdag.is_some() && !state.svdag.as_ref().unwrap().roots().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn coherent_portions_survive_capture_and_old_saves_still_decode() {

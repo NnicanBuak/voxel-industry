@@ -104,9 +104,11 @@ pub struct TickRequest {
 /// Work for the simulation thread.
 enum Job {
     Tick(Box<TickRequest>),
-    NetworkTick { actor: u32, request: Box<TickRequest> },
+    /// One agreed lockstep round, processed without waiting for the render
+    /// thread between actor steps. Its hash is taken at the exact round end.
+    NetworkBatch { requests: Vec<(u32, TickRequest)>, reply: Sender<StateHashes> },
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
-    Save { eye: Vec3, look: Vec3, reply: Sender<WorldCapture> },
+    Save { eye: Vec3, look: Vec3, host_checkpoint: bool, reply: Sender<WorldCapture> },
     /// Hash the authoritative state between ticks.
     Hash { reply: Sender<StateHashes> },
 }
@@ -293,10 +295,10 @@ impl AuthoritativeSim {
     pub fn state_hashes(&self) -> StateHashes {
         let serialized = |bytes: Vec<u8>| { let mut h = StateHasher::new(); h.write_bytes(&bytes); h.finish() };
         let mut voxels = StateHasher::new();
-        for (index, cells) in self.world.export_edits() {
+        self.world.visit_edits(|index, cells| {
             voxels.write_u32(index);
             voxels.write_bytes(&cells);
-        }
+        });
         let mut granular = StateHasher::new();
         self.sim.hash_state(&mut granular);
         let mut grains = StateHasher::new();
@@ -342,7 +344,23 @@ pub struct SimWorker {
     requests: Option<SyncSender<Job>>,
     results: Receiver<TickResult>,
     thread: Option<JoinHandle<()>>,
-    busy: bool,
+    /// A network round has up to four results. Remain busy until the caller
+    /// applies all of them, including the final actor's world updates.
+    pending_results: usize,
+}
+
+fn network_hashes(state: &AuthoritativeSim, actor_tools: &std::collections::BTreeMap<u32, Toolbelt>) -> StateHashes {
+    let mut hashes = state.state_hashes();
+    if !actor_tools.is_empty() {
+        let mut h = StateHasher::new();
+        h.write_u64(hashes.total);
+        for (&actor, tools) in actor_tools {
+            h.write_u32(actor);
+            tools.hash_state(&mut h);
+        }
+        hashes.total = h.finish();
+    }
+    hashes
 }
 
 impl SimWorker {
@@ -362,7 +380,7 @@ impl SimWorker {
             .spawn(move || {
                 let mut idle_since = Instant::now();
                 let mut actor_tools = std::collections::BTreeMap::<u32, Toolbelt>::new();
-                while let Ok(job) = receiver.recv() {
+                'jobs: while let Ok(job) = receiver.recv() {
                     let waited = idle_since.elapsed();
                     match job {
                         Job::Tick(request) => {
@@ -371,38 +389,44 @@ impl SimWorker {
                                 break;
                             }
                         }
-                        Job::NetworkTick { actor, request } => {
-                            // Each actor owns a separate inventory. The world advances in a
-                            // canonical sequence agreed by the lockstep barrier.
-                            let tools = actor_tools.remove(&actor).unwrap_or_else(|| {
-                                if actor == 0 { state.tools.clone() } else { Toolbelt::new() }
-                            });
-                            let base = std::mem::replace(&mut state.tools, tools);
-                            state.network_tick = true;
-                            let mut result = state.tick(&request, waited.as_secs_f32() * 1000.0);
-                            state.network_tick = false;
-                            actor_tools.insert(actor, std::mem::replace(&mut state.tools, base));
-                            result.actor = Some(actor);
-                            if sender.send(result).is_err() { break; }
+                        Job::NetworkBatch { requests, reply } => {
+                            // Keep the original per-actor inventory, fixed tick time,
+                            // phase order and result snapshots. The only change is
+                            // that the next actor no longer waits for a display frame.
+                            let mut wait_ms = waited.as_secs_f32() * 1000.0;
+                            for (actor, request) in requests {
+                                let tools = actor_tools.remove(&actor).unwrap_or_else(|| {
+                                    if actor == 0 { state.tools.clone() } else { Toolbelt::new() }
+                                });
+                                let base = std::mem::replace(&mut state.tools, tools);
+                                state.network_tick = true;
+                                let mut result = state.tick(&request, wait_ms);
+                                state.network_tick = false;
+                                actor_tools.insert(actor, std::mem::replace(&mut state.tools, base));
+                                result.actor = Some(actor);
+                                if sender.send(result).is_err() { break 'jobs; }
+                                wait_ms = 0.0;
+                            }
+                            let hashing = Instant::now();
+                            let hashes = network_hashes(&state, &actor_tools);
+                            log::trace!("network hash at tick {} took {:.2} ms", hashes.tick.0, hashing.elapsed().as_secs_f32() * 1000.0);
+                            let _ = reply.send(hashes);
                         }
-                        Job::Save { eye, look, reply } => {
-                            // Released tool matter reaches the render
-                            // world with the next tick's updates.
+                        Job::Save { eye, look, host_checkpoint, reply } => {
                             let AuthoritativeSim { world, machines, tools, meteors, .. } = &mut state;
-                            let _ = reply.send(capture_world(world, machines, tools, eye, look, meteors));
+                            if host_checkpoint {
+                                // The base inventory is stale once actor 0 has stepped.
+                                // Save its real inventory and never mutate the hashed world.
+                                let host = actor_tools.get(&0).unwrap_or(tools);
+                                let _ = reply.send(crate::save::capture_host_world(world, machines, host, eye, look, meteors));
+                            } else {
+                                // Released tool matter reaches the render world with
+                                // the next tick's updates in a single-player game.
+                                let _ = reply.send(capture_world(world, machines, tools, eye, look, meteors));
+                            }
                         }
                         Job::Hash { reply } => {
-                            let mut hashes = state.state_hashes();
-                            if !actor_tools.is_empty() {
-                                let mut h = StateHasher::new();
-                                h.write_u64(hashes.total);
-                                for (&actor, tools) in &actor_tools {
-                                    h.write_u32(actor);
-                                    tools.hash_state(&mut h);
-                                }
-                                hashes.total = h.finish();
-                            }
-                            let _ = reply.send(hashes);
+                            let _ = reply.send(network_hashes(&state, &actor_tools));
                         }
                     }
                     idle_since = Instant::now();
@@ -412,7 +436,7 @@ impl SimWorker {
             requests: Some(requests),
             results,
             thread: Some(thread),
-            busy: false,
+            pending_results: 0,
         })
     }
 
@@ -428,11 +452,11 @@ impl SimWorker {
     }
 
     pub fn busy(&self) -> bool {
-        self.busy
+        self.pending_results != 0
     }
 
     pub fn submit(&mut self, request: TickRequest) -> Result<()> {
-        if self.busy {
+        if self.busy() {
             return Err(anyhow!("simulation tick already in flight"));
         }
         self.requests
@@ -440,27 +464,44 @@ impl SimWorker {
             .expect("live simulation worker")
             .send(Job::Tick(Box::new(request)))
             .map_err(|_| anyhow!("simulation worker stopped"))?;
-        self.busy = true;
+        self.pending_results = 1;
         Ok(())
     }
 
-    pub fn submit_network(&mut self, actor: u32, request: TickRequest) -> Result<()> {
-        anyhow::ensure!(!self.busy, "simulation tick already in flight");
+    /// Enqueue exactly one fully validated canonical input batch; the reply
+    /// hashes all actor ticks together. Neither the worker nor the caller may
+    /// queue a second round while results of this one remain to apply.
+    pub fn submit_network_batch(&mut self, requests: Vec<(u32, TickRequest)>) -> Result<Receiver<StateHashes>> {
+        anyhow::ensure!(!self.busy(), "simulation round already in flight");
+        anyhow::ensure!((1..=vi_core::lockstep::MAX_PLAYERS).contains(&requests.len())
+            && requests.windows(2).all(|pair| pair[0].0 < pair[1].0), "invalid canonical actor batch");
+        let count = requests.len();
+        let (reply, receiver) = mpsc::channel();
         self.requests.as_ref().expect("live simulation worker")
-            .send(Job::NetworkTick { actor, request: Box::new(request) })
+            .send(Job::NetworkBatch { requests, reply })
             .map_err(|_| anyhow!("simulation worker stopped"))?;
-        self.busy = true;
-        Ok(())
+        self.pending_results = count;
+        Ok(receiver)
     }
 
     /// Asks for the world part of a save, captured after the tick in flight (if any).
     /// Blocks only while a submitted tick still waits to be picked up.
     pub fn request_save(&mut self, eye: Vec3, look: Vec3) -> Result<Receiver<WorldCapture>> {
+        self.request_save_inner(eye, look, false)
+    }
+
+    /// Checkpoint of the host's canonical world and actor-0 inventory.
+    pub fn request_host_save(&mut self, eye: Vec3, look: Vec3) -> Result<Receiver<WorldCapture>> {
+        anyhow::ensure!(!self.busy(), "A canonical actor batch is still in flight");
+        self.request_save_inner(eye, look, true)
+    }
+
+    fn request_save_inner(&mut self, eye: Vec3, look: Vec3, host_checkpoint: bool) -> Result<Receiver<WorldCapture>> {
         let (reply, receiver) = mpsc::channel();
         self.requests
             .as_ref()
             .expect("live simulation worker")
-            .send(Job::Save { eye, look, reply })
+            .send(Job::Save { eye, look, host_checkpoint, reply })
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         Ok(receiver)
     }
@@ -468,7 +509,8 @@ impl SimWorker {
     pub fn poll(&mut self) -> Result<Option<TickResult>> {
         match self.results.try_recv() {
             Ok(result) => {
-                self.busy = false;
+                self.pending_results = self.pending_results.checked_sub(1)
+                    .ok_or_else(|| anyhow!("unexpected simulation result"))?;
                 Ok(Some(result))
             }
             Err(TryRecvError::Empty) => Ok(None),
@@ -481,7 +523,7 @@ impl SimWorker {
 
 impl Drop for SimWorker {
     fn drop(&mut self) {
-        // No queued catch-up ticks: closing the channel waits for at most the current tick.
+        // No queued catch-up rounds: closing waits for at most the current batch.
         self.requests.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -585,6 +627,32 @@ mod tests {
     }
 
     #[test]
+    fn host_checkpoint_uses_actor_zero_inventory_without_changing_hash() {
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * 160.0;
+        let material = world.materials().require("regolith").unwrap();
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.backpack.insert(material, 4);
+        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines,
+            tools.clone(), MeteorSystem::quiet(), 0).unwrap();
+        let mut tick = request(focus, true);
+        tick.controls = tools;
+        tick.inventory_actions.push(crate::tools::InventoryAction::Analyze { material });
+        let hash_reply = worker.submit_network_batch(vec![(0, tick), (1, request(focus, true))]).unwrap();
+        assert_eq!(finish(&mut worker).tools.backpack[&material], 3);
+        finish(&mut worker);
+        let _ = hash_reply.recv().unwrap();
+        let before = worker.request_state_hashes().unwrap().recv().unwrap();
+        let capture = worker.request_host_save(focus, Vec3::X).unwrap().recv().unwrap();
+        let after = worker.request_state_hashes().unwrap().recv().unwrap();
+        assert_eq!(before, after, "a host checkpoint changed the live simulation");
+        assert_eq!(capture.saved_backpack_count(material), 3,
+            "saved the stale base inventory instead of actor zero");
+    }
+
+    #[test]
     fn celestial_cycle_freezes_and_resumes_on_the_worker() {
         let world = small_world(96);
         let focus = world.center();
@@ -672,6 +740,49 @@ mod tests {
         assert!(result.stats.moves > 0);
         world.apply_simulation_updates(result.updates);
         assert_eq!(world.get(p), AIR);
+    }
+
+    #[test]
+    fn network_batch_keeps_canonical_actor_ticks_and_hashes() {
+        let mut world = small_world(96);
+        let p = IVec3::new(100, 260, 148);
+        world.set(p, world.materials().require("anorthosite_sand").unwrap());
+        let make = || SimWorker::new(
+            world.simulation_snapshot(), GranularSim::new(&world),
+            MachineSystem::new(world.materials()).unwrap(), Toolbelt::new(),
+            MeteorSystem::quiet(), 0,
+        ).unwrap();
+        let (mut batched, mut sequential) = (make(), make());
+        let actor_request = |actor: u32| {
+            let mut tick = request(p.as_vec3() + Vec3::X * actor as f32, false);
+            tick.budget = Some(SimBudget::default());
+            tick
+        };
+        assert!(batched.submit_network_batch(Vec::new()).is_err());
+        assert!(batched.submit_network_batch(vec![(1, actor_request(1)), (0, actor_request(0))]).is_err());
+        assert!(batched.submit_network_batch(vec![(1, actor_request(1)), (1, actor_request(1))]).is_err());
+        assert!(!batched.busy());
+        for round in 0..2 {
+            let receipt = batched.submit_network_batch((0..4).map(|a| (a, actor_request(a))).collect()).unwrap();
+            assert!(batched.busy());
+            assert!(batched.submit_network_batch(vec![(0, actor_request(0))]).is_err());
+            let mut last = None;
+            for actor in 0..4 {
+                let result = finish(&mut batched);
+                assert_eq!(result.actor, Some(actor));
+                assert_eq!(result.tick, TickId(round * 4 + actor as u64 + 1));
+                assert_eq!(batched.busy(), actor != 3);
+                let single_receipt = sequential.submit_network_batch(vec![(actor, actor_request(actor))]).unwrap();
+                let expected = finish(&mut sequential);
+                assert_eq!(result.tick, expected.tick);
+                assert_eq!(result.actor, expected.actor);
+                assert_eq!(result.player_impulse_m_s, expected.player_impulse_m_s);
+                last = Some(single_receipt.recv_timeout(Duration::from_secs(5)).unwrap());
+            }
+            let hashes = receipt.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(Some(hashes), last);
+            assert_eq!(hashes, batched.request_state_hashes().unwrap().recv_timeout(Duration::from_secs(5)).unwrap());
+        }
     }
 
     #[test]
