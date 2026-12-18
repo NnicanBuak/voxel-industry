@@ -21,6 +21,82 @@ spec.loader.exec_module(build_all)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_cargo_failure_keeps_original_diagnostic_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            def failed_cargo(*args, **kwargs):
+                print("error[E0432]: unresolved import", file=sys.stderr)
+                raise subprocess.CalledProcessError(101, args[0])
+            with patch.object(package, "ROOT", root), \
+                    patch.object(sys, "argv", ["package.py", "--debug", "--target", "x86_64-pc-windows-msvc"]), \
+                    patch.object(package, "prepare_build_toolchain", return_value=["cargo"]), \
+                    patch.object(package.subprocess, "run", side_effect=failed_cargo), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(package.cli(), 101)
+            self.assertIn("error[E0432]: unresolved import", stderr.getvalue())
+            self.assertIn("Cargo build failed for windows-x64 (debug)", stderr.getvalue())
+            self.assertIn("exit code 101", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse((root / "dist").exists())
+
+    def test_build_all_cli_does_not_repeat_a_failed_child_diagnostic(self):
+        # Exercise the actual Python entry point and child process, not just a
+        # mocked exception. A fixture child stands in for failed package.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for filename in ("build-all.py", "distribution.py"):
+                (scripts / filename).write_bytes(Path(__file__).with_name(filename).read_bytes())
+            (scripts / "package.py").write_text(
+                "import sys\n"
+                "def host_platform(machine): return ('x86_64-unknown-linux-gnu','linux-x64','')\n"
+                "if __name__ == '__main__':\n"
+                "    print('error[E0000]: fixture compiler error', file=sys.stderr)\n"
+                "    print('Cargo build failed for linux-x64 (debug) (exit code 101).', file=sys.stderr)\n"
+                "    sys.exit(101)\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(scripts / "build-all.py"), "--debug"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101)
+            self.assertEqual(result.stderr.count("fixture compiler error"), 1)
+            self.assertEqual(result.stderr.count("Cargo build failed"), 1)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn("Builds in", result.stdout)
+
+    def test_failed_release_package_blocks_dispatch_and_preserves_return_code(self):
+        with patch.object(sys, "argv", ["build-all.py", "--release"]), \
+                patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                patch.object(build_all, "prepare_release", return_value=("owner/repo", "main", "a" * 40, "v1.2.3")), \
+                patch.object(build_all, "wsl_root", return_value="/mnt/c/project"), \
+                patch.object(build_all, "run", side_effect=subprocess.CalledProcessError(101, ["package.py"])), \
+                patch.object(build_all, "dispatch_and_wait") as dispatch:
+            with self.assertRaises(SystemExit) as exc:
+                build_all.main()
+            self.assertEqual(exc.exception.code, 101)
+            dispatch.assert_not_called()
+
+    def test_wsl_debug_failure_preserves_cargo_status_without_a_second_trace(self):
+        with patch.object(sys, "argv", ["build-all.py", "--debug", "--platforms", "linux-x64"]), \
+                patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                patch.object(build_all, "wsl_root", return_value="/mnt/c/project"), \
+                patch.object(build_all, "run", side_effect=subprocess.CalledProcessError(101, ["wsl"])), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as exc:
+                build_all.cli()
+            self.assertEqual(exc.exception.code, 101)
+            self.assertEqual(stderr.getvalue(), "")
+
+    def test_generic_process_failure_prints_captured_output_once(self):
+        error = subprocess.CalledProcessError(7, ["gh"], output="API error", stderr="authentication failed")
+        with patch.object(build_all, "main", side_effect=error), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(build_all.cli(), 7)
+        self.assertIn("API error", stderr.getvalue())
+        self.assertIn("authentication failed", stderr.getvalue())
+        self.assertIn("Build command failed: gh (exit code 7)", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_default_windows_build_never_dispatches_ci(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

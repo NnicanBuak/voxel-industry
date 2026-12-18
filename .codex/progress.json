@@ -827,6 +827,14 @@
           "evidence": [
             "29 packaging unit tests passed, including profile-specific native/WSL and cross commands, debug publication rejection before preflight, actual fixture archive/checksum isolation, Windows EOS and PDB inclusion, Linux debug symbol preservation, and release tag identity. Real Windows/WSL compilation remains unverified."
           ]
+        },
+        {
+          "id": "BUILD-ERRORS",
+          "requirement": "Show original compiler or subprocess diagnostics and a concise stage failure, propagate the nonzero exit status through native and WSL packaging, avoid nested Python tracebacks, and never publish on a failed local build.",
+          "status": "passed",
+          "evidence": [
+            "53 Python tests passed, including real build-all CLI fixture child emitting a compiler error and exit 101 without traceback, native Cargo and WSL status propagation, generic captured diagnostics and no release dispatch following failure. Standard compiler output stays streamed; no Rust source/build profile changed."
+          ]
         }
       ]
     },

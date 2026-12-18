@@ -22,7 +22,7 @@ import tarfile
 import tomllib
 import zipfile
 
-from distribution import distribution_dir
+from distribution import distribution_dir, report_process_failure
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -206,7 +206,10 @@ def main():
                    "--bin", BIN, "--target", target]
         if not args.debug:
             command.append("--release")
-        subprocess.run(command, cwd=ROOT, env=env, check=True)
+        try:
+            subprocess.run(command, cwd=ROOT, env=env, check=True)
+        except subprocess.CalledProcessError as error:
+            return report_process_failure(error, f"Cargo build failed for {name} ({profile}); see the compiler error above")
     binary = target_dir / target / profile / f"{BIN}{suffix}"
     if not binary.is_file():
         raise SystemExit(f"Executable not found: {binary}")
@@ -253,5 +256,15 @@ def main():
     archive_package(package, name)
 
 
+def cli():
+    try:
+        return main()
+    except subprocess.CalledProcessError as error:
+        return report_process_failure(error, f"Packaging command failed: {error.cmd[0]}")
+    except OSError as error:
+        print(f"Packaging failed: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())

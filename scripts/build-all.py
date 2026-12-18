@@ -27,7 +27,7 @@ import time
 import uuid
 import zipfile
 
-from distribution import distribution_dir, release_tag
+from distribution import distribution_dir, release_tag, process_exit_status, report_process_failure
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +37,15 @@ PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64")
 
 def run(*cmd, **kwargs):
     return subprocess.run(cmd, cwd=ROOT, check=True, text=True, **kwargs)
+
+
+def run_package(*cmd):
+    # package.py streams the compiler diagnostic and reports the failing stage.
+    # Do not wrap that already-reported failure in another Python exception trace.
+    try:
+        run(*cmd)
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(process_exit_status(error)) from None
 
 
 def capture(*cmd):
@@ -264,21 +273,15 @@ def main():
     done = []
     for name in requested:
         if name == host:
-            run(sys.executable, str(ROOT / "scripts" / "package.py"), *profile_args)
+            run_package(sys.executable, str(ROOT / "scripts" / "package.py"), *profile_args)
         elif name == "linux-x64" and linux_path:
-            try:
-                run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
-                    "python3", "scripts/package.py", *profile_args)
-            except subprocess.CalledProcessError as error:
-                raise SystemExit(
-                    f"Linux package build failed in WSL (exit code {error.returncode}). "
-                    "See the compiler error above; Rust and ALSA prerequisites were checked before the build."
-                ) from None
+            run_package("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
+                        "python3", "scripts/package.py", *profile_args)
         elif name == "linux-x64" and host == "windows-x64" and args.linux_builder == "cross":
             cmd = [sys.executable, str(ROOT / "scripts" / "package.py"), "--target", "x86_64-unknown-linux-gnu", *profile_args]
             if args.linux_strip_tool:
                 cmd += ["--strip-tool", args.linux_strip_tool]
-            run(*cmd)
+            run_package(*cmd)
         else:
             continue
         done.append(name)
@@ -311,5 +314,15 @@ def main():
         print(f"  {name}/  {', '.join(sorted(p.name for p in (output / name).iterdir()))}")
 
 
+def cli():
+    try:
+        return main()
+    except subprocess.CalledProcessError as error:
+        return report_process_failure(error, f"Build command failed: {error.cmd[0]}")
+    except OSError as error:
+        print(f"Build failed: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli())
