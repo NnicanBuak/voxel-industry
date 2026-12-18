@@ -39,7 +39,7 @@ Clustered terrain cells and machine collision boxes approximate walls. Ten
 listener rays estimate the room response. Direct rays reduce level and treble
 behind obstacles. Neither source nor listener needs ground contact.
 
-Windows EOS lobbies use namespace v4. Transient speech uses an independent
+Windows EOS lobbies are isolated by game, wire and simulation-rules versions. Transient speech uses an independent
 unreliable channel (19), 20 ms mono frames and session/sequence validation.
 Audio goes to session peers. Distance and obstruction are playback effects,
 so distance is not a privacy boundary. The microphone defaults to off.

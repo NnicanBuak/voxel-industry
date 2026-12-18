@@ -1310,6 +1310,49 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CAPSULE-SLOPE-BINARY",
+      "goal": "Use one player capsule for collisions, preserve running uphill animation and reduce multiplayer command traffic with a compact deterministic binary protocol.",
+      "scope_change": "User explicitly requested one capsule, uphill running animation correction and binary compression to improve shared 30 TPS. Existing active task and outstanding live acceptance are retained.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Live Windows EOS 2–4-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
+      "criteria": [
+        {
+          "id": "CAPSULE",
+          "requirement": "Remove redundant leg/boot collision solids from simulation and network requests; preserve pressure mechanics, deterministic state and save compatibility.",
+          "status": "passed",
+          "evidence": [
+            "One mandatory OrientedCapsule in TickRequest/TickCommand; removed leg/boot collision volumes and serialized duplicate ToolInput capsule. Pressure uses derived non-solid sole samples. Granular wake API accepts only the capsule. Ten focused actual physics and simulation tests passed (7 footprint, hard landing, animation/crouch capsule, wake contact); one existing stress test ignored. Rules 11/net13; recording format 2 explicitly rejects older recordings; save file layout unchanged."
+          ]
+        },
+        {
+          "id": "SLOPE",
+          "requirement": "Grounded run animation persists across short uphill contact gaps, without suppressing actual jumps/falls; local and network presentation remain consistent.",
+          "status": "pending",
+          "evidence": [
+            "41/41 actual body_rig.rs tests passed in isolated harness with locked glam and serde, including prolonged intermittent uphill contact, real jump/jet and drop near floor. Runtime Game support probe and shared presentation phase compile; actual visual verification pending."
+          ]
+        },
+        {
+          "id": "WIRE",
+          "requirement": "Gameplay proposals and grants use bounded lossless binary format with compatible peer versioning and malformed-packet rejection; compare actual encoded sizes.",
+          "status": "passed",
+          "evidence": [
+            "Bounded little-endian bincode varints, optional Zstd at level 1 only when smaller, capped decompressed window/output; exact float bits, enum tags and all inputs preserved; invalid lengths, malformed/trailing data, decompression bomb rejected. New wire6/EOS namespace isolates old clients. Debug and optimized release harness using actual extracted codec and type definitions measured 1238->201 bytes one input, 4972->824 bytes four-player grant, five fragments to one. The new in-game fragmentation tests compile but are not executed."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2–4-player shared TPS at 90–200 ms latency remains a separate live acceptance.",
+          "status": "pending",
+          "evidence": [
+            "Combined Linux cargo check --locked -p vi_game --tests --bin voxel-industry passed; Windows network Rust gates forced in isolated Linux copy for debug/tests and release paths typechecked. No MSVC native EOS linkage. 54 Python tests passed, code map and generated index current. Network throughput and worker phase logs separate canonical, prediction, reconciliation and hash cost."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

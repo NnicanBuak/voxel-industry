@@ -1,7 +1,7 @@
 //! First-person controller on a spherical voxel world.
 //!
-//! A capsule slides over voxel terrain. Fixed boot contacts stamp the ground independently
-//! of movement collision, and short terrain corrections are filtered out of the eye position.
+//! A single capsule slides over voxel terrain. Ground pressure is derived from its bottom
+//! contact, and short terrain corrections are filtered out of the eye position.
 
 use glam::{IVec3, Vec2, Vec3};
 use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule, AIR};
@@ -351,7 +351,7 @@ impl Player {
         (self.heading * pitch.cos() + up * pitch.sin()).normalize()
     }
 
-    /// A single rounded movement collider, independent of the boot geometry.
+    /// The only physical player collider; animation and footprint samples are not solids.
     pub fn collider(&self, world: &VoxelWorld) -> OrientedCapsule {
         self.collider_at(self.feet, self.up(world))
     }
@@ -369,68 +369,6 @@ impl Player {
             radius,
             half_segment: height * 0.5 - radius,
         }
-    }
-
-    fn leg_colliders_at(&self, feet: Vec3, up: Vec3) -> [OrientedBox; 2] {
-        let mut heading = self.heading - up * self.heading.dot(up);
-        if heading.length_squared() < 1e-8 {
-            heading = up.any_orthonormal_vector();
-        }
-        heading = heading.normalize();
-        let right = heading.cross(up).normalize();
-        let base_axes = [right, up, right.cross(up)];
-        let squash = self.crouch_scale();
-        std::array::from_fn(|index| {
-            let side = if index == 0 { -1.0 } else { 1.0 };
-            OrientedBox {
-                center: feet
-                    + right * (side * self.vox(0.16))
-                    + up * self.vox(0.37 * squash),
-                axes: base_axes,
-                half: Vec3::new(self.vox(0.13), self.vox(0.28 * squash), self.vox(0.14)),
-            }
-        })
-    }
-
-    /// Two fixed boot contacts, unaffected by walk animation or look pitch.
-    pub fn foot_colliders(&self, world: &VoxelWorld) -> [OrientedBox; 2] {
-        self.foot_colliders_at(self.feet, self.up(world))
-    }
-
-    fn foot_colliders_at(&self, feet: Vec3, up: Vec3) -> [OrientedBox; 2] {
-        let mut heading = self.heading - up * self.heading.dot(up);
-        if heading.length_squared() < 1e-8 {
-            heading = up.any_orthonormal_vector();
-        }
-        heading = heading.normalize();
-        let right = heading.cross(up).normalize();
-        let base_axes = [right, up, right.cross(up)];
-        std::array::from_fn(|index| {
-            let side = if index == 0 { -1.0 } else { 1.0 };
-            OrientedBox {
-                center: feet
-                    + right * (side * self.vox(0.16))
-                    + up * self.vox(0.105)
-                    + heading * self.vox(0.05),
-                axes: base_axes,
-                half: Vec3::new(self.vox(0.17), self.vox(0.105), self.vox(0.23)),
-            }
-        })
-    }
-
-    /// Capsule and fixed visible legs/boots as temporary solids for granular simulation.
-    pub fn collision_shapes(&self, world: &VoxelWorld) -> [CollisionShape; 5] {
-        let up = self.up(world);
-        let body = self.collider_at(self.feet, up);
-        let legs = self.leg_colliders_at(self.feet, up);
-        let feet = self.foot_colliders(world);
-        [
-            CollisionShape::Capsule(body),
-            CollisionShape::Box(legs[0]),
-            CollisionShape::Box(legs[1]),
-            CollisionShape::Box(feet[0]),
-            CollisionShape::Box(feet[1]),
-        ]
     }
 
     /// Consumes the strongest landing or walking contact since the last simulation tick.
@@ -1147,19 +1085,23 @@ mod tests {
     }
 
     #[test]
-    fn boot_contacts_do_not_swing_with_walk_animation() {
+    fn player_capsule_does_not_change_with_walk_animation() {
         let world = small_world(96);
         let mut player = Player::new(world.center() + Vec3::Y * 100.0, Vec3::Z, PlayerConfig::default());
-        let before = player.foot_colliders(&world);
+        let before = player.collider(&world);
         player.walk_amount = 1.0;
         player.walk_phase = 1.3;
         player.pitch = -1.0;
-        let after = player.foot_colliders(&world);
-        for (before, after) in before.iter().zip(after) {
-            assert_eq!(before.center, after.center);
-            assert_eq!(before.axes, after.axes);
-            assert_eq!(before.half, after.half);
-        }
+        let after = player.collider(&world);
+        assert_eq!(before.center, after.center);
+        assert_eq!(before.axis, after.axis);
+        assert_eq!(before.radius, after.radius);
+        assert_eq!(before.half_segment, after.half_segment);
+        player.crouching = true;
+        let crouched = player.collider(&world);
+        assert!(crouched.half_segment < before.half_segment);
+        let sole = |c: OrientedCapsule| c.center - c.axis * (c.radius + c.half_segment);
+        assert!(sole(crouched).distance(sole(before)) < 0.0001);
     }
 
     #[test]

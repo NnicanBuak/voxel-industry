@@ -23,7 +23,7 @@ use std::time::Instant;
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use vi_core::noise::hash3;
-use vi_core::{CollisionShape, FootPressure, MaterialId, MaterialRegistry, OrientedBox, AIR};
+use vi_core::{CollisionShape, FootPressure, MaterialId, MaterialRegistry, OrientedCapsule, AIR};
 use vi_moon::{GravityGenerator, MoonBody, SphereGravity};
 use vi_world::{Brick, Chunk, VoxelWorld, CHUNK_SIZE};
 
@@ -353,43 +353,36 @@ impl GranularSim {
         self.advance(world, Some((focuses, budget)), obstacles);
     }
 
-    /// Wakes loose matter touching the player, including the physics collision skin.
-    /// Pass player shapes only; buildings activate soil through voxel edits.
-    pub fn wake_player_contacts(&self, world: &mut VoxelWorld, player: &[CollisionShape]) {
-        for &shape in player {
-            let skin = 0.02; // Physics leaves a 0.01 voxel contact gap.
-            let shape = match shape {
-                CollisionShape::Box(mut s) => { s.half += Vec3::splat(skin); CollisionShape::Box(s) }
-                CollisionShape::Cylinder(mut s) => {
-                    s.radius += skin; s.half_height += skin; CollisionShape::Cylinder(s)
-                }
-                CollisionShape::Capsule(mut s) => { s.radius += skin; CollisionShape::Capsule(s) }
-            };
-            let lo = (shape.center() - shape.aabb_half()).floor().as_ivec3().max(IVec3::ZERO);
-            let hi = (shape.center() + shape.aabb_half()).floor().as_ivec3()
-                .min(IVec3::splat(world.size_voxels() - 1));
-            for z in lo.z..=hi.z {
-                for y in lo.y..=hi.y {
-                    for x in lo.x..=hi.x {
-                        let cell = IVec3::new(x, y, z);
-                        if world.materials().is_granular(world.get(cell)) && shape.overlaps_cell(cell) {
-                            world.wake_around(cell);
-                        }
+    /// Wakes loose matter touching the one authoritative player capsule, including its
+    /// physics collision skin. Buildings activate soil through voxel edits instead.
+    pub fn wake_player_contacts(&self, world: &mut VoxelWorld, mut capsule: OrientedCapsule) {
+        capsule.radius += 0.02; // Physics leaves a 0.01 voxel contact gap.
+        let shape = CollisionShape::Capsule(capsule);
+        let lo = (shape.center() - shape.aabb_half()).floor().as_ivec3().max(IVec3::ZERO);
+        let hi = (shape.center() + shape.aabb_half()).floor().as_ivec3()
+            .min(IVec3::splat(world.size_voxels() - 1));
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let cell = IVec3::new(x, y, z);
+                    if world.materials().is_granular(world.get(cell)) && shape.overlaps_cell(cell) {
+                        world.wake_around(cell);
                     }
                 }
             }
         }
     }
 
-    /// Applies supported mass through selected 16×16 boot treads. Only loose soil is displaced;
-    /// short ballistic motion preserves every grain and uses the local gravity.
-    pub fn apply_foot_pressure(
+    /// Applies supported mass through non-solid tread samples derived from the capsule bottom.
+    /// Only loose soil is displaced; short ballistic motion preserves every grain and local gravity.
+    pub fn apply_capsule_pressure(
         &self,
         world: &mut VoxelWorld,
-        feet: &[OrientedBox; 2],
+        capsule: OrientedCapsule,
+        look: Vec3,
         pressure: FootPressure,
     ) -> u32 {
-        footprint::stamp(world, feet, pressure)
+        footprint::stamp_capsule(world, capsule, look, pressure)
     }
 
     fn advance(

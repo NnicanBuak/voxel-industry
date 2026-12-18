@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use glam::{IVec3, Quat, Vec3};
-use vi_core::{CollisionShape, FootPressure, OrientedBox};
+use vi_core::{FootPressure, OrientedCapsule};
 use vi_machines::{MachineKind, MachineSystem, Placement};
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::test_util::small_world;
@@ -47,10 +47,7 @@ pub(crate) fn command(tick: u64, focus: Vec3, budget: Option<SimBudget>) -> Tick
 }
 
 fn command_with_clicks(tick: u64, focus: Vec3, budget: Option<SimBudget>, click: impl Fn(u64) -> bool) -> TickRequest {
-    let shape = CollisionShape::Box(OrientedBox {
-        center: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
-    });
-    let foot = OrientedBox { center: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE };
+    let capsule = OrientedCapsule { center: focus, axis: Vec3::Y, radius: 1.0, half_segment: 1.0 };
     let mut controls = Toolbelt::new();
     controls.tool = Tool::Dynamite;
     TickRequest {
@@ -65,10 +62,9 @@ fn command_with_clicks(tick: u64, focus: Vec3, budget: Option<SimBudget>, click:
         eye: focus,
         look: Vec3::new(1.0, 0.4, 0.0).normalize(),
         focus,
-        collision_shapes: [shape; 5],
+        player_capsule: capsule,
         player_noclip: true,
         player_mass_kg: 100.0,
-        foot_shapes: [foot; 2],
         foot_pressure: FootPressure::default(),
         paused: false,
         capsule_landed: true,

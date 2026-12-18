@@ -339,6 +339,147 @@ mod tests {
         assert!(host.check_reported_hash(1, TickId(3), TickId::ZERO, initial_hash ^ 1).is_err());
     }
 
+    fn input_fixture() -> GameInput {
+        let focus = Vec3::new(1_234.125, -985.25, 99.0625);
+        let mut request = crate::replay_tests::command(3, focus, None);
+        request.eye.x = f32::from_bits(0x447f_1234);
+        request.look.z = -0.0;
+        request.controls.rail_mode = vi_machines::rail_geometry::RailMode::Corner;
+        request.input.primary_pressed = true;
+        request.target = Some(vi_world::RayHit {
+            cell: glam::IVec3::new(-16, 5, 333), normal: glam::IVec3::Y,
+            distance: 3.125, point: focus, material: 2,
+        });
+        request.inventory_actions.push(crate::tools::InventoryAction::Analyze { material: 2 });
+        request.reward_toggles.push(1);
+        request.reward_pickups.push(0x0102_FEDC_9876_5432);
+        GameInput {
+            confirmed_tick: 10,
+            observations: Vec::new(),
+            rail_mode: request.controls.rail_mode,
+            command: TickCommand::from_request(&request),
+            pose: PeerPose { feet: focus, heading: Vec3::Z, pitch: -0.0, grounded: true },
+        }
+    }
+
+    #[test]
+    fn binary_command_roundtrip_preserves_every_serialized_bit_and_is_smaller_than_json() {
+        use bincode::Options;
+        let input = input_fixture();
+        // Old JSON included the protocol version on every command.
+        let mut old = serde_json::to_value(&input).unwrap();
+        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire6", "wire5"));
+        let json = serde_json::to_vec(&old).unwrap();
+        let encoded = input.encode().unwrap();
+        let decoded = GameInput::decode(&encoded).unwrap();
+        assert_eq!(command_codec().serialize(&decoded).unwrap(), command_codec().serialize(&input).unwrap());
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        let (pose, request) = GameSession::checked_input(&encoded).unwrap();
+        assert_eq!(request.eye.x.to_bits(), 0x447f_1234);
+        assert_eq!(request.look.z.to_bits(), (-0.0f32).to_bits());
+        assert_eq!(pose.pitch.to_bits(), (-0.0f32).to_bits());
+        assert_eq!(request.controls.rail_mode, vi_machines::rail_geometry::RailMode::Corner);
+        assert_eq!(request.reward_pickups, input.command.reward_pickups);
+        assert!(request.network_observations.is_some());
+        assert!(encoded.len() < json.len() / 2);
+        assert!(encoded.len() <= GAME_CHUNK);
+        let batch = |payload: Vec<u8>| (0..4).map(|actor| (actor, Input { previous_hash: 9, commands: vec![payload.clone()] })).collect();
+        let old_grant = encode_round(0b1111, &batch(json.clone())).unwrap();
+        let new_grant = encode_round(0b1111, &batch(encoded.clone())).unwrap();
+        assert!(new_grant.len() < old_grant.len() / 2);
+        println!("wire6 input: {} -> {} bytes, {} -> {} reliable packets; four-player grant: {} -> {} bytes, {} -> {} reliable packets",
+            json.len(), encoded.len(), json.len().div_ceil(GAME_CHUNK), encoded.len().div_ceil(GAME_CHUNK),
+            old_grant.len(), new_grant.len(), old_grant.len().div_ceil(GRANT_CHUNK), new_grant.len().div_ceil(GRANT_CHUNK));
+    }
+
+    #[test]
+    fn binary_command_rejects_malformed_oversized_trailing_and_nonfinite_data() {
+        use bincode::Options;
+        let input = input_fixture();
+        let mut raw = vec![COMMAND_RAW];
+        raw.extend(command_codec().serialize(&input).unwrap());
+        assert!(GameInput::decode(&raw).is_ok());
+        assert!(GameInput::decode(&[]).is_err());
+        assert!(GameInput::decode(&[99, 1]).is_err());
+        assert!(GameInput::decode(&raw[..raw.len() - 1]).is_err());
+        let mut trailing = raw;
+        trailing.push(1);
+        assert!(GameInput::decode(&trailing).is_err());
+        assert!(GameInput::decode(&vec![0; MAX_INPUT + 1]).is_err());
+        let mut bomb = vec![COMMAND_ZSTD];
+        bomb.extend(zstd::bulk::compress(&vec![0; MAX_COMMAND_BYTES + 1], 1).unwrap());
+        assert!(GameInput::decode(&bomb).is_err());
+        assert!(GameInput::decode(&serde_json::to_vec(&input_fixture()).unwrap()).is_err());
+        let mut too_many = input_fixture();
+        too_many.command.reward_pickups = vec![1; MAX_INPUT_ITEMS + 1];
+        assert!(too_many.encode().is_err());
+        let mut raw = vec![COMMAND_RAW];
+        raw.extend(command_codec().serialize(&too_many).unwrap());
+        assert!(GameInput::decode(&raw).is_err());
+        let mut bad_float = input_fixture();
+        bad_float.command.eye.x = f32::NAN;
+        assert!(GameSession::checked_input(&bad_float.encode().unwrap()).is_err());
+        let mut repeated = input_fixture();
+        repeated.command.reward_pickups = vec![1; MAX_INPUT_ITEMS];
+        repeated.command.inventory_actions = vec![crate::tools::InventoryAction::Analyze {material: 2}; MAX_INPUT_ITEMS];
+        let encoded = repeated.encode().unwrap();
+        assert_eq!(encoded[0], COMMAND_ZSTD);
+        assert_eq!(GameInput::decode(&encoded).unwrap().command.reward_pickups.len(), MAX_INPUT_ITEMS);
+        assert!(GameInput::decode(&encoded[..encoded.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn fragmented_binary_proposal_and_grant_keep_exact_payload_and_bounds() {
+        let manifest = Manifest::from_bytes(88, b"world", [0; 32]).unwrap();
+        let snapshot = |local: &str| crate::eos::LobbySnapshot {
+            local_id: local.into(), owner_id: "host".into(),
+            members: vec!["host".into(), "guest".into()],
+            member_names: vec!["Host".into(), "Guest".into()],
+            member_shaders: [2; 4], save_name: None, save_revision: None,
+            ready_ids: Vec::new(), running: true,
+        };
+        let (mut host, bridge) = GameSession::new(manifest, &snapshot("host")).unwrap();
+        let (mut guest, _) = GameSession::new(manifest, &snapshot("guest")).unwrap();
+        let mut input = input_fixture();
+        input.confirmed_tick = 0;
+        input.command.reward_pickups = (0..MAX_INPUT_ITEMS as u64)
+            .map(|n| vi_core::determinism::mix64(n)).collect();
+        let bytes = input.encode().unwrap();
+        assert!(bytes.len() > GAME_CHUNK);
+        host.confirmed_hashes.insert(TickId::ZERO, 123);
+        let make_packet = |index: usize, chunk: &[u8]| {
+            let mut packet = GAME_PREFIX.to_vec();
+            packet.extend_from_slice(&manifest.id.to_le_bytes());
+            packet.extend_from_slice(&NETWORK_SIMULATION_RULES_VERSION.to_le_bytes());
+            packet.extend_from_slice(&1u64.to_le_bytes());
+            packet.extend_from_slice(&123u64.to_le_bytes());
+            packet.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            packet.extend_from_slice(&((index * GAME_CHUNK) as u32).to_le_bytes());
+            packet.extend_from_slice(chunk);
+            packet
+        };
+        let packets: Vec<_> = bytes.chunks(GAME_CHUNK).enumerate()
+            .map(|(index, chunk)| make_packet(index, chunk)).collect();
+        assert!(packets.len() >= 2 && packets.iter().all(|p| p.len() <= MAX_PACKET));
+        let (mut malformed, _) = GameSession::new(manifest, &snapshot("host")).unwrap();
+        assert!(malformed.receive_input(1, &packets[1]).is_err()); // missing first fragment
+        for packet in &packets { host.receive_input(1, packet).unwrap(); }
+        assert!(host.partial.is_empty());
+        host.barrier.submit(TickId(1), 0, Input { previous_hash: 0, commands: vec![bytes.clone()] }).unwrap();
+        let expected = host.host_batch(123).unwrap().unwrap();
+        let mut fragments = 0;
+        while let Ok((recipients, packet)) = bridge.outgoing.try_recv() {
+            assert_eq!(recipients, vec!["guest".to_owned()]);
+            assert!(packet.len() <= MAX_PACKET);
+            guest.receive_grant(&packet).unwrap();
+            fragments += 1;
+        }
+        assert!(fragments >= 2);
+        assert_eq!(guest.guest_batch(123).unwrap().unwrap(), expected);
+        assert_eq!(expected[&1].commands, vec![bytes]);
+        assert!(guest.grants.is_empty());
+    }
+
     #[test]
     fn canonical_grant_payload_validates_mask_order_and_bounded_size() {
         let batch = BTreeMap::from([
@@ -461,8 +602,8 @@ use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
-const GAME_PREFIX: &[u8; 3] = b"VG3";
-const GRANT_PREFIX: &[u8; 3] = b"VR3";
+const GAME_PREFIX: &[u8; 3] = b"VG4";
+const GRANT_PREFIX: &[u8; 3] = b"VR4";
 // Text is session-scoped, but never part of deterministic simulation input.
 const CHAT_PREFIX: &[u8; 3] = b"VC1";
 const CHAT_HEADER: usize = 3 + 8;
@@ -606,7 +747,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire5");
+pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire6");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -668,13 +809,87 @@ impl PeerPose {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GameInput {
-    version: String,
+    // The VG4/VR4 packet prefixes and EOS bucket already identify wire6;
+    // no repeated version string is needed inside every input.
     /// Latest fully applied canonical checkpoint, independent of proposal sequence.
     confirmed_tick: u64,
     observations: Vec<crate::sim_worker::ObservedTarget>,
     rail_mode: vi_machines::rail_geometry::RailMode,
     command: TickCommand,
     pose: PeerPose,
+}
+
+// Compact, lossless command schema. Fixed little-endian float bits preserve the
+// authoritative precision; bincode's varints shrink enum tags, counts and IDs.
+// Try low-level Zstd only for larger inputs, and keep it only if it saves enough
+// bytes to justify the extra work. Raw and decoded lengths are independently bounded.
+const MAX_COMMAND_BYTES: usize = MAX_INPUT - 1;
+const COMPRESS_MIN_BYTES: usize = 512;
+const COMPRESS_MIN_SAVING: usize = 32;
+const MAX_INPUT_ITEMS: usize = 256;
+const COMMAND_RAW: u8 = 0;
+const COMMAND_ZSTD: u8 = 1;
+
+fn command_codec() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_little_endian()
+        .with_varint_encoding()
+        .with_limit(MAX_COMMAND_BYTES as u64)
+        .reject_trailing_bytes()
+}
+
+impl GameInput {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.observations.len() <= MAX_INPUT_ITEMS
+            && self.command.inventory_actions.len() <= MAX_INPUT_ITEMS
+            && self.command.reward_toggles.len() <= MAX_INPUT_ITEMS
+            && self.command.reward_pickups.len() <= MAX_INPUT_ITEMS, "Too many game input items");
+        #[cfg(any(debug_assertions, test))]
+        ensure!(!self.command.inventory_actions.iter().any(|action| matches!(action, crate::tools::InventoryAction::Debug(_))),
+            "Debug command is not valid multiplayer input");
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        use bincode::Options;
+        self.validate()?;
+        let raw = command_codec().serialize(self).context("Encode game input")?;
+        if raw.len() >= COMPRESS_MIN_BYTES {
+            let compressed = zstd::bulk::compress(&raw, 1).context("Compress game input")?;
+            if compressed.len().saturating_add(COMPRESS_MIN_SAVING) <= raw.len() {
+                let mut packet = Vec::with_capacity(compressed.len() + 1);
+                packet.push(COMMAND_ZSTD);
+                packet.extend_from_slice(&compressed);
+                return Ok(packet);
+            }
+        }
+        let mut packet = Vec::with_capacity(raw.len() + 1);
+        packet.push(COMMAND_RAW);
+        packet.extend_from_slice(&raw);
+        Ok(packet)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        use bincode::Options;
+        ensure!((2..=MAX_INPUT).contains(&bytes.len()), "Invalid game input length");
+        let decoded;
+        let raw = match bytes[0] {
+            COMMAND_RAW => &bytes[1..],
+            COMMAND_ZSTD => {
+                let mut decoder = zstd::bulk::Decompressor::new()?;
+                decoder.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(16))?;
+                decoded = decoder.decompress(&bytes[1..], MAX_COMMAND_BYTES)
+                    .context("Invalid compressed game input")?;
+                decoded.as_slice()
+            }
+            _ => return Err(anyhow!("Unknown game input codec")),
+        };
+        ensure!((1..=MAX_COMMAND_BYTES).contains(&raw.len()), "Invalid decoded game input length");
+        let input: Self = command_codec().deserialize(raw).context("Invalid binary game input")?;
+        input.validate()?;
+        Ok(input)
+    }
 }
 
 // Latest-only, bounded cosmetic mailboxes. The game packet channel stays independent.
@@ -685,6 +900,31 @@ type Membership = Arc<Mutex<u8>>;
 
 const VOICE_QUEUE: usize = 24;
 type VoiceInbox = (u32, VoiceFrame, Instant);
+
+/// Application-level reliable gameplay payloads accepted by EOS, excluding
+/// voice, cosmetic poses, chat and transport retransmission/overhead.
+struct GameplayTraffic {
+    since: Instant,
+    sent_bytes: usize,
+    sent_packets: usize,
+    received_bytes: usize,
+    received_packets: usize,
+}
+impl GameplayTraffic {
+    fn new() -> Self {
+        Self { since: Instant::now(), sent_bytes: 0, sent_packets: 0, received_bytes: 0, received_packets: 0 }
+    }
+    fn report_if_due(&mut self) {
+        let seconds = self.since.elapsed().as_secs_f64();
+        if seconds < 2.0 { return; }
+        if self.sent_packets + self.received_packets > 0 {
+            log::info!("gameplay payload: send {:.1} KiB/s, {:.1} packets/s; receive {:.1} KiB/s, {:.1} packets/s",
+                self.sent_bytes as f64 / (1024.0 * seconds), self.sent_packets as f64 / seconds,
+                self.received_bytes as f64 / (1024.0 * seconds), self.received_packets as f64 / seconds);
+        }
+        *self = Self::new();
+    }
+}
 
 pub(crate) struct SessionBridge {
     pub roster: Vec<String>,
@@ -705,6 +945,7 @@ pub(crate) struct SessionBridge {
     voice_outgoing: Receiver<(VoiceFrame, Instant)>,
     voice_incoming: SyncSender<VoiceInbox>,
     voice_rates: Mutex<[(Instant, f32); 4]>,
+    gameplay_traffic: Mutex<GameplayTraffic>,
 }
 impl SessionBridge {
     // The EOS roster describes transport reachability, not simulation
@@ -717,6 +958,7 @@ impl SessionBridge {
     }
 
     pub fn pump(&self, client: &mut crate::eos::LobbyClient) -> Result<()> {
+        let mut traffic = self.gameplay_traffic.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..96 {
             match self.outgoing.try_recv() {
                 Ok((peers, packet)) => {
@@ -728,6 +970,9 @@ impl SessionBridge {
                             // The host retires failed/missing peers at the next
                             // barrier instead of ending every healthy player's game.
                             log::warn!("Gameplay send to {peer} failed: {error:#}");
+                        } else {
+                            traffic.sent_bytes += packet.len();
+                            traffic.sent_packets += 1;
                         }
                     }
                 }
@@ -776,6 +1021,8 @@ impl SessionBridge {
             let Some((sender, packet)) = client.receive()? else { break };
             if !reachable(&sender) || sender == self.local_id { continue; }
             if packet.starts_with(GAME_PREFIX) || packet.starts_with(GRANT_PREFIX) {
+                traffic.received_bytes += packet.len();
+                traffic.received_packets += 1;
                 self.incoming.send((sender, packet)).context("Game session ended")?;
             } else if packet.starts_with(CHAT_PREFIX) && packet.len() <= CHAT_HEADER + MAX_CHAT_BYTES {
                 // A flooded or departed chat receiver must not block gameplay.
@@ -790,6 +1037,8 @@ impl SessionBridge {
                 }
             }
         }
+        traffic.report_if_due();
+        drop(traffic);
         // Drain the separate unreliable visual channel only after reliable packets.
         for _ in 0..16 {
             let (sender,packet) = match client.receive_visual() {
@@ -924,6 +1173,7 @@ impl GameSession {
             pose_outgoing: pose_outgoing.clone(), pose_incoming: pose_incoming.clone(), pose_manifest: manifest.id,
             voice_outgoing: voice_bridge_rx, voice_incoming: voice_bridge_tx,
             voice_rates: Mutex::new([(Instant::now(), 8.0); 4]),
+            gameplay_traffic: Mutex::new(GameplayTraffic::new()),
         };
         let names = roster.iter().enumerate().map(|(index, id)| {
             let name = snapshot.members.iter().position(|member| member == id)
@@ -1140,25 +1390,37 @@ impl GameSession {
     }
 
     fn checked_input(bytes: &[u8]) -> Result<(PeerPose, TickRequest)> {
-        let input: GameInput = serde_json::from_slice(bytes).context("Invalid network command")?;
-        ensure!(input.version == GAME_WIRE_VERSION, "Different game protocol versions (+wire5 required)");
+        Self::checked_command(GameInput::decode(bytes)?)
+    }
+
+    fn checked_command(input: GameInput) -> Result<(PeerPose, TickRequest)> {
         ensure!(input.pose.valid(), "Invalid player pose");
+        ensure!(input.command.network_geometry_valid(), "Invalid player capsule or pressure");
         let mut request = input.command.to_request();
-        ensure!(input.observations.len() <= 256, "Too many observed targets");
         request.network_observations = Some(input.observations);
-        // Keep the legacy recording format unchanged; rail mode is an explicit
-        // network control in wire5 so corner/straight actions survive normalization.
+        // Keep the recording schema independent of the explicit network rail mode.
         request.controls.rail_mode = input.rail_mode;
         ensure!(request.eye.is_finite() && request.focus.is_finite() && request.look.is_finite(), "Invalid player input");
+        // Binary float fields support non-finite bit patterns that JSON did not.
+        let controls = &input.command.controls;
+        let pressure = request.foot_pressure;
+        ensure!(request.player_mass_kg.is_finite()
+            && controls.adjust.is_finite()
+            && controls.pose.height_m.is_finite()
+            && controls.pose.held.is_none_or(|held| held.origin.is_finite() && held.rotation.is_finite())
+            && request.target.is_none_or(|hit| hit.point.is_finite() && hit.distance.is_finite())
+            && request.input.anchor.is_none_or(|basis| basis.origin.is_finite()
+                && basis.right.is_finite() && basis.up.is_finite() && basis.forward.is_finite())
+            && request.input.player_capsule.is_none_or(|capsule| capsule.center.is_finite()
+                && capsule.axis.is_finite() && capsule.radius.is_finite() && capsule.half_segment.is_finite())
+            && pressure.mass_kg.is_finite() && pressure.load_factor.is_finite() && pressure.impact_speed_m_s.is_finite(),
+            "Invalid tool or player geometry");
         request.paused = false;
         request.budget = Some(vi_sim::SimBudget::default());
         request.day_night_cycle = true;
         request.ship_fraction = None;
         request.send_rocket = false;
         request.grant_progression = false;
-        #[cfg(any(debug_assertions, test))]
-        ensure!(!request.inventory_actions.iter().any(|action| matches!(action, crate::tools::InventoryAction::Debug(_))),
-            "Debug command is not valid multiplayer input");
         Ok((input.pose, request))
     }
 
@@ -1182,9 +1444,9 @@ impl GameSession {
         entry.bytes.extend_from_slice(&data[INPUT_HEADER..]);
         if entry.bytes.len() == size {
             let entry = self.partial.remove(&(round, actor)).unwrap();
-            let wire: GameInput = serde_json::from_slice(&entry.bytes).context("Invalid network proposal")?;
+            let wire = GameInput::decode(&entry.bytes)?;
             self.check_reported_hash(actor, TickId(round), TickId(wire.confirmed_tick), entry.hash)?;
-            Self::checked_input(&entry.bytes)?;
+            Self::checked_command(wire)?;
             // This proposal can be several steps ahead of the checkpoint.
             // The hash was checked against its precise confirmed tick above.
             self.barrier.submit(TickId(round), actor, Input { previous_hash: 0, commands: vec![entry.bytes] })
@@ -1399,10 +1661,8 @@ impl GameSession {
         ensure!(self.can_submit(), "Prediction window is full");
         let round = self.local_pending.back().map_or_else(|| self.confirmed_tick.next(), |(seq, _, _)| seq.next());
         let hash = self.hash.unwrap();
-        let bytes = serde_json::to_vec(&GameInput { version: GAME_WIRE_VERSION.into(),
-            confirmed_tick: self.confirmed_tick.0, observations, rail_mode: request.controls.rail_mode,
-            command: TickCommand::from_request(request), pose })?;
-        ensure!((1..=MAX_INPUT).contains(&bytes.len()), "Game input exceeds the protocol limit");
+        let bytes = GameInput { confirmed_tick: self.confirmed_tick.0, observations, rail_mode: request.controls.rail_mode,
+            command: TickCommand::from_request(request), pose }.encode()?;
         // Predict the EXACT normalized command sent to the host, not a local
         // Toolbelt with extra unsynchronized inventory or debug state.
         let (_, normalized) = Self::checked_input(&bytes)?;

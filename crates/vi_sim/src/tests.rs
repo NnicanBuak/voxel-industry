@@ -87,23 +87,15 @@ fn hard_landing_pressure_launches_grains_from_the_loaded_foot() {
     assert!(world.set(from, sand));
     // Support the sole centre on rock; the adjacent black tread stripe presses the sand.
     let rock = world.materials().require("anorthosite").unwrap();
-    world.set(from + IVec3::Z, rock);
+    world.set(from - IVec3::X * 2, rock);
     let before = world.grain_count();
     let sim = GranularSim::new(&world);
-    let upright = [Vec3::X, Vec3::Y, Vec3::Z];
-    let feet = [
-        OrientedBox {
-            center: from.as_vec3() + Vec3::new(0.5, 5.2, 1.5),
-            axes: upright,
-            half: Vec3::new(2.0, 4.0, 3.0),
-        },
-        OrientedBox {
-            center: from.as_vec3() + Vec3::new(120.5, 5.2, 0.5),
-            axes: upright,
-            half: Vec3::new(2.0, 4.0, 3.0),
-        },
-    ];
-    let moved = sim.apply_foot_pressure(&mut world, &feet, FootPressure { mass_kg: 100.0, load_factor: 1.0, impact_speed_m_s: 4.0, feet: 3 });
+    let capsule = vi_core::OrientedCapsule {
+        center: from.as_vec3() + Vec3::new(0.5, 9.2, 1.0),
+        axis: Vec3::Y, radius: 3.0, half_segment: 5.0,
+    };
+    let moved = sim.apply_capsule_pressure(&mut world, capsule, Vec3::NEG_Z,
+        FootPressure { mass_kg: 100.0, load_factor: 1.0, impact_speed_m_s: 4.0, feet: 3 });
 
     assert_eq!(moved, 1, "only the loaded foot's grain should move");
     assert_eq!(world.get(from), AIR);
@@ -749,25 +741,26 @@ fn proximity_and_obstacles_do_not_wake_untouched_sand_but_player_contact_does() 
     let p = sky_point(&world);
     world.set_quiet(p, sand);
     let mut sim = GranularSim::new(&world);
-    let mut body = OrientedBox {
+    let mut body = vi_core::OrientedCapsule {
         center: p.as_vec3() + Vec3::new(0.5, 1.51, 0.5),
-        axes: [Vec3::X, Vec3::Y, Vec3::Z],
-        half: Vec3::splat(0.5),
+        axis: Vec3::Y,
+        radius: 0.5,
+        half_segment: 0.0,
     };
     for offset in [8.0, 0.0] {
         sim.set_simulation_area(&world, p.as_vec3() + Vec3::X * offset, 500.0);
         // Obstacles may belong to buildings: their presence must never be a trigger.
-        sim.step_with_obstacles(&mut world, &[CollisionShape::Box(body)]);
+        sim.step_with_obstacles(&mut world, &[CollisionShape::Capsule(body)]);
         assert_eq!(world.get(p), sand);
         assert_eq!(sim.stats.processed_bricks, 0);
     }
     body.center.x += 4.0;
-    sim.wake_player_contacts(&mut world, &[CollisionShape::Box(body)]);
+    sim.wake_player_contacts(&mut world, body);
     sim.step(&mut world);
     assert_eq!(world.get(p), sand, "nearby player without contact must not wake sand");
     body.center.x -= 4.0;
-    sim.wake_player_contacts(&mut world, &[CollisionShape::Box(body)]);
-    sim.step_with_obstacles(&mut world, &[CollisionShape::Box(body)]);
+    sim.wake_player_contacts(&mut world, body);
+    sim.step_with_obstacles(&mut world, &[CollisionShape::Capsule(body)]);
     assert_eq!(world.get(p), AIR, "contact across the physics skin must start falling");
     assert!(sim.stats.moves > 0);
 }

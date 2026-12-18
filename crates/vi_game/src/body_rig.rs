@@ -20,6 +20,8 @@ const RUN_REFERENCE_M_S: f32 = 3.5;
 const WALK_REFERENCE_M_S: f32 = 2.2;
 /// Below this ground speed the stride is a walk, above it a run, m/s (between walk and sprint).
 const WALK_MAX_M_S: f32 = 2.8;
+/// Prevent slope contact corrections from restarting a run at the walk/run boundary.
+const RUN_EXIT_M_S: f32 = 2.55;
 /// Length of the dig clip, seconds: a swing phase 0..1 maps onto it.
 pub(crate) const DIG_CLIP_S: f32 = 0.467;
 /// Length of a throw, seconds, and the share of it at which the object leaves the hand (the arm
@@ -132,9 +134,14 @@ pub struct RigInput {
     /// Unit view direction projected on the ground plane.
     pub heading: Vec3,
     pub up: Vec3,
-    /// Ground-plane velocity, m/s.
+    /// World-space velocity, m/s.
     pub velocity: Vec3,
     pub grounded: bool,
+    /// A short downward capsule probe sees support, even though the latest physics
+    /// substep did not classify its contact as ground. Cosmetic only.
+    pub ground_nearby: bool,
+    /// Real jump events distinguish a takeoff from upward collision deflection.
+    pub jump_count: u64,
     /// View pitch, radians, positive looking up.
     pub pitch: f32,
     pub tool: Tool,
@@ -289,6 +296,11 @@ pub struct BodyRig {
     air_time: f32,
     peak_fall: f32,
     land_left: f32,
+    /// The visual phase used for both the body and held-item visibility.
+    phase: AirPhase,
+    jump_count: u64,
+    intentional_air: bool,
+    running: bool,
     /// Direction of the dash while one is under way, kept for the sector hysteresis.
     fly_dir: Option<FlyDir>,
     /// Previous tick was the orbit view; `head_ease_left` keeps the head smoothed after a change.
@@ -372,27 +384,40 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, phase: AirPhase::Ground, jump_count: 0, intentional_air: false, running: false, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, ground_nearby: true, jump_count: 0, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 0.0,
         });
         rig.pose()
     }
 
-    pub fn airborne(&self, grounded: bool, v_up: f32, jetting: bool) -> bool {
-        air_phase(grounded, self.air_time, v_up, jetting) != AirPhase::Ground
+    pub fn airborne(&self) -> bool {
+        self.phase != AirPhase::Ground
     }
 
     pub fn update(&mut self, i: &RigInput) {
         let fall_m_s = -i.velocity.dot(i.up);
-        let was_air = self.air_time >= AIR_GRACE_S;
-        if i.grounded {
-            if was_air && self.peak_fall > LAND_MIN_FALL_M_S {
+        let was_air = self.airborne();
+        let jumped = i.jump_count != self.jump_count;
+        self.jump_count = i.jump_count;
+        if jumped || (!i.grounded && i.jetting) {
+            self.intentional_air = true;
+        } else if i.grounded {
+            self.intentional_air = false;
+        }
+        // Slope faces can push the capsule upward without reporting a ground contact.
+        // Keep the stride whenever there is actual nearby support, unless the player
+        // deliberately jumped/thrust or has already transitioned to an air pose.
+        // Do not "land" early when a genuinely airborne player approaches the floor.
+        let supported = i.grounded || (i.ground_nearby && !i.jetting
+            && !self.intentional_air && !was_air);
+        if supported {
+            if i.grounded && was_air && self.peak_fall > LAND_MIN_FALL_M_S {
                 self.land_left = LAND_S;
             }
             self.air_time = 0.0;
@@ -402,7 +427,15 @@ impl BodyRig {
             self.peak_fall = self.peak_fall.max(fall_m_s);
         }
         self.land_left = (self.land_left - i.dt).max(0.0);
-        let phase = air_phase(i.grounded, self.air_time, -fall_m_s, i.jetting);
+        let phase = if !i.grounded && (self.intentional_air || was_air) {
+            // Once airborne, speed-based grace cannot bring the rig back to ground.
+            if i.jetting { AirPhase::Fly }
+            else if fall_m_s > FALL_MIN_M_S { AirPhase::Fall }
+            else { AirPhase::Rise }
+        } else {
+            air_phase(supported, self.air_time, -fall_m_s, i.jetting)
+        };
+        self.phase = phase;
         let airborne = phase != AirPhase::Ground;
         let hands_free;
         let i = if airborne {
@@ -422,6 +455,11 @@ impl BodyRig {
         let ground = i.velocity - i.up * i.velocity.dot(i.up);
         let speed = ground.length();
         let moving = speed > MOVING_M_S;
+        if !airborne {
+            self.running = moving && speed >= if self.running { RUN_EXIT_M_S } else { WALK_MAX_M_S };
+        } else {
+            self.running = false;
+        }
         let dir = if moving { ground / speed } else { Vec3::ZERO };
 
         // Using a tool turns the torso to the view like walking forward, standing or not.
@@ -548,7 +586,7 @@ impl BodyRig {
         let fly_dir = dash_dir.unwrap_or_default();
         let landing = self.land_left > 0.0 && !moving && i.tool == Tool::Empty;
         let state = AirState { airborne, phase, landing, fly_dir, crouch: i.crouch };
-        let want = Self::choose(i, digging, moving, speed, state);
+        let want = Self::choose(i, digging, moving, self.running, state);
         if want.is_crouch() && self.main.clip.is_crouch() {
             self.main.clip = want;
         } else if want != self.main.clip {
@@ -603,7 +641,7 @@ impl BodyRig {
         };
         // The legs have a clip of their own so tool clips never freeze the stride.
         // Digging squats with the dig clip's own legs, so they follow it.
-        let ground_stride = if i.crouch && !airborne { Clip::CrouchWalk } else if !airborne && speed < WALK_MAX_M_S { Clip::Walk } else { Clip::Run };
+        let ground_stride = if i.crouch && !airborne { Clip::CrouchWalk } else if !airborne && !self.running { Clip::Walk } else { Clip::Run };
         let leg_want = if want.is_full_body() {
             want
         } else if i.crouch && !airborne && !moving {
@@ -642,12 +680,12 @@ impl BodyRig {
         }
     }
 
-    fn choose(i: &RigInput, dig: bool, moving: bool, speed: f32, air: AirState) -> Clip {
+    fn choose(i: &RigInput, dig: bool, moving: bool, running: bool, air: AirState) -> Clip {
         // Idle clips are for standing on the ground only; in the air the stride clip is held still.
         let run = (moving && !air.airborne) || air.airborne;
         let stride = if air.crouch && !air.airborne {
             Clip::CrouchWalk
-        } else if !air.airborne && speed < WALK_MAX_M_S {
+        } else if !air.airborne && !running {
             Clip::Walk
         } else {
             Clip::Run
@@ -706,7 +744,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, ground_nearby: false, jump_count: 0, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
         }
     }
 
@@ -778,6 +816,71 @@ mod tests {
             rig.update(&i);
             assert!(!matches!(rig.pose().clip, Clip::Fly | Clip::FlyFalling | Clip::FlyLeft), "left the ground");
         }
+    }
+
+    #[test]
+    fn slope_support_keeps_the_run_clock_and_held_tool_across_contact_jitter() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Z * 3.6);
+        i.tool = Tool::Vacuum;
+        rig.update(&i);
+        let mut last = rig.pose().leg_time;
+        // Long, intermittent losses of reported contact and steep upwards correction.
+        // Horizontal speed also varies around the usual run threshold.
+        for frame in 0..180 {
+            i.grounded = frame % 90 == 0;
+            i.ground_nearby = true;
+            let speed = if frame % 2 == 0 { 2.7 } else { 3.0 };
+            i.velocity = Vec3::Z * speed + Vec3::Y * 1.8;
+            rig.update(&i);
+            let pose = rig.pose();
+            assert_eq!((pose.clip, pose.leg_clip), (Clip::Run, Clip::Run));
+            assert!(!rig.airborne());
+            assert!(pose.leg_time > last, "the stride must not restart");
+            last = pose.leg_time;
+        }
+    }
+
+    #[test]
+    fn nearby_ground_does_not_hide_real_takeoff_fall_or_jet() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Z * 3.6);
+        rig.update(&i);
+        i.grounded = false;
+        i.ground_nearby = true;
+        i.jump_count += 1;
+        i.velocity += Vec3::Y * 2.1;
+        rig.update(&i);
+        assert!(rig.airborne());
+        assert_eq!(rig.pose().clip, Clip::Idle);
+        i.velocity = Vec3::Z * 3.6 - Vec3::Y;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::FlyFalling);
+        i.grounded = true;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::Run);
+        i.grounded = false;
+        i.jetting = true;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::Fly);
+    }
+
+    #[test]
+    fn a_real_drop_stays_airborne_near_the_floor_until_contact() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Z * 3.6);
+        rig.update(&i);
+        i.grounded = false;
+        i.velocity -= Vec3::Y * 4.0;
+        ticks(&mut rig, &i, 30);
+        assert_eq!(rig.pose().clip, Clip::FlyFalling);
+        i.ground_nearby = true;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::FlyFalling);
+        i.grounded = true;
+        i.velocity = Vec3::ZERO;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::Land);
     }
 
     #[test]

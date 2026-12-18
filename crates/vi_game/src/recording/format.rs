@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use vi_core::config::WorldConfig;
-use vi_core::{CollisionShape, FootPressure, OrientedBox};
+use vi_core::{FootPressure, OrientedCapsule};
 use vi_sim::SimBudget;
 use vi_world::RayHit;
 
@@ -16,7 +16,7 @@ use crate::sim_worker::{StateHashes, TickRequest};
 use crate::tools::{ControlsRecord, InventoryAction, Toolbelt, ToolInput, Tool};
 
 /// Bump on any incompatible change of the line layout.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// What the recording is for; decides which extra counters and events are written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,10 +119,9 @@ pub struct TickCommand {
     pub eye: Vec3,
     pub look: Vec3,
     pub focus: Vec3,
-    pub collision_shapes: [CollisionShape; 5],
+    pub player_capsule: OrientedCapsule,
     pub player_noclip: bool,
     pub player_mass_kg: f32,
-    pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
     pub paused: bool,
     pub capsule_landed: bool,
@@ -140,9 +139,9 @@ pub struct TickCommand {
 impl TickCommand {
     pub fn from_request(r: &TickRequest) -> Self {
         Self {
-            controls: r.controls.controls_record(), input: r.input, target: r.target, eye: r.eye, look: r.look,
-            focus: r.focus, collision_shapes: r.collision_shapes, player_noclip: r.player_noclip,
-            player_mass_kg: r.player_mass_kg, foot_shapes: r.foot_shapes, foot_pressure: r.foot_pressure,
+            controls: r.controls.controls_record(), input: ToolInput { player_capsule: None, ..r.input }, target: r.target, eye: r.eye, look: r.look,
+            focus: r.focus, player_capsule: r.player_capsule, player_noclip: r.player_noclip,
+            player_mass_kg: r.player_mass_kg, foot_pressure: r.foot_pressure,
             paused: r.paused, capsule_landed: r.capsule_landed, day_night_cycle: r.day_night_cycle,
             ship_fraction: r.ship_fraction, send_rocket: r.send_rocket, grant_progression: r.grant_progression,
             reward_toggles: r.reward_toggles.clone(), reward_pickups: r.reward_pickups.clone(),
@@ -150,11 +149,29 @@ impl TickCommand {
         }
     }
 
+    /// Reject unbounded or non-finite collision/pressure inputs before world simulation.
+    #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+    pub fn network_geometry_valid(&self) -> bool {
+        let c = self.player_capsule;
+        let pressure = self.foot_pressure;
+        c.center.is_finite() && c.axis.is_finite() && (c.axis.length_squared() - 1.0).abs() <= 0.02
+            && c.radius.is_finite() && c.radius > 0.0 && c.radius <= 10.0
+            && c.half_segment.is_finite() && (0.0..=20.0).contains(&c.half_segment)
+            && self.focus.is_finite() && c.center.distance(self.focus) <= 35.0
+            && (1.0..=1000.0).contains(&self.player_mass_kg)
+            && pressure.feet & !3 == 0 && pressure.mass_kg.is_finite()
+            && (0.0..=1000.0).contains(&pressure.mass_kg)
+            && (pressure.feet == 0 || pressure.mass_kg >= 1.0)
+            && pressure.load_factor.is_finite() && (0.0..=100.0).contains(&pressure.load_factor)
+            && pressure.impact_speed_m_s.is_finite() && (0.0..=1000.0).contains(&pressure.impact_speed_m_s)
+    }
+
     pub fn to_request(&self) -> TickRequest {
         TickRequest {
-            controls: Toolbelt::from_controls_record(&self.controls), input: self.input, target: self.target,
-            eye: self.eye, look: self.look, focus: self.focus, collision_shapes: self.collision_shapes,
-            player_noclip: self.player_noclip, player_mass_kg: self.player_mass_kg, foot_shapes: self.foot_shapes,
+            controls: Toolbelt::from_controls_record(&self.controls),
+            input: ToolInput { player_capsule: (!self.player_noclip).then_some(self.player_capsule), ..self.input }, target: self.target,
+            eye: self.eye, look: self.look, focus: self.focus, player_capsule: self.player_capsule,
+            player_noclip: self.player_noclip, player_mass_kg: self.player_mass_kg,
             foot_pressure: self.foot_pressure, paused: self.paused, capsule_landed: self.capsule_landed,
             day_night_cycle: self.day_night_cycle, ship_fraction: self.ship_fraction, send_rocket: self.send_rocket,
             grant_progression: self.grant_progression, reward_toggles: self.reward_toggles.clone(),
@@ -238,7 +255,12 @@ impl Recording {
         for (index, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             let parsed: Line = serde_json::from_str(line).with_context(|| format!("line {}", index + 1))?;
             match parsed {
-                Line::Header(h) => header = Some(*h),
+                Line::Header(h) => {
+                    if h.format != FORMAT_VERSION {
+                        bail!("recording format {} is not supported (this build reads {FORMAT_VERSION}); use its original game build", h.format);
+                    }
+                    header = Some(*h);
+                }
                 Line::Tick { n, cmd } => {
                     if n as usize != commands.len() + 1 {
                         bail!("line {}: tick {n} out of order (expected {})", index + 1, commands.len() + 1);

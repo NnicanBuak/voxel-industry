@@ -62,8 +62,7 @@ pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape
 /// Grains, sand balls and rock fragments; shared by inline and worker ticks so both give the
 /// same state. Model collision geometry is independent of terrain and never wakes granular
 /// activity.
-pub(crate) fn step_loose_matter(world: &mut VoxelWorld, machines: &MachineSystem, dt: f32,
-    _player_capsule: Option<OrientedCapsule>) -> f32 {
+pub(crate) fn step_loose_matter(world: &mut VoxelWorld, machines: &MachineSystem, dt: f32) -> f32 {
     if world.grain_count() == 0 && world.fragment_count() == 0 { return 0.0; }
     let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
     if world.fragment_count() > 0 {
@@ -81,10 +80,9 @@ pub struct TickRequest {
     pub eye: Vec3,
     pub look: Vec3,
     pub focus: Vec3,
-    pub collision_shapes: [CollisionShape; 5],
+    pub player_capsule: OrientedCapsule,
     pub player_noclip: bool,
     pub player_mass_kg: f32,
-    pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
     pub paused: bool,
     pub capsule_landed: bool,
@@ -290,11 +288,12 @@ impl AuthoritativeSim {
         );
         for &action in &request.inventory_actions { tools.apply_inventory_action(action, machines, world); }
         world.advance_flights();
-        tools.apply_tick(world, machines, request.target, request.eye, request.look, request.input, 1.0 / SIM_HZ, !request.paused);
+        let input = ToolInput { player_capsule: (!request.player_noclip).then_some(request.player_capsule), ..request.input };
+        tools.apply_tick(world, machines, request.target, request.eye, request.look, input, 1.0 / SIM_HZ, !request.paused);
         let player_impulse_m_s = if request.paused { Vec3::ZERO } else {
             let blast = if request.player_noclip { Vec3::ZERO } else {
                 crate::blast::player_impulse(
-                    &tools.blast_events, request.collision_shapes[0].center(),
+                    &tools.blast_events, request.player_capsule.center,
                     world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
                 )
             };
@@ -311,10 +310,10 @@ impl AuthoritativeSim {
             let drone_eye = request.focus + world.up_at(request.focus) * (1.5 * vi_core::units::VOXELS_PER_METRE);
             tools.step_drone(world, drone_eye, request.look, 1.0 / SIM_HZ);
             if !request.player_noclip && request.foot_pressure.feet != 0 {
-                sim.apply_foot_pressure(world, &request.foot_shapes, request.foot_pressure);
+                sim.apply_capsule_pressure(world, request.player_capsule, request.look, request.foot_pressure);
             }
             if !request.player_noclip {
-                sim.wake_player_contacts(world, &request.collision_shapes);
+                sim.wake_player_contacts(world, request.player_capsule);
             }
             configure_simulation_area(sim, world, machines, request.focus);
             let obstacles = granular_obstacles(machines);
@@ -337,7 +336,7 @@ impl AuthoritativeSim {
                 tools.message = Some(crate::meteors::strike_message(strike));
             }
             let debris_started = Instant::now();
-            let hit_energy = step_loose_matter(world, machines, 1.0 / SIM_HZ, request.input.player_capsule);
+            let hit_energy = step_loose_matter(world, machines, 1.0 / SIM_HZ);
             timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
             if hit_energy > 0.0 {
                 tools.suit_hit_count += 1;
@@ -444,7 +443,7 @@ impl AuthoritativeSim {
                     inventory.apply_inventory_action(action, machines, world);
                 }
             }
-            let mut input = request.input;
+            let mut input = ToolInput { player_capsule: (!request.player_noclip).then_some(request.player_capsule), ..request.input };
             if input.remove.is_some_and(|id| !request.target_matches(machines, ObservedObject::Machine(id))) {
                 input.remove = None;
                 input.primary = false; input.secondary = false;
@@ -454,16 +453,16 @@ impl AuthoritativeSim {
             let drone_eye = request.focus + world.up_at(request.focus) * (1.5 * vi_core::units::VOXELS_PER_METRE);
             inventory.step_drone(world, drone_eye, request.look, dt);
             if !request.player_noclip && request.foot_pressure.feet != 0 {
-                sim.apply_foot_pressure(world, &request.foot_shapes, request.foot_pressure);
+                sim.apply_capsule_pressure(world, request.player_capsule, request.look, request.foot_pressure);
             }
-            if !request.player_noclip { sim.wake_player_contacts(world, &request.collision_shapes); }
+            if !request.player_noclip { sim.wake_player_contacts(world, request.player_capsule); }
         }
         // Any accepted explosion affects each active actor, not just its owner.
         // Recoil is still produced only by that actor's own tool.
         let blasts: Vec<_> = actor_tools.values().flat_map(|inventory| inventory.blast_events.iter().copied()).collect();
         let impulses: BTreeMap<_, _> = requests.iter().map(|(actor, request)| {
             let impulse = if request.player_noclip { Vec3::ZERO } else {
-                crate::blast::player_impulse(&blasts, request.collision_shapes[0].center(),
+                crate::blast::player_impulse(&blasts, request.player_capsule.center,
                     world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg)
             };
             (*actor, impulse + actor_tools[actor].recoil_m_s)
@@ -629,7 +628,7 @@ struct NetworkPrediction {
 
 fn neutral_remote(request: &TickRequest) -> TickRequest {
     let mut r = request.clone();
-    r.input = ToolInput { anchor: r.input.anchor, player_capsule: r.input.player_capsule, ..Default::default() };
+    r.input = ToolInput { anchor: r.input.anchor, ..Default::default() };
     r.foot_pressure = FootPressure::default();
     r.inventory_actions.clear();
     r.reward_toggles.clear();
@@ -760,6 +759,38 @@ fn network_hashes(state: &AuthoritativeSim, actor_tools: &BTreeMap<u32, Toolbelt
     hashes
 }
 
+/// Wall-clock telemetry only. Keep the four phases separate to distinguish
+/// a slow network from repeated speculative simulation on a busy CPU.
+#[derive(Default)]
+struct NetworkWorkTimings {
+    count: [u32; 4],
+    total_ms: [f64; 4],
+    max_ms: [f64; 4],
+    replayed: usize,
+}
+
+impl NetworkWorkTimings {
+    fn record(&mut self, phase: usize, began: Instant) {
+        let ms = began.elapsed().as_secs_f64() * 1000.0;
+        self.count[phase] += 1;
+        self.total_ms[phase] += ms;
+        self.max_ms[phase] = self.max_ms[phase].max(ms);
+    }
+
+    fn mean(&self, phase: usize) -> f64 {
+        self.total_ms[phase] / f64::from(self.count[phase].max(1))
+    }
+
+    fn report(&self, seconds: f64) {
+        log::info!(
+            "network worker: {:.1} confirmed TPS, prediction {:.2}/{:.2}ms, canonical {:.2}/{:.2}ms, reconciliation {:.2}/{:.2}ms, hash {:.2}/{:.2}ms (mean/max), {} speculative ticks replayed",
+            f64::from(self.count[1]) / seconds,
+            self.mean(0), self.max_ms[0], self.mean(1), self.max_ms[1],
+            self.mean(2), self.max_ms[2], self.mean(3), self.max_ms[3], self.replayed,
+        );
+    }
+}
+
 impl SimWorker {
     pub fn new(
         world: VoxelWorld,
@@ -779,6 +810,8 @@ impl SimWorker {
                 let mut actor_tools = BTreeMap::<u32, Toolbelt>::new();
                 let mut actor_positions = BTreeMap::<u32, Vec3>::new();
                 let mut prediction = NetworkPrediction::default();
+                let mut network_timings = NetworkWorkTimings::default();
+                let mut network_report_since = None::<Instant>;
                 while let Ok(job) = receiver.recv() {
                     let waited = idle_since.elapsed();
                     match job {
@@ -789,20 +822,30 @@ impl SimWorker {
                             }
                         }
                         Job::Predict { sequence, actor, active_mask, request } => {
+                            let started = Instant::now();
+                            network_report_since.get_or_insert(started);
                             match prediction.predict(&state, &actor_tools, &actor_positions, sequence, actor, active_mask, *request) {
-                                Ok(result) => { if sender.send(result).is_err() { break; } }
+                                Ok(result) => {
+                                    network_timings.record(0, started);
+                                    if sender.send(result).is_err() { break; }
+                                }
                                 Err(error) => { log::error!("Prediction failed: {error:#}"); break; }
                             }
                         }
                         Job::NetworkBatch { requests, prediction: ack, reply } => {
+                            let started = Instant::now();
+                            network_report_since.get_or_insert(started);
                             let result = match state.network_round(&requests, &mut actor_tools, &mut actor_positions,
                                 waited.as_secs_f32() * 1000.0) {
                                 Ok(result) => result,
                                 Err(error) => { log::error!("network round rejected: {error:#}"); break; }
                             };
+                            network_timings.record(1, started);
                             let result = if let Some((sequence, actor)) = ack {
+                                let started = Instant::now();
+                                network_timings.replayed += prediction.pending.len().saturating_sub(1);
                                 match prediction.reconcile(&state, &actor_tools, &actor_positions, sequence, actor, &requests, result) {
-                                    Ok(result) => result,
+                                    Ok(result) => { network_timings.record(2, started); result },
                                     Err(error) => { log::error!("Reconciliation failed: {error:#}"); break; }
                                 }
                             } else { result };
@@ -810,7 +853,16 @@ impl SimWorker {
                             let hashing = Instant::now();
                             let hashes = network_hashes(&state, &actor_tools, &actor_positions);
                             log::trace!("network hash at tick {} took {:.2} ms", hashes.tick.0, hashing.elapsed().as_secs_f32() * 1000.0);
+                            network_timings.record(3, hashing);
                             let _ = reply.send(hashes);
+                            if let Some(since) = network_report_since {
+                                let elapsed = since.elapsed().as_secs_f64();
+                                if elapsed >= 2.0 {
+                                    network_timings.report(elapsed);
+                                    network_timings = NetworkWorkTimings::default();
+                                    network_report_since = Some(Instant::now());
+                                }
+                            }
                         }
                         Job::Save { eye, look, host_checkpoint, reply } => {
                             let AuthoritativeSim { world, machines, tools, meteors, .. } = &mut state;
@@ -973,7 +1025,7 @@ pub(crate) mod tests {
         assert_eq!(world.get(landing), AIR);
         world.launch_grain(landing + IVec3::Y * 4, sand, -Vec3::Y * 100.0);
         for _ in 0..8 {
-            step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, None);
+            step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ);
         }
         assert_eq!(world.grain_count(), 0);
         assert_eq!(world.get(landing), sand);
@@ -997,24 +1049,8 @@ pub(crate) mod tests {
             eye: focus,
             look: Vec3::Z,
             focus,
-            collision_shapes: [CollisionShape::Box(OrientedBox {
-                center: Vec3::ZERO,
-                axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
-                half: Vec3::ONE,
-            }); 5],
+            player_capsule: OrientedCapsule { center: Vec3::ZERO, axis: Vec3::Y, radius: 1.0, half_segment: 1.0 },
             player_noclip: false,
-            foot_shapes: [
-                OrientedBox {
-                    center: Vec3::ZERO,
-                    axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
-                    half: Vec3::ONE,
-                },
-                OrientedBox {
-                    center: Vec3::ZERO,
-                    axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
-                    half: Vec3::ONE,
-                },
-            ],
             foot_pressure: FootPressure::default(),
             paused,
             day_night_cycle: true,
@@ -1238,9 +1274,7 @@ pub(crate) mod tests {
         let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, tools.clone(), MeteorSystem::quiet(), 0).unwrap();
         let mut tick = request(center, false);
         tick.controls = tools;
-        tick.collision_shapes = [CollisionShape::Box(OrientedBox {
-            center, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
-        }); 5];
+        tick.player_capsule = OrientedCapsule { center, axis: Vec3::Y, radius: 1.0, half_segment: 1.0 };
         worker.submit(tick).unwrap();
         let result = finish(&mut worker);
         let expected = crate::blast::player_impulse(&[(charge, 100_000.0)], center, Vec3::Y, 0.1, 100.0);
@@ -1500,9 +1534,7 @@ pub(crate) mod tests {
         let mut state = AuthoritativeSim::new(world, sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0);
         let request_at = |center: Vec3| {
             let mut tick = request(center, false);
-            tick.collision_shapes = [CollisionShape::Box(OrientedBox {
-                center, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
-            }); 5];
+            tick.player_capsule = OrientedCapsule { center, axis: Vec3::Y, radius: 1.0, half_segment: 1.0 };
             tick
         };
         let left = charge - Vec3::X * 10.0;

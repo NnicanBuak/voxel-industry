@@ -391,6 +391,9 @@ fn lobby_bucket(code: &str) -> Result<CString> {
                 .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase()),
         "An EOS lobby code must be six uppercase letters or digits"
     );
-    // Older clients never drain the dedicated voice channel.
-    Ok(CString::new(format!("voxel-industry-v4-{code}"))?)
+    // Bucket prevents incompatible command schemas/rules from discovering
+    // each other's lobbies even on a Rust-only rebuild of the same version.
+    Ok(CString::new(format!("voxel-industry-v5-{}-{}-{code}",
+        crate::lobby_transfer::GAME_WIRE_VERSION,
+        vi_core::determinism::NETWORK_SIMULATION_RULES_VERSION))?)
 }

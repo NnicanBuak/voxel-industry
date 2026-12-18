@@ -76,6 +76,33 @@ fn debug_command_executes_in_game_and_survives_recording() {
 }
 
 #[test]
+fn tick_command_contains_exactly_one_capsule_and_reconstructs_tool_geometry() {
+    let mut request = command(1, glam::Vec3::new(10.0, 20.0, 30.0), None);
+    request.player_noclip = false;
+    // Even an inconsistent local ToolInput cannot add another collider to the command.
+    request.input.player_capsule = Some(vi_core::OrientedCapsule {
+        center: glam::Vec3::ZERO, ..request.player_capsule
+    });
+    let command = TickCommand::from_request(&request);
+    assert!(command.network_geometry_valid());
+    let value = serde_json::to_value(&command).unwrap();
+    assert!(value.get("player_capsule").is_some());
+    assert!(value.get("collision_shapes").is_none());
+    assert!(value.get("foot_shapes").is_none());
+    assert!(value["input"].get("player_capsule").is_none());
+    let mut decoded: TickCommand = serde_json::from_value(value).unwrap();
+    let restored = decoded.to_request();
+    assert_eq!(restored.input.player_capsule.unwrap().center, request.player_capsule.center);
+    decoded.player_noclip = true;
+    assert!(decoded.to_request().input.player_capsule.is_none());
+    decoded.player_capsule.radius = f32::INFINITY;
+    assert!(!decoded.network_geometry_valid());
+    decoded.player_capsule.radius = 1.0;
+    decoded.player_capsule.axis = glam::Vec3::ZERO;
+    assert!(!decoded.network_geometry_valid());
+}
+
+#[test]
 fn tick_commands_survive_json_and_replay_identically() {
     let direct: Vec<_> = {
         let (mut state, focus) = scenario();

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use glam::{Quat, Vec3};
-use vi_core::{CollisionShape, FootPressure, OrientedBox};
+use vi_core::{FootPressure, OrientedCapsule};
 
 use super::format::*;
 use crate::game::{Game, SIM_HZ};
@@ -76,13 +76,12 @@ impl Default for FlyoverSpec {
 }
 
 fn request(eye: Vec3, look: Vec3, tick: u64) -> TickRequest {
-    let shape = CollisionShape::Box(OrientedBox { center: eye, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE });
-    let foot = OrientedBox { center: eye, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE };
+    let capsule = OrientedCapsule { center: eye, axis: Vec3::Y, radius: 1.0, half_segment: 1.0 };
     let mut controls = Toolbelt::new();
     controls.tool = Tool::Empty;
     TickRequest {
-        controls, input: ToolInput::default(), target: None, eye, look, focus: eye, collision_shapes: [shape; 5],
-        player_noclip: true, player_mass_kg: 100.0, foot_shapes: [foot; 2], foot_pressure: FootPressure::default(),
+        controls, input: ToolInput::default(), target: None, eye, look, focus: eye, player_capsule: capsule,
+        player_noclip: true, player_mass_kg: 100.0, foot_pressure: FootPressure::default(),
         paused: false, capsule_landed: true, day_night_cycle: true, ship_fraction: None, send_rocket: false,
         grant_progression: tick == 1, reward_toggles: Vec::new(), reward_pickups: Vec::new(),
         inventory_actions: Vec::new(), network_observations: None, budget: Some(vi_sim::SimBudget::default()),

@@ -1615,8 +1615,7 @@ impl Game {
     }
 
     fn tools_hidden_in_air(&self) -> bool {
-        let v_up = self.player.velocity.dot(self.player.up(&self.world)) / VPM;
-        self.scene.avatar().rig.airborne(self.player.grounded, v_up, self.player.jetting())
+        self.scene.avatar().rig.airborne()
     }
 
     /// The portion lying on the shovel's blade, in the colour of its material.
@@ -1905,8 +1904,7 @@ impl Game {
             #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
             let (round_dt, can_submit) = (sim_dt, true);
             if self.sim_acc >= round_dt && !worker.busy() && can_submit {
-                let collision_shapes = self.player.collision_shapes(&self.world);
-                let foot_shapes = self.player.foot_colliders(&self.world);
+                let player_capsule = self.player.collider(&self.world);
                 if !self.paused { self.inventory_actions_pending.extend(rig_action); }
                 let request = TickRequest {
                     controls: self.tools.clone(),
@@ -1918,16 +1916,16 @@ impl Game {
                         secondary_pressed: self.secondary_latched,
                         carry: std::mem::take(&mut self.carry_pending),
                         anchor,
-                        player_capsule: (!self.player.noclip).then(|| self.player.collider(&self.world)),
+                        // Reconstructed from the single authoritative TickRequest capsule.
+                        player_capsule: None,
                     },
                     target: self.target,
                     eye: aim_eye,
                     look: aim_look,
                     focus: self.player.feet,
-                    collision_shapes,
+                    player_capsule,
                     player_noclip: self.player.noclip,
                     player_mass_kg: self.player.config.mass_kg,
-                    foot_shapes,
                     foot_pressure: if self.paused {
                         FootPressure::default()
                     } else {
@@ -2206,24 +2204,19 @@ impl Game {
             self.tools.step_drone(&mut self.world, drone_eye, look, 1.0 / SIM_HZ);
             let impulse = if self.player.noclip { Vec3::ZERO } else {
                 crate::blast::player_impulse(
-                    &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
+                    &self.tools.blast_events, self.player.collider(&self.world).center,
                     self.player.up(&self.world), self.world.body().voxel_m(), self.player.config.mass_kg,
                 )
             };
             self.player.apply_impulse_m_s(impulse + self.tools.recoil_m_s);
             let dt = 1.0 / SIM_HZ;
-            let collision_shapes = self.player.collision_shapes(&self.world);
-            let foot_shapes = self.player.foot_colliders(&self.world);
+            let player_capsule = self.player.collider(&self.world);
             let pressure = self.player.take_foot_pressure();
             if !self.player.noclip && pressure.feet != 0 {
-                self.sim.apply_foot_pressure(
-                    &mut self.world,
-                    &foot_shapes,
-                    pressure,
-                );
+                self.sim.apply_capsule_pressure(&mut self.world, player_capsule, look, pressure);
             }
             if !self.player.noclip {
-                self.sim.wake_player_contacts(&mut self.world, &collision_shapes);
+                self.sim.wake_player_contacts(&mut self.world, player_capsule);
             }
             configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
             let obstacles = crate::sim_worker::granular_obstacles(&self.machines);
@@ -2256,8 +2249,7 @@ impl Game {
                 self.tools.message = Some(crate::meteors::strike_message(strike));
             }
             let debris_started = Instant::now();
-            let player_capsule = (!self.player.noclip).then(|| self.player.collider(&self.world));
-            let hit_energy = crate::sim_worker::step_loose_matter(&mut self.world, &self.machines, dt, player_capsule);
+            let hit_energy = crate::sim_worker::step_loose_matter(&mut self.world, &self.machines, dt);
             timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
             if hit_energy > 0.0 {
                 self.tools.suit_hit_count += 1;
@@ -2667,11 +2659,18 @@ impl Game {
             Vec3::ZERO
         };
         let pitch = look.dot(up).clamp(-1.0, 1.0).asin();
+        // A read-only capsule support probe handles voxel slopes whose contact normals
+        // fail the physics grounded test. It is not a physics or lockstep input.
+        let ground_nearby = !self.player.grounded && !self.player.noclip && !self.player.jetting()
+            && !self.scene.avatar().rig.airborne()
+            && self.player.can_stand_at(&self.world, self.player.feet);
         self.scene.rig_mut().update(&crate::body_rig::RigInput {
             heading: look,
             up,
             velocity: self.player.velocity / VPM,
             grounded: self.player.grounded,
+            ground_nearby,
+            jump_count: self.player.jump_count,
             pitch,
             tool: self.tools.tool,
             swing,
@@ -2681,7 +2680,7 @@ impl Game {
             throw: self.tools.throw_phase(0.0),
             aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
-            crouch: self.player.is_crouching() && self.player.grounded,
+            crouch: self.player.is_crouching(),
             pouring: self.tools.tool == Tool::Shovel && self.tools.blowing(),
             carrying: self.tools.tool == Tool::Shovel && self.tools.shovel_loaded(),
             aim_look,

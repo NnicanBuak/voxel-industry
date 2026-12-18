@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use glam::Vec3;
 use vi_core::units::WORLD_VOXEL_SIZE_M;
-use vi_core::{FootPressure, MaterialState, OrientedBox, AIR};
+use vi_core::{FootPressure, MaterialState, OrientedCapsule, AIR};
 use vi_world::VoxelWorld;
 
 // Black pixels of the boot tread, one pixel per world voxel; assets/footprint.mask is the source of truth.
@@ -14,7 +14,35 @@ const EDGE: usize = 4;
 /// Pixel-centre offset that puts the mask centre under the sole centre.
 const CENTER: f32 = (EDGE as f32 - 1.0) * 0.5;
 
-pub(super) fn stamp(world: &mut VoxelWorld, feet: &[OrientedBox; 2], pressure: FootPressure) -> u32 {
+/// Sole samples have no volume or collision behavior: they are purely the tread pattern
+/// under the bottom of the one authoritative capsule, aligned to the tangent heading.
+#[derive(Clone, Copy)]
+struct TreadContact {
+    sole: Vec3,
+    axes: [Vec3; 3],
+}
+
+fn capsule_treads(capsule: OrientedCapsule, look: Vec3) -> [TreadContact; 2] {
+    let up = capsule.axis.normalize_or(Vec3::Y);
+    let tangent = look - up * look.dot(up);
+    let heading = if tangent.length_squared() > 1e-8 { tangent.normalize() } else { up.any_orthonormal_vector() };
+    let right = heading.cross(up).normalize_or_zero();
+    let axes = [right, up, right.cross(up)];
+    let bottom = capsule.center - up * (capsule.radius + capsule.half_segment);
+    let lateral = (0.16 / WORLD_VOXEL_SIZE_M).min(capsule.radius * 0.55);
+    let forward = (0.05 / WORLD_VOXEL_SIZE_M).min(capsule.radius * 0.2);
+    [-1.0, 1.0].map(|side| TreadContact { sole: bottom + right * (side * lateral) + heading * forward, axes })
+}
+
+pub(super) fn stamp_capsule(world: &mut VoxelWorld, capsule: OrientedCapsule, look: Vec3, pressure: FootPressure) -> u32 {
+    if !capsule.center.is_finite() || !capsule.axis.is_finite() || !capsule.radius.is_finite()
+        || !capsule.half_segment.is_finite() || capsule.radius <= 0.0 || capsule.half_segment < 0.0 {
+        return 0;
+    }
+    stamp(world, &capsule_treads(capsule, look), pressure)
+}
+
+fn stamp(world: &mut VoxelWorld, feet: &[TreadContact; 2], pressure: FootPressure) -> u32 {
     let area = TREAD.bytes().filter(|&p| p == b'#').count() as f32 * WORLD_VOXEL_SIZE_M.powi(2);
     let mut seen = HashSet::new();
     let mut ejecta = Vec::new();
@@ -25,11 +53,11 @@ pub(super) fn stamp(world: &mut VoxelWorld, feet: &[OrientedBox; 2], pressure: F
             continue;
         }
         let up = foot.axes[1];
-        let sole = foot.center - up * foot.half.y;
+        let sole = foot.sole;
         let Some(response) = pressure.soil_response(world.gravity_at(sole).length(), area, WORLD_VOXEL_SIZE_M) else {
             continue;
         };
-        // Contact belongs to the fixed boot, not to a large square floating over nearby ground.
+        // A footprint sample must have actual nearby terrain support, not floating tread pixels.
         let touching = (0..=6).any(|i| {
             let cell = (sole + up * (0.5 - i as f32 * 0.5)).floor().as_ivec3();
             world.in_bounds(cell) && world.get(cell) != AIR
@@ -101,11 +129,11 @@ mod tests {
         FootPressure { mass_kg: 100.0, load_factor: 1.0, impact_speed_m_s: (load_factor - 1.0).max(0.0) * (4.0 / 7.0), feet: 3 }
     }
 
-    fn pad() -> (VoxelWorld, IVec3, u8, [OrientedBox; 2]) {
+    fn pad() -> (VoxelWorld, IVec3, u8, [TreadContact; 2]) {
         pad_at_radius(96)
     }
 
-    fn pad_at_radius(radius: u32) -> (VoxelWorld, IVec3, u8, [OrientedBox; 2]) {
+    fn pad_at_radius(radius: u32) -> (VoxelWorld, IVec3, u8, [TreadContact; 2]) {
         let mut world = small_world(radius);
         let sand = world.materials().require("anorthosite_sand").unwrap();
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 12.0)).floor().as_ivec3();
@@ -116,13 +144,24 @@ mod tests {
                 }
             }
         }
-        let foot = OrientedBox {
-            center: base.as_vec3() + Vec3::new(0.0, 3.0, 0.0),
+        let foot = TreadContact {
+            sole: base.as_vec3() + Vec3::Y,
             axes: [Vec3::X, Vec3::Y, Vec3::Z],
-            half: Vec3::new(3.4, 2.0, 4.6),
         };
         // Coincident contacts also verify that overlap never doubles the excavation depth.
         (world, base, sand, [foot; 2])
+    }
+
+    #[test]
+    fn actual_capsule_pressure_is_grounded_and_conserves_material() {
+        let (mut world, base, _, _) = pad();
+        let capsule = OrientedCapsule { center: base.as_vec3() + Vec3::Y * 9.0, axis: Vec3::Y, radius: 3.0, half_segment: 5.0 };
+        let airborne = OrientedCapsule { center: capsule.center + Vec3::Y * 12.0, ..capsule };
+        assert_eq!(stamp_capsule(&mut world, airborne, Vec3::NEG_Z, load(4.0)), 0);
+        let moved = stamp_capsule(&mut world, capsule, Vec3::NEG_Z, load(4.0));
+        assert!(moved > 0);
+        assert_eq!(world.grain_count(), moved as usize);
+        assert_eq!(world.debris_stats().lost, 0);
     }
 
     #[test]
@@ -147,11 +186,11 @@ mod tests {
     fn contact_is_required_and_buildings_are_protected() {
         let (mut world, base, sand, mut feet) = pad();
         for foot in &mut feet {
-            foot.center += Vec3::Y * 12.0;
+            foot.sole += Vec3::Y * 12.0;
         }
         assert_eq!(stamp(&mut world, &feet, load(50.0)), 0, "airborne boots cannot excavate");
         for foot in &mut feet {
-            foot.center -= Vec3::Y * 12.0;
+            foot.sole -= Vec3::Y * 12.0;
         }
         let machine = world.materials().require("machine_hull").unwrap();
         let protected = base + IVec3::new(-2, 0, -2);
@@ -186,7 +225,7 @@ mod tests {
     #[test]
     fn only_the_selected_sole_applies_pressure_and_rock_stays_intact() {
         let (mut world, base, sand, mut feet) = pad();
-        feet[1].center += Vec3::X * 4.0;
+        feet[1].sole += Vec3::X * 4.0;
         let rock = world.materials().require("anorthosite").unwrap();
         let rock_cell = base + IVec3::new(5, 0, -2);
         world.set(rock_cell, rock);
@@ -204,7 +243,7 @@ mod tests {
             let (mut world, _, _, feet) = pad();
             let pressure = FootPressure { mass_kg: 100.0, load_factor: 1.0, impact_speed_m_s: speed, feet: 3 };
             let area = TREAD.bytes().filter(|&p| p == b'#').count() as f32 * WORLD_VOXEL_SIZE_M.powi(2);
-            let response = pressure.soil_response(world.gravity_at(feet[0].center - feet[0].axes[1] * feet[0].half.y).length(), area, WORLD_VOXEL_SIZE_M).unwrap();
+            let response = pressure.soil_response(world.gravity_at(feet[0].sole).length(), area, WORLD_VOXEL_SIZE_M).unwrap();
             let count = stamp(&mut world, &feet, pressure);
             let (mass, energy, momentum) = world.debris_kinetics();
             let mean_speed = momentum / mass;

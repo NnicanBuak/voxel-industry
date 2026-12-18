@@ -298,6 +298,8 @@ pub struct ToolInput {
     pub anchor: Option<Basis>,
     /// The single player movement capsule for initial ejected-sphere placement.
     /// `None` means the player has no physical collider (flight mode or scripted tool use).
+    /// TickCommand carries the authoritative capsule once, not as duplicate tool input.
+    #[serde(skip)]
     pub player_capsule: Option<OrientedCapsule>,
 }
 
