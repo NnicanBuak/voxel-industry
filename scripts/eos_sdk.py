@@ -1,15 +1,19 @@
 """Resolve a pinned official desktop EOS C SDK without putting the SDK in Git."""
 import hashlib
+import http.client
+import http.cookiejar
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import urllib.request
 import zipfile
 
 VERSION = "1.20.1.3"
 URL = "https://onlineservices.epicgames.com/api/cosmos/sdk/download?archive_id=969&archive_type=sdk"
+ARCHIVE_SIZE = 552856322
 ARCHIVE_SHA256 = "5f9a3ca3614ea574debf7fa6f150ec38b48a899d91450d6c757c7b51137f2f5b"
 RUNTIMES = {
     "x86_64-pc-windows-msvc": "EOSSDK-Win64-Shipping.dll",
@@ -35,18 +39,33 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def validate_sdk(sdk, target):
-    """Match headers and the exact binary used in this distribution."""
-    name = RUNTIMES[target]
+def sdk_problem(sdk, target):
+    """Report the exact reason an installed SDK cannot be used."""
+    runtime = RUNTIMES[target]
+    version_header = sdk / "Include/eos_version.h"
+    for path in (sdk / "Include/eos_sdk.h", version_header, sdk / "Bin" / runtime):
+        if not path.is_file():
+            return f"missing {path.relative_to(sdk)}"
     try:
-        version_header = (sdk / "Include/eos_version.h").read_text()
-        version = ".".join(re.search(rf"^#define EOS_{part}_VERSION\s+(\d+)", version_header, re.M)[1]
+        header = version_header.read_text()
+        version = ".".join(re.search(rf"^#define EOS_{part}_VERSION\s+(\d+)", header, re.M)[1]
                            for part in ("MAJOR", "MINOR", "PATCH", "HOTFIX"))
-        return (version == VERSION and (sdk / "Include/eos_sdk.h").is_file()
-                and sha256(sdk / "Bin" / name) == RUNTIME_SHA256[name]
-                and (target != "x86_64-pc-windows-msvc" or (sdk / "Lib" / IMPORT_LIB).is_file()))
     except (OSError, TypeError, UnicodeError):
-        return False
+        return "invalid Include/eos_version.h"
+    if version != VERSION:
+        return f"header version {version}, expected {VERSION}"
+    try:
+        if sha256(sdk / "Bin" / runtime) != RUNTIME_SHA256[runtime]:
+            return f"{runtime} SHA-256 differs from the official {VERSION} binary"
+    except OSError as error:
+        return f"cannot read {runtime}: {error}"
+    if target == "x86_64-pc-windows-msvc" and not (sdk / "Lib" / IMPORT_LIB).is_file():
+        return f"missing Lib/{IMPORT_LIB}"
+    return None
+
+
+def validate_sdk(sdk, target):
+    return sdk_problem(sdk, target) is None
 
 
 def install_archive(archive, destination):
@@ -81,37 +100,106 @@ def install_archive(archive, destination):
         shutil.move(str(staging), str(destination))
 
 
+def local_archive():
+    """Find an explicitly selected or already downloaded official SDK ZIP."""
+    configured = os.environ.get("VI_EOS_SDK_ARCHIVE")
+    if configured:
+        candidate = Path(configured).expanduser().resolve()
+        if not candidate.is_file():
+            raise SystemExit(f"VI_EOS_SDK_ARCHIVE file not found: {candidate}")
+        return candidate
+    downloads = Path.home() / "Downloads"
+    try:
+        candidates = sorted(downloads.glob("*.zip"))
+    except OSError:
+        return None
+    # Limit discovery to plausible SDK names and accept only the pinned digest.
+    for candidate in candidates:
+        name = candidate.name.lower()
+        if "eos" in name and ("sdk" in name or VERSION in name):
+            try:
+                if candidate.stat().st_size == ARCHIVE_SIZE and sha256(candidate) == ARCHIVE_SHA256:
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def download_archive(archive):
+    """Use normal HTTPS redirects/cookies; fall back to curl if urllib fails."""
+    errors = []
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        request = urllib.request.Request(URL, headers={"User-Agent": "Voxel-Industry-Build/1"})
+        with opener.open(request, timeout=120) as source, archive.open("wb") as output:
+            shutil.copyfileobj(source, output)
+        if sha256(archive) == ARCHIVE_SHA256:
+            return
+        errors.append("downloaded response did not match the official ZIP SHA-256")
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        errors.append(str(error))
+    curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
+    if curl:
+        print("EOS download failed via Python; retrying with curl.", flush=True)
+        try:
+            subprocess.run([curl, "--fail", "--location", "--max-redirs", "10",
+                            "--proto", "=https", "--proto-redir", "=https",
+                            "--connect-timeout", "30", "--max-time", "900",
+                            "--cookie", "", "--output", str(archive), URL], check=True)
+            if sha256(archive) == ARCHIVE_SHA256:
+                return
+            errors.append("curl response did not match the official ZIP SHA-256")
+        except (OSError, subprocess.CalledProcessError) as error:
+            errors.append(f"curl failed: {error}")
+    raise SystemExit(f"Unable to download official EOS SDK {VERSION}: " + "; ".join(errors)
+                     + ". Download the C SDK from https://onlineservices.epicgames.com/sdk "
+                     "and set VI_EOS_SDK_ARCHIVE to the original ZIP, or VI_EOS_SDK to its extracted SDK folder.")
+
+
 def resolve_sdk(root, target):
     if target not in RUNTIMES:
         raise SystemExit(f"EOS distribution is not supported for {target}.")
-    configured = os.environ.get("VI_EOS_SDK")
-    if configured:
-        sdk = Path(configured).expanduser().resolve()
-        if not validate_sdk(sdk, target):
-            raise SystemExit(f"VI_EOS_SDK at {sdk} is incomplete or does not match EOS {VERSION}; "
-                             "unset VI_EOS_SDK to install the pinned SDK automatically.")
-        return sdk
     cache = root / "target" / "eos-sdk" / VERSION / "SDK"
+    configured = os.environ.get("VI_EOS_SDK")
+    explicit_archive = os.environ.get("VI_EOS_SDK_ARCHIVE")
+    if configured and not explicit_archive:
+        sdk = Path(configured).expanduser().resolve()
+        # A ZIP extraction root commonly contains the SDK directory itself.
+        if not (sdk / "Include/eos_sdk.h").is_file() and (sdk / "SDK/Include/eos_sdk.h").is_file():
+            sdk = sdk / "SDK"
+        problem = sdk_problem(sdk, target)
+        if problem:
+            raise SystemExit(f"VI_EOS_SDK at {sdk} is unsuitable for {target}: {problem}. "
+                             f"Select the extracted EOS {VERSION} SDK folder or set VI_EOS_SDK_ARCHIVE to its official ZIP.")
+        notice_path(sdk)
+        return sdk
     if validate_sdk(cache, target) and (cache / NOTICE).is_file():
         return cache
-    # Prefer the exact SDK the developer already installed. WSL uses the same
-    # Windows path through the mount. Use the official archive if not present.
-    for candidate in (Path(r"C:\EOS\SDK"), Path("/mnt/c/EOS/SDK"), Path.home() / "EOS" / "SDK"):
-        if validate_sdk(candidate, target) and ((candidate / NOTICE).is_file() or
-                                                (candidate.parent / "ThirdPartyNotices" / NOTICE).is_file()):
-            return candidate.resolve()
+    if not explicit_archive:
+        # Prefer the exact SDK the developer already installed.
+        for candidate in (Path(r"C:\EOS\SDK"), Path("/mnt/c/EOS/SDK"), Path.home() / "EOS" / "SDK"):
+            if validate_sdk(candidate, target):
+                try:
+                    notice_path(candidate)
+                except SystemExit:
+                    continue
+                return candidate.resolve()
+    archive = local_archive()
+    if archive:
+        print(f"Installing pinned EOS C SDK {VERSION} from local ZIP: {archive}", flush=True)
+        install_archive(archive, cache)
+        return cache
     cache.parent.mkdir(parents=True, exist_ok=True)
     print(f"Downloading official EOS C SDK {VERSION} (one-time, desktop targets).", flush=True)
     try:
         with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
             archive = Path(tmp) / "eos.zip"
-            request = urllib.request.Request(URL, headers={"User-Agent": "Voxel-Industry-Build/1"})
-            with urllib.request.urlopen(request, timeout=120) as source, archive.open("wb") as output:
-                shutil.copyfileobj(source, output)
+            download_archive(archive)
             install_archive(archive, cache)
     except (OSError, zipfile.BadZipFile) as error:
         raise SystemExit(f"Unable to install EOS SDK {VERSION}: {error}. "
-                         "Download the matching C SDK from Epic and set VI_EOS_SDK.") from None
+                         "Set VI_EOS_SDK_ARCHIVE to the original official ZIP or VI_EOS_SDK to the extracted SDK folder.") from None
     return cache
 
 
@@ -122,7 +210,8 @@ def require_credentials():
 
 
 def notice_path(sdk):
-    for path in (sdk / NOTICE, sdk.parent / "ThirdPartyNotices" / NOTICE):
+    for path in (sdk / NOTICE, sdk.parent / "ThirdPartyNotices" / NOTICE,
+                 sdk / "ThirdPartyNotices" / NOTICE, sdk.parent / NOTICE):
         if path.is_file():
             return path
     raise SystemExit(f"EOS third-party notice missing in {sdk}; use the official SDK archive.")

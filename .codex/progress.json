@@ -1431,6 +1431,41 @@
           ]
         }
       ]
+    },
+    {
+      "id": "EOS-DOWNLOAD-RECOVERY",
+      "goal": "Recover EOS SDK provisioning from HTTP redirect failures and reuse the exact official local SDK/ZIP.",
+      "scope_change": "User encountered redirect loop while downloading; supplied existing D:\\EOS\\EOS-1.20.1.3\\SDK. Keep pinned archive and runtime integrity checks; do not publish SDK in Git.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Official download and local ZIP installation verified in cloud, but Epic redirect behavior on user network is not reproduced there. User has a matching extracted D:\\EOS\\EOS-1.20.1.3\\SDK and original license notice was provided privately; subsequent Windows/WSL build not yet verified.",
+      "criteria": [
+        {
+          "id": "RECOVER",
+          "requirement": "Use a matching configured local SDK or official pinned ZIP without network; preserve WSL path translation and provide actionable errors.",
+          "status": "passed",
+          "evidence": [
+            "Explicit VI_EOS_SDK accepts SDK root or extraction parent and diagnoses exact missing path, header version or runtime digest. VI_EOS_SDK_ARCHIVE or matching original ZIP in Downloads bypasses network; WSLENV forwards configured paths. Official archive local installation via python scripts/package.py --prepare-eos (even with stale VI_EOS_SDK) succeeded and all four runtime digests verified; parent extraction root also validated."
+          ]
+        },
+        {
+          "id": "DOWNLOAD",
+          "requirement": "Handle official HTTP redirects with cookie-aware client and bounded curl fallback; verify exact archive before extracting; fail closed.",
+          "status": "passed",
+          "evidence": [
+            "Cookie-aware urllib opener, bounded HTTPS curl fallback, exact SHA256 checked before install. Real official curl download with 10 redirect cap, cookie engine succeeded, SHA256 5f9a3ca3614ea574debf7fa6f150ec38b48a899d91450d6c757c7b51137f2f5b; mocked HTTP 302 loop invokes fallback and rejects mismatched content. Existing SDK is never deleted."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Test ZIP import, fallback and bad hash rejection; do not claim remote user connectivity fixed.",
+          "status": "pending",
+          "evidence": [
+            "66 Python tests passed, including mocked HTTP 302 and fallback hash rejection, pinned local import and SDK parent path, Downloads exact match, WSL path inheritance. Actual user Windows/WSL build still pending. Code map and git diff check passed."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

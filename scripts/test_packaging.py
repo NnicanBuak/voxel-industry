@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+import urllib.error
 from unittest.mock import call, patch
 
 import package
@@ -511,13 +512,14 @@ class PackagingTests(unittest.TestCase):
     def test_wsl_propagates_only_requested_eos_variables(self):
         with patch.dict(os.environ, {"WSLENV": "OTHER/p",
                         "VI_EOS_SDK": r"C:\EOS\SDK",
+                        "VI_EOS_SDK_ARCHIVE": r"D:\EOS\EOS-SDK.zip",
                         "VI_EOS_CLIENT_ID": "fixture",
                         "VI_EOS_CLIENT_SECRET": "fixture"}, clear=True):
             build_all.propagate_wsl_eos_environment()
             build_all.propagate_wsl_eos_environment()
             entries = os.environ["WSLENV"].split(":")
-            self.assertEqual(set(entries), {"OTHER/p", "VI_EOS_SDK/p", "VI_EOS_CLIENT_ID", "VI_EOS_CLIENT_SECRET"})
-            self.assertEqual(len(entries), 4)
+            self.assertEqual(set(entries), {"OTHER/p", "VI_EOS_SDK/p", "VI_EOS_SDK_ARCHIVE/p", "VI_EOS_CLIENT_ID", "VI_EOS_CLIENT_SECRET"})
+            self.assertEqual(len(entries), 5)
 
     def test_target_os_controls_filename_and_suffix(self):
         self.assertEqual(package.target_platform("x86_64-unknown-linux-gnu"), ("linux-x64", ""))
@@ -760,16 +762,65 @@ class EosSdkTests(unittest.TestCase):
             hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in eos_sdk.RUNTIME_SHA256}
             with patch.object(eos_sdk, "ARCHIVE_SHA256", eos_sdk.sha256(archive)), \
                     patch.dict(eos_sdk.RUNTIME_SHA256, hashes, clear=True):
-                destination = root / "cache/SDK"
-                eos_sdk.install_archive(archive, destination)
+                with patch.dict(os.environ, {"VI_EOS_SDK": str(root / "obsolete"),
+                                             "VI_EOS_SDK_ARCHIVE": str(archive)}, clear=True), \
+                        patch.object(eos_sdk, "download_archive") as download:
+                    destination = eos_sdk.resolve_sdk(root, "x86_64-pc-windows-msvc")
+                    self.assertEqual(destination, root / "target/eos-sdk" / eos_sdk.VERSION / "SDK")
+                    self.assertEqual(eos_sdk.resolve_sdk(root, "aarch64-apple-darwin"), destination)
+                    download.assert_not_called()
+                with patch.dict(os.environ, {"VI_EOS_SDK": str(destination.parent)}, clear=True), \
+                        patch.object(eos_sdk, "download_archive") as download:
+                    self.assertEqual(eos_sdk.resolve_sdk(root, "x86_64-unknown-linux-gnu"), destination)
+                    download.assert_not_called()
                 self.assertTrue(all(eos_sdk.validate_sdk(destination, target) for target in eos_sdk.RUNTIMES))
                 self.assertFalse((destination / "Samples").exists())
                 self.assertEqual(eos_sdk.notice_path(destination).read_text(), "notice")
                 (destination / "Bin" / package.EOS_PACKAGES["linux-x64"]).write_bytes(b"tamper")
                 self.assertFalse(eos_sdk.validate_sdk(destination, "x86_64-unknown-linux-gnu"))
+                self.assertIn("SHA-256 differs", eos_sdk.sdk_problem(destination, "x86_64-unknown-linux-gnu"))
                 archive.write_bytes(b"tamper")
                 with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
                     eos_sdk.install_archive(archive, destination)
+
+    def test_redirect_failure_falls_back_to_curl_and_verifies_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "download.zip"
+            data = b"official pinned fixture"
+            def curl(*args, **kwargs):
+                command = args[0]
+                self.assertIn("--location", command)
+                self.assertIn("--max-redirs", command)
+                self.assertEqual(command[-1], eos_sdk.URL)
+                archive.write_bytes(data)
+            with patch.object(eos_sdk.urllib.request, "build_opener") as opener, \
+                    patch.object(eos_sdk.shutil, "which", return_value="curl"), \
+                    patch.object(eos_sdk.subprocess, "run", side_effect=curl) as run, \
+                    patch.object(eos_sdk, "ARCHIVE_SHA256", hashlib.sha256(data).hexdigest()):
+                opener.return_value.open.side_effect = urllib.error.HTTPError(eos_sdk.URL, 302, "redirect loop", {}, None)
+                eos_sdk.download_archive(archive)
+                self.assertEqual(archive.read_bytes(), data)
+                run.assert_called_once()
+                archive.unlink()
+                with patch.object(eos_sdk, "ARCHIVE_SHA256", "0" * 64):
+                    with self.assertRaisesRegex(SystemExit, "did not match the official ZIP SHA-256"):
+                        eos_sdk.download_archive(archive)
+
+    def test_local_downloads_only_accept_pinned_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "Downloads"
+            downloads.mkdir()
+            wrong = downloads / "EOS-SDK-old.zip"
+            wrong.write_bytes(b"wrong")
+            correct = downloads / "EOS-SDK-1.20.1.3.zip"
+            correct.write_bytes(b"right")
+            with patch.dict(os.environ, {}, clear=True), patch.object(Path, "home", return_value=root), \
+                    patch.object(eos_sdk, "ARCHIVE_SIZE", 5), \
+                    patch.object(eos_sdk, "ARCHIVE_SHA256", eos_sdk.sha256(correct)):
+                self.assertEqual(eos_sdk.local_archive(), correct)
+                correct.unlink()
+                self.assertIsNone(eos_sdk.local_archive())
 
     def test_credentials_fail_before_remote_compilation(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(build_all, "capture") as capture:

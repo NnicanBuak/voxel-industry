@@ -268,8 +268,9 @@ def propagate_wsl_eos_environment():
     # WSL only inherits explicitly listed variables from Windows. Do not copy
     # credentials into command arguments, workflow inputs, or temporary files.
     selected = {name: name for name in eos_sdk.CREDENTIALS if name in os.environ}
-    if os.environ.get("VI_EOS_SDK"):
-        selected["VI_EOS_SDK"] = "VI_EOS_SDK/p"
+    for path_var in ("VI_EOS_SDK", "VI_EOS_SDK_ARCHIVE"):
+        if os.environ.get(path_var):
+            selected[path_var] = path_var + "/p"
     entries = [part for part in os.environ.get("WSLENV", "").split(":")
                if part and part.split("/")[0] not in selected]
     entries.extend(selected.values())
