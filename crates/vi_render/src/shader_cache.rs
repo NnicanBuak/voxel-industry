@@ -1,5 +1,5 @@
 //! Device-level pipeline registry and persistent driver cache.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -84,8 +84,198 @@ fn report_warning(message: String) {
     }
 }
 
+// The crash journal describes interrupted driver calls, not inferred cache hits. A native
+// exception cannot unwind Rust; after restart its unclosed entry is our recovery signal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecoveryMode {
+    #[default]
+    Normal,
+    Serial,
+    IsolatedCache,
+    NoCache,
+    FastWorld,
+    Exhausted,
+}
+impl RecoveryMode {
+    fn after_interruption(self, active: &BTreeMap<u64, String>) -> Self {
+        match self {
+            Self::Normal => Self::Serial,
+            Self::Serial => Self::IsolatedCache,
+            Self::IsolatedCache => Self::NoCache,
+            Self::NoCache if active.values().any(|label| label.starts_with("full world pass [")) => Self::FastWorld,
+            Self::NoCache | Self::FastWorld | Self::Exhausted => Self::Exhausted,
+        }
+    }
+    fn serial(self) -> bool { self != Self::Normal }
+    fn no_cache(self) -> bool { matches!(self, Self::NoCache | Self::FastWorld | Self::Exhausted) }
+    fn description(self) -> &'static str {
+        match self {
+            Self::Normal => "normal compilation",
+            Self::Serial => "serialized pipeline compilation",
+            Self::IsolatedCache => "serialized compilation with a separate driver cache",
+            Self::NoCache => "serialized compilation without a wgpu pipeline cache",
+            Self::FastWorld => "compatibility mode: fast world shader, no wgpu pipeline cache",
+            Self::Exhausted => "all automatic compilation retries exhausted",
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RecoveryState {
+    mode: RecoveryMode,
+    active: BTreeMap<u64, String>,
+    #[serde(default)]
+    last_interrupted: Vec<String>,
+}
+struct RecoveryJournal {
+    path: PathBuf,
+    // OS releases this lock on process exit, including native driver exceptions.
+    _lock: std::fs::File,
+    state: Mutex<RecoveryState>,
+    sequence: AtomicU64,
+}
+
+impl RecoveryJournal {
+    fn read(path: &std::path::Path) -> RecoveryState {
+        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    fn open(path: PathBuf, reset: bool, seed: Option<RecoveryMode>) -> io::Result<(Self, bool)> {
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.try_lock().map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let initial = !reset && !path.exists();
+        let mut state = if reset { RecoveryState::default() } else { Self::read(&path) };
+        if initial {
+            if let Some(mode) = seed {
+                state.mode = mode;
+                log::warn!("shader recovery: previous diagnostic log shows a native compiler crash; starting with {mode:?}");
+            }
+        }
+        let mut fresh_isolated = initial && state.mode == RecoveryMode::IsolatedCache;
+        if !state.active.is_empty() {
+            let previous = state.mode;
+            state.mode = previous.after_interruption(&state.active);
+            fresh_isolated = state.mode == RecoveryMode::IsolatedCache && previous != state.mode;
+            state.last_interrupted = std::mem::take(&mut state.active).into_values().collect();
+            log::warn!("shader recovery: interrupted driver call(s): {:?}; {:?} -> {:?}",
+                state.last_interrupted, previous, state.mode);
+        }
+        let journal = Self { path, _lock: lock, state: Mutex::new(state), sequence: AtomicU64::new(0) };
+        {
+            let state = journal.state.lock().unwrap_or_else(|e| e.into_inner());
+            journal.persist(&state)?;
+        }
+        Ok((journal, fresh_isolated))
+    }
+
+    fn persist(&self, state: &RecoveryState) -> io::Result<()> {
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let temp = self.path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+        let result = (|| {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            serde_json::to_writer(&mut file, state).map_err(io::Error::other)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temp, &self.path)
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(temp); }
+        result
+    }
+
+    fn begin(&self, label: &str) -> u64 {
+        let token = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.insert(token, label.to_owned());
+        if let Err(error) = self.persist(&state) { log::warn!("shader recovery journal write failed: {error}"); }
+        token
+    }
+
+    fn finish(&self, token: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.remove(&token);
+        if let Err(error) = self.persist(&state) { log::warn!("shader recovery journal write failed: {error}"); }
+    }
+}
+
+static ACTIVE_RECOVERY: Mutex<Option<Arc<RecoveryJournal>>> = Mutex::new(None);
+static FAST_WORLD_RECOVERY: AtomicBool = AtomicBool::new(false);
+static PREVIOUS_COMPILER_CRASH: OnceLock<(String, RecoveryMode)> = OnceLock::new();
+
+pub(crate) fn use_fast_world_recovery() -> bool { FAST_WORLD_RECOVERY.load(Ordering::Acquire) }
+
+/// Seed recovery for an older executable that crashed before the journal existed.
+/// Only use explicit native Vulkan compiler exceptions in the startup worker.
+pub fn seed_previous_shader_crash(log: &str) {
+    if !log.lines().any(|line| line.contains("GPU: ") && line.ends_with("(Vulkan)")) { return; }
+    let Some((_, exception)) = log.rsplit_once("=== NATIVE EXCEPTION") else { return };
+    let compiler = exception.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("faulting module:") && (line.contains("nvgpucomp64.dll") || line.contains("igvk64.dll") || line.contains("igc-default64.dll"))
+    });
+    if !compiler || !exception.lines().any(|line| line.contains("(precompile-pipelines)")) { return; }
+    let Some(gpu) = log.lines().rev().find_map(|line| line.split_once("GPU details: ").map(|(_, details)| details.to_owned())) else { return };
+    let serial = log.lines().rev().find_map(|line| line.split_once("pipeline creation serialized across threads: ").map(|(_, value)| value.trim() == "true")).unwrap_or(false);
+    let mode = if serial { RecoveryMode::IsolatedCache } else { RecoveryMode::Serial };
+    let _ = PREVIOUS_COMPILER_CRASH.set((gpu, mode));
+}
+
+struct RecoveryAttempt { journal: Arc<RecoveryJournal>, token: u64 }
+impl RecoveryAttempt {
+    fn begin(label: &str) -> Option<Self> {
+        let journal = ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let token = journal.begin(label);
+        Some(Self { journal, token })
+    }
+}
+impl Drop for RecoveryAttempt {
+    fn drop(&mut self) { self.journal.finish(self.token); }
+}
+
+struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool }
+
+fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) -> RecoveryPlan {
+    *ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    FAST_WORLD_RECOVERY.store(false, Ordering::Release);
+    let normal = RecoveryPlan { mode: RecoveryMode::Normal, fingerprint: String::new(), fresh_isolated: false };
+    if !cfg!(target_os = "windows") || cfg!(test) || info.backend != wgpu::Backend::Vulkan || CACHE_PROFILE.get().is_some() {
+        return normal;
+    }
+    let Some(path) = path else { return normal };
+    // A changed adapter/driver/source contract gets a clean strategy. The primary cache is
+    // deliberately NOT deleted or renamed when attempting another compilation strategy.
+    let adapter = format!("{:?} {:04x}:{:04x} {} / {} / {}", info.backend, info.vendor, info.device, info.name, info.driver, info.driver_info);
+    let source = provenance::Provenance::current(&[0; 32], adapter, "startup-recovery-v1".into());
+    let Ok(bytes) = provenance::serialize(&source) else { return normal };
+    let fingerprint: String = cache_digest(&bytes).iter().take(12).map(|byte| format!("{byte:02x}")).collect();
+    let journal_path = path.with_extension(format!("retry-state-{fingerprint}.json"));
+    let reset = std::env::var("VI_SHADER_RECOVERY_RESET").is_ok_and(|value| value == "1");
+    let details = format!("type={:?}; vendor=0x{:04x}; device=0x{:04x}; driver={:?}; driver_info={:?}",
+        info.device_type, info.vendor, info.device, info.driver, info.driver_info);
+    let seed = PREVIOUS_COMPILER_CRASH.get().filter(|(gpu, _)| gpu == &details).map(|(_, mode)| *mode);
+    let (mode, fresh_isolated) = match RecoveryJournal::open(journal_path.clone(), reset, seed) {
+        Ok((journal, fresh)) => {
+            let mode = journal.state.lock().unwrap_or_else(|e| e.into_inner()).mode;
+            *ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(journal));
+            (mode, fresh)
+        }
+        Err(error) => {
+            // A second game process may be compiling. It must not interpret a live marker
+            // as a crash or overwrite the first process's journal.
+            log::warn!("shader recovery journal unavailable (another process or file error): {error}");
+            (RecoveryJournal::read(&journal_path).mode, false)
+        }
+    };
+    if mode.serial() { crate::enable_pipeline_recovery_serial(); }
+    FAST_WORLD_RECOVERY.store(mode == RecoveryMode::FastWorld, Ordering::Release);
+    log::info!("shader recovery: {}", mode.description());
+    RecoveryPlan { mode, fingerprint, fresh_isolated }
+}
+
 pub(crate) struct PipelineTrace {
     report: Option<(Arc<PrecompileProgress>, usize)>,
+    _recovery: Option<RecoveryAttempt>,
     name: String,
     started: Instant,
 }
@@ -115,7 +305,8 @@ impl PipelineTrace {
             (report, index)
         });
         log::info!("shader pipeline {name}: requesting driver creation (cache offered: {cache_offered}; reason: {reason}; driver cache hit unknown)");
-        Self { report, name, started }
+        let recovery = RecoveryAttempt::begin(&name);
+        Self { report, _recovery: recovery, name, started }
     }
 }
 impl Drop for PipelineTrace {
@@ -193,6 +384,7 @@ struct SavedCache {
 pub struct ShaderCache {
     pub(crate) pipeline: Option<wgpu::PipelineCache>,
     path: Option<PathBuf>,
+    recovery_mode: RecoveryMode,
     cache_state: DriverCacheState,
     /// Fingerprint of the actual on-disk blob, protected by the save lock. Drivers may
     /// replace or evict entries without changing the serialized size.
@@ -277,7 +469,7 @@ impl ShaderCache {
         let supported = device.features().contains(wgpu::Features::PIPELINE_CACHE);
         let key = wgpu::util::pipeline_cache_key(info);
         let mut cache_state = DriverCacheState::Unavailable;
-        let path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
+        let mut path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
             match std::fs::create_dir_all(&dir) {
                 Ok(()) => {
                     remove_stale_temps(&dir);
@@ -296,10 +488,22 @@ impl ShaderCache {
             } else { format!("{:?}: no compatible cache key or absolute cache directory", info.backend) });
             None
         };
+        let recovery = configure_recovery(info, path.as_deref());
+        if recovery.mode == RecoveryMode::IsolatedCache {
+            path = path.map(|path| path.with_extension(format!("isolated-{}.bin", recovery.fingerprint)));
+        } else if recovery.mode.no_cache() {
+            path = None;
+            cache_state = DriverCacheState::Disabled(recovery.mode.description().into());
+        }
         // The cache is shared by game versions. Discarding it at a size threshold makes
         // switching versions repeatedly recompile every pipeline, including unchanged ones.
         let read_started = Instant::now();
-        let data = path.as_ref().and_then(|path| match std::fs::read(path) {
+        let data = path.as_ref().and_then(|path| {
+            if recovery.fresh_isolated {
+                cache_state = DriverCacheState::Cold(path.display().to_string());
+                return None;
+            }
+            match std::fs::read(path) {
             Ok(data) => {
                 log::info!("shader cache read {} bytes in {} ms from {}", data.len(), read_started.elapsed().as_millis(), path.display());
                 cache_state = DriverCacheState::Loaded { path: path.display().to_string(), bytes: data.len() };
@@ -315,11 +519,12 @@ impl ShaderCache {
                 cache_state = DriverCacheState::ReadFailed { path: path.display().to_string(), error: error.to_string() };
                 None
             }
-        });
+        }});
         // Do not silently substitute an empty cache for rejected disk data. A successful
         // strict load means wgpu accepted the blob, not that every driver lookup will hit.
         // SAFETY: this file is populated only by PipelineCache::get_data().
         let pipeline = path.as_ref().map(|path| {
+            let _recovery = RecoveryAttempt::begin("driver pipeline cache creation");
             if let Some(bytes) = data.as_deref() {
                 let accept_started = Instant::now();
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -377,6 +582,9 @@ impl ShaderCache {
         if matches!(cache_state, DriverCacheState::Rejected { .. }) {
             cache_diagnostics.push("кэш отклонён драйвером или wgpu".into());
         }
+        if recovery.mode != RecoveryMode::Normal {
+            cache_diagnostics.push(format!("Восстановление после прерванной компиляции: {}", recovery.mode.description()));
+        }
         let saved = Mutex::new(if metadata_current {
             SavedCache { digest: loaded_digest, pipeline_count: Some(crate::cache_pipelines_completed()) }
         } else {
@@ -385,6 +593,7 @@ impl ShaderCache {
         Some(Arc::new(Self {
             pipeline,
             path,
+            recovery_mode: recovery.mode,
             cache_state,
             saved,
             cache_diagnostics,
@@ -412,6 +621,8 @@ impl ShaderCache {
             shadowed_scene: OnceLock::new(),
         }))
     }
+
+    pub(crate) fn recovery_exhausted(&self) -> bool { self.recovery_mode == RecoveryMode::Exhausted }
 
     /// Prepare just the initial view without compiling optional render modes.
     pub fn warm_base(&self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -649,6 +860,7 @@ impl ShaderCache {
         let data = {
             let _gate = crate::pipeline_gate();
             let extract = Instant::now();
+            let _recovery = RecoveryAttempt::begin("driver pipeline cache extraction");
             let data = pipeline.get_data();
             log::info!("shader cache driver extraction took {} ms (gate wait {} ms)",
                 extract.elapsed().as_millis(), (extract - extract_started).as_millis());
@@ -736,6 +948,44 @@ impl Drop for CompileStage<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_modes_advance_only_after_an_unfinished_driver_call() {
+        use super::*;
+        let path = std::env::temp_dir().join(format!("vi-recovery-test-{}-{}.json", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut expected = RecoveryMode::Normal;
+        for next in [RecoveryMode::Serial, RecoveryMode::IsolatedCache, RecoveryMode::NoCache, RecoveryMode::FastWorld, RecoveryMode::Exhausted] {
+            let (journal, _) = RecoveryJournal::open(path.clone(), false, None).unwrap();
+            assert_eq!(journal.state.lock().unwrap().mode, expected);
+            // Dropping the journal without finishing this token simulates a native process
+            // exit: the OS lock releases but the marker survives.
+            let _token = journal.begin("full world pass [render: vs_fullscreen / fs_world]");
+            drop(journal);
+            expected = next;
+        }
+        let (journal, _) = RecoveryJournal::open(path.clone(), false, None).unwrap();
+        assert_eq!(journal.state.lock().unwrap().mode, RecoveryMode::Exhausted);
+        drop(journal);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn successful_driver_call_does_not_escalate_recovery() {
+        use super::*;
+        let path = std::env::temp_dir().join(format!("vi-recovery-clean-{}-{}.json", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let (journal, _) = RecoveryJournal::open(path.clone(), false, Some(RecoveryMode::Serial)).unwrap();
+        let token = journal.begin("successful shader");
+        journal.finish(token);
+        drop(journal);
+        let (journal, _) = RecoveryJournal::open(path.clone(), false, None).unwrap();
+        assert_eq!(journal.state.lock().unwrap().mode, RecoveryMode::Serial);
+        drop(journal);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn cache_fingerprint_distinguishes_changed_bytes_of_equal_length() {
         use super::cache_digest;

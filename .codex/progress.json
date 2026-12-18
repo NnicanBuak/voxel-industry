@@ -478,6 +478,48 @@
         }
       ],
       "blocker": "Windows MSVC compile and live EOS two/four-client acceptance are pending; user requested to run verification locally. Multiplayer persistence (all actor inventories) is not implemented; no single-player save is overwritten."
+    },
+    {
+      "id": "GPU-COMPILE-RECOVERY",
+      "goal": "Recover automatically on the next launch after a native Windows Vulkan shader compiler crash without deleting the user's cache.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Local Windows RTX 5070 / driver 610.88 acceptance pending; native diagnostic confirms identical fs_world crash with serial gate enabled.",
+      "criteria": [
+        {
+          "id": "R1",
+          "requirement": "Durable active-driver-call markers survive process termination and automatically choose the next recovery mode with a lock preventing concurrent runs from falsely detecting a crash.",
+          "status": "pending",
+          "evidence": [
+            "Candidate recovery journal persisted before/after driver calls with mode-transition tests."
+          ]
+        },
+        {
+          "id": "R2",
+          "requirement": "Preserve original cache; retry serialized, isolated cache, then no wgpu cache; remain in successful mode and reset after driver or shader changes.",
+          "status": "pending",
+          "evidence": [
+            "Candidate adapter and shader fingerprint, separate journal/cache names, explicit reset override."
+          ]
+        },
+        {
+          "id": "R3",
+          "requirement": "Repeated fs_world native crash falls back to existing fs_world_fast only after retry strategies fail; surface exhaustion clearly for other pipelines.",
+          "status": "pending",
+          "evidence": [
+            "Base fast pipeline is known to compile in supplied RTX logs; compatibility path implemented but visual/runtime parity not verified."
+          ]
+        },
+        {
+          "id": "R4",
+          "requirement": "Build and test Windows release, confirm old serial-crash logs seed isolated mode, then validate actual RTX 5070 start and repeated launch.",
+          "status": "pending",
+          "evidence": [
+            "Four native exceptions (cold, warm and serialized) all faulted at nvgpucomp64.dll+0x2d564b1 while creating fs_world. No candidate runtime test yet."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

@@ -2160,8 +2160,12 @@ impl VoxelRenderer {
         device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
         cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
-        Self::make_world_mode_pipeline(device, shader, layout, "full world pass",
-            "vs_fullscreen", "fs_world", &Self::hdr_targets(),
+        let (label, entry) = if crate::shader_cache::use_fast_world_recovery() {
+            log::warn!("shader recovery: fs_world repeatedly crashed; using compatible fs_world_fast for full-world rendering");
+            ("full world compatibility pass", "fs_world_fast")
+        } else { ("full world pass", "fs_world") };
+        Self::make_world_mode_pipeline(device, shader, layout, label,
+            "vs_fullscreen", entry, &Self::hdr_targets(),
             Some(depth_state(wgpu::CompareFunction::Always)), cache)
     }
 

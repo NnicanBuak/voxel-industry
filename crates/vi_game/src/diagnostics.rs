@@ -126,6 +126,24 @@ fn create_log() -> io::Result<(PathBuf, File)> {
     Err(last_error.unwrap_or_else(|| io::Error::other("no writable log directory")))
 }
 
+#[cfg(windows)]
+fn seed_shader_recovery(current: &Path) {
+    let Some(directory) = current.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(directory) else { return };
+    let latest = entries.flatten().filter_map(|entry| {
+        let path = entry.path();
+        if path.as_path() == current || !path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("game-") && name.ends_with(".log")) { return None; }
+        let metadata = entry.metadata().ok()?;
+        if metadata.len() > 2 * 1024 * 1024 { return None; }
+        let modified = metadata.modified().ok()?;
+        if modified.elapsed().ok()?.as_secs() > 2 * 24 * 60 * 60 { return None; }
+        Some((modified, path))
+    }).max_by_key(|(modified, _)| *modified);
+    if let Some((_, path)) = latest {
+        if let Ok(log) = std::fs::read_to_string(path) { vi_render::seed_previous_shader_crash(&log); }
+    }
+}
+
 pub fn init() {
     let _ = BUILD_ID.set(format!(
         "commit={} sha256={}",
@@ -165,6 +183,8 @@ pub fn init() {
     #[cfg(windows)]
     windows::install_exception_handler();
     if let Some(path) = LOG_PATH.get() {
+        #[cfg(windows)]
+        seed_shader_recovery(path);
         log::info!("diagnostic log: {}", path.display());
     }
     log::info!(

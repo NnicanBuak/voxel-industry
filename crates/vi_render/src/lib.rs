@@ -60,7 +60,7 @@ pub use debris_gpu::DebrisBody;
 pub use renderer::{Camera, RangeOverrides, RangeReport, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT, DEFAULT_BLOOM_STRENGTH, DEFAULT_VIGNETTE, DEFAULT_SATURATION, DEFAULT_CONTRAST, DEFAULT_FOG_COLOR, DEFAULT_FOG_DENSITY};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
-pub use shader_cache::{set_shader_cache_profile, DriverCacheState, PipelinePreparation, PrecompileDetails, PrecompileProgress, ShaderCache};
+pub use shader_cache::{seed_previous_shader_crash, set_shader_cache_profile, DriverCacheState, PipelinePreparation, PrecompileDetails, PrecompileProgress, ShaderCache};
 pub use voxel_buffers::UploadStats;
 pub use wgpu;
 
@@ -115,6 +115,16 @@ pub(crate) fn configure_pipeline_gate(vendor: u32) {
     let on = forced.unwrap_or(vendor == 0x8086);
     SERIALIZE_PIPELINES.store(on, std::sync::atomic::Ordering::Release);
     log::info!("pipeline creation serialized across threads: {on}");
+}
+
+/// Preserve a developer override, otherwise retry interrupted compilation with one driver call at a time.
+pub(crate) fn enable_pipeline_recovery_serial() {
+    if std::env::var("VI_SERIAL_PIPELINES").is_err() {
+        SERIALIZE_PIPELINES.store(true, std::sync::atomic::Ordering::Release);
+        log::info!("shader recovery: pipeline creation serialized across threads: true");
+    } else {
+        log::info!("shader recovery: explicit VI_SERIAL_PIPELINES override retained");
+    }
 }
 
 /// `create_render_pipeline` / `create_compute_pipeline` that take the process-wide gate when it is on.
@@ -172,11 +182,11 @@ fn note_pipeline_created(label: Option<&str>) {
 
 impl PipelineGate for wgpu::Device {
     fn create_render_pipeline_gated(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        note_pipeline_created(desc.label);
+        let _gate = pipeline_gate();
         let _trace = shader_cache::PipelineTrace::begin(format!("{} [render: {} / {}]",
             desc.label.unwrap_or("unlabeled"), desc.vertex.entry_point.unwrap_or("auto"),
             desc.fragment.as_ref().and_then(|f| f.entry_point).unwrap_or("none")), desc.cache.is_some());
-        note_pipeline_created(desc.label);
-        let _gate = pipeline_gate();
         let pipeline = self.create_render_pipeline(desc);
         if desc.cache.is_some() {
             CACHE_PIPELINES_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -184,10 +194,10 @@ impl PipelineGate for wgpu::Device {
         pipeline
     }
     fn create_compute_pipeline_gated(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
-        let _trace = shader_cache::PipelineTrace::begin(format!("{} [compute: {}]",
-            desc.label.unwrap_or("unlabeled"), desc.entry_point.unwrap_or("auto")), desc.cache.is_some());
         note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
+        let _trace = shader_cache::PipelineTrace::begin(format!("{} [compute: {}]",
+            desc.label.unwrap_or("unlabeled"), desc.entry_point.unwrap_or("auto")), desc.cache.is_some());
         let pipeline = self.create_compute_pipeline(desc);
         if desc.cache.is_some() {
             CACHE_PIPELINES_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

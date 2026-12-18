@@ -182,6 +182,9 @@ impl Gpu {
         });
 
         let pipeline_cache = crate::ShaderCache::load(&device, &info);
+        if pipeline_cache.as_ref().is_some_and(|cache| cache.recovery_exhausted()) {
+            anyhow::bail!("Shader compilation repeatedly crashed in every recovery mode. See the diagnostic log; changing the GPU driver or shaders resets recovery. VI_SHADER_RECOVERY_RESET=1 retries the original mode.");
+        }
         Ok(Self { instance, adapter, device, queue, pipeline_cache, ray_tracing })
     }
 
