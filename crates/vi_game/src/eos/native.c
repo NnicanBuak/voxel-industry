@@ -8,6 +8,10 @@
 #include "eos_lobby.h"
 #include "eos_p2p.h"
 
+// The SDK lifetime is process-wide; each worker platform can be replaced independently.
+// States: 0 uninitialized, 1 initializing, 2 initialized, 3 permanently shut down.
+static volatile LONG sdk_state = 0;
+
 static const uint8_t gameplay_channel = 17;
 static const uint8_t visual_channel = 18;
 
@@ -92,29 +96,40 @@ static const char *wait_result(LobbyClient *client) {
 
 void vi_eos_stop(LobbyClient *client) {
     close_lobby_socket(client);
-    if (client->member_status != EOS_INVALID_NOTIFICATIONID) {
+    if (client->lobby != NULL && client->member_status != EOS_INVALID_NOTIFICATIONID) {
         EOS_Lobby_RemoveNotifyLobbyMemberStatusReceived(client->lobby, client->member_status);
     }
     EOS_Platform_Release(client->platform);
-    EOS_Shutdown();
     free(client);
+}
+
+// Invoked on the EOS-owning thread after the final platform is released.
+void vi_eos_shutdown(void) {
+    if (InterlockedCompareExchange(&sdk_state, 3, 2) == 2) {
+        EOS_Shutdown();
+    }
+}
+
+BOOL vi_eos_needs_reset(const LobbyClient *client) {
+    return client->timed_out != EOS_FALSE;
 }
 
 const char *vi_eos_start(const char *product, const char *sandbox, const char *deployment,
                         const char *client, const char *secret, LobbyClient **output) {
-    // The SDK forbids calls after EOS_Shutdown, including a second initialization.
-    static volatile LONG sdk_started = 0;
-    if (InterlockedCompareExchange(&sdk_started, 1, 0) != 0) {
-        return "Restart Voxel Industry to initialize EOS again";
-    }
-    EOS_InitializeOptions initialization = {0};
-    initialization.ApiVersion = EOS_INITIALIZE_API_LATEST;
-    initialization.ProductName = "Voxel Industry";
-    initialization.ProductVersion = "1";
-    EOS_EResult result = EOS_Initialize(&initialization);
-    if (result != EOS_Success) {
-        InterlockedExchange(&sdk_started, 0);
-        return EOS_EResult_ToString(result);
+    LONG previous = InterlockedCompareExchange(&sdk_state, 1, 0);
+    if (previous == 0) {
+        EOS_InitializeOptions initialization = {0};
+        initialization.ApiVersion = EOS_INITIALIZE_API_LATEST;
+        initialization.ProductName = "Voxel Industry";
+        initialization.ProductVersion = "1";
+        EOS_EResult result = EOS_Initialize(&initialization);
+        if (result != EOS_Success) {
+            InterlockedExchange(&sdk_state, 0);
+            return EOS_EResult_ToString(result);
+        }
+        InterlockedExchange(&sdk_state, 2);
+    } else if (previous != 2) {
+        return "EOS SDK is initializing or shut down";
     }
 
     EOS_Platform_Options options = {0};
@@ -127,17 +142,17 @@ const char *vi_eos_start(const char *product, const char *sandbox, const char *d
     options.Flags = EOS_PF_DISABLE_OVERLAY;
     EOS_HPlatform platform = EOS_Platform_Create(&options);
     if (platform == NULL) {
-        EOS_Shutdown();
         return "EOS_Platform_Create returned no platform";
     }
 
     LobbyClient *session = calloc(1, sizeof(*session));
     if (session == NULL) {
         EOS_Platform_Release(platform);
-        EOS_Shutdown();
         return "Could not allocate EOS session";
     }
     session->platform = platform;
+    session->member_status = EOS_INVALID_NOTIFICATIONID;
+    session->connection_request = EOS_INVALID_NOTIFICATIONID;
     session->connect = EOS_Platform_GetConnectInterface(platform);
     session->lobby = EOS_Platform_GetLobbyInterface(platform);
     session->p2p = EOS_Platform_GetP2PInterface(platform);
@@ -333,7 +348,7 @@ static void EOS_CALL left(const EOS_Lobby_LeaveLobbyCallbackInfo *info) {
 
 static const char *check_lobby(const LobbyClient *client, BOOL requires_lobby) {
     if (client->timed_out) {
-        return "EOS session must be restarted after a timeout";
+        return "EOS platform session expired after a timeout";
     }
     if (!!client->lobby_id[0] != requires_lobby) {
         return requires_lobby ? "No active EOS lobby" : "Leave the current EOS lobby first";
@@ -436,6 +451,8 @@ const char *vi_eos_kick(LobbyClient *client, const char *target) {
 }
 
 const char *vi_eos_leave(LobbyClient *client) {
+    // Cleanup is idempotent when a lobby already closed or the client was removed.
+    if (!client->timed_out && !client->lobby_id[0]) return NULL;
     const char *failure = check_lobby(client, TRUE);
     if (failure != NULL) return failure;
     EOS_Lobby_LeaveLobbyOptions options = {0};
@@ -558,7 +575,7 @@ static EOS_EResult write_id(EOS_ProductUserId id, char *output) {
 }
 
 const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
-    if (client->timed_out) return "EOS session must be restarted after a timeout";
+    if (client->timed_out) return "EOS platform session expired after a timeout";
     EOS_Platform_Tick(client->platform);
     if (!client->lobby_id[0]) return NULL;
 
@@ -668,7 +685,7 @@ const char *vi_eos_send_visual(LobbyClient *client, const char *target, const ui
 static const char *receive_packet(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len,
                                   const uint8_t *requested_channel) {
     *len = 0;
-    if (client->timed_out) return "EOS session must be restarted after a timeout";
+    if (client->timed_out) return "EOS platform session expired after a timeout";
     EOS_Platform_Tick(client->platform);
     if (!client->lobby_id[0]) return NULL;
     if (client->connection_request == EOS_INVALID_NOTIFICATIONID) return "EOS P2P is unavailable";

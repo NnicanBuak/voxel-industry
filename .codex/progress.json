@@ -909,6 +909,42 @@
           ]
         }
       ]
+    },
+    {
+      "id": "EOS-SESSION-RECOVERY",
+      "goal": "Recover the EOS platform session after a network failure without restarting the game process.",
+      "scope_change": "User explicitly requested automatic reinitialization on 2026-12-18.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Real Windows EOS SDK, native connection failure injection and two-client reconnect require Windows test hardware.",
+      "criteria": [
+        {
+          "id": "LIFETIME",
+          "requirement": "Initialize global EOS once, release individual platform instances independently, and call EOS_Shutdown only after the final worker exits.",
+          "status": "pending",
+          "evidence": [
+            "Compiled and exercised the exact production C lifecycle functions with mock EOS/Win32 APIs under AddressSanitizer and UndefinedBehaviorSanitizer (leak detection unavailable under sandbox): failed platform creation, missing interface, login timeout/error, notification error, operation timeout, repeated platform recreation and final shutdown; one initialization and one shutdown, all allocated mock platforms released. The worker keeps all SDK calls on the owning thread; a guard releases global SDK after platform teardown."
+          ]
+        },
+        {
+          "id": "RECOVERY",
+          "requirement": "Discard timed-out or disconnected sessions, stale roster and transfer state; reconnect automatically without reusing ambiguous requests or bypassing lockstep.",
+          "status": "pending",
+          "evidence": [
+            "Worker drops game bridge before reconnect, clears lobby/transfer/shader publication state, and schedules one background retry; subsequent explicit create/join can retry. No previous game commands are replayed. A true worker panic/process crash still requires restart."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Verify repeated native EOS connection, failure/recovery, menu rejoin and shutdown; typecheck debug and release game paths.",
+          "status": "pending",
+          "evidence": [
+            "Extended --eos-connect-check to log in twice in a single process, releasing the first platform before the second. Real EOS SDK and cross-client runtime not available on Linux. No paid Actions dispatched.",
+            "Final forced Windows network Rust cfg Linux cargo check --locked -p vi_game --tests --bin voxel-industry and --release --bin voxel-industry both passed; actual normal Linux cargo test --locked -p vi_game --bin voxel-industry lobby_transfer::tests passed all 8 tests. Native C linkage and live Windows not verified."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

@@ -28,6 +28,8 @@ extern "C" {
         output: *mut *mut c_void,
     ) -> *const c_char;
     fn vi_eos_stop(session: *mut c_void);
+    fn vi_eos_shutdown();
+    fn vi_eos_needs_reset(session: *const c_void) -> i32;
     fn vi_eos_create(session: *mut c_void, bucket: *const c_char) -> *const c_char;
     fn vi_eos_join(session: *mut c_void, bucket: *const c_char) -> *const c_char;
     fn vi_eos_kick(session: *mut c_void, target: *const c_char) -> *const c_char;
@@ -94,9 +96,24 @@ fn status(result: *const c_char) -> Result<()> {
     Ok(())
 }
 
+// EOS is thread-affine. Place this guard before any client on the owning
+// thread; it outlives every replacement platform and shuts down only at exit.
+pub(crate) struct SdkLifetime;
+impl Drop for SdkLifetime {
+    fn drop(&mut self) {
+        unsafe { vi_eos_shutdown() };
+    }
+}
+
 pub fn connect_check() -> Result<()> {
-    let _client = LobbyClient::start().context("EOS Device ID check failed")?;
-    println!("EOS Device ID sign-in succeeded");
+    let _sdk = SdkLifetime;
+    for attempt in 1..=2 {
+        let client = LobbyClient::start()
+            .with_context(|| format!("EOS Device ID check {attempt} failed"))?;
+        println!("EOS Device ID sign-in {attempt}/2 succeeded");
+        drop(client);
+    }
+    println!("EOS platform recreation succeeded without restarting the SDK");
     Ok(())
 }
 
@@ -132,6 +149,10 @@ impl LobbyClient {
         Ok(Self(
             NonNull::new(output).context("EOS SDK returned no session")?,
         ))
+    }
+
+    pub fn needs_reset(&self) -> bool {
+        unsafe { vi_eos_needs_reset(self.0.as_ptr()) != 0 }
     }
 
     pub fn create(&mut self, code: &str) -> Result<()> {

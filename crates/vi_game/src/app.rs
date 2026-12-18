@@ -289,6 +289,8 @@ fn run_with(
         main_menu,
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         lobby_worker: None,
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        eos_worker_failed: false,
         menu_job: None,
         menu_paused: false,
         quit_requested: false,
@@ -417,6 +419,8 @@ struct App {
     main_menu: Option<crate::main_menu::MainMenu>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     lobby_worker: Option<LobbyWorker>,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    eos_worker_failed: bool,
     menu_job: Option<MenuJob>,
     menu_paused: bool,
     quit_requested: bool,
@@ -1758,7 +1762,8 @@ impl LobbySaveTransfer {
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct LobbyWorker {
-    requests: std::sync::mpsc::Sender<crate::main_menu::Action>,
+    requests: Option<std::sync::mpsc::Sender<crate::main_menu::Action>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
     shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
     starts: std::sync::mpsc::Receiver<Game>,
@@ -1773,17 +1778,36 @@ struct LobbyWorkerUpdate {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+impl Drop for LobbyWorker {
+    fn drop(&mut self) {
+        // Disconnect before joining, so all EOS callbacks/platform destruction finish
+        // on the worker, including the final irreversible global SDK shutdown.
+        self.requests.take();
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() { log::error!("EOS lobby worker panicked"); }
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 impl LobbyWorker {
+    fn send(&self, action: crate::main_menu::Action) -> std::result::Result<(), std::sync::mpsc::SendError<crate::main_menu::Action>> {
+        self.requests.as_ref().expect("active lobby worker").send(action)
+    }
+
     fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (updates_tx, updates) = std::sync::mpsc::channel();
         let (starts_tx, starts) = std::sync::mpsc::channel();
         let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let local_shaders = shaders.clone();
-        std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
             use crate::main_menu::{Action, LobbyMember, LobbyShaders, LobbyView};
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::RecvTimeoutError;
+            // Declared first, dropped last: platform release and SDK shutdown
+            // both occur on the thread that initialized EOS.
+            let _sdk = crate::eos::SdkLifetime;
             let mut client: Option<crate::eos::LobbyClient> = None;
             let mut code = String::new();
             let mut transfer = LobbySaveTransfer::default();
@@ -1791,6 +1815,9 @@ impl LobbyWorker {
             let mut shader_retry_at = Instant::now();
             let mut session: Option<crate::lobby_transfer::SessionBridge> = None;
             let mut next_roster_check = Instant::now();
+            // One background recovery attempt per failed session. A later explicit
+            // create/join can always retry, without replaying a possibly completed request.
+            let mut reconnect_at: Option<Instant> = None;
             loop {
                 let request = match requests_rx.recv_timeout(std::time::Duration::from_millis(if session.is_some() { 8 } else { 100 })) {
                     Ok(request) => Some(request),
@@ -1803,8 +1830,9 @@ impl LobbyWorker {
                     }
                 };
                 if let Some(bridge) = &session {
+                    let requested_leave = matches!(&request, Some(Action::LeaveLobby));
                     let result = (|| -> anyhow::Result<()> {
-                        if matches!(&request, Some(Action::LeaveLobby)) { anyhow::bail!("Game session ended"); }
+                        if requested_leave { anyhow::bail!("Game session ended"); }
                         let client = client.as_mut().context("EOS session missing")?;
                         if Instant::now() >= next_roster_check {
                             let snapshot = client.snapshot()?.context("Lobby ended")?;
@@ -1821,22 +1849,52 @@ impl LobbyWorker {
                         bridge.pump(client)
                     })();
                     if let Err(error) = result {
-                        log::warn!("Multiplayer disconnected: {error:#}");
-                        if let Some(client) = client.as_mut() { let _ = client.leave(); }
-                        break;
+                        log::warn!("Multiplayer session ended: {error:#}");
+                        // Drop the bridge first so the game observes disconnection. Never
+                        // continue the old lockstep with a new platform or stale peer roster.
+                        session = None;
+                        if let Some(mut old) = client.take() { let _ = old.leave(); }
+                        transfer = LobbySaveTransfer::default();
+                        code.clear();
+                        published_shaders = 0;
+                        reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+                        let lobby = if requested_leave { Ok(None) } else { Err(error) };
+                        if updates_tx.send(LobbyWorkerUpdate {
+                            completed_request: requested_leave, completed_selection: false,
+                            session_reset: true, lobby,
+                        }).is_err() { break; }
                     }
                     continue;
                 }
                 if request.is_none() && client.is_none() {
+                    if reconnect_at.is_some_and(|at| Instant::now() >= at) {
+                        reconnect_at = None;
+                        match crate::eos::LobbyClient::start() {
+                            Ok(recovered) => {
+                                client = Some(recovered);
+                                log::info!("EOS platform automatically recovered; ready for a new lobby");
+                            }
+                            Err(error) => {
+                                // Do not hammer EOS while offline. Next create/join retries.
+                                log::warn!("EOS automatic recovery failed: {error:#}");
+                            }
+                        }
+                    }
                     continue;
                 }
                 let completed_request = request.is_some();
+                let connect_requested = matches!(&request, Some(Action::CreateLobby(_) | Action::JoinLobby(_, _)));
                 let start_requested = matches!(&request, Some(Action::StartLobbyGame));
                 let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_) | Action::SelectLobbyNewWorld));
                 let mut session_reset = false;
                 let result = (|| {
                     if let Some(request) = request {
                         if client.is_none() {
+                            if matches!(&request, Action::LeaveLobby) { return Ok(None); }
+                            // Only a new lobby can initialize a missing platform; stale
+                            // selection/ready requests from a failed session are rejected.
+                            anyhow::ensure!(connect_requested, "EOS session ended; create or join a new lobby");
+                            reconnect_at = None;
                             client = Some(crate::eos::LobbyClient::start()?);
                         }
                         let client = client.as_mut().unwrap();
@@ -1901,6 +1959,7 @@ impl LobbyWorker {
                             }
                         }
                     }
+                    anyhow::ensure!(!client.needs_reset(), "EOS request timed out; recovering connection");
                     transfer.tick(client, &snapshot, &materials)?;
                     if start_requested {
                         anyhow::ensure!(snapshot.local_id == snapshot.owner_id && transfer.verified
@@ -1944,17 +2003,27 @@ impl LobbyWorker {
                         }).collect(),
                     }))
                 })();
-                if session_reset {
-                    client = None;
+                // Timeout can occur in any native call, including an otherwise
+                // handled shader update. Never reuse that platform or its callbacks.
+                let poisoned = client.as_ref().is_some_and(|client| client.needs_reset());
+                let failed_start = connect_requested && client.is_none() && result.is_err();
+                if session_reset || poisoned || failed_start {
+                    session_reset = true;
+                    if let Some(mut old) = client.take() { let _ = old.leave(); }
                     transfer = LobbySaveTransfer::default();
                     code.clear();
+                    published_shaders = 0;
+                    reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                 }
+                let result = if poisoned && result.is_ok() {
+                    Err(anyhow::anyhow!("EOS request timed out; recovering connection"))
+                } else { result };
                 if updates_tx.send(LobbyWorkerUpdate { completed_request, completed_selection, session_reset, lobby: result }).is_err() {
                     break;
                 }
             }
         })?;
-        Ok(Self { requests, updates, shaders, starts })
+        Ok(Self { requests: Some(requests), thread: Some(thread), updates, shaders, starts })
     }
 }
 
@@ -1968,11 +2037,16 @@ impl App {
         let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_) | crate::main_menu::Action::SelectLobbyNewWorld);
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(!self.eos_worker_failed, "Поток EOS аварийно завершился. Перезапустите игру.");
             if self.lobby_worker.is_none() {
                 self.lobby_worker = Some(LobbyWorker::spawn(self.game.materials.clone())?);
             }
-            self.lobby_worker.as_ref().unwrap().requests.send(action)
-                .map_err(|_| anyhow::anyhow!("Поток Epic Online Services завершился."))
+            if self.lobby_worker.as_ref().unwrap().send(action).is_err() {
+                self.eos_worker_failed = true;
+                self.lobby_worker = None;
+                anyhow::bail!("Поток EOS аварийно завершился. Перезапустите игру.");
+            }
+            Ok(())
         })();
         #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
         let result: anyhow::Result<()> = {
@@ -2019,7 +2093,8 @@ impl App {
                     menu.loading = None;
                     menu.lobby_selection_pending = false;
                     menu.update_lobby(None);
-                    menu.error = Some("Связь с Epic Online Services прервана.".into());
+                    menu.error = Some("Поток EOS аварийно завершился. Перезапустите игру.".into());
+                    self.eos_worker_failed = true;
                     self.lobby_worker = None;
                     break;
                 }
@@ -2763,10 +2838,18 @@ impl App {
         self.game.end_multiplayer();
         self.console.reset_session();
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
-        { self.lobby_worker = None; }
+        {
+            if let Some(worker) = &self.lobby_worker {
+                // Keep the worker alive across gameplay disconnects. Its leave is
+                // idempotent if the session has already been torn down.
+                while worker.updates.try_recv().is_ok() {}
+                let _ = worker.send(crate::main_menu::Action::LeaveLobby);
+            }
+        }
         self.stand_in = true;
         if let Some(menu) = &mut self.main_menu {
             menu.open(); menu.in_game = false; menu.loading = None;
+            menu.lobby_selection_pending = false;
             #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
             menu.update_lobby(None);
             menu.error = Some(reason);
