@@ -1482,21 +1482,34 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 
 
 
-// Sky sample for a coarse *procedural* shell hit. Its cubic proxy can lie
+// Exact resident pointers have a provenance bit in their LOD table. A
+// generated region retains it when materialized; edited or coarse/unknown
+// regions do not qualify. Uniform solid leaves carry no provenance.
+fn pristine_resident_shell_leaf(word: u32) -> bool {
+    return (word & (PTR_FLAG | UNIFORM_FLAG | PROCEDURAL_FLAG | COARSE_FLAG)) == PTR_FLAG
+        && !region_has_edits(word);
+}
+
+// Sky sample for a coarse generated shell hit, procedural or streamed.
+// Its cubic proxy can lie
 // inside the real heightfield by several voxels, especially from orbit. The
 // usual sub-voxel sky probe would wrongly identify its own rock as a roof
 // while light windows move. Move only the sky receiver, never the primary
 // hit, material, depth, normals or actual shadow ray.
 //
 // The skipped interval must be inside the conservative approximation
-// envelope and entirely procedural; an edited/explicit roof or a cave
+// envelope and entirely generated (or known empty); an edited/explicit roof or a cave
 // near its mouth must keep the original geometry-based receiver.
 fn procedural_shell_sky_receiver(hit: Hit, p: vec3f) -> vec4f {
-    if (exact_voxels() || hit.lod <= 16 || hit.lod > 16 + LOD_SUPER_MAX_LEVEL
+    let procedural = hit.lod > 16 && hit.lod <= 16 + LOD_SUPER_MAX_LEVEL;
+    let resident = hit.lod > 32 && hit.lod <= 32 + LOD_MAX_LEVEL;
+    if (exact_voxels() || (!procedural && !resident)
         || world_size() <= 0 || frame.terrain.z <= 0.0) { return vec4f(0.0); }
     let size = 1 << u32(hit_lod_level(hit.lod));
-    if (any(hit.cell < vec3i(0)) || any(hit.cell >= vec3i(world_size()))
-        || svo_cell(hit.cell).word != PROCEDURAL_FLAG) { return vec4f(0.0); }
+    if (any(hit.cell < vec3i(0)) || any(hit.cell >= vec3i(world_size()))) { return vec4f(0.0); }
+    let word = svo_cell(hit.cell).word;
+    if (procedural && word != PROCEDURAL_FLAG) { return vec4f(0.0); }
+    if (resident && !pristine_resident_shell_leaf(word)) { return vec4f(0.0); }
     let radial = p - frame.world.xyz;
     let radius = length(radial);
     if (radius < 1.0) { return vec4f(0.0); }
@@ -1529,12 +1542,14 @@ fn procedural_shell_sky_receiver(hit: Hit, p: vec3f) -> vec4f {
     var vox = vec3i(floor(p + up * 0.01));
     var axis = 0;
     var t = 0.0;
-    // Bounded leaf traversal, not a per-voxel trace. Unknown or resident
-    // geometry is not skipped: preserve exact/edited cave roofs.
+    // Bounded leaf traversal, not a per-voxel trace. Only proven
+    // generated or exactly empty leaves can be crossed. This is independent
+    // of streaming residency; edited and unproven solid roofs stop it.
     for (var step = 0; step < 24; step++) {
         if (any(vox < vec3i(0)) || any(vox >= vec3i(world_size()))) { return vec4f(projected, 1.0); }
         let leaf = svo_cell(vox);
-        if (leaf.word != PROCEDURAL_FLAG) { return vec4f(0.0); }
+        if (leaf.word != PROCEDURAL_FLAG && leaf.word != UNIFORM_FLAG
+            && !pristine_resident_shell_leaf(leaf.word)) { return vec4f(0.0); }
         t = advance(p, rd, inv, leaf.min, leaf.size, &vox, &axis);
         if (t > travel) { return vec4f(projected, 1.0); }
     }
@@ -1622,16 +1637,29 @@ fn coarse_sky_level(surface: vec3f) -> f32 {
         lifted_sky_raw = light_levels(q).x;
     }
     var level = surface_sky_level(surface, lifted_sky_raw);
-    // Settled cascade reporting any sky: its 32-voxel cells smear sky into caves whose roof lies
-    // within a cell, so the geometry probe has the last word (cost: up to 12 cell steps per far pixel). Pending light already went through the
-    // probe above, so settled and pending agree on covered cells. Covered: the exact light there.
-    if (lifted_sky_raw > 0.05 && frame.light_origin.w >= 0 && frame.light_far.w >= 0) {
+    // The settled cascade can smear daylight through a thin roof. Conversely
+    // its coarse interpolation may still report a dark sample over newly
+    // streamed exterior ground. Only a proven generated/empty exterior
+    // receiver may override that darkness, never a coarse or edited cavity.
+    if (frame.light_origin.w >= 0 && frame.light_far.w >= 0) {
         let cell = vec3i(floor(surface));
-        if (any(cell != cover_probe_cell)) {
-            cover_probe_cell = cell;
-            cover_probe_result = surface_sky_probe(cell);
+        var exterior = false;
+        if (level < 0.999 && !exact_voxels() && frame.terrain.z > 0.0
+            && all(cell >= vec3i(0)) && all(cell < vec3i(world_size()))) {
+            let radial = surface - frame.world.xyz;
+            if (length(radial) >= 1.0 && length(radial) > surface_height(radial) + 0.87 * max(frame.helmet.w, 1.0)) {
+                let word = svo_cell(cell).word;
+                exterior = word == PROCEDURAL_FLAG || word == UNIFORM_FLAG || pristine_resident_shell_leaf(word);
+            }
         }
-        if (cover_probe_result == 0u) { level = light_levels(surface).x; }
+        if (lifted_sky_raw > 0.05 || exterior) {
+            if (any(cell != cover_probe_cell)) {
+                cover_probe_cell = cell;
+                cover_probe_result = surface_sky_probe(cell);
+            }
+            if (exterior && cover_probe_result == 1u) { level = 1.0; }
+            if (cover_probe_result == 0u && lifted_sky_raw > 0.05) { level = light_levels(surface).x; }
+        }
     }
     return level;
 }

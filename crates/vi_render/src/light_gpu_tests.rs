@@ -1012,23 +1012,58 @@ fn procedural_shell_projection_guard_shader() {
         format!("{start}{}", tail.split_once(end).expect("projection regression source end").0)
     };
     let source = format!(r#"
-        struct Frame {{ world: vec4f, terrain: vec4f, helmet: vec4f }}
+        struct Frame {{ world: vec4f, terrain: vec4f, helmet: vec4f, light_origin: vec4i, light_far: vec4i }}
         var<private> frame: Frame;
         var<private> scenario: u32;
         const LOD_SUPER_MAX_LEVEL: i32 = 8;
+        const LOD_MAX_LEVEL: i32 = 5;
         const PROCEDURAL_FLAG: u32 = 0x40000000u;
+        const UNIFORM_FLAG: u32 = 0x80000000u;
+        const PTR_FLAG: u32 = 0x10000000u;
+        const COARSE_FLAG: u32 = 0x20000000u;
+        fn region_has_edits(word: u32) -> bool {{ return (word & 1u) != 0u; }}
         struct SvoCell {{ word: u32, min: vec3i, size: i32 }}
+        struct ChunkCell {{ word: u32, min: vec3i, size: i32 }}
+        fn region_chunk(word: u32, p: vec3i) -> ChunkCell {{
+            // Exact generated voxels under the shell; the edited pointer above
+            // it represents a real roof and may not be skipped.
+            let solid = p.y <= 702 || ((word & 1u) != 0u && p.y >= 704);
+            let size = select(1, 8, p.y >= 704 && !solid);
+            return ChunkCell(UNIFORM_FLAG | select(0u, 1u, solid), p & vec3i(-size), size);
+        }}
+        fn brick_voxel(word: u32, p: vec3i) -> u32 {{ return word & 255u; }}
+        struct LightWindow {{ levels: vec4f, weight: f32 }}
+        const LIGHT_BASE: u32 = 256u;
+        fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: bool) -> LightWindow {{
+            return LightWindow(vec4f(0.0), 0.0);
+        }}
+        // Model the stale dark cascade and no fine light; only geometry can
+        // prove daylight here. The production sky gates must agree for
+        // both signs of the light-window readiness flag.
+        fn light_levels(p: vec3f) -> vec2f {{ return vec2f(0.0); }}
         fn world_size() -> i32 {{ return 1024; }}
         fn exact_voxels() -> bool {{ return scenario == 2u; }}
         fn surface_height(d: vec3f) -> f32 {{ return 191.0; }}
-        fn surface_cave_distance(d: vec3f) -> f32 {{ return select(1000.0, -1.0, scenario == 5u); }}
+        fn surface_cave_distance(d: vec3f) -> f32 {{ return select(1000.0, -1.0, scenario == 5u || scenario == 19u); }}
         fn svo_cell(p: vec3i) -> SvoCell {{
             // The analytic shell is near y=703, and the projected sample
             // crosses into the y>=704 region. A resident roof there must
             // block projection even if the original hit is procedural.
             let known = (scenario == 3u && p.y >= 704) || scenario == 4u;
-            return SvoCell(select(PROCEDURAL_FLAG, 0x80000001u, known), p & vec3i(-32), 32);
+            var word = select(PROCEDURAL_FLAG, UNIFORM_FLAG | 1u, known);
+            // Residency transitions do not change the analytic shell.
+            if (scenario == 9u || scenario == 10u || scenario == 11u || scenario == 18u || scenario == 19u || scenario == 21u) {{ word = PTR_FLAG; }}
+            if (scenario == 11u && p.y >= 704) {{ word = PROCEDURAL_FLAG; }}
+            if (scenario == 12u) {{ word = PTR_FLAG | 1u; }}
+            if (scenario == 13u) {{ word = select(PTR_FLAG, PTR_FLAG | 1u, p.y >= 704); }}
+            if (scenario == 14u) {{ word = PTR_FLAG | COARSE_FLAG; }}
+            if (scenario == 15u) {{ word = UNIFORM_FLAG | 1u; }}
+            if (scenario == 16u) {{ word = select(PTR_FLAG, UNIFORM_FLAG, p.y >= 704); }}
+            if (scenario == 17u && p.y >= 704) {{ word = PTR_FLAG; }}
+            return SvoCell(word, p & vec3i(-32), 32);
         }}
+        {}
+        {}
         {}
         {}
         {}
@@ -1037,7 +1072,9 @@ fn procedural_shell_projection_guard_shader() {
         fn probe(@builtin(global_invocation_id) id: vec3u) {{
             scenario = id.x;
             frame.world = vec4f(512.0, 512.0, 512.0, 191.0);
+            frame.terrain.y = 191.0;
             frame.terrain.z = 16.0;
+            frame.helmet.y = 220.0;
             frame.helmet.w = 1.0;
             var p = vec3f(512.0, 699.0, 512.0);
             var lod = 20;
@@ -1045,15 +1082,32 @@ fn procedural_shell_projection_guard_shader() {
             if (scenario == 6u) {{ p.y = 650.0; lod = 17; }}
             if (scenario == 7u) {{ p.y = 715.0; }}
             if (scenario == 8u) {{ lod = 24; }}
+            if (scenario >= 9u && scenario <= 16u) {{ lod = 36; }}
+            if (scenario == 10u) {{ lod = 33; p.y = 702.0; }}
+            if (scenario == 18u) {{ lod = 1; }}
+            if (scenario == 19u || scenario == 20u) {{ lod = 36; }}
             var hit: Hit;
             hit.hit = true;
             hit.lod = lod;
             hit.cell = vec3i(floor(p));
-            answers[id.x] = procedural_shell_sky_receiver(hit, p);
+            let projection = procedural_shell_sky_receiver(hit, p);
+            answers[id.x] = projection;
+            let receiver = select(p, projection.xyz, projection.w > 0.0);
+            frame.light_origin.w = 6;
+            frame.light_far.w = 6;
+            let settled = coarse_sky_level(receiver);
+            let settled_sun = far_sun_access(receiver);
+            frame.light_origin.w = -6;
+            frame.light_far.w = -6;
+            let pending = coarse_sky_level(receiver);
+            let pending_sun = far_sun_access(receiver);
+            answers[id.x + 22u] = vec4f(settled, settled_sun, pending, pending_sun);
         }}"#,
         source_block("struct Hit {", "// Moves the ray out of the cell"),
         source_block("fn advance(", "// Shading fades independently"),
-        source_block("fn procedural_shell_sky_receiver(", "// Shadow traversal"),
+        source_block("fn pristine_resident_shell_leaf(", "// Shadow traversal"),
+        source_block("const FAR_SKY_LIFT:", "fn sun_shadow("),
+        source_block("const SKY_PROBE_STEPS:", "// Share (0..1) of open sky at"),
     );
     let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("orbital projection guard"),
@@ -1063,7 +1117,7 @@ fn procedural_shell_projection_guard_shader() {
         label: Some("orbital projection guard"), layout: None, module: &module, entry_point: Some("probe"),
         compilation_options: Default::default(), cache: None,
     });
-    let size = 9 * 16;
+    let size = 44 * 16;
     let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
     });
@@ -1079,7 +1133,7 @@ fn procedural_shell_projection_guard_shader() {
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(9, 1, 1);
+        pass.dispatch_workgroups(22, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
     gpu.queue.submit([encoder.finish()]);
@@ -1088,12 +1142,18 @@ fn procedural_shell_projection_guard_shader() {
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let answers: Vec<[f32; 4]> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
-    for index in [0, 8] {
+    for index in [0, 8, 9, 10, 11, 16, 17] {
         assert!(answers[index][3] > 0.5 && answers[index][1] > 704.0,
             "coarse exterior shell should project at case {index}: {:?}", answers[index]);
+        assert!(answers[index + 22].iter().all(|v| *v > 0.95),
+            "projected exterior must stay lit with a dark cascade, settled or pending, case {index}: {:?}", answers[index + 22]);
     }
-    for index in 1..8 {
+    for index in [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 18, 19, 20, 21] {
         assert_eq!(answers[index][3], 0.0, "projection must be rejected at case {index}: {:?}", answers[index]);
+    }
+    for index in [3, 4, 6, 12, 13, 15] {
+        assert!(answers[index + 22].iter().all(|v| *v < 0.05),
+            "an unproven/covered receiver cannot invent sky, case {index}: {:?}", answers[index + 22]);
     }
     println!("projection guard on {}: {answers:?}", gpu.adapter.get_info().name);
 }

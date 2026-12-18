@@ -2871,6 +2871,9 @@ mod tests {
         settle_all(&mut mirror, &mut world);
         let p = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32 + IVec3::splat(16);
         let entry = mirror.region_entry(index);
+        let slot = mirror.chunk_slot[&index] as usize;
+        assert_eq!(mirror.tables[slot * TABLE_WORDS + LOD_HEADER + 1], 0,
+            "a generated resident shell must retain unedited provenance");
 
         // Whole-region stream: queued on a worker, the GPU entry stays until the commit.
         world.mark_dirty(index, u64::MAX);
@@ -2889,6 +2892,9 @@ mod tests {
         world.set(p, if world.get(p) == AIR { material } else { AIR });
         mirror.sync(&gpu.device, &gpu.queue, &mut world);
         assert!(!mirror.pyramid_jobs.contains_key(&index), "an edit must not wait for a worker");
+        let slot = mirror.chunk_slot[&index] as usize;
+        assert_eq!(mirror.tables[slot * TABLE_WORDS + LOD_HEADER + 1], 1,
+            "the shader must never project through the edited region");
         let packed: Vec<_> = mirror.lod_cache[&index].iter().copied().map(pack_lod).collect();
         assert!(packed == reference_pyramid(&mirror, &world, index), "edit not applied synchronously");
         settle_all(&mut mirror, &mut world);

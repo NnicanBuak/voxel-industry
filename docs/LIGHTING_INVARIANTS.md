@@ -79,3 +79,23 @@ use the same sky gate in Shadows Off and the fully faded cast-shadow band.
 The orbital regression switches both light windows between settled and pending
 while outside their coverage, checks both shadow modes, rejects exact/deep
 receivers, and checks that an edited covered cavity cannot be projected.
+
+### Streamed shell continuity
+
+The procedural-only correction was incomplete: after a generated region
+becomes resident the primary hit uses the `32 + level` tag, and the same
+self-cover error returned inside rectangular streamed patches. The receiver
+now recognizes resident LOD 1–5 only when the region pointer's existing
+edited flag is clear. The projected interval may cross pristine resident,
+procedural and explicitly empty leaves; uniform solid, coarse, edited and
+unproven leaves still stop it. A proven open exterior receiver also wins
+over a dark settled coarse light interpolation, without granting daylight
+to an edited or underground receiver. No geometric or cache invalidation
+rules, shadow origins, materials or world saves are changed.
+
+The controlled Vulkan compute regression compares the same generated
+surface in procedural, resident and mixed-residency representations with
+a deliberately dark cascade, both settled and pending. Edited and unknown
+geometry, cave mouths, deep points, exact hits and stale LOD tags must not
+receive projection. The streamed-pyramid test checks that the real region
+table retains the pristine flag on load and clears eligibility on edit.

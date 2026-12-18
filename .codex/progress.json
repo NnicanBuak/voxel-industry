@@ -1050,18 +1050,20 @@
     },
     {
       "id": "ORBITAL-LIGHT-RESIDENCY",
-      "goal": "Prevent false shadow striping across the distant procedural Moon while light windows move.",
+      "goal": "Prevent false shadow striping across procedural and streamed pristine resident Moon LOD while light windows move.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Moving-camera verification on physical Vulkan hardware is pending.",
+      "blocker": "Physical GPU moving-camera verification of the residual resident patches remains pending.",
       "criteria": [
         {
           "id": "PROVENANCE",
-          "requirement": "Use a bounded projected sky receiver only for a proven procedural LOD shell; preserve exact, edited, cave and cast-shadow geometry.",
+          "requirement": "Use a bounded projected sky receiver only for a proven generated LOD shell (procedural or pristine resident); preserve exact, edited, cave and cast-shadow geometry.",
           "status": "pending",
           "evidence": [
-            "Shared sun and ambient receiver on inline, DDA and RT paths; procedural-only leaf traversal, depth and cave bounds; corrected cached procedural level 8 tag handling."
+            "Shared sun and ambient receiver on inline, DDA and RT paths; procedural-only leaf traversal, depth and cave bounds; corrected cached procedural level 8 tag handling.",
+            "User reports residual bands exactly in streamed areas after the procedural-only correction; resident hits carry 32+level, previously excluded from projection.",
+            "Resident LOD 1–5 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0→1."
           ]
         },
         {
@@ -1071,7 +1073,9 @@
           "evidence": [
             "Combined vi_game and vi_render test typecheck passed; 30 modules/199 SPIR-V stages validated, five far-shading source/math tests passed. Actual orbit camera replay on hardware not run.",
             "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending.",
-            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled × shadows Off/On combinations."
+            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled × shadows Off/On combinations.",
+            "Build-time assembly prepared 30 modules and 199 portable SPIR-V stages; actual llvmpipe Vulkan compute regression passed all 22 scenarios, with identical open sky/sun for seven accepted projections under both settled and pending dark field, and covered receivers remaining dark. Five far-shading tests and shader-shake validation passed; full moving-camera visual replay remains pending.",
+            "vi_render library suite: 196 passed, 61 ignored; the two focused ignored Vulkan compute and actual streamed-pyramid tests also passed. Code index is current. No physical GPU or Windows orbital playback performed."
           ]
         }
       ]
