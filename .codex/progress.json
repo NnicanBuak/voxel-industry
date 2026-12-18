@@ -602,7 +602,8 @@
           "status": "pending",
           "evidence": [
             "Release workflow dispatch and v* tag push only; 7-day artifact retention; Code map/integration concurrency cancel superseded PR or branch checks. Local YAML assertions passed.",
-            "User shortened retention to one day on 2026-12-18; existing archives are not retroactively affected. Avoid recompressing already compressed tar.gz, publish existing release assets from Ubuntu instead of macOS. Existing Actions artifact inventory: 75 older archives, 1,644,536,107 bytes; deletion explicitly authorized but API connector lacks delete-artifact and cloud gh CLI is unauthenticated."
+            "User shortened retention to one day on 2026-12-18; existing archives are not retroactively affected. Avoid recompressing already compressed tar.gz, publish existing release assets from Ubuntu instead of macOS. Existing Actions artifact inventory: 75 older archives, 1,644,536,107 bytes; deletion explicitly authorized but API connector lacks delete-artifact and cloud gh CLI is unauthenticated.",
+            "2026-12-18 run 50267995095 spent 226 seconds on Build and package, rustc release compile 220 seconds, compiling Bevy/wgpu/Naga dependencies afresh. Added separate bounded optional restore/save cache of compiled release dependencies, toolchain/SDK and manifest keyed, prefix reuse; save before artifact upload, no dist archive or credentials, skip saves above conservative 4 GiB. Measure warm cache hit before claiming savings."
           ]
         },
         {

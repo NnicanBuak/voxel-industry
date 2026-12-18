@@ -19,12 +19,76 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
+        id: toolchain
         shell: bash
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          fingerprint=$( { rustc -vV; cargo -V; xcodebuild -version; xcrun --show-sdk-version; clang --version; } | shasum -a 256 | cut -d' ' -f1 )
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore compiled Rust dependencies
+        id: rust-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/package/release/.fingerprint
+            target/package/release/deps
+            target/package/release/build
+            target/package/aarch64-apple-darwin/release/.fingerprint
+            target/package/aarch64-apple-darwin/release/deps
+            target/package/aarch64-apple-darwin/release/build
+          key: macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build and package
         run: python3 scripts/package.py
+      - name: Check cache size
+        id: cache-size
+        continue-on-error: true
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          kib=0
+          for directory in "$HOME/.cargo/registry" "$HOME/.cargo/git" target/package; do
+            if [ -d "$directory" ]; then
+              size=$(du -sk "$directory" | cut -f1)
+              kib=$((kib + size))
+            fi
+          done
+          echo "Rust cache source size (conservative): $kib KiB"
+          if [ "$kib" -le 4194304 ]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping cache larger than 4 GiB"
+          fi
+      # Save before artifact upload so a storage-quota failure does not waste the compiled dependencies.
+      - name: Save compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target/package/release/.fingerprint
+            target/package/release/deps
+            target/package/release/build
+            target/package/aarch64-apple-darwin/release/.fingerprint
+            target/package/aarch64-apple-darwin/release/deps
+            target/package/aarch64-apple-darwin/release/build
+          key: macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
       - uses: actions/upload-artifact@v4
         with:
           name: voxel-industry-macos-arm64
