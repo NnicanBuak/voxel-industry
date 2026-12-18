@@ -819,6 +819,14 @@
           "evidence": [
             "YAML parsed with BaseLoader and guard shell tested against simulated valid, duplicated and mismatched versions/SHA. No remote run due budget."
           ]
+        },
+        {
+          "id": "DEBUG-PACKAGES",
+          "requirement": "Support local --debug packaging for native and cross/WSL targets in dist/debug-vX.Y.Z, keep default and publication packages in dist/release-vX.Y.Z, preserve debug symbols, and reject debug publication before any build. Release tags remain vX.Y.Z.",
+          "status": "pending",
+          "evidence": [
+            "29 packaging unit tests passed, including profile-specific native/WSL and cross commands, debug publication rejection before preflight, actual fixture archive/checksum isolation, Windows EOS and PDB inclusion, Linux debug symbol preservation, and release tag identity. Real Windows/WSL compilation remains unverified."
+          ]
         }
       ]
     },

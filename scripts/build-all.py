@@ -8,6 +8,7 @@ dispatches the macOS ARM64 workflow once, then publishes all three archives and
 checksums together as a GitHub Release tagged with the Cargo workspace version.
 
     python scripts/build-all.py            # Windows + WSL Linux, no CI
+    python scripts/build-all.py --debug    # local debug packages, no CI
     python scripts/build-all.py --platforms linux-x64
     python scripts/build-all.py --release  # all platforms + GitHub Release
 """
@@ -26,7 +27,7 @@ import time
 import uuid
 import zipfile
 
-from distribution import distribution_dir
+from distribution import distribution_dir, release_tag
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,7 +96,7 @@ def prepare_release():
     if not shutil.which("gh"):
         raise SystemExit("Release mode requires GitHub CLI (gh) with gh auth login.")
     repo = release_repository()
-    tag = distribution_dir(ROOT).name
+    tag = release_tag(ROOT)
     require_new_release(repo, tag)
     branch = capture("git", "rev-parse", "--abbrev-ref", "HEAD")
     if branch == "HEAD":
@@ -156,7 +157,7 @@ def verified_archive(archive):
 def publish_release(repo, tag, sha):
     """Publish one release containing every verified platform package."""
     output = distribution_dir(ROOT)
-    if output.name != tag:
+    if release_tag(ROOT) != tag:
         raise SystemExit("Cargo version changed during release build.")
     assets = [file for name in PLATFORMS for file in verified_archive(package_archive(output, name))]
     require_release_checkout(sha)
@@ -227,12 +228,17 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--release", action="store_true", help="Build all three platforms and publish a new GitHub Release.")
     mode.add_argument("--local", action="store_true", help="Compatibility flag; ordinary builds are already local-only.")
+    parser.add_argument("--debug", action="store_true", help="Build local debug packages instead of release packages.")
     parser.add_argument("--platforms", help="Comma-separated local platforms; on Windows defaults to Windows and Linux.")
     parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
     parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
     args = parser.parse_args()
+    if args.debug and args.release:
+        parser.error("--debug cannot be combined with --release.")
+    profile = "debug" if args.debug else "release"
+    profile_args = ["--debug"] if args.debug else []
 
     host = host_platform_name()
     available = [host] + (["linux-x64"] if host == "windows-x64" else [])
@@ -258,18 +264,18 @@ def main():
     done = []
     for name in requested:
         if name == host:
-            run(sys.executable, str(ROOT / "scripts" / "package.py"))
+            run(sys.executable, str(ROOT / "scripts" / "package.py"), *profile_args)
         elif name == "linux-x64" and linux_path:
             try:
                 run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
-                    "python3", "scripts/package.py")
+                    "python3", "scripts/package.py", *profile_args)
             except subprocess.CalledProcessError as error:
                 raise SystemExit(
                     f"Linux package build failed in WSL (exit code {error.returncode}). "
                     "See the compiler error above; Rust and ALSA prerequisites were checked before the build."
                 ) from None
         elif name == "linux-x64" and host == "windows-x64" and args.linux_builder == "cross":
-            cmd = [sys.executable, str(ROOT / "scripts" / "package.py"), "--target", "x86_64-unknown-linux-gnu"]
+            cmd = [sys.executable, str(ROOT / "scripts" / "package.py"), "--target", "x86_64-unknown-linux-gnu", *profile_args]
             if args.linux_strip_tool:
                 cmd += ["--strip-tool", args.linux_strip_tool]
             run(*cmd)
@@ -279,7 +285,7 @@ def main():
     if args.release:
         # Do not consume any remote minutes if a local archive or checksum is missing or stale.
         output = distribution_dir(ROOT)
-        if output.name != tag or set(done) != set(PLATFORMS[:2]):
+        if release_tag(ROOT) != tag or set(done) != set(PLATFORMS[:2]):
             raise SystemExit("Local packages or Cargo version do not match the release request.")
         for name in done:
             verified_archive(package_archive(output, name))
@@ -299,7 +305,7 @@ def main():
             raise SystemExit("Not all platform packages were built; release not published.")
         publish_release(repo, tag, sha)
 
-    output = distribution_dir(ROOT)
+    output = distribution_dir(ROOT, profile)
     print(f"\nBuilds in {output}:")
     for name in done:
         print(f"  {name}/  {', '.join(sorted(p.name for p in (output / name).iterdir()))}")

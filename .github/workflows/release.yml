@@ -39,7 +39,7 @@ jobs:
         run: |
           test "$GITHUB_SHA" = "$EXPECTED_SHA"
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          version_tag=$(python3 -c 'from scripts.distribution import distribution_dir; from pathlib import Path; print(distribution_dir(Path.cwd()).name)')
+          version_tag=$(python3 -c 'from scripts.distribution import release_tag; from pathlib import Path; print(release_tag(Path.cwd()))')
           test "$version_tag" = "$RELEASE_TAG"
           tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fxq "$RELEASE_TAG" <<< "$tags" || grep -Fxq "${RELEASE_TAG#v}" <<< "$tags"; then
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: voxel-industry-macos-arm64
-          path: dist/v*/voxel-industry-macos-arm64*
+          path: dist/release-v*/voxel-industry-macos-arm64*
           if-no-files-found: error
           retention-days: 1
           # The tar.gz is already compressed; do not spend runner time recompressing it.

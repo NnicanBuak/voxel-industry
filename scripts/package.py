@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the host release and package it into dist/vX.Y.Z/<platform>/.
+"""Build a host package into dist/{release,debug}-vX.Y.Z/<platform>/.
 
 The folder holds the executable, the default assets (also embedded in the executable, which
 restores them on the first launch of a new build, then preserves edits until the next build).
@@ -62,7 +62,8 @@ def target_platform(target):
 
 
 def sha256_file(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def archive_package(package, name):
@@ -167,6 +168,7 @@ def prepare_build_toolchain(target, system):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--debug", action="store_true", help="Package the Cargo dev profile and preserve debug symbols.")
     parser.add_argument("--target", help="Rust target triple; defaults to the host's native target.")
     parser.add_argument("--strip-tool", help="Target-compatible strip tool for Linux cross-compilation.")
     parser.add_argument("--check-toolchain", action="store_true", help="Prepare the Rust toolchain and target, then exit without building.")
@@ -174,9 +176,10 @@ def main():
     parser.add_argument("--archive-only", choices=("windows-x64", "linux-x64", "macos-arm64"),
                         help="Archive an existing dist folder without rebuilding or changing its contents.")
     args = parser.parse_args()
+    profile = "debug" if args.debug else "release"
 
     if args.archive_only:
-        archive_package(distribution_dir(ROOT) / args.archive_only, args.archive_only)
+        archive_package(distribution_dir(ROOT, profile) / args.archive_only, args.archive_only)
         return
 
     native_target, name, suffix = host_platform(platform.machine())
@@ -199,17 +202,19 @@ def main():
     if not args.skip_build:
         cargo = prepare_build_toolchain(target, system)
         env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-        command = [*cargo, "build", "--locked", "--release", "-p", "vi_game",
+        command = [*cargo, "build", "--locked", "-p", "vi_game",
                    "--bin", BIN, "--target", target]
+        if not args.debug:
+            command.append("--release")
         subprocess.run(command, cwd=ROOT, env=env, check=True)
-    binary = target_dir / target / "release" / f"{BIN}{suffix}"
+    binary = target_dir / target / profile / f"{BIN}{suffix}"
     if not binary.is_file():
         raise SystemExit(f"Executable not found: {binary}")
     eos_runtime = binary.parent / EOS_DLL
     if eos and not eos_runtime.is_file():
         raise SystemExit(f"EOS runtime DLL not found: {eos_runtime}; rebuild the Windows package.")
 
-    output = distribution_dir(ROOT)
+    output = distribution_dir(ROOT, profile)
     package = output / name
     if package.resolve().parent != output.resolve() or not output.resolve().is_relative_to((ROOT / "dist").resolve()):
         raise SystemExit(f"Refusing to replace package outside versioned dist/: {package}")
@@ -221,6 +226,10 @@ def main():
     executable.chmod(0o755)
     if eos:
         shutil.copy2(eos_runtime, package / EOS_DLL)
+    if args.debug and system == "Windows":
+        for pdb in {binary.with_suffix(".pdb"), binary.with_name(BIN.replace("-", "_") + ".pdb")}:
+            if pdb.is_file():
+                shutil.copy2(pdb, package / pdb.name)
     for asset in ASSETS:
         shutil.copy2(ROOT / "assets" / asset, package / "assets" / asset)
 
@@ -233,7 +242,7 @@ def main():
         # Ad-hoc signature only: Apple Silicon refuses unsigned binaries. No notarization.
         subprocess.run(["codesign", "--force", "--sign", "-", str(executable)], check=True)
         subprocess.run(["codesign", "--verify", "--strict", str(executable)], check=True)
-    elif system == "Linux":
+    elif system == "Linux" and not args.debug:
         # DWARF from the release profile (debug = 1) is ~90% of the ELF. The symbol table stays,
         # so crash backtraces in logs/ still name functions.
         strip = args.strip_tool or ("strip" if host_system == "Linux" else f"{target.split('-')[0]}-linux-gnu-strip")

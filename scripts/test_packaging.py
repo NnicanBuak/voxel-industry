@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import call, patch
 
 import package
-from distribution import distribution_dir
+from distribution import distribution_dir, release_tag
 
 spec = importlib.util.spec_from_file_location("build_all", Path(__file__).with_name("build-all.py"))
 build_all = importlib.util.module_from_spec(spec)
@@ -42,6 +42,112 @@ class PackagingTests(unittest.TestCase):
                 prepare.assert_not_called()
                 dispatch.assert_not_called()
                 publish.assert_not_called()
+
+    def test_debug_windows_build_propagates_profile_to_native_and_wsl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            output = distribution_dir(root, "debug")
+            for name in ("windows-x64", "linux-x64"):
+                (output / name).mkdir(parents=True)
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", ["build-all.py", "--debug"]), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "wsl_root", return_value="/mnt/c/project"), \
+                    patch.object(build_all, "run") as run, patch.object(build_all, "prepare_release") as prepare, \
+                    patch.object(build_all, "dispatch_and_wait") as dispatch, patch.object(build_all, "publish_release") as publish, \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                build_all.main()
+                self.assertEqual(run.call_args_list, [
+                    call(sys.executable, str(root / "scripts/package.py"), "--debug"),
+                    call("wsl", "-d", "Ubuntu", "--cd", "/mnt/c/project", "--exec", "python3", "scripts/package.py", "--debug"),
+                ])
+                self.assertIn(str(output), stdout.getvalue())
+                prepare.assert_not_called()
+                dispatch.assert_not_called()
+                publish.assert_not_called()
+
+    def test_debug_cross_build_propagates_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            (distribution_dir(root, "debug") / "linux-x64").mkdir(parents=True)
+            args = ["build-all.py", "--local", "--debug", "--platforms", "linux-x64", "--linux-builder", "cross"]
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "wsl_root") as wsl, patch.object(build_all, "run") as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build_all.main()
+                wsl.assert_not_called()
+                run.assert_called_once_with(sys.executable, str(root / "scripts/package.py"),
+                                            "--target", "x86_64-unknown-linux-gnu", "--debug")
+
+    def test_debug_publish_is_rejected_before_any_build(self):
+        with patch.object(sys, "argv", ["build-all.py", "--debug", "--release"]), \
+                patch.object(build_all, "host_platform_name") as host, \
+                patch.object(build_all, "prepare_release") as prepare, patch.object(build_all, "run") as run, \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exc:
+                build_all.main()
+            self.assertEqual(exc.exception.code, 2)
+            host.assert_not_called()
+            prepare.assert_not_called()
+            run.assert_not_called()
+
+    def test_package_profiles_use_matching_binary_and_separate_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            target = "x86_64-unknown-linux-gnu"
+            (root / "assets").mkdir()
+            (root / "assets/materials.ron").write_text("fixture")
+            for profile in ("debug", "release"):
+                path = root / "target/package" / target / profile / package.BIN
+                path.parent.mkdir(parents=True)
+                path.write_bytes(profile.encode())
+            for profile in ("debug", "release"):
+                args = ["package.py", "--target", target] + (["--debug"] if profile == "debug" else [])
+                with patch.object(package, "ROOT", root), patch.object(sys, "argv", args), \
+                        patch.object(package.platform, "system", return_value="Linux"), \
+                        patch.object(package, "prepare_build_toolchain", return_value=["cargo"]), \
+                        patch.object(package.shutil, "which", return_value="/usr/bin/strip"), \
+                        patch.object(package.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+                    package.main()
+                    cargo = run.call_args_list[0].args[0]
+                    self.assertEqual("--release" in cargo, profile == "release")
+                    self.assertEqual(run.call_count, 1 if profile == "debug" else 2)
+                    if profile == "release":
+                        self.assertIn("--strip-debug", run.call_args_list[1].args[0])
+            for profile in ("debug", "release"):
+                output = distribution_dir(root, profile)
+                self.assertEqual((output / "linux-x64" / package.BIN).read_bytes(), profile.encode())
+                archive = build_all.package_archive(output, "linux-x64")
+                build_all.verified_archive(archive)
+                with tarfile.open(archive) as tar:
+                    self.assertEqual(tar.extractfile("voxel-industry-linux-x64/voxel-industry").read(), profile.encode())
+            self.assertEqual(release_tag(root), "v1.2.3")
+
+    def test_windows_debug_package_keeps_eos_and_symbols(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            (root / "assets").mkdir()
+            (root / "assets/materials.ron").write_text("fixture")
+            path = root / "target/package" / package.EOS_TARGET / "debug"
+            path.mkdir(parents=True)
+            for name in (package.BIN + ".exe", package.EOS_DLL, "voxel_industry.pdb"):
+                (path / name).write_bytes(name.encode())
+            args = ["package.py", "--debug", "--skip-build", "--target", package.EOS_TARGET]
+            with patch.object(package, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(package.platform, "system", return_value="Windows"), contextlib.redirect_stdout(io.StringIO()):
+                package.main()
+            output = distribution_dir(root, "debug")
+            for name in (package.BIN + ".exe", package.EOS_DLL, "voxel_industry.pdb"):
+                self.assertEqual((output / "windows-x64" / name).read_bytes(), name.encode())
+            self.assertFalse(distribution_dir(root).exists())
+            with patch.object(package, "ROOT", root), patch.object(sys, "argv", ["package.py", "--debug", "--archive-only", "windows-x64"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                package.main()
+            build_all.verified_archive(build_all.package_archive(output, "windows-x64"))
 
     def test_nonrelease_windows_mac_request_cannot_dispatch(self):
         with patch.object(sys, "argv", ["build-all.py", "--platforms", "macos-arm64"]), \
@@ -214,7 +320,7 @@ class PackagingTests(unittest.TestCase):
             previous.mkdir(parents=True)
             (previous / "keep").write_bytes(b"old release")
             self.versioned_output(root, "1.2.4")
-            self.assertEqual(distribution_dir(root), root / "dist/v1.2.4")
+            self.assertEqual(distribution_dir(root), root / "dist/release-v1.2.4")
             self.assertEqual((previous / "keep").read_bytes(), b"old release")
 
     def test_version_cannot_escape_distribution_directory(self):
@@ -226,7 +332,7 @@ class PackagingTests(unittest.TestCase):
 
     def versioned_output(self, root, version="1.2.3"):
         (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
-        return root / "dist" / f"v{version}"
+        return root / "dist" / f"release-v{version}"
 
     def make_package(self, root, name):
         folder = root / name
