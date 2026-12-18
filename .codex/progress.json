@@ -828,7 +828,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Native GPU visual/performance acceptance remains pending. Software Vulkan comparison attempted; no normal hardware FPS claim.",
+      "blocker": "Actual in-game visual/performance acceptance remains pending. Software Vulkan compiled selected world/PBR pipelines but frame capture did not complete; CPU geometry comparison of the actual human asset is illustrative, not an engine screenshot.",
       "criteria": [
         {
           "id": "SETTING",
@@ -843,7 +843,8 @@
           "requirement": "Actual reconstructed world-space quads with one-voxel projected footprint and constant material attributes, stable against camera rotation/translation for stationary geometry, preserve physical scale and model scene depth.",
           "status": "pending",
           "evidence": [
-            "CPU capture samples triangle dominant-axis projection at fixed world lattice centres, reconstructs onto surface plane, emits real quads in node-local coordinates to reuse PBR. Five exact geometry tests passed in standalone harness using original Vertex and glam/bytemuck (world size, constant UV, winding/plane, silhouette bound, work cap, layers/fallback). Existing shadows/reflections use original triangles; within-quad PBR lighting can vary."
+            "CPU capture samples triangle dominant-axis projection at fixed world lattice centres, reconstructs onto surface plane, emits real quads in node-local coordinates to reuse PBR. Five exact geometry tests passed in standalone harness using original Vertex and glam/bytemuck (world size, constant UV, winding/plane, silhouette bound, work cap, layers/fallback). Existing shadows/reflections use original triangles; within-quad PBR lighting can vary.",
+            "CPU geometry preview showed slope-aligned splat corners produced shard-like silhouettes. Revised splats to keep all four corners at the sampled triangle depth, parallel to the dominant lattice axis, matching fixed-depth screen-independent texels. Five geometry regression tests passed again, including center-on-original-plane, winding and fixed depth; combined final cargo check succeeded."
           ]
         },
         {
@@ -860,7 +861,8 @@
           "status": "pending",
           "evidence": [
             "Combined Linux cargo check -p vi_game -p vi_render --tests succeeded; actual temporary software-Vulkan preview binary uses real user human/Trolley GLBs, Mesa llvmpipe CPU, isolated shader cache. Full-world software render exceeded time budget after successful pipeline creation; model diagnostic preview in progress. Added ignored GPU glTF regression toggle and visibility/restore assertions, not yet run. Source index/nav validated.",
-            "Final combined Rust check after adding explicit active counter, hidden material guard and ignored GPU regression typechecked; 7 focused tests passed (5 lattice harness, 2 actual game settings). Software Vulkan driver successfully created the existing PBR and DDA pipelines; full scene capture timed out, so do not claim a visual result yet."
+            "Final combined Rust check after adding explicit active counter, hidden material guard and ignored GPU regression typechecked; 7 focused tests passed (5 lattice harness, 2 actual game settings). Software Vulkan driver successfully created the existing PBR and DDA pipelines; full scene capture timed out, so do not claim a visual result yet.",
+            "Software Vulkan full-world and model-only frame capture stopped after time budget after real pipeline creation. Made a separate illustrative CPU raster preview from verified human.glb and the same fixed 0.1m lattice sampling, simplified diffuse shading with actual base texture, not actual in-game PBR. Native GPU and final visual parity remain pending."
           ]
         }
       ]

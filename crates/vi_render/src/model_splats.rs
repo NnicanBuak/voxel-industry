@@ -1,6 +1,7 @@
 //! Surface texels for the experimental model-only splat view. Each opaque triangle is
-//! sampled on its dominant world-axis projection at voxel-cell centres; reconstruct
-//! the depth onto its plane and emit an actual quad with a constant material sample.
+//! sampled on its dominant world-axis projection at voxel-cell centres. Sample
+//! depth on the triangle and emit a lattice-aligned quad at that fixed depth
+//! with a constant material sample, like texels reprojected from a fixed probe.
 //! Quads are emitted in node-local coordinates to reuse the ordinary glTF PBR pass.
 use crate::model::Vertex;
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -110,7 +111,10 @@ pub(crate) fn capture(
                 let corner = |dx: f32, dy: f32| -> Vertex {
                     let mut pos = Vec3::ZERO;
                     pos[a] = centre.x + dx; pos[b] = centre.y + dy;
-                    pos[k] = depth - (face[a]*dx + face[b]*dy)/face[k];
+                    // All corners share the texel depth, parallel to the capture plane.
+                    // Sloping each quad to a different triangle produces broken,
+                    // shard-like silhouettes instead of the square voxel-scale texels.
+                    pos[k] = depth;
                     Vertex { position: inverse.transform_point3(pos).to_array(), ..sample }
                 };
                 let corners = [corner(-0.5,-0.5),corner(0.5,-0.5),corner(0.5,0.5),corner(-0.5,0.5)];
@@ -143,17 +147,21 @@ mod tests {
         }
     }
     #[test]
-    fn slope_and_mirror_preserve_original_plane_and_winding() {
+    fn slope_and_mirror_sample_original_depth_with_lattice_aligned_quads() {
         let v = [vertex(0.,0.,0.),vertex(2.,0.,0.4),vertex(0.,2.,0.6)];
         let world = Mat4::from_scale(Vec3::new(-1.,1.,1.));
         let p = v.map(|v|world.transform_point3(v.position.into()));
         let face = (p[1]-p[0]).cross(p[2]-p[0]);
         let Capture::Vertices(s) = capture(&v,&[0,1,2],world,0,&mut SplatBudget::default(),MAX_SPLATS_PER_DRAW) else { panic!("capture"); };
-        for tri in s.chunks_exact(3) {
-            let q: Vec<_> = tri.iter().map(|v|world.transform_point3(v.position.into())).collect();
-            for point in &q { assert!(face.dot(*point-p[0]).abs()<1e-4); }
-            assert!((q[1]-q[0]).cross(q[2]-q[0]).dot(face)>0.0);
-            assert!(tri[0].tangent[3].abs()>0.5);
+        for quad in s.chunks_exact(6) {
+            let q: Vec<_> = quad.iter().map(|v|world.transform_point3(v.position.into())).collect();
+            let centre = q.iter().copied().sum::<Vec3>() / q.len() as f32;
+            assert!(face.dot(centre-p[0]).abs()<1e-4);
+            for point in &q { assert!((point.z-centre.z).abs()<1e-4); }
+            for tri in q.chunks_exact(3) {
+                assert!((tri[1]-tri[0]).cross(tri[2]-tri[0]).dot(face)>0.0);
+            }
+            assert!(quad[0].tangent[3].abs()>0.5);
         }
     }
     #[test]
