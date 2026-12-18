@@ -94,16 +94,16 @@ enum RecoveryMode {
     Serial,
     IsolatedCache,
     NoCache,
+    // Legacy persisted variant from before the live full-world shader was split.
     FastWorld,
     Exhausted,
 }
 impl RecoveryMode {
-    fn after_interruption(self, active: &BTreeMap<u64, String>) -> Self {
+    fn after_interruption(self, _active: &BTreeMap<u64, String>) -> Self {
         match self {
             Self::Normal => Self::Serial,
             Self::Serial => Self::IsolatedCache,
             Self::IsolatedCache => Self::NoCache,
-            Self::NoCache if active.values().any(|label| label.starts_with("full world pass [")) => Self::FastWorld,
             Self::NoCache | Self::FastWorld | Self::Exhausted => Self::Exhausted,
         }
     }
@@ -115,7 +115,7 @@ impl RecoveryMode {
             Self::Serial => "serialized pipeline compilation",
             Self::IsolatedCache => "serialized compilation with a separate driver cache",
             Self::NoCache => "serialized compilation without a wgpu pipeline cache",
-            Self::FastWorld => "compatibility mode: fast world shader, no wgpu pipeline cache",
+            Self::FastWorld => "legacy recovery mode: serialized without a wgpu pipeline cache",
             Self::Exhausted => "all automatic compilation retries exhausted",
         }
     }
@@ -200,10 +200,20 @@ impl RecoveryJournal {
 }
 
 static ACTIVE_RECOVERY: Mutex<Option<Arc<RecoveryJournal>>> = Mutex::new(None);
-static FAST_WORLD_RECOVERY: AtomicBool = AtomicBool::new(false);
 static PREVIOUS_COMPILER_CRASH: OnceLock<(String, RecoveryMode)> = OnceLock::new();
+static RECOVERY_SCOPE: Mutex<Option<String>> = Mutex::new(None);
+static PREFLIGHT_COMPLETE: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn use_fast_world_recovery() -> bool { FAST_WORLD_RECOVERY.load(Ordering::Acquire) }
+/// Select a distinct startup recovery journal for the requested render configuration.
+/// Call before creating the GPU, in both the preflight child and the game.
+pub fn set_shader_recovery_scope(scope: &str) {
+    *RECOVERY_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) = Some(scope.to_owned());
+}
+
+/// The startup preflight child already applied any explicit journal reset.
+pub fn mark_shader_preflight_complete() {
+    PREFLIGHT_COMPLETE.store(true, Ordering::Release);
+}
 
 /// Seed recovery for an older executable that crashed before the journal existed.
 /// Only use explicit native Vulkan compiler exceptions in the startup worker.
@@ -233,28 +243,13 @@ impl Drop for RecoveryAttempt {
     fn drop(&mut self) { self.journal.finish(self.token); }
 }
 
-// RTX 5070 and RTX 5080 with Windows Vulkan driver 610.88 both faulted at
-// nvgpucomp64.dll+0x2d564b1 while compiling fs_world; fs_world_fast succeeded.
-// Scope this precaution to the shared driver version, not a single device ID.
-// Other NVIDIA driver versions and vendors keep the ordinary full-world path.
-fn known_full_world_compiler_failure(vendor: u32, driver_info: &str) -> bool {
-    vendor == 0x10de && driver_info.trim() == "610.88"
-}
-
-struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool, known_fast_world: bool }
+struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool }
 
 fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) -> RecoveryPlan {
     *ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    FAST_WORLD_RECOVERY.store(false, Ordering::Release);
-    let mut normal = RecoveryPlan { mode: RecoveryMode::Normal, fingerprint: String::new(), fresh_isolated: false, known_fast_world: false };
+    let normal = RecoveryPlan { mode: RecoveryMode::Normal, fingerprint: String::new(), fresh_isolated: false };
     if !cfg!(target_os = "windows") || cfg!(test) || info.backend != wgpu::Backend::Vulkan || CACHE_PROFILE.get().is_some() {
         return normal;
-    }
-    let known_fast_world = known_full_world_compiler_failure(info.vendor, &info.driver_info);
-    normal.known_fast_world = known_fast_world;
-    if known_fast_world {
-        FAST_WORLD_RECOVERY.store(true, Ordering::Release);
-        log::warn!("shader recovery: known NVIDIA 610.88 Vulkan compiler fault on {}; skipping fs_world from startup", info.name);
     }
     let Some(path) = path else { return normal };
     // A changed adapter/driver/source contract gets a clean strategy. The primary cache is
@@ -265,8 +260,16 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
     // Keep retry history outside Cache/Shaders so clearing shader caches does not
     // restart the crash loop. Explicit cache-directory overrides retain separate identities.
     let mut identity = bytes;
+    if let Some(scope) = &*RECOVERY_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) {
+        identity.extend_from_slice(b"\0render-selection\0");
+        identity.extend_from_slice(scope.as_bytes());
+    }
     if std::env::var_os("VI_SHADER_CACHE_DIR").is_some() {
         identity.extend_from_slice(path.to_string_lossy().as_bytes());
+    }
+    if let Some(source) = std::env::var_os("VI_SHADER_SOURCE") {
+        identity.extend_from_slice(b"\0shader-source\0");
+        identity.extend_from_slice(source.to_string_lossy().as_bytes());
     }
     let fingerprint: String = cache_digest(&identity).iter().take(12).map(|byte| format!("{byte:02x}")).collect();
     let recovery_dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
@@ -275,7 +278,8 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
         Some(dir) if std::fs::create_dir_all(&dir).is_ok() => dir.join(format!("retry-state-{fingerprint}.json")),
         _ => path.with_extension(format!("retry-state-{fingerprint}.json")),
     };
-    let reset = std::env::var("VI_SHADER_RECOVERY_RESET").is_ok_and(|value| value == "1");
+    let reset = !PREFLIGHT_COMPLETE.load(Ordering::Acquire)
+        && std::env::var("VI_SHADER_RECOVERY_RESET").is_ok_and(|value| value == "1");
     let details = format!("type={:?}; vendor=0x{:04x}; device=0x{:04x}; driver={:?}; driver_info={:?}",
         info.device_type, info.vendor, info.device, info.driver, info.driver_info);
     let seed = PREVIOUS_COMPILER_CRASH.get().filter(|(gpu, _)| gpu == &details).map(|(_, mode)| *mode);
@@ -293,9 +297,8 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
         }
     };
     if mode.serial() { crate::enable_pipeline_recovery_serial(); }
-    FAST_WORLD_RECOVERY.store(known_fast_world || mode == RecoveryMode::FastWorld, Ordering::Release);
     log::info!("shader recovery: {}", mode.description());
-    RecoveryPlan { mode, fingerprint, fresh_isolated, known_fast_world }
+    RecoveryPlan { mode, fingerprint, fresh_isolated }
 }
 
 pub(crate) struct PipelineTrace {
@@ -356,7 +359,31 @@ const STAGES: [&str; 11] = [
     "Scene shadows", "TAA and bloom", "Vortex", "glTF models",
 ];
 
-/// Progress of [`ShaderCache::precompile_all`], readable from the UI thread.
+/// The active startup render configuration. Exhaustive shader tooling uses
+/// `precompile_all` instead; normal launch does not touch unused mode variants.
+#[derive(Clone, Copy, Debug)]
+pub struct PrecompileSelection {
+    pub mode: crate::RenderMode,
+    pub cached: bool,
+    pub gi: bool,
+    pub hvic: bool,
+    pub dust: bool,
+    pub taa: bool,
+    pub bloom: bool,
+}
+
+impl PrecompileSelection {
+    fn plan(self, cached_supported: bool) -> (bool, bool, bool, bool, bool) {
+        use crate::RenderMode;
+        let rt = self.mode == RenderMode::Rt;
+        let cached = !rt && self.cached && cached_supported;
+        let standard = !rt && !cached;
+        (standard, cached, rt, cached && self.gi, rt && self.gi)
+    }
+}
+
+/// Progress of [`ShaderCache::precompile_all`] or [`ShaderCache::precompile_selected`],
+/// readable from the UI thread.
 #[derive(Default)]
 pub struct PrecompileProgress {
     done: std::sync::atomic::AtomicU32,
@@ -433,7 +460,7 @@ pub struct ShaderCache {
     pub(crate) vortex: OnceLock<wgpu::RenderPipeline>,
     pub(crate) taa: OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
     pub(crate) bloom: OnceLock<crate::bloom::BloomPipelines>,
-    pub(crate) full_world: OnceLock<wgpu::RenderPipeline>,
+    pub(crate) full_world: OnceLock<crate::rt::DdaPipelines>,
     pub(crate) smoke: OnceLock<wgpu::RenderPipeline>,
     modes: Mutex<HashMap<u8, Arc<OnceLock<crate::renderer::PreparedModePipelines>>>>,
     pub(crate) shadowed_scene: OnceLock<crate::renderer::ScenePipelines>,
@@ -610,9 +637,6 @@ impl ShaderCache {
         if recovery.mode != RecoveryMode::Normal {
             cache_diagnostics.push(format!("Восстановление после прерванной компиляции: {}", recovery.mode.description()));
         }
-        if recovery.known_fast_world {
-            cache_diagnostics.push("NVIDIA, драйвер 610.88: режим совместимости fs_world_fast вместо падающего fs_world".into());
-        }
         let saved = Mutex::new(if metadata_current {
             SavedCache { digest: loaded_digest, pipeline_count: Some(crate::cache_pipelines_completed()) }
         } else {
@@ -683,24 +707,51 @@ impl ShaderCache {
     pub fn precompile_all(
         self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, rt: bool,
     ) -> Option<Arc<PrecompileProgress>> {
-        let cached = crate::cached::CachedRenderer::supported(device, (1, 1));
+        self.precompile_impl(device, queue, format, rt, None)
+    }
+
+    /// Build only the mode and effects needed for the initial frame. A later
+    /// settings change can request a new pipeline through the registry.
+    pub fn precompile_selected(
+        self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue,
+        format: wgpu::TextureFormat, selection: PrecompileSelection,
+    ) -> Option<Arc<PrecompileProgress>> {
+        log::info!("shader startup selection: {selection:?}");
+        self.precompile_impl(device, queue, format, false, Some(selection))
+    }
+
+    fn precompile_impl(
+        self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue,
+        format: wgpu::TextureFormat, exhaustive_rt: bool, selection: Option<PrecompileSelection>,
+    ) -> Option<Arc<PrecompileProgress>> {
+        let cached_supported = crate::cached::CachedRenderer::supported(device, (1, 1));
+        let (standard, cached, rt, cached_gi, rt_gi) = selection
+            .map(|s| s.plan(cached_supported))
+            .unwrap_or((true, cached_supported, exhaustive_rt, cached_supported, exhaustive_rt));
         let progress = Arc::new(PrecompileProgress::default());
-        progress.total.store(Self::precompile_steps(rt, cached), Ordering::Release);
+        progress.total.store(Self::precompile_steps(rt, cached, rt_gi, cached_gi), Ordering::Release);
         let _ = progress.started.set(Instant::now());
         {
             let mut details = progress.details.lock().unwrap_or_else(|e| e.into_inner());
             details.cache = self.cache_state.clone();
             details.cache_diagnostics = self.cache_diagnostics.clone();
-            if !cached { details.warnings.push("Cached geometry/GI skipped: insufficient GPU limits".into()); }
-            if !rt { details.warnings.push("Hardware RT skipped: ray queries unavailable or disabled".into()); }
+            if !cached_supported && selection.is_none_or(|s| s.cached) {
+                details.warnings.push("Cached geometry/GI skipped: insufficient GPU limits".into());
+            }
+            if selection.is_none() && !rt {
+                details.warnings.push("Hardware RT skipped: ray queries unavailable or disabled".into());
+            }
         }
         let (cache, device, queue, report) = (self.clone(), device.clone(), queue.clone(), progress.clone());
         if let Err(error) = crate::spawn_pipeline("precompile-pipelines", move || {
             let _scope = ReportScope::enter(report.clone());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut stages = STAGES.to_vec();
-            if cached { stages.extend(["Cached geometry", "Cached GI / HVIC"]); }
-            if rt { stages.extend(["Hardware RT", "Hardware RT GI", "RT self-test"]); }
+            if cached { stages.push("Cached geometry"); }
+            if cached_gi { stages.push("Cached GI / HVIC"); }
+            if rt { stages.push("Hardware RT"); }
+            if rt_gi { stages.push("Hardware RT GI"); }
+            if rt { stages.push("RT self-test"); }
             let set_stage = |done: u32| {
                 report.stage(stages.get(done as usize).copied().unwrap_or("Saving driver cache"));
             };
@@ -716,7 +767,12 @@ impl ShaderCache {
             });
             report.done.fetch_max(5, Ordering::AcqRel);
             set_stage(5);
-            VoxelRenderer::precompile_scene_variants(&device, &cache, &base, &step);
+            if let Some(s) = selection {
+                VoxelRenderer::precompile_selected_scene_variants(&device, &cache, &base,
+                    standard, s.dust, s.taa && standard, s.bloom, &step);
+            } else {
+                VoxelRenderer::precompile_scene_variants(&device, &cache, &base, &step);
+            }
             let scene_shadows = crate::scene_shadows::SceneShadows::new(&device);
             if cache.models.get().is_some() { report_registry_reuse("glTF models"); }
             crate::model_gpu::ModelRenderer::precompile(&device, &base.layout, &scene_shadows.layout, &cache);
@@ -725,19 +781,27 @@ impl ShaderCache {
                 cache.cached_started.store(true, Ordering::Release);
                 let pipelines = cache.compile_cached_once(&device, &base.layout).clone();
                 step();
-                let mut renderer = crate::cached::CachedRenderer::new(
-                    &device, (64, 64), &base.layout, Some(cache.clone()), pipelines);
-                renderer.precompile_optional(&device);
-                cache.save();
-                step();
+                if cached_gi {
+                    let mut renderer = crate::cached::CachedRenderer::new(
+                        &device, (64, 64), &base.layout, Some(cache.clone()), pipelines);
+                    if let Some(s) = selection {
+                        renderer.precompile_selected_indirect(&device, s.hvic);
+                    } else {
+                        renderer.precompile_optional(&device);
+                    }
+                    cache.save();
+                    step();
+                }
             }
             if rt {
                 cache.rt_started.store(true, Ordering::Release);
                 let trace_layout = cache.compile_rt_once(&device, &base.layout).trace_layout().clone();
                 step();
-                cache.rt_gi_pipelines(&device, &base.layout, &trace_layout);
-                cache.save();
-                step();
+                if rt_gi {
+                    cache.rt_gi_pipelines(&device, &base.layout, &trace_layout);
+                    cache.save();
+                    step();
+                }
                 crate::wait_for_other_pipeline_jobs(std::time::Duration::from_secs(120));
                 crate::rt::caps::run_self_test_once(&cache, &device, &queue);
                 if let Some(Err(error)) = cache.rt_self_test.get() {
@@ -748,7 +812,7 @@ impl ShaderCache {
             cache.save();
             log::info!("shader precompilation finished in {:.1}s ({} pipelines)",
                 started.elapsed().as_secs_f32(), crate::pipelines_created());
-            crate::freeze_pipelines();
+            if selection.is_none() { crate::freeze_pipelines(); }
             }));
             if let Err(payload) = result {
                 let message = payload.downcast_ref::<String>().cloned()
@@ -768,10 +832,10 @@ impl ShaderCache {
         Some(progress)
     }
 
-    /// Progress units of [`Self::precompile_all`]: 5 base stages, 5 scene groups, models, then
-    /// cached + optional GI/HVIC and RT + RT GI + self-test when the device supports them.
-    fn precompile_steps(rt: bool, cached: bool) -> u32 {
-        5 + 5 + 1 + if cached { 2 } else { 0 } + if rt { 3 } else { 0 }
+    /// Five base stages, five scene groups, models, then only selected mode work.
+    fn precompile_steps(rt: bool, cached: bool, rt_gi: bool, cached_gi: bool) -> u32 {
+        11 + u32::from(cached) + u32::from(cached_gi)
+            + 2 * u32::from(rt) + u32::from(rt_gi)
     }
 
     fn compile_rt_once(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &crate::rt::RtPipelines {
@@ -977,15 +1041,20 @@ impl Drop for CompileStage<'_> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn known_bad_driver_workaround_is_vendor_and_version_scoped() {
-        use super::known_full_world_compiler_failure as affected;
-        // The adapter's device ID is deliberately not part of this rule.
-        assert!(affected(0x10de, "610.88"));
-        assert!(affected(0x10de, " 610.88 "));
-        assert!(!affected(0x10de, "610.89"));
-        assert!(!affected(0x10de, "610.880"));
-        assert!(!affected(0x1002, "610.88"));
-        assert!(!affected(0x8086, "610.88"));
+    fn startup_selection_does_not_schedule_unselected_modes() {
+        use super::PrecompileSelection;
+        use crate::RenderMode;
+        let selection = PrecompileSelection {
+            mode: RenderMode::Rt, cached: true, gi: false, hvic: false,
+            dust: false, taa: false, bloom: false,
+        };
+        assert_eq!(selection.plan(true), (false, false, true, false, false));
+        assert_eq!(PrecompileSelection { mode: RenderMode::Dda, cached: false, ..selection }.plan(true),
+            (true, false, false, false, false));
+        assert_eq!(PrecompileSelection { mode: RenderMode::Standard, gi: true, ..selection }.plan(true),
+            (false, true, false, true, false));
+        assert_eq!(PrecompileSelection { mode: RenderMode::Standard, ..selection }.plan(false),
+            (true, false, false, false, false));
     }
 
     #[test]
@@ -994,12 +1063,12 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vi-recovery-test-{}-{}.json", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let mut expected = RecoveryMode::Normal;
-        for next in [RecoveryMode::Serial, RecoveryMode::IsolatedCache, RecoveryMode::NoCache, RecoveryMode::FastWorld, RecoveryMode::Exhausted] {
+        for next in [RecoveryMode::Serial, RecoveryMode::IsolatedCache, RecoveryMode::NoCache, RecoveryMode::Exhausted] {
             let (journal, _) = RecoveryJournal::open(path.clone(), false, None).unwrap();
             assert_eq!(journal.state.lock().unwrap().mode, expected);
             // Dropping the journal without finishing this token simulates a native process
             // exit: the OS lock releases but the marker survives.
-            let _token = journal.begin("full world pass [render: vs_fullscreen / fs_world]");
+            let _token = journal.begin("DDA material light [render: vs_fullscreen / fs_world_dda]");
             drop(journal);
             expected = next;
         }

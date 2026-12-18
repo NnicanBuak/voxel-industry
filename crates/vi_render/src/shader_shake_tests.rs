@@ -102,3 +102,22 @@ fn editing_one_fog_function_recompiles_only_its_users() {
 fn editing_a_comment_changes_nothing() {
     assert!(changed_modules("// Fog phase for the cosine", "// Edited fog phase for the cosine").is_empty());
 }
+
+#[test]
+fn selecting_entry_points_excludes_unrelated_shader_chains() {
+    let source = "
+        override selected_value: f32 = 1.0;
+        fn selected_helper() -> f32 { return selected_value; }
+        fn unrelated_helper() -> f32 { return 7.0; }
+        @fragment fn selected() -> @location(0) vec4f { return vec4f(selected_helper()); }
+        @fragment fn unrelated() -> @location(0) vec4f { return vec4f(unrelated_helper()); }
+    ";
+    let selected = crate::shader_shake::shake_selected(source, &["selected"]);
+    assert!(selected.contains("selected_helper"));
+    assert!(selected.contains("selected_value"));
+    assert!(!selected.contains("unrelated_helper"));
+    assert!(!selected.contains("fn unrelated"));
+    let module = naga::front::wgsl::parse_str(&selected).unwrap();
+    assert_eq!(module.entry_points.len(), 1);
+    assert_eq!(module.entry_points[0].name, "selected");
+}

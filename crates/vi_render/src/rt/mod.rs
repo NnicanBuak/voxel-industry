@@ -23,6 +23,6 @@ pub use gi::RtGi;
 pub use runtime::{RenderMode, RtRuntime, RtSlot, RtStatus};
 pub use occupancy::{region_prims, region_prims_with, Prim};
 
-pub(crate) use frame::RtPipelines;
+pub(crate) use frame::{DdaFrame, DdaPipelines, RtPipelines};
 
 pub(crate) use gi::GiPipelines;

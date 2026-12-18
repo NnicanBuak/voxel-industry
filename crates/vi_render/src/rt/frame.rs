@@ -33,14 +33,40 @@ pub fn light_source(building_grid_inv: f32) -> String {
     )
 }
 
+// The legacy RT-bound software comparison remains callable, but is no longer compiled
+// when the actual renderer uses hardware rays. Explicit software mode uses DdaFrame.
+#[derive(Clone)]
+struct RtComparison {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    pipelines: std::sync::Arc<std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline)>>,
+}
+
+impl RtComparison {
+    fn pipelines(&self) -> &(wgpu::ComputePipeline, wgpu::ComputePipeline) {
+        self.pipelines.get_or_init(|| {
+            let make = |entry| self.device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry), layout: Some(&self.layout), module: &self.shader,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("HARDWARE_TRAVERSAL", 0.0)], ..Default::default()
+                },
+                cache: self.cache.as_ref(),
+            });
+            (make("dda_primary"), make("dda_shadow"))
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RtPipelines {
     trace_layout: wgpu::BindGroupLayout,
     light_layout: wgpu::BindGroupLayout,
     primary: wgpu::ComputePipeline,
     shadow: wgpu::ComputePipeline,
-    dda_primary: wgpu::ComputePipeline,
-    dda_shadow: wgpu::ComputePipeline,
+    comparison: RtComparison,
     light: wgpu::RenderPipeline,
 }
 
@@ -62,8 +88,7 @@ pub struct RtFrame {
     generation: u64,
     primary: wgpu::ComputePipeline,
     shadow: wgpu::ComputePipeline,
-    dda_primary: wgpu::ComputePipeline,
-    dda_shadow: wgpu::ComputePipeline,
+    comparison: RtComparison,
     light: wgpu::RenderPipeline,
     /// Indirect light passes; present while the setting is on. The lighting pass reads their result.
     gi: Option<RtGi>,
@@ -165,8 +190,8 @@ impl RtFrame {
         };
         let primary = compute_pipeline("rt_primary");
         let shadow = compute_pipeline("rt_shadow");
-        let dda_primary = compute_pipeline("dda_primary");
-        let dda_shadow = compute_pipeline("dda_shadow");
+        let comparison = RtComparison { device: device.clone(), layout: trace_pipeline_layout.clone(),
+            shader: trace_module.clone(), cache: cache.cloned(), pipelines: Default::default() };
         let constants = [("SHADOW_FROM_BUFFER", 1.0), ("EVALUATE_SHADOWS", 1.0)];
         let options = || wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
         let light = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
@@ -181,7 +206,7 @@ impl RtFrame {
             cache,
         });
 
-        RtPipelines { trace_layout, light_layout, primary, shadow, dda_primary, dda_shadow, light }
+        RtPipelines { trace_layout, light_layout, primary, shadow, comparison, light }
     }
 
     pub(crate) fn from_pipelines(
@@ -190,7 +215,7 @@ impl RtFrame {
         size: (u32, u32),
         pipelines: RtPipelines,
     ) -> Self {
-        let RtPipelines { trace_layout, light_layout, primary, shadow, dda_primary, dda_shadow, light } = pipelines;
+        let RtPipelines { trace_layout, light_layout, primary, shadow, comparison, light } = pipelines;
         let gi_dummy = buffer(device, "rt gi placeholder", 16);
         let gi_offsets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rt gi offsets"),
@@ -211,8 +236,7 @@ impl RtFrame {
             generation: scene.generation,
             primary,
             shadow,
-            dda_primary,
-            dda_shadow,
+            comparison,
             light,
             gi: None,
             gi_dummy,
@@ -366,7 +390,7 @@ impl RtFrame {
         gi_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let groups = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
-        let (primary, shadow) = if software { (&self.dda_primary, &self.dda_shadow) } else { (&self.primary, &self.shadow) };
+        let (primary, shadow) = if software { let p = self.comparison.pipelines(); (&p.0, &p.1) } else { (&self.primary, &self.shadow) };
         for (label, pipeline, timestamp_writes) in [("g-buffer trace", primary, trace_timing), ("g-buffer shadows", shadow, shadow_timing)] {
             // With shadows off the lighting pass treats every hit as lit; no shadow job is needed.
             if !shadows && label == "g-buffer shadows" { continue; }
@@ -385,6 +409,163 @@ impl RtFrame {
     pub fn draw_light(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_bind_group(1, &self.light_group, &[]);
         pass.set_pipeline(&self.light);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+const DDA_HIT_STRIDE: u64 = 32;
+const DDA_REFLECTION_STRIDE: u64 = 32;
+
+/// Software shader source, with no ray-query syntax or acceleration structure bindings.
+pub fn dda_trace_source(building_grid_inv: f32) -> String {
+    format!("const BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{}\n{}\n{}\n{}",
+        crate::shader_src::COMMON, include_str!("../shaders/world.wgsl"),
+        include_str!("../shaders/rt_gbuffer.wgsl"), include_str!("../shaders/dda_trace.wgsl"))
+}
+
+/// Retain the exact shared material code but remove its inline sun / secondary ray work.
+pub fn dda_light_source(building_grid_inv: f32) -> String {
+    let common = crate::shader_src::COMMON.replace(
+        "reflection_radiance(origin, direction, distance)",
+        "select(dda_cached_mirror, dda_cached_behind, exit_ray)");
+    let mut dda_world = include_str!("../shaders/world.wgsl").to_owned();
+    let start = dda_world.find("    var shadow = 0.0;\n    if (SHADOW_FROM_BUFFER)").expect("world shadow branch");
+    let end = start + dda_world[start..].find("    if (!terrain_sun_uses_shading_normal(natural) && frame.params.w >= 0.0)").expect("world shadow end");
+    dda_world.replace_range(start..end, "    var shadow = shadow_in;\n    if (frame.params.w < 0.0) {\n        let surface = p + n * 0.05;\n        shadow = mix(sun_sky_access(surface), far_sun_access(surface), far_shadow_fade(hit.t));\n    }\n");
+    format!("const BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{common}\n{dda_world}\n{}\n{}",
+        include_str!("../shaders/rt_gbuffer.wgsl"), include_str!("../shaders/dda_light.wgsl"))
+}
+
+#[derive(Clone)]
+pub(crate) struct DdaPipelines {
+    trace_layout: wgpu::BindGroupLayout,
+    light_layout: wgpu::BindGroupLayout,
+    primary: wgpu::ComputePipeline,
+    shadow: wgpu::ComputePipeline,
+    reflections: wgpu::ComputePipeline,
+    light: wgpu::RenderPipeline,
+}
+
+pub(crate) struct DdaFrame {
+    size: (u32, u32),
+    material_detail: bool,
+    _hits: wgpu::Buffer,
+    _reflections: wgpu::Buffer,
+    _params: wgpu::Buffer,
+    trace_group: wgpu::BindGroup,
+    light_group: wgpu::BindGroup,
+    pipelines: DdaPipelines,
+}
+
+impl DdaFrame {
+    pub(crate) fn capable(device: &wgpu::Device) -> bool {
+        // Group 0 has ten storage buffers visible to the compute/fragment stages.
+        device.limits().max_storage_buffers_per_shader_stage >= 12
+    }
+
+    pub(crate) fn supported(device: &wgpu::Device, size: (u32, u32)) -> bool {
+        let bytes = u64::from(size.0) * u64::from(size.1) * DDA_HIT_STRIDE;
+        Self::capable(device) && bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
+            && bytes <= device.limits().max_buffer_size
+    }
+
+    pub(crate) fn compile(device: &wgpu::Device, scene: &wgpu::BindGroupLayout,
+        targets: &[Option<wgpu::ColorTargetState>], depth: Option<wgpu::DepthStencilState>,
+        cache: Option<&wgpu::PipelineCache>) -> DdaPipelines {
+        let c = wgpu::ShaderStages::COMPUTE;
+        let f = wgpu::ShaderStages::FRAGMENT;
+        let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("DDA G-buffer write"),
+            entries: &[storage(0, c, false), uniform(1, c), storage(2, c, false)],
+        });
+        let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("DDA G-buffer read"),
+            entries: &[storage(0, f, true), uniform(1, f), storage(2, f, true)],
+        });
+        let trace_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("DDA trace layout"), bind_group_layouts: &[Some(scene), Some(&trace_layout)], immediate_size: 0,
+        });
+        let light_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("DDA material layout"), bind_group_layouts: &[Some(scene), Some(&light_layout)], immediate_size: 0,
+        });
+        let inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
+        let trace_source = dda_trace_source(inv);
+        let compute = |entry| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(entry), source: crate::shader_src::wgsl_selected_defaults(&trace_source, &[entry]),
+            });
+            device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry), layout: Some(&trace_pipeline_layout), module: &module,
+                entry_point: Some(entry), compilation_options: Default::default(), cache,
+            })
+        };
+        let primary = compute("dda_primary");
+        let shadow = compute("dda_sun");
+        let reflections = compute("dda_reflect");
+        let light_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("DDA material light"), source: crate::shader_src::wgsl_selected_defaults(&dda_light_source(inv), &["vs_fullscreen", "fs_world_dda"]),
+        });
+        let light = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None, label: Some("DDA material light"), layout: Some(&light_pipeline_layout),
+            vertex: wgpu::VertexState { module: &light_module, entry_point: Some("vs_fullscreen"),
+                buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &light_module, entry_point: Some("fs_world_dda"),
+                targets, compilation_options: Default::default() }),
+            primitive: Default::default(), depth_stencil: depth, multisample: Default::default(), cache,
+        });
+        DdaPipelines { trace_layout, light_layout, primary, shadow, reflections, light }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 { self._hits.size() + self._reflections.size() }
+
+    pub(crate) fn matches(&self, size: (u32, u32), material_detail: bool) -> bool {
+        self.size == size && self.material_detail == material_detail
+    }
+
+    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), material_detail: bool, pipelines: DdaPipelines) -> Self {
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let hits = buffer(device, "DDA G-buffer", pixels * DDA_HIT_STRIDE);
+        let reflections = buffer(device, "DDA ice secondary radiance",
+            if material_detail { pixels * DDA_REFLECTION_STRIDE } else { DDA_REFLECTION_STRIDE });
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("DDA frame size"), contents: bytemuck::cast_slice(&[size.0, size.1, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = |layout| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("DDA frame"), layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: hits.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: reflections.as_entire_binding() },
+            ],
+        });
+        let trace_group = group(&pipelines.trace_layout);
+        let light_group = group(&pipelines.light_layout);
+        Self { size, material_detail, _hits: hits, _reflections: reflections, _params: params,
+            trace_group, light_group, pipelines }
+    }
+
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, shadows: bool,
+        scene: &wgpu::BindGroup, trace_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        shadow_timing: Option<wgpu::ComputePassTimestampWrites<'_>>) {
+        let groups = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
+        for (label, pipeline, enabled, timestamp_writes) in [
+            ("DDA primary", &self.pipelines.primary, true, trace_timing),
+            ("DDA sun", &self.pipelines.shadow, shadows, shadow_timing),
+            ("DDA ice reflections", &self.pipelines.reflections, self.material_detail, None),
+        ] {
+            if !enabled { continue; }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, scene, &[]);
+            pass.set_bind_group(1, &self.trace_group, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        }
+    }
+
+    pub(crate) fn draw_light(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_bind_group(1, &self.light_group, &[]);
+        pass.set_pipeline(&self.pipelines.light);
         pass.draw(0..3, 0..1);
     }
 }

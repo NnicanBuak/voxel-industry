@@ -10,12 +10,10 @@ use super::{RtBuildStats, RtFrame, RtScene, RtStats};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RenderMode {
-    /// Software hierarchical DDA in the fragment shader; runs on any GPU.
+    /// Software hierarchical DDA into independent compute/lighting passes.
     #[default]
     Standard,
-    /// Diagnostic: the DDA fills the same G-buffer as [`RenderMode::Rt`] and the later passes are
-    /// shared, so the two tracers differ in the trace and shadow stages only.
-    /// Needs a device with ray query for the shared diagnostic pipeline.
+    /// Explicit standard software DDA, also available on devices without ray-query support.
     Dda,
     /// Hardware ray tracing: G-buffer, shadows and lighting passes over a BLAS/TLAS of the chunks.
     /// Needs ray query support; falls back to [`RenderMode::Standard`] until the self-test passes.

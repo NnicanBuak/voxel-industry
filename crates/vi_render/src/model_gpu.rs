@@ -322,7 +322,7 @@ impl ModelRenderer {
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF triangle shadow"),
-            source: wgpu::ShaderSource::Wgsl([include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_shadow.wgsl")].join("\n").into()),
+            source: crate::shader_src::wgsl(&[include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_shadow.wgsl")].join("\n")),
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF triangle shadow"),

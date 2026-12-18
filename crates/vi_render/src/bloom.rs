@@ -56,7 +56,7 @@ impl BloomPipelines {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bloom shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/bloom.wgsl").into()),
+            source: crate::shader_src::wgsl(include_str!("shaders/bloom.wgsl")),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bloom pipeline layout"),
@@ -111,12 +111,12 @@ impl BloomPipelines {
 pub(crate) struct BloomChain {
     views: Vec<wgpu::TextureView>,
     /// `reads[i]` samples mip `i`.
-    reads: Vec<wgpu::BindGroup>,
+    reads: std::sync::OnceLock<Vec<wgpu::BindGroup>>,
     sampler: wgpu::Sampler,
 }
 
 impl BloomChain {
-    pub(crate) fn new(device: &wgpu::Device, pipelines: &BloomPipelines, source: (u32, u32)) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, source: (u32, u32)) -> Self {
         let sizes = mip_sizes(source);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("bloom chain"),
@@ -144,8 +144,7 @@ impl BloomChain {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        let reads = views.iter().map(|view| Self::read_group(device, pipelines, view, &sampler)).collect();
-        Self { views, reads, sampler }
+        Self { views, reads: std::sync::OnceLock::new(), sampler }
     }
 
     fn read_group(device: &wgpu::Device, pipelines: &BloomPipelines, view: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
@@ -170,6 +169,7 @@ impl BloomChain {
 
     /// Builds the chain from `source`, an HDR image of any size.
     pub(crate) fn encode(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, pipelines: &BloomPipelines, source: &wgpu::TextureView) {
+        let reads = self.reads.get_or_init(|| self.views.iter().map(|view| Self::read_group(device, pipelines, view, &self.sampler)).collect());
         let source_group = Self::read_group(device, pipelines, source, &self.sampler);
         let draw = |encoder: &mut wgpu::CommandEncoder, label, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline,
             group: &wgpu::BindGroup, load: wgpu::LoadOp<wgpu::Color>| {
@@ -193,10 +193,10 @@ impl BloomChain {
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         draw(encoder, "bloom down 0", &self.views[0], &pipelines.down_first, &source_group, clear);
         for mip in 1..MIPS {
-            draw(encoder, "bloom down", &self.views[mip], &pipelines.down, &self.reads[mip - 1], clear);
+            draw(encoder, "bloom down", &self.views[mip], &pipelines.down, &reads[mip - 1], clear);
         }
         for mip in (1..MIPS).rev() {
-            draw(encoder, "bloom up", &self.views[mip - 1], &pipelines.up, &self.reads[mip], wgpu::LoadOp::Load);
+            draw(encoder, "bloom up", &self.views[mip - 1], &pipelines.up, &reads[mip], wgpu::LoadOp::Load);
         }
     }
 }

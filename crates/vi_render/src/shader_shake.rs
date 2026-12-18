@@ -18,6 +18,18 @@ pub const MODEL_REFLECTION_FALLBACK: &str = "fn model_reflection_radiance(ro: ve
 /// Returns `source` without comments and without top-level declarations unreachable from
 /// entry points, global variables, overrides and directives. Output order matches the input.
 pub fn shake(source: &str) -> String {
+    shake_impl(source, None)
+}
+
+/// Keep only the selected entry points (and their transitive declarations). Globals and
+/// specialization constants remain roots to preserve the pipeline layout.
+pub fn shake_selected(source: &str, entries: &[&str]) -> String {
+    let result = shake_impl(source, Some(entries));
+    debug_assert!(!entries.is_empty());
+    result
+}
+
+fn shake_impl(source: &str, entries: Option<&[&str]>) -> String {
     let clean = strip_comments(source);
     let decls = split_declarations(&clean);
     let mut by_name = std::collections::HashMap::new();
@@ -26,15 +38,19 @@ pub fn shake(source: &str) -> String {
             by_name.insert(name.as_str(), i);
         }
     }
+    let permitted = |d: &Decl| !d.entry || entries.is_none_or(|names| {
+        d.name.as_deref().is_some_and(|name| names.contains(&name))
+    });
     let mut keep = vec![false; decls.len()];
-    let mut stack: Vec<usize> = decls.iter().enumerate().filter(|(_, d)| d.root).map(|(i, _)| i).collect();
+    let mut stack: Vec<usize> = decls.iter().enumerate()
+        .filter(|(_, d)| d.root && permitted(d)).map(|(i, _)| i).collect();
     while let Some(i) = stack.pop() {
         if std::mem::replace(&mut keep[i], true) {
             continue;
         }
         for_each_identifier(decls[i].text, |id| {
             if let Some(&j) = by_name.get(id) {
-                if !keep[j] {
+                if !keep[j] && permitted(&decls[j]) {
                     stack.push(j);
                 }
             }
@@ -52,6 +68,7 @@ struct Decl<'a> {
     text: &'a str,
     name: Option<String>,
     root: bool,
+    entry: bool,
 }
 
 /// Removes `//` and (nested) `/* */` comments; newlines of line comments are kept.
@@ -145,7 +162,7 @@ fn split_declarations(src: &str) -> Vec<Decl<'_>> {
     }
     if let Some(s) = start {
         // Unterminated tail: keep verbatim so naga reports the real error.
-        decls.push(Decl { text: src[s..].trim_end(), name: None, root: true });
+        decls.push(Decl { text: src[s..].trim_end(), name: None, root: true, entry: false });
     }
     decls
 }
@@ -203,5 +220,5 @@ fn classify(text: &str) -> Decl<'_> {
         // Globals stay so bind-group layouts never depend on what the entry points touch.
         _ => (None, true),
     };
-    Decl { text: text.trim_end(), name, root }
+    Decl { text: text.trim_end(), name, root, entry }
 }

@@ -51,3 +51,23 @@ fn rt_gi_weight(t: f32) -> f32 {
     if (exact_voxels()) { return 1.0; }
     return 1.0 - smoothstep(0.25, DETAIL_SHADING_FADE, t * pixel_angle());
 }
+
+// Full-precision normal and shadow for the standard software path (32 bytes).
+struct DdaHit {
+    t: f32,
+    tags: u32,
+    cell_lo: u32,
+    cell_hi: u32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    shadow: f32,
+};
+
+fn dda_unpack(g: DdaHit) -> Hit {
+    return rt_unpack(RtHit(g.t, g.tags, g.cell_lo, g.cell_hi, 0u));
+}
+
+fn dda_normal(g: DdaHit) -> vec3f {
+    return vec3f(g.nx, g.ny, g.nz);
+}

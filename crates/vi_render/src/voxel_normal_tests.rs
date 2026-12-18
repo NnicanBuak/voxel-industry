@@ -364,7 +364,7 @@ fn compare_rendered_frame(gpu: &crate::Gpu, renderer: &mut VoxelRenderer, world:
     let mut reference_pipeline = Some(pipeline);
     for mode in ["off", "cached", "reference"] {
         renderer.normals.set_settings(crate::NormalSettings { strength: if mode == "off" { 0.0 } else { 1.0 }, filter_radius: 2, interpolation: true });
-        if mode == "reference" { reference_pipeline = renderer.full_world_pipeline.replace(reference_pipeline.take().unwrap()); }
+        if mode == "reference" { renderer.reference_world_pipeline = reference_pipeline.take(); }
         let mut times = Vec::new();
         for frame in 0..68 {
             renderer.sync(&gpu.device, &gpu.queue, world);
@@ -386,7 +386,7 @@ fn compare_rendered_frame(gpu: &crate::Gpu, renderer: &mut VoxelRenderer, world:
         println!("normal full render GPU: mode={mode}, warmup=8, samples=60, p50={:.4} ms, p95={:.4} ms, p99={:.4} ms, cache={:?}", times[30], times[57], times[59], renderer.normals.stats());
         if mode != "off" { images.push(crate::read_texture_rgba8(gpu, &texture).unwrap()); }
     }
-    renderer.full_world_pipeline = reference_pipeline;
+    renderer.reference_world_pipeline = None;
     let differences: Vec<u32> = images[0].iter().zip(&images[1]).enumerate().filter(|(i,_)| i%4 != 3)
         .map(|(_, (a,b))| a.abs_diff(*b) as u32).collect();
     let mean = differences.iter().sum::<u32>() as f64 / differences.len() as f64;

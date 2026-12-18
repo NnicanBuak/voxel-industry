@@ -390,7 +390,7 @@ impl VortexRenderer {
             });
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("vortex"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/vortex.wgsl").into()),
+                source: crate::shader_src::wgsl(include_str!("shaders/vortex.wgsl")),
             });
             device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
                 multiview_mask: None,

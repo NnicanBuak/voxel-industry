@@ -488,6 +488,423 @@ enum MenuJobResult {
     Deleted(Result<()>),
 }
 
+// A preflight process owns a separate GPU device. Only its persisted driver cache
+// and diagnostic evidence survive; none of its GPU handles can be transferred.
+fn startup_selection(settings: &GraphicsSettings, gpu: &Gpu) -> vi_render::PrecompileSelection {
+    let mode = match settings.resolve_tracer(gpu.ray_tracing) {
+        vi_render::RenderMode::Rt if !gpu.ray_tracing => vi_render::RenderMode::Standard,
+        mode => mode,
+    };
+    let potato = settings.quality == crate::quality::Quality::Preset(crate::quality::Preset::Potato);
+    vi_render::PrecompileSelection {
+        mode,
+        cached: mode != vi_render::RenderMode::Rt && (settings.gi
+            || (mode == vi_render::RenderMode::Standard && settings.progressive != 1)),
+        gi: settings.gi,
+        hvic: settings.hvic,
+        dust: settings.dust,
+        taa: !potato && settings.taa,
+        bloom: !potato && settings.bloom > 0.0,
+    }
+}
+
+fn precompile_startup(gpu: &Gpu, format: wgpu::TextureFormat, settings: &GraphicsSettings)
+    -> Option<Arc<vi_render::PrecompileProgress>>
+{
+    gpu.pipeline_cache.as_ref().and_then(|cache| cache.precompile_selected(
+        &gpu.device, &gpu.queue, format, startup_selection(settings, gpu)))
+}
+
+// GraphicsSettings deliberately skips a few transient CLI flags in its serialization.
+// Transmit the shader-selection flags explicitly, so the helper compiles the same mode.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShaderPreflightRequest {
+    graphics: GraphicsSettings,
+    tracer: vi_render::RenderMode,
+    progressive: u32,
+    hvic: bool,
+}
+
+impl ShaderPreflightRequest {
+    fn new(graphics: GraphicsSettings) -> Self {
+        Self { graphics, tracer: graphics.tracer, progressive: graphics.progressive, hvic: graphics.hvic }
+    }
+
+    fn settings(&self) -> GraphicsSettings {
+        GraphicsSettings { tracer: self.tracer, progressive: self.progressive, hvic: self.hvic, ..self.graphics }
+    }
+
+    // Isolate interruption histories for different shader selections. The cache
+    // itself is still shared, and the renderer includes driver + source provenance.
+    fn scope(&self) -> String {
+        let g = self.settings();
+        let potato = g.quality == crate::quality::Quality::Preset(crate::quality::Preset::Potato);
+        format!("preflight-v1:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{}",
+            g.backend, g.ray_tracing, g.tracer, g.progressive, g.gi, g.hvic, g.dust,
+            !potato && g.taa, !potato && g.bloom > 0.0)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ShaderPreflightReceipt {
+    adapter: String,
+    format: String,
+    device_features: String,
+    ray_query: bool,
+    selection: String,
+    scope: String,
+}
+
+impl ShaderPreflightReceipt {
+    fn of(gpu: &Gpu, format: wgpu::TextureFormat, graphics: &GraphicsSettings) -> Self {
+        let info = gpu.adapter.get_info();
+        let selection = startup_selection(graphics, gpu);
+        Self {
+            adapter: format!("{:?}:{:04x}:{:04x}:{}:{}:{}", info.backend, info.vendor,
+                info.device, info.name, info.driver, info.driver_info),
+            format: format!("{format:?}"),
+            device_features: format!("{:?}", gpu.device.features()),
+            ray_query: gpu.ray_tracing,
+            selection: format!("{:?}:{}:{}:{}:{}:{}:{}", selection.mode, selection.cached,
+                selection.gi, selection.hvic, selection.dust, selection.taa, selection.bloom),
+            scope: ShaderPreflightRequest::new(*graphics).scope(),
+        }
+    }
+}
+
+static SHADER_PREFLIGHT_RECEIPT: std::sync::OnceLock<ShaderPreflightReceipt> = std::sync::OnceLock::new();
+
+struct ShaderPreflightFallback {
+    requested: GraphicsSettings,
+    active: GraphicsSettings,
+}
+
+impl ShaderPreflightFallback {
+    /// Persist the player's preferences, not reductions made automatically during
+    /// startup. Explicit edits to compatibility fields still take precedence;
+    /// unrelated graphics edits are always preserved.
+    fn persist(&self, mut current: GraphicsSettings) -> GraphicsSettings {
+        let before = current;
+        let mut manually_changed = false;
+        macro_rules! preserve {
+            ($($field:ident),+ $(,)?) => {$(
+                if before.$field == self.active.$field {
+                    current.$field = self.requested.$field;
+                } else {
+                    manually_changed = true;
+                }
+            )+};
+        }
+        preserve!(tracer, ray_tracing, progressive, gi, hvic, dust, taa, bloom);
+        if !manually_changed && before.quality == self.active.quality {
+            current.quality = self.requested.quality;
+        }
+        current
+    }
+}
+
+static SHADER_PREFLIGHT_FALLBACK: std::sync::OnceLock<ShaderPreflightFallback> = std::sync::OnceLock::new();
+const SHADER_PREFLIGHT_ATTEMPTS: usize = if cfg!(windows) { 5 } else { 1 };
+const SHADER_PREFLIGHT_CHILD: &str = "--shader-preflight-child";
+
+fn startup_gpu(instance: wgpu::Instance, surface: &wgpu::Surface<'_>, settings: &GraphicsSettings)
+    -> Result<Gpu>
+{
+    let (forced, setting) = (settings.tracer != vi_render::RenderMode::Standard, settings.ray_tracing);
+    pollster::block_on(Gpu::with_ray_tracing_where(instance, Some(surface), |info| {
+        forced || setting == graphics::RayTracing::On || graphics::gpu_may_support_ray_tracing(info.device_type)
+    }))
+}
+
+fn startup_surface_format(gpu: &Gpu, surface: &wgpu::Surface<'_>) -> Result<wgpu::TextureFormat> {
+    surface.get_capabilities(&gpu.adapter).formats.iter().copied().find(|f| f.is_srgb())
+        .context("no sRGB surface format")
+}
+
+struct ShaderPreflightApp {
+    settings: GraphicsSettings,
+    result: Option<Result<ShaderPreflightReceipt>>,
+}
+
+impl ShaderPreflightApp {
+    fn run(&self, event_loop: &ActiveEventLoop) -> Result<ShaderPreflightReceipt> {
+        // Use the ordinary presentation adapter/format, not a headless adapter that
+        // may choose a different GPU on systems with integrated and discrete graphics.
+        let mut attributes = Window::default_attributes()
+            .with_title("Voxel Industry shader preflight").with_visible(false)
+            .with_inner_size(LogicalSize::new(1600.0, 900.0));
+        if let Some(monitor) = monitor_by_index(event_loop.available_monitors(), self.settings.monitor) {
+            attributes = attributes.with_position(centered_on(&monitor, LogicalSize::new(1600.0, 900.0).to_physical(monitor.scale_factor())));
+        }
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        let instance = self.settings.backend.instance();
+        let surface = instance.create_surface(window)?;
+        let gpu = startup_gpu(instance, &surface, &self.settings)?;
+        let format = startup_surface_format(&gpu, &surface)?;
+        let receipt = ShaderPreflightReceipt::of(&gpu, format, &self.settings);
+        log::info!("shader preflight child: {:?}", receipt);
+        let _preview = StartupPreview::new_cached(&gpu.device, format, gpu.pipeline_cache.as_deref());
+        let _egui = egui_wgpu::Renderer::new(&gpu.device, format,
+            egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
+        let progress = precompile_startup(&gpu, format, &self.settings)
+            .context("could not start shader preflight compiler")?;
+        while !progress.is_finished() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let details = progress.details();
+        anyhow::ensure!(details.error.is_none(), "shader preflight compiler failed: {:?}", details.error);
+        anyhow::ensure!(!details.warnings.iter().any(|w| w.starts_with("RT self-test failed")),
+            "shader preflight RT self-test failed: {:?}", details.warnings);
+        let (done, total) = progress.counts();
+        anyhow::ensure!(done == total && total > 0, "shader preflight incomplete ({done}/{total})");
+        log::info!("shader preflight child finished: {done}/{total} steps");
+        Ok(receipt)
+    }
+}
+
+impl ApplicationHandler for ShaderPreflightApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.result.is_none() {
+            self.result = Some(self.run(event_loop));
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+}
+
+/// Internal executable invocation: no saves, audio, simulation or visible window.
+pub(crate) fn shader_preflight_child(path: &std::path::Path, request: &str) -> Result<()> {
+    let request: ShaderPreflightRequest = serde_json::from_str(request)?;
+    vi_render::set_shader_recovery_scope(&request.scope());
+    let event_loop = EventLoop::new()?;
+    let mut handler = ShaderPreflightApp { settings: request.settings(), result: None };
+    event_loop.run_app(&mut handler)?;
+    let receipt = handler.result.context("shader preflight child did not run")??;
+    // Success requires both a zero exit status and a complete receipt for this attempt.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer(&mut file, &receipt)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum ShaderPreflightOutcome {
+    Ready(ShaderPreflightReceipt),
+    Interrupted(String),
+    Failed(String),
+}
+
+/// Native exceptions/signal exits justify trying the next journal strategy;
+/// an ordinary Rust error (e.g. no compatible adapter) does not.
+fn preflight_interrupted(status: std::process::ExitStatus) -> bool {
+    if cfg!(windows) {
+        status.code().is_some_and(|code| (code as u32 & 0x8000_0000) != 0)
+    } else {
+        status.code().is_none()
+    }
+}
+
+fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool) -> Result<ShaderPreflightOutcome> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("shader preflight nonce: {error}"))?;
+    let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let scratch = std::env::temp_dir().join(format!("vi-shader-preflight-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&scratch)?;
+    let receipt_path = scratch.join("receipt.json");
+    // Unique attempt directory, with no inherited path or stale receipt.
+    let result = (|| {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.arg(SHADER_PREFLIGHT_CHILD).arg(&receipt_path).arg(serde_json::to_string(request)?);
+        if !reset { command.env_remove("VI_SHADER_RECOVERY_RESET"); }
+        let mut child = command.spawn().context("starting shader preflight subprocess")?;
+        let pid = child.id();
+        let timeout = std::env::var("VI_SHADER_PREFLIGHT_TIMEOUT_SECS").ok()
+            .and_then(|value| value.parse::<u64>().ok()).unwrap_or(600).clamp(10, 3600);
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        log::info!("shader preflight: started child PID={pid}, timeout={timeout}s");
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    child.wait().context("reaping timed-out shader preflight child")?;
+                    return Ok(ShaderPreflightOutcome::Failed(format!(
+                        "shader preflight child PID={pid} timed out after {timeout}s; terminated")));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error).context("polling shader preflight child");
+                }
+            }
+        };
+        log::info!("shader preflight child PID={pid} ended with {status}");
+        if !status.success() {
+            let message = format!("shader preflight child PID={pid} exited with {status}; see its diagnostic log");
+            return Ok(if preflight_interrupted(status) { ShaderPreflightOutcome::Interrupted(message) }
+                else { ShaderPreflightOutcome::Failed(message) });
+        }
+        let receipt: ShaderPreflightReceipt = serde_json::from_slice(
+            &std::fs::read(&receipt_path).context("shader preflight returned no receipt")?)?;
+        anyhow::ensure!(receipt.scope == request.scope(), "shader preflight receipt selection mismatch");
+        Ok(ShaderPreflightOutcome::Ready(receipt))
+    })();
+    let _ = std::fs::remove_file(&receipt_path);
+    let _ = std::fs::remove_dir(&scratch);
+    result
+}
+
+fn shader_preflight_safe_settings(mut graphics: GraphicsSettings) -> GraphicsSettings {
+    // Change only runtime graphics for this launch, not world, saves, assets or
+    // the settings file here. Custom prevents automatic quality calibration from
+    // immediately re-enabling a failed optional effect.
+    graphics.tracer = vi_render::RenderMode::Standard;
+    graphics.ray_tracing = graphics::RayTracing::Off;
+    graphics.progressive = 1;
+    graphics.gi = false;
+    graphics.hvic = false;
+    graphics.dust = false;
+    graphics.taa = false;
+    graphics.bloom = 0.0;
+    graphics.quality = crate::quality::Quality::Custom;
+    graphics
+}
+
+/// Native startup compiler runs first in the sacrificial process. Native errors
+/// cannot unwind the main game and no known interrupted configuration is used
+/// unless a subsequent isolated preflight has completed successfully.
+pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Result<()> {
+    if std::env::var("VI_SHADER_PREFLIGHT").as_deref() == Ok("0") {
+        log::warn!("shader preflight disabled by VI_SHADER_PREFLIGHT=0");
+        return Ok(());
+    }
+    let initial = ShaderPreflightRequest::new(*settings);
+    let safe = ShaderPreflightRequest::new(shader_preflight_safe_settings(*settings));
+    let mut requests = vec![initial];
+    if requests[0].scope() != safe.scope() { requests.push(safe); }
+    let mut last_error = "no shader preflight attempted".to_owned();
+    for (candidate, request) in requests.iter().enumerate() {
+        for attempt in 0..SHADER_PREFLIGHT_ATTEMPTS {
+            match shader_preflight_attempt(request, candidate == 0 && attempt == 0)? {
+                ShaderPreflightOutcome::Ready(receipt) => {
+                    if candidate != 0 {
+                        log::warn!("shader preflight: using verified software compatibility settings this launch after {last_error}");
+                        let _ = SHADER_PREFLIGHT_FALLBACK.set(ShaderPreflightFallback {
+                            requested: *settings, active: request.settings(),
+                        });
+                    }
+                    *settings = request.settings();
+                    vi_render::set_shader_recovery_scope(&request.scope());
+                    vi_render::mark_shader_preflight_complete();
+                    let _ = SHADER_PREFLIGHT_RECEIPT.set(receipt);
+                    return Ok(());
+                }
+                ShaderPreflightOutcome::Interrupted(message) => {
+                    last_error = message;
+                    log::warn!("{last_error}; isolated retry {}/{}", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS);
+                }
+                ShaderPreflightOutcome::Failed(message) => {
+                    last_error = message;
+                    log::error!("{last_error}");
+                    break;
+                }
+            }
+        }
+    }
+    anyhow::bail!("Shader preflight could not prepare a safe startup configuration. {last_error}. Update the GPU driver or inspect diagnostic logs; the main renderer was not started.")
+}
+
+#[cfg(test)]
+mod shader_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn wire_request_preserves_transient_shader_selection() {
+        let settings = GraphicsSettings {
+            tracer: vi_render::RenderMode::Dda,
+            progressive: 4,
+            hvic: false,
+            gi: true,
+            dust: false,
+            taa: true,
+            ..Default::default()
+        };
+        let request = ShaderPreflightRequest::new(settings);
+        let decoded: ShaderPreflightRequest = serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(request.scope(), decoded.scope());
+        let restored = decoded.settings();
+        assert_eq!(restored.tracer, settings.tracer);
+        assert_eq!(restored.progressive, settings.progressive);
+        assert_eq!(restored.hvic, settings.hvic);
+        assert_eq!(restored.gi, settings.gi);
+        assert_eq!(restored.dust, settings.dust);
+        assert_eq!(restored.taa, settings.taa);
+    }
+
+    #[test]
+    fn software_fallback_changes_only_shader_and_quality_settings() {
+        let settings = GraphicsSettings {
+            ray_tracing: graphics::RayTracing::On,
+            tracer: vi_render::RenderMode::Rt,
+            gi: true,
+            hvic: true,
+            dust: true,
+            taa: true,
+            bloom: 1.0,
+            monitor: 2,
+            ..Default::default()
+        };
+        let fallback = shader_preflight_safe_settings(settings);
+        assert_eq!(fallback.ray_tracing, graphics::RayTracing::Off);
+        assert_eq!(fallback.tracer, vi_render::RenderMode::Standard);
+        assert!(!fallback.gi && !fallback.hvic && !fallback.dust && !fallback.taa);
+        assert_eq!(fallback.bloom, 0.0);
+        assert_eq!(fallback.progressive, 1);
+        assert_eq!(fallback.monitor, settings.monitor);
+        assert_eq!(fallback.ranges, settings.ranges);
+        assert_eq!(fallback.backend, settings.backend);
+        assert_ne!(ShaderPreflightRequest::new(fallback).scope(), ShaderPreflightRequest::new(settings).scope());
+    }
+
+    #[test]
+    fn automatic_fallback_does_not_overwrite_preferences_on_exit() {
+        let requested = GraphicsSettings {
+            ray_tracing: graphics::RayTracing::On, gi: true, dust: true, bloom: 0.8,
+            ..Default::default()
+        };
+        let active = shader_preflight_safe_settings(requested);
+        let fallback = ShaderPreflightFallback { requested, active };
+        let persisted = fallback.persist(GraphicsSettings { monitor: 3, ..active });
+        assert_eq!(persisted.monitor, 3);
+        assert_eq!(persisted.ray_tracing, requested.ray_tracing);
+        assert_eq!(persisted.gi, requested.gi);
+        assert_eq!(persisted.dust, requested.dust);
+        assert_eq!(persisted.bloom, requested.bloom);
+        assert_eq!(persisted.quality, requested.quality);
+        let changed = fallback.persist(GraphicsSettings { bloom: 0.3, ..active });
+        assert_eq!(changed.bloom, 0.3);
+        assert_eq!(changed.quality, active.quality);
+    }
+
+    #[test]
+    fn only_native_exit_is_retried() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            assert!(preflight_interrupted(std::process::ExitStatus::from_raw(0xc0000005)));
+            assert!(!preflight_interrupted(std::process::ExitStatus::from_raw(1)));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(preflight_interrupted(std::process::ExitStatus::from_raw(11)));
+            assert!(!preflight_interrupted(std::process::ExitStatus::from_raw(1 << 8)));
+        }
+    }
+}
+
 impl Gfx {
     fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool) -> Result<Self> {
         let monitor = monitor_by_index(event_loop.available_monitors(), game.graphics.monitor);
@@ -504,12 +921,8 @@ impl Gfx {
         let instance = game.graphics_backend.instance();
         let surface = instance.create_surface(window.clone())?;
         let instanced = started.elapsed();
-        // Request ray query on GPU adapters when supported, including integrated and unknown
-        // models, so hardware tracing can be switched without restarting.
-        let (forced, setting) = (game.graphics.tracer != vi_render::RenderMode::Standard, game.graphics.ray_tracing);
-        let gpu = pollster::block_on(Gpu::with_ray_tracing_where(instance, Some(&surface), |info| {
-            forced || setting == graphics::RayTracing::On || graphics::gpu_may_support_ray_tracing(info.device_type)
-        }))?;
+        // Use precisely the same adapter selection policy as the preflight child.
+        let gpu = startup_gpu(instance, &surface, &game.graphics)?;
         log::info!(
             "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
             created.as_secs_f32() * 1000.0,
@@ -518,12 +931,13 @@ impl Gfx {
         );
 
         let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .context("no sRGB surface format")?;
+        let format = startup_surface_format(&gpu, &surface)?;
+        if let Some(expected) = SHADER_PREFLIGHT_RECEIPT.get() {
+            let current = ShaderPreflightReceipt::of(&gpu, format, &game.graphics);
+            anyhow::ensure!(*expected == current,
+                "GPU or shader selection changed since preflight: expected {expected:?}; selected {current:?}");
+            log::info!("shader preflight receipt matched; creating process-local GPU handles");
+        }
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -546,14 +960,13 @@ impl Gfx {
             let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
             renderer.set_world_visible(true);
             game.graphics.apply_to_renderer(&mut renderer);
+            renderer.render_mode = startup_selection(&game.graphics, &gpu).mode;
             renderer.prepare_active_pipelines(&gpu.device);
             log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
             Some(renderer)
         } else {
-            if let Some(cache) = &gpu.pipeline_cache {
-                shader_warmup = cache.precompile_all(&gpu.device, &gpu.queue, format, gpu.ray_tracing)
-                    .map(crate::main_menu::ShaderWarmup::new);
-            }
+            shader_warmup = precompile_startup(&gpu, format, &game.graphics)
+                .map(crate::main_menu::ShaderWarmup::new);
             log::info!("deferring hidden stand-in renderer until the generated moon is ready");
             None
         };
@@ -1377,7 +1790,9 @@ impl App {
         if self.replaying() {
             return;
         }
-        if let Err(error) = self.game.graphics.save(&self.graphics_path) {
+        let graphics = SHADER_PREFLIGHT_FALLBACK.get().map_or(self.game.graphics, |fallback|
+            fallback.persist(self.game.graphics));
+        if let Err(error) = graphics.save(&self.graphics_path) {
             log::warn!("could not save graphics settings: {error:#}");
             self.hud.notify(format!("Could not save graphics settings: {error}"), self.game.time);
         }
@@ -1673,6 +2088,7 @@ impl App {
         let queue = gfx.gpu.queue.clone();
         let format = gfx.config.format;
         let graphics = game.graphics;
+        let render_mode = startup_selection(&graphics, &gfx.gpu).mode;
         let pipeline_cache = gfx.gpu.pipeline_cache.clone();
         let (sender, receiver) = mpsc::channel();
         let progress = Arc::new(crate::warmup::Progress::default());
@@ -1682,6 +2098,7 @@ impl App {
                 game.start_background_simulation()?;
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
                 graphics.apply_to_renderer(&mut renderer);
+                renderer.render_mode = render_mode;
                 #[cfg(any(debug_assertions, test))]
                 if game.cataclysm.is_some() {
                     game.configure_scenario_renderer(&mut renderer);

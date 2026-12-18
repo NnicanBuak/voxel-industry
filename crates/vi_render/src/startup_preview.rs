@@ -60,7 +60,7 @@ impl StartupPreview {
         let compile = || {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("startup preview shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/startup_preview.wgsl").into()),
+                source: crate::shader_src::wgsl(include_str!("shaders/startup_preview.wgsl")),
             });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("startup preview pipeline layout"),

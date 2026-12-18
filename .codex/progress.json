@@ -3,7 +3,7 @@
   "active": {
     "id": "POTATO-SHADER",
     "goal": "Verify the industrial stress scenario, Potato performance and cold shader preparation on the combined build.",
-    "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria.",
+    "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria. On 2026-12-18 the user explicitly requested selective startup compilation, split GPU passes, build-time WGSL preparation and isolated preflight. Startup acceptance now measures the active configuration; exhaustive compilation remains a separate verification mode.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
@@ -41,13 +41,13 @@
       },
       {
         "id": "P2",
-        "requirement": "Measure full startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware, keeping all supported modes and features.",
+        "requirement": "Measure full selected-mode startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware. Keep all supported modes and features available, and separately measure exhaustive verification.",
         "status": "pending",
         "evidence": []
       },
       {
         "id": "P3",
-        "requirement": "Verify output parity, frame cost and regression tests before integration. No deferred compilation or quality reduction.",
+        "requirement": "Verify output parity, frame cost and regression tests before acceptance. Do not defer pipelines required by the active startup configuration or reduce its quality; other configurations may compile on selection.",
         "status": "pending",
         "evidence": []
       }
@@ -485,7 +485,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Build 6714a17 on RTX 5080/610.88 reproduced the identical fs_world native crash (nvgpucomp64.dll+0x2d564b1) seen on RTX 5070; fs_world_fast compiled successfully. The immediate compatibility candidate now covers NVIDIA Windows Vulkan driver 610.88 independently of device ID. Runtime verification pending.",
+      "blocker": "Fundamental replacement implemented by GPU-COMPILE-ARCHITECTURE. Native GPU acceptance pending; old device-specific fs_world workaround retired. Recovery journal, serialized and isolated/no-cache retries retained.",
       "criteria": [
         {
           "id": "R1",
@@ -506,19 +506,73 @@
         },
         {
           "id": "R3",
-          "requirement": "Repeated fs_world native crash falls back to existing fs_world_fast only after retry strategies fail; surface exhaustion clearly for other pipelines.",
+          "requirement": "After bounded native compiler failures, surface exhaustion and do not enter the known-failing startup path in the parent; attempt the separately preflighted software configuration as appropriate. The obsolete monolithic full-world quality workaround is retired by explicit user scope change.",
           "status": "pending",
           "evidence": [
             "Base fast pipeline is known to compile in supplied RTX logs; compatibility path implemented but visual/runtime parity not verified.",
-            "Both RTX 5070 (2f04) and RTX 5080 (2c02) on NVIDIA 610.88 reproduced the same fault at nvgpucomp64.dll+0x2d564b1. Driver-wide precaution skips fs_world immediately and reuses the already compiled base fs_world_fast pipeline on Windows Vulkan NVIDIA 610.88; other drivers/vendors retain the ordinary path. Runtime and visual verification pending."
+            "Both RTX 5070 (2f04) and RTX 5080 (2c02) on NVIDIA 610.88 reproduced the same fault at nvgpucomp64.dll+0x2d564b1. Driver-wide precaution skips fs_world immediately and reuses the already compiled base fs_world_fast pipeline on Windows Vulkan NVIDIA 610.88; other drivers/vendors retain the ordinary path. Runtime and visual verification pending.",
+            "Live full-world path now split into independent stages; preflight checks success before parent handle creation; no new device-specific bypass. Native verification pending."
           ]
         },
         {
           "id": "R4",
-          "requirement": "Build and test Windows release, confirm old serial-crash logs seed isolated mode, then validate actual RTX 5070 start and repeated launch.",
+          "requirement": "Build and test Windows release, confirm isolated recovery, then validate actual RTX 5070 and 5080 start and repeated launch.",
           "status": "pending",
           "evidence": [
             "Four native exceptions (cold, warm and serialized) all faulted at nvgpucomp64.dll+0x2d564b1 while creating fs_world. No candidate runtime test yet."
+          ]
+        }
+      ],
+      "scope_change": "User requested the full architectural replacement on 2026-12-18; preserve automatic recovery without a GPU-specific quality downgrade. The old monolithic shader is no longer a live render path."
+    },
+    {
+      "id": "GPU-COMPILE-ARCHITECTURE",
+      "goal": "Reduce driver compiler complexity and native startup-crash exposure across GPUs without a vendor-specific quality fallback.",
+      "scope_change": "User explicitly requested all four architectural changes on 2026-12-18.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Runtime acceptance pending on real RTX 5070/5080 driver 610.88, AMD/Intel and Metal. Cloud Linux type-check used exact tracked source and placeholder binary assets solely for compile-check; no full packaged runtime launch, native Windows/MSVC or GPU image/performance test.",
+      "criteria": [
+        {
+          "id": "SELECT",
+          "requirement": "Normal startup compiles only the selected tracing/rendering mode and selected effects; switching modes remains functional; exhaustive diagnostic precompile stays explicit.",
+          "status": "pending",
+          "evidence": [
+            "Selected precompile plan, independent cache mode scheduling and selected effect warmup implemented; pure startup_selection_does_not_schedule_unselected_modes passed. Exhaustive warmup API retained."
+          ]
+        },
+        {
+          "id": "SPLIT",
+          "requirement": "Replace the live monolithic full world shader with separate GPU stages for intersections, shadows, material lighting and reflection, independent of hardware RT availability; preserve lighting invariants and debug behavior.",
+          "status": "pending",
+          "evidence": [
+            "Software DDA primary, sun, ice-reflection and material-light stages implemented independent of acceleration structures; legacy fs_world only used by test reference. software_dda_stages_have_independent_shader_ir passed; GPU parity test exists but was not run."
+          ]
+        },
+        {
+          "id": "SPIRV",
+          "requirement": "Build-time WGSL validation and Vulkan SPIR-V/validated shader artifact generation; source changes invalidate artifacts, preserve specialization and Metal, demonstrate runtime use and measure actual translation separately.",
+          "status": "pending",
+          "evidence": [
+            "Combined build generated 30 shader modules and 199 portable SPIR-V stages; nine embedded compatible SPIR-V modules, remaining runtime paths use validated Naga IR. dda_runtime_sources_match_embedded_spirv and embedded_shader_artifacts_are_ordered_and_decode passed."
+          ]
+        },
+        {
+          "id": "ISOLATE",
+          "requirement": "Run startup shader preflight in a child process on the chosen adapter and mode, persist diagnostic recovery, bound retries, and fail or use an explicit safe fallback rather than retrying known-failing code in the game. Explain process-local handles and residual driver risk.",
+          "status": "pending",
+          "evidence": [
+            "Hidden child uses presentation adapter, selected mode and checked receipt; retry and software fallback scoped to selected configuration. Native handles remain process-local; main driver can still fail on creation. Recovery journal tests passed, child crash/runtime test pending."
+          ]
+        },
+        {
+          "id": "CHECK",
+          "requirement": "Run affected compile and shader tests, source-index check, then verify both NVIDIA crash reproducers plus representative AMD, Intel, and macOS paths. Compare cold/repeat startup duration, image parity, and frame-time/GPU memory on matching settings.",
+          "status": "pending",
+          "evidence": [
+            "Exact source Linux cargo check --locked -p vi_game and cargo check --locked -p vi_render --tests completed with existing warnings; 11 focused non-GPU tests passed. Source index rendered from repository file set and crate graph; all navigation links valid. Windows and GPU runtime unverified.",
+            "Also cargo check --locked -p vi_game --tests --bin voxel-industry finished with warnings only. No native Windows or real GPU verification."
           ]
         }
       ]

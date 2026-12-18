@@ -1057,7 +1057,7 @@ struct Targets {
 
 #[derive(Clone, Default)]
 pub(crate) struct PreparedModePipelines {
-    full_world: Option<wgpu::RenderPipeline>,
+    full_world: Option<crate::rt::DdaPipelines>,
     progressive: Option<wgpu::RenderPipeline>,
     direct: Option<wgpu::RenderPipeline>,
     samples: Option<wgpu::RenderPipeline>,
@@ -1191,11 +1191,17 @@ pub struct VoxelRenderer {
     /// Temporal anti-aliasing and upscaling of the standard world pass (see `taa.rs`); off by default.
     pub taa: bool,
     taa_state: Option<crate::taa::Taa>,
-    bloom_pipelines: crate::bloom::BloomPipelines,
+    bloom_pipelines: Option<crate::bloom::BloomPipelines>,
     clipmaps: Clipmaps,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
-    full_world_pipeline: Option<wgpu::RenderPipeline>,
+    full_world_pipeline: Option<crate::rt::DdaPipelines>,
+    #[cfg(test)]
+    reference_world_pipeline: Option<wgpu::RenderPipeline>,
+    dda_frame: Option<crate::rt::DdaFrame>,
+    dda_capable: bool,
+    dda_resolution_supported: bool,
+    dda_required_fallback: bool,
     history_seed_pipeline: wgpu::RenderPipeline,
     world_progressive_pipeline: Option<wgpu::RenderPipeline>,
     /// Progressive mode: traces every pixel of screen tiles covering edited voxels.
@@ -1949,7 +1955,7 @@ impl VoxelRenderer {
             "renderer startup: renderer construction took {:.2}s",
             renderer_startup.elapsed().as_secs_f32()
         );
-        let bloom_pipelines = crate::bloom::BloomPipelines::get(device, pipeline_cache.as_deref());
+        let bloom_pipelines = pipeline_cache.as_ref().and_then(|cache| cache.bloom.get()).cloned();
         Self {
             bloom_pipelines,
             cached_renderer: None, gi: false, hvic: true, taa: false, taa_state: None,
@@ -1960,6 +1966,12 @@ impl VoxelRenderer {
             source_group,
             world_pipeline,
             full_world_pipeline: pipeline_cache.as_ref().and_then(|registry| registry.full_world.get()).cloned(),
+            #[cfg(test)]
+            reference_world_pipeline: None,
+            dda_frame: None,
+            dda_capable: crate::rt::DdaFrame::capable(device),
+            dda_resolution_supported: true,
+            dda_required_fallback: false,
             history_seed_pipeline,
             world_progressive_pipeline: None,
             world_direct_pipeline: None,
@@ -2157,15 +2169,10 @@ impl VoxelRenderer {
 
     /// Single-pass world pipeline used when progressive rendering is off.
     pub(crate) fn compile_full_world(
-        device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
+        device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
         cache: Option<&wgpu::PipelineCache>,
-    ) -> wgpu::RenderPipeline {
-        let (label, entry) = if crate::shader_cache::use_fast_world_recovery() {
-            log::warn!("shader recovery: fs_world repeatedly crashed; using compatible fs_world_fast for full-world rendering");
-            ("full world compatibility pass", "fs_world_fast")
-        } else { ("full world pass", "fs_world") };
-        Self::make_world_mode_pipeline(device, shader, layout, label,
-            "vs_fullscreen", entry, &Self::hdr_targets(),
+    ) -> crate::rt::DdaPipelines {
+        crate::rt::DdaFrame::compile(device, layout, &Self::hdr_targets(),
             Some(depth_state(wgpu::CompareFunction::Always)), cache)
     }
 
@@ -2200,49 +2207,50 @@ impl VoxelRenderer {
         })
     }
 
-    /// Builds every scene-level pipeline the live renderer can request later: the standard-mode
-    /// variants (plain world with and without dust), wireframe, shadowed objects, TAA and vortex.
-    /// `step` is called once after each group.
+    /// Exhaustive pipeline warmup used by explicit profiling/cache generation.
     pub(crate) fn precompile_scene_variants(
         device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines, step: &dyn Fn(),
     ) {
+        Self::precompile_scene_variants_impl(device, registry, base, true, true, true, true, true, step);
+    }
+
+    /// The normal startup path warms only passes required by the selected settings.
+    /// Keep five progress groups to match ShaderCache's stage totals.
+    pub(crate) fn precompile_selected_scene_variants(
+        device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines,
+        standard: bool, dust: bool, taa: bool, bloom: bool, step: &dyn Fn(),
+    ) {
+        Self::precompile_scene_variants_impl(device, registry, base, standard, dust, taa, bloom, false, step);
+    }
+
+    fn precompile_scene_variants_impl(
+        device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines,
+        standard: bool, dust: bool, taa: bool, bloom: bool, exhaustive: bool, step: &dyn Fn(),
+    ) {
         let cache = registry.pipeline.as_ref();
-        // Keys match `prepare_standard_pipelines`: bit 0 = full world, bit 7 = smoke.
-        for (key, full_world, smoke) in [(1u8, true, false), (128, false, true), (129, true, true)] {
-            registry.mode_pipelines(key, || {
-                let mut pipelines = PreparedModePipelines::default();
-                if full_world {
-                    pipelines.full_world = Some(registry.full_world.get_or_init(|| {
-                        if crate::shader_cache::use_fast_world_recovery() {
-                            crate::shader_cache::report_registry_reuse("full world compatibility: fs_world_fast");
-                            base.world_pipeline.clone()
-                        } else {
-                            Self::compile_full_world(device, &base.world_shader, &base.scene_layout, cache)
-                        }
-                    }).clone());
-                }
-                if smoke {
-                    pipelines.smoke = Some(registry.smoke.get_or_init(|| Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache)).clone());
-                }
-                pipelines
-            });
+        if standard && crate::rt::DdaFrame::capable(device) {
+            registry.full_world.get_or_init(|| Self::compile_full_world(device, &base.layout, cache));
+        }
+        if dust {
+            registry.smoke.get_or_init(|| Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache));
         }
         step();
-        if registry.wireframe.get().is_some() { crate::shader_cache::report_registry_reuse("Wireframe"); }
-        registry.wireframe.get_or_init(|| Self::compile_wireframe(
-            device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
+        if exhaustive {
+            registry.wireframe.get_or_init(|| Self::compile_wireframe(
+                device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
+        }
         step();
-        if registry.shadowed_scene.get().is_some() { crate::shader_cache::report_registry_reuse("Scene shadows"); }
         registry.shadowed_scene.get_or_init(|| Self::compile_shadowed_scene(
             device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
         step();
-        if registry.taa.get().is_some() { crate::shader_cache::report_registry_reuse("TAA"); }
-        registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
-        if registry.bloom.get().is_some() { crate::shader_cache::report_registry_reuse("Bloom"); }
-        registry.bloom.get_or_init(|| crate::bloom::BloomPipelines::compile(device, cache));
+        if taa {
+            registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
+        }
+        if bloom {
+            registry.bloom.get_or_init(|| crate::bloom::BloomPipelines::compile(device, cache));
+        }
         step();
-        if registry.vortex.get().is_some() { crate::shader_cache::report_registry_reuse("Vortex"); }
-        drop(crate::vortex::VortexRenderer::new(device, Some(registry)));
+        if exhaustive { drop(crate::vortex::VortexRenderer::new(device, Some(registry))); }
         step();
         registry.save();
     }
@@ -2385,13 +2393,26 @@ impl VoxelRenderer {
     pub fn prepare_active_pipelines(&mut self, device: &wgpu::Device) {
         // User-facing progressive modes now use the intersection cache. Keep legacy
         // pipeline code isolated for old captures, never prepare it for live rendering.
+        let want_full_world = self.wants_full_world();
         let mode = self.progressive;
         self.progressive = 1;
-        self.prepare_standard_pipelines(device);
+        self.prepare_standard_pipelines(device, want_full_world);
         self.progressive = mode;
     }
 
-    fn prepare_standard_pipelines(&mut self, device: &wgpu::Device) {
+    // During RT or cached compilation the lightweight preview is sufficient; only request
+    // standard DDA when that is the selected mode or a known fallback is needed.
+    fn wants_full_world(&self) -> bool {
+        if !self.dda_capable || !self.world_visible || self.wireframe || self.ray_cost || self.structure_debug != 0 { return false; }
+        if self.dda_required_fallback || self.normals_debug || xray_active(self.xray_requested, self.camera_in_solid) { return true; }
+        match self.render_mode {
+            crate::rt::RenderMode::Rt => self.rt.failed() && self.progressive == 1 && !self.gi && !self.hvic_debug,
+            crate::rt::RenderMode::Dda => self.progressive == 1 && !self.gi && !self.hvic_debug,
+            crate::rt::RenderMode::Standard => self.progressive == 1 && !self.gi && !self.hvic_debug,
+        }
+    }
+
+    fn prepare_standard_pipelines(&mut self, device: &wgpu::Device, want_full_world: bool) {
         if !self.world_visible || self.pending_mode_pipelines.is_some() {
             return;
         }
@@ -2411,7 +2432,7 @@ impl VoxelRenderer {
             self.world_progressive_pipeline = cached.progressive.clone();
             self.world_direct_pipeline = cached.direct.clone();
         }
-        let full_world = self.progressive == 1 && self.full_world_pipeline.is_none();
+        let full_world = want_full_world && self.full_world_pipeline.is_none();
         let samples = self.progressive == PROGRESSIVE_SAMPLES && !split
             && (self.world_samples_pipeline.is_none()
                 || self.world_samples_merge_pipeline.is_none()
@@ -2429,6 +2450,7 @@ impl VoxelRenderer {
         let device = device.clone();
         let pipeline_cache = self.pipeline_cache.clone();
         let base_shader = self.world_shader.clone();
+        let world_layout = self.layout.clone();
         let lighting_layouts = self.lighting_layouts.clone();
         let scene_layout = self.scene_pipeline_layout.clone();
         let fill_layout = self.fill_pipeline_layout.clone();
@@ -2448,8 +2470,8 @@ impl VoxelRenderer {
                     };
 
                     if full_world {
-                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "full world");
-                        let build = || Self::compile_full_world(&device, &base_shader, &scene_layout, cache_ref);
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "DDA split world");
+                        let build = || Self::compile_full_world(&device, &world_layout, cache_ref);
                         pipelines.full_world = Some(match &pipeline_cache {
                             Some(registry) => registry.full_world.get_or_init(build).clone(),
                             None => build(),
@@ -2739,7 +2761,7 @@ impl VoxelRenderer {
             label: Some("nearest depth"),
             ..Default::default()
         });
-        let bloom = crate::bloom::BloomChain::new(device, &self.bloom_pipelines, size);
+        let bloom = crate::bloom::BloomChain::new(device, size);
         let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite inputs"),
             layout: &self.composite_layout,
@@ -3060,9 +3082,6 @@ impl VoxelRenderer {
         self.upload_prep.rt_queue_ms = 0.0;
         match self.render_mode {
             crate::rt::RenderMode::Rt => self.sync_rt(device, queue, world),
-            crate::rt::RenderMode::Dda if matches!(self.rt, crate::rt::RtSlot::Idle) => {
-                self.rt = crate::rt::RtSlot::start_dda(device, queue, self.gpu_world.dims());
-            }
             _ => {}
         }
         self.upload_prep.rt_ms = mark();
@@ -3276,6 +3295,19 @@ impl VoxelRenderer {
     /// Blocks until the ray tracing path has passed its self-test and built all queued regions.
     /// False when it cannot run or `timeout` passes. For benchmarks and tests.
     pub fn wait_for_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut VoxelWorld, timeout: std::time::Duration) -> bool {
+        if self.render_mode == crate::rt::RenderMode::Dda {
+            self.sync(device, queue, world);
+            self.wait_for_active_pipelines(device);
+            if self.gi || self.progressive != 1 {
+                let started = std::time::Instant::now();
+                while self.pipeline_cache.as_ref().is_some_and(|cache| cache.request_cached(device, &self.layout).is_none()) {
+                    if started.elapsed() >= timeout { return false; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                return true;
+            }
+            return self.full_world_pipeline.is_some();
+        }
         let started = std::time::Instant::now();
         // One regular sync hands the world to the mirror; after that only the RT part runs, since
         // a full sync would also stream regions in or out while nothing is being drawn.
@@ -3297,7 +3329,11 @@ impl VoxelRenderer {
     /// Ray tracing is the chosen mode but its passes are not drawing yet: the startup self-test or the
     /// first build is still running. False once it works or has given up.
     pub fn rt_pending(&self) -> bool {
-        self.render_mode != crate::rt::RenderMode::Standard && !self.rt.failed() && !self.rt_drawn
+        match self.render_mode {
+            crate::rt::RenderMode::Standard => false,
+            crate::rt::RenderMode::Dda => self.dda_capable && self.dda_resolution_supported && !self.rt_drawn,
+            crate::rt::RenderMode::Rt => !self.rt.failed() && !self.rt_drawn,
+        }
     }
 
     /// State of the ray tracing path for the debug screen and benchmark reports.
@@ -3306,7 +3342,13 @@ impl VoxelRenderer {
     }
 
     pub fn rt_status(&self) -> crate::rt::RtStatus {
-        self.rt.status(self.render_mode != crate::rt::RenderMode::Standard, self.rt_drawn)
+        if self.render_mode == crate::rt::RenderMode::Dda {
+            let mut status = self.rt.status(true, self.rt_drawn);
+            status.state = if self.rt_drawn { "software G-buffer ready" } else if !self.dda_capable || !self.dda_resolution_supported { "unavailable: storage buffer limits" } else { "software G-buffer pending" }.into();
+            if let Some(frame) = &self.dda_frame { status.gbuffer_bytes = frame.bytes(); }
+            return status;
+        }
+        self.rt.status(self.render_mode == crate::rt::RenderMode::Rt, self.rt_drawn)
     }
 
     /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
@@ -3581,7 +3623,7 @@ impl VoxelRenderer {
         // X-ray uses the DDA primary rays, which skip the start volume (`seeking_air`); the RT
         // G-buffer path has no such skip, so it is left out while the camera is inside rock.
         let mut rt_active = !xray && self.render_mode == self.synced_rt_mode
-            && self.render_mode != crate::rt::RenderMode::Standard
+            && self.render_mode == crate::rt::RenderMode::Rt
             && !self.wireframe
             && !ray_cost && !self.normals_debug && !self.hvic_debug
             && trace_world
@@ -3654,7 +3696,8 @@ impl VoxelRenderer {
         };
         let gi = self.gi || self.hvic_debug;
         let wants_cache = (self.progressive != 1 || gi) && !self.wireframe && !ray_cost && !self.normals_debug && trace_world && !rt_active;
-        if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
+        let cached_supported = crate::cached::CachedRenderer::supported(device, internal);
+        if wants_cache && cached_supported {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
                 let pipelines = match &self.pipeline_cache {
                     Some(cache) => cache.request_cached(device, &self.layout),
@@ -3667,6 +3710,24 @@ impl VoxelRenderer {
             if let Some(c)=&mut self.cached_renderer {c.poll(device,queue.get_timestamp_period());}
         } else { self.cached_renderer=None; }
         let cache_active = wants_cache && self.cached_renderer.is_some();
+        let dda_supported = crate::rt::DdaFrame::supported(device, internal);
+        self.dda_resolution_supported = dda_supported;
+        self.dda_required_fallback = (wants_cache && !cached_supported)
+            || (self.render_mode == crate::rt::RenderMode::Rt && self.rt.ready()
+                && !crate::rt::RtFrame::supported(device, internal));
+        if self.dda_required_fallback && dda_supported && self.full_world_pipeline.is_none() {
+            self.prepare_active_pipelines(device);
+        }
+        let wants_dda = trace_world && !rt_active && !cache_active && !self.wireframe && !ray_cost
+            && (self.wants_full_world() || self.rt.failed() || !wants_cache && self.render_mode != crate::rt::RenderMode::Rt);
+        if wants_dda && dda_supported && self.full_world_pipeline.is_some() {
+            if self.dda_frame.as_ref().is_none_or(|frame| !frame.matches(internal, self.material_detail)) {
+                let pipelines = self.full_world_pipeline.as_ref().unwrap().clone();
+                self.dda_frame = Some(crate::rt::DdaFrame::new(device, internal, self.material_detail, pipelines));
+            }
+        } else { self.dda_frame = None; }
+        let dda_active = self.dda_frame.is_some();
+        if self.render_mode == crate::rt::RenderMode::Dda { self.rt_drawn = dda_active || cache_active; }
         let progressive = 1;
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
@@ -4161,14 +4222,6 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
-            if diag.is_some() && trace_world && !ray_cost && !self.normals_debug && !rt_active && self.full_world_pipeline.is_some() {
-                // Profiling only: the same primary rays with cheap lighting, to split the world pass
-                // into surface search and lighting. The real pass below clears what this draws.
-                let mut pass = scene_pass(encoder, targets, diag, "world surface search (profiling)", true, SLOT_SURFACE as u32);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_pipeline(&self.world_pipeline);
-                pass.draw(0..3, 0..1);
-            }
             let rt_frame = if rt_active { self.rt.runtime().and_then(|rt| rt.frame.as_ref()) } else { None };
             if let Some(frame) = rt_frame {
                 frame.encode(
@@ -4184,6 +4237,15 @@ impl VoxelRenderer {
                     diag.filter(|_| frame.gi_ready()).map(|t| t.compute_writes(SLOT_GI as u32)),
                 );
             }
+            #[cfg(test)]
+            let reference = self.reference_world_pipeline.as_ref();
+            #[cfg(not(test))]
+            let reference: Option<&wgpu::RenderPipeline> = None;
+            if let Some(frame) = self.dda_frame.as_ref().filter(|_| reference.is_none()) {
+                frame.encode(encoder, self.shadows != ShadowMode::Off, &self.bind_group,
+                    diag.map(|t| t.compute_writes(SLOT_RT_TRACE as u32)),
+                    diag.filter(|_| self.shadows != ShadowMode::Off).map(|t| t.compute_writes(SLOT_RT_SHADOW as u32)));
+            }
             let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
@@ -4192,8 +4254,15 @@ impl VoxelRenderer {
             if let Some(frame) = rt_frame {
                 frame.draw_light(&mut pass);
                 draws += 1;
+            } else if let Some(reference) = reference.filter(|_| trace_world) {
+                pass.set_pipeline(reference);
+                pass.draw(0..3, 0..1);
+                draws += 1;
+            } else if let Some(frame) = &self.dda_frame {
+                frame.draw_light(&mut pass);
+                draws += 1;
             } else if trace_world {
-                pass.set_pipeline(self.full_world_pipeline.as_ref().unwrap_or(&self.world_pipeline));
+                pass.set_pipeline(&self.world_pipeline);
                 pass.draw(0..3, 0..1);
                 draws += 1;
             }
@@ -4341,7 +4410,8 @@ impl VoxelRenderer {
                 (Some(taa), true) => taa.output(),
                 _ => &targets.hdr,
             };
-            targets.bloom.encode(device, encoder, &self.bloom_pipelines, source);
+            let pipelines = self.bloom_pipelines.get_or_insert_with(|| crate::bloom::BloomPipelines::get(device, self.pipeline_cache.as_deref()));
+            targets.bloom.encode(device, encoder, pipelines, source);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4586,7 +4656,7 @@ impl VoxelRenderer {
             || self.pending_mode_pipelines.is_some()
             || self.pipeline_cache.as_ref().is_some_and(|cache| cache.cached_pending())
             || self.cached_renderer.as_ref().is_some_and(|c|c.preparing())
-            || self.full_world_pipeline.is_none()
+            || (self.wants_full_world() && self.full_world_pipeline.is_none())
     }
 }
 

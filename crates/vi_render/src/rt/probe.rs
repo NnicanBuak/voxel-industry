@@ -17,7 +17,7 @@ impl Probe {
     pub(crate) fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt probe"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("probe.wgsl").into()),
+            source: crate::shader_src::wgsl(include_str!("probe.wgsl")),
         });
         let pipeline = device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
             label: Some("rt probe"),

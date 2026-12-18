@@ -89,6 +89,14 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--shader-preflight-child") {
+        let mut args = std::env::args_os().skip(2);
+        let receipt = PathBuf::from(args.next().context("shader preflight receipt path missing")?);
+        let request = args.next().context("shader preflight request missing")?
+            .into_string().map_err(|_| anyhow::anyhow!("shader preflight request is not UTF-8"))?;
+        anyhow::ensure!(args.next().is_none(), "unexpected shader preflight arguments");
+        return app::shader_preflight_child(&receipt, &request);
+    }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--eos-connect-check") {
         anyhow::ensure!(std::env::args_os().len() == 2, "--eos-connect-check does not accept additional arguments");
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
@@ -149,6 +157,12 @@ fn run() -> Result<()> {
     // Keep atmospheric depth consistent across planet sizes.
     graphics.fog_density = 8.192 / config.radius_voxels.max(1) as f32;
     graphics.apply_args(&args);
+
+    // Probe and warm only ordinary interactive launches, before any main-process
+    // GPU pipeline creation. Scripted captures and replay remain reproducible.
+    if saves.is_some() {
+        app::shader_preflight_startup(&mut graphics)?;
+    }
 
     if args.opens_before_world() {
         return open_window_first(&args, materials, config, graphics, graphics_path, saves);

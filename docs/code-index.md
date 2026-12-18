@@ -190,6 +190,8 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_render/src/shaders/clipmaps.wgsl`
 - `crates/vi_render/src/shaders/common.wgsl`
 - `crates/vi_render/src/shaders/composite.wgsl`
+- `crates/vi_render/src/shaders/dda_light.wgsl`
+- `crates/vi_render/src/shaders/dda_trace.wgsl`
 - `crates/vi_render/src/shaders/history_seed.wgsl`
 - `crates/vi_render/src/shaders/hvic.wgsl`
 - `crates/vi_render/src/shaders/material_detail.wgsl`

@@ -450,16 +450,23 @@ impl CachedRenderer {
         self.wait_optional(device);
     }
 
-    fn wait_optional(&mut self, device: &wgpu::Device) {
+    /// Warm only the selected indirect-light algorithm for the startup mode.
+    pub(crate) fn precompile_selected_indirect(&mut self, device: &wgpu::Device, hvic: bool) {
+        if hvic { self.create_hvic(device); } else { self.create_gi(device); }
+        assert!(self.wait_optional(device), "selected cached indirect-light pipeline did not finish");
+    }
+
+    fn wait_optional(&mut self, device: &wgpu::Device) -> bool {
         let started = std::time::Instant::now();
         while started.elapsed() < std::time::Duration::from_secs(300) {
             self.poll(device, 0.0);
             let hvic_ready = self.hvic.as_ref().is_none_or(|h| h.ready());
             let gi_ready = self.gi.as_ref().is_none_or(|g| g.pipeline.is_some());
-            if hvic_ready && gi_ready { return; }
+            if hvic_ready && gi_ready { return true; }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         log::warn!("optional cached pipelines did not finish within 300 s");
+        false
     }
 
     fn create_hvic(&mut self, device: &wgpu::Device) {

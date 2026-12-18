@@ -20,6 +20,10 @@ impl Rig {
     fn new() -> Self {
         let gpu = pollster::block_on(Gpu::with_ray_tracing(GraphicsBackend::Vulkan.instance(), None)).unwrap();
         assert!(gpu.ray_tracing, "this test needs ray query");
+        Self::with_gpu(gpu)
+    }
+
+    fn with_gpu(gpu: Gpu) -> Self {
         let mut world = vi_world::test_util::small_world(64);
         let rock = world.materials().require("anorthosite").unwrap();
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
@@ -368,4 +372,58 @@ fn camera_inside_a_voxel_skips_the_world_in_every_mode() {
     rig.renderer.set_world_visible(false);
     let no_world = rig.draw(3);
     assert!(difference(&outside, &no_world).1 > 100, "the world should be drawn from the air");
+}
+
+// Pure source test: separation is real, rather than only selection of a specialization
+// constant in one native shader. In particular the DDA material module has no trace routine.
+#[test]
+fn software_dda_stages_have_independent_shader_ir() {
+    let source = super::frame::dda_trace_source(0.2);
+    for entry in ["dda_primary", "dda_sun", "dda_reflect"] {
+        let selected = crate::shader_shake::shake_selected(&source, &[entry]);
+        assert!(selected.contains(&format!("fn {entry}(")));
+        assert!(!selected.contains("fn shade_hit_with_normal("));
+        assert!(!selected.contains("enable wgpu_ray_query"));
+        assert!(!selected.contains("acceleration_structure"));
+        let module = naga::front::wgsl::parse_str(&selected).expect("parse software trace");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module).expect("validate software trace");
+    }
+    let source = super::frame::dda_light_source(0.2);
+    let selected = crate::shader_shake::shake_selected(&source, &["vs_fullscreen", "fs_world_dda"]);
+    assert!(!selected.contains("fn trace("));
+    assert!(!selected.contains("fn sun_shadow_setup("));
+    assert!(!selected.contains("fn reflection_radiance("));
+    assert!(selected.contains("fn shade_hit_with_normal("));
+    let module = naga::front::wgsl::parse_str(&selected).expect("parse software light");
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module).expect("validate software light");
+}
+
+#[test]
+#[ignore = "requires a native GPU; run on a device created without ray query"]
+fn software_dda_draws_without_ray_query_and_preserves_shadows() {
+    let gpu = pollster::block_on(Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    assert!(!gpu.ray_tracing);
+    let mut rig = Rig::with_gpu(gpu);
+    rig.renderer.render_mode = RenderMode::Dda;
+    rig.renderer.blocking_timer_readback = true;
+    rig.renderer.set_profiling(true);
+    let lit = rig.draw_mode(RenderMode::Dda);
+    assert!(rig.renderer.rt_status().active);
+    assert!(lit.chunks_exact(4).any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20));
+    if let Some(times) = rig.renderer.read_pass_times(&rig.gpu.device) {
+        assert!(times.rt_trace > 0.0 && times.rt_shadow > 0.0 && times.world > 0.0, "{times:?}");
+    }
+    rig.renderer.shadows = ShadowMode::Off;
+    let off = rig.draw(3);
+    assert!(difference(&lit, &off).0 > 0.2, "sun shadow pass did not alter the scene");
+    rig.renderer.shadows = ShadowMode::Hard;
+    rig.renderer.normals_debug = true;
+    let normal = rig.draw(3);
+    assert!(difference(&normal, &lit).0 > 0.2, "normal diagnostic did not alter the scene");
+    rig.renderer.normals_debug = false;
+    rig.renderer.render_mode = RenderMode::Standard;
+    let standard = rig.draw(3);
+    assert!(difference(&lit, &standard).0 < 0.5, "explicit and automatic software paths differ");
 }
