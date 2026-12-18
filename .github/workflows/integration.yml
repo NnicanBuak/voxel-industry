@@ -6,9 +6,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  completion:
-    name: Completion gate
+  tooling:
+    name: Tooling tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,14 +24,11 @@ jobs:
           python-version: '3.12'
       - run: python -m unittest discover -s scripts -p test_completion_gate.py
       - run: python scripts/generate_code_map.py --check
-      - name: Validate acceptance and candidate identity
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python scripts/completion_gate.py --pr-base "$BASE_SHA"
+      - run: python -m unittest discover -s scripts -p test_packaging.py
 
   integration:
     name: Integration tests
-    # Tests provide evidence for acceptance; they must run before the gate passes.
+    # Automated tests provide evidence for the local acceptance process.
     runs-on: macos-15
     timeout-minutes: 45
     steps:

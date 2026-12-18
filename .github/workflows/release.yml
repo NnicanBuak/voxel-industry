@@ -2,8 +2,8 @@ name: Release builds
 
 on:
   workflow_dispatch:
+  # build-all.py dispatches this explicitly; ordinary pushes do not rebuild macOS.
   push:
-    branches: [main]
     # A v* tag publishes the macOS build as a GitHub Release.
     tags: ['v*']
 
@@ -30,6 +30,7 @@ jobs:
           name: voxel-industry-macos-arm64
           path: dist/v*/voxel-industry-macos-arm64*
           if-no-files-found: error
+          retention-days: 7
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

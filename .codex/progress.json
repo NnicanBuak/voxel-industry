@@ -578,6 +578,41 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CI-RESOURCE-BUDGET",
+      "goal": "Keep automated CI independent of local acceptance approvals and avoid unnecessary macOS package builds.",
+      "scope_change": "User explicitly requested no approvals in GitHub CI (2026-12-16) and repair CI (2026-12-18).",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "GitHub notified the owner that 2,000 monthly included Actions minutes were exhausted on 2026-12-18; reset scheduled 2027-01-01. Remote runner acceptance pending.",
+      "criteria": [
+        {
+          "id": "LOCAL-GATE",
+          "requirement": "Keep acceptance and merge approval local; GitHub workflow runs automated tests without requiring an accepted task ledger.",
+          "status": "pending",
+          "evidence": [
+            "Removed --pr-base completion gate invocation; retained gate unit tests, source-map and packaging tests, and workspace integration tests. Workflow YAML parsed with BaseLoader and local contract assertions passed."
+          ]
+        },
+        {
+          "id": "COST",
+          "requirement": "Do not run heavy macOS package workflow on ordinary pushes; preserve explicit build-all workflow dispatch and version-tag releases, with bounded artifact retention.",
+          "status": "pending",
+          "evidence": [
+            "Release workflow dispatch and v* tag push only; 7-day artifact retention; Code map/integration concurrency cancel superseded PR or branch checks. Local YAML assertions passed."
+          ]
+        },
+        {
+          "id": "REMOTE",
+          "requirement": "Confirm GitHub executes the updated checks and explicitly dispatched package after runner access is restored.",
+          "status": "pending",
+          "evidence": [
+            "Latest release and Code map jobs ended before assignment (runner_id 0, empty steps and no job log). Actual remote CI has not run."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {
