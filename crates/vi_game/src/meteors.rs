@@ -4,7 +4,7 @@
 //! the surface, far from the player as often as near. A meteor flies in a straight line and its
 //! whole swept path is tested against the grid, procedural regions included, so nothing slips
 //! through a cold part of the world. An impact scatters local rock and leaves a remnant of
-//! meteoritic iron. The system only advances while the simulation runs, so pausing stops it.
+//! the same iron–nickel as the deep lunar rock. The system only advances while the simulation runs, so pausing stops it.
 
 use glam::{IVec3, Vec3};
 use vi_machines::{explode_energy, progression::MeteorConfig};
@@ -15,6 +15,8 @@ use vi_world::VoxelWorld;
 const IMPACT_MAX_HARDNESS: f32 = 99.0;
 /// Meteors in the air at once; further arrivals are dropped.
 const MAX_ACTIVE: usize = 32;
+/// Physical maximum: five metres across, regardless of moon/crater size.
+pub const MAX_METEOR_RADIUS_M: f32 = 2.5;
 /// Distance from the impact site at which a meteor appears, metres, when the world allows.
 /// Far enough that the slow fall stays in the sky for tens of seconds.
 const ENTRY_DISTANCE_M: f32 = 300.0;
@@ -52,6 +54,18 @@ impl Meteor {
     pub fn energy_j(&self) -> f32 {
         0.5 * self.mass_kg * self.velocity_m_s.length_squared()
     }
+
+    /// The radius used by presentation even before the first tick of an older save.
+    pub fn visible_radius_m(&self) -> f32 { self.radius_m.min(MAX_METEOR_RADIUS_M) }
+
+    /// Old saves may still contain giant meteors. Scale mass with volume so
+    /// reducing the visible/collision radius also reduces the impact energy.
+    fn cap_size(&mut self) {
+        if self.radius_m > MAX_METEOR_RADIUS_M {
+            self.mass_kg *= (MAX_METEOR_RADIUS_M / self.radius_m).powi(3);
+            self.radius_m = MAX_METEOR_RADIUS_M;
+        }
+    }
 }
 
 /// One impact, for the HUD and the tests.
@@ -69,7 +83,7 @@ pub struct Strike {
 pub fn strike_message(strike: &Strike) -> String {
     let class = ["small", "medium", "large"][strike.class.min(2) as usize];
     format!(
-        "Meteor impact ({class}, {:.1} kJ): {} voxels shattered, {} meteoritic iron voxels left",
+        "Meteor impact ({class}, {:.1} kJ): {} voxels shattered, {} iron-nickel voxels left",
         strike.energy_j / 1000.0, strike.broken, strike.deposited,
     )
 }
@@ -116,13 +130,33 @@ pub struct MeteorSystem {
     /// it is not saved.
     #[serde(skip)]
     observer: Option<Vec3>,
+    /// Historical fixture only; not serialized, and never present in production.
+    #[cfg(test)]
+    #[serde(skip)]
+    legacy_reference_sizing: bool,
 }
 
 impl MeteorSystem {
     #[cfg(test)]
     pub(crate) fn tick_count(&self) -> u64 { self.tick }
     pub fn new(config: MeteorConfig, seed: u64) -> Self {
-        Self { config, rng: SplitMix(seed), seed: Some(seed), tick: 0, active: Vec::new(), impacts: 0, last_impact: None, observer: None }
+        Self { config, rng: SplitMix(seed), seed: Some(seed), tick: 0, active: Vec::new(), impacts: 0, last_impact: None, observer: None,
+            #[cfg(test)]
+            legacy_reference_sizing: false,
+        }
+    }
+
+    /// Reproduce the uncapped meteor sizes for the pre-v9 physics baseline only.
+    #[cfg(test)]
+    pub(crate) fn use_legacy_reference_sizing(&mut self) {
+        assert_eq!(self.tick, 0, "legacy mode must be selected before the first tick");
+        self.legacy_reference_sizing = true;
+    }
+
+    fn size_cap_m(&self) -> f32 {
+        #[cfg(test)]
+        if self.legacy_reference_sizing { return f32::INFINITY; }
+        MAX_METEOR_RADIUS_M
     }
 
     /// Tells the scheduler where the player stands so new falls happen in their sky.
@@ -158,8 +192,10 @@ impl MeteorSystem {
         let voxel_m = world.body().voxel_m();
         let mut strikes = Vec::new();
         let mut index = 0;
+        let radius_cap = self.size_cap_m();
         while index < self.active.len() {
             let meteor = &mut self.active[index];
+            if meteor.radius_m > radius_cap { meteor.cap_size(); }
             let travel = meteor.velocity_m_s * (dt / voxel_m);
             let radius = meteor.radius_m / voxel_m;
             if let Some(cell) = first_contact(world, meteor.position, travel, radius) {
@@ -231,6 +267,7 @@ impl MeteorSystem {
             * (0.25 + 0.25 * self.rng.unit());
         // A crater is wider than its impactor. The blast model uses its own calibrated
         // energy-to-radius relationship; actual terrain resistance affects the final crater.
+        let crater_radius_m = crater_radius_m.min(self.size_cap_m() * 3.0);
         let meteor_radius_m = crater_radius_m / 3.0;
         let speed = self.config.speed_m_s;
         let energy_j = blast_energy_j(crater_radius_m);
@@ -271,7 +308,7 @@ impl MeteorSystem {
 /// A cardinal axis makes the scan visit contiguous cells even on steep slopes. Writing only
 /// into air preserves surviving terrain and machinery. The normal write records added mass.
 fn deposit_remnant(world: &mut VoxelWorld, impact: IVec3, radius: f32) -> u32 {
-    let Some(iron) = world.materials().id("meteoritic_iron") else { return 0 };
+    let Some(iron) = world.materials().id("iron_nickel") else { return 0 };
     let radial = impact.as_vec3() + Vec3::splat(0.5) - world.center();
     let abs = radial.abs();
     let axis = if abs.x > abs.y && abs.x > abs.z { 0 } else if abs.y >= abs.z { 1 } else { 2 };
@@ -438,6 +475,23 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_saved_meteor_is_capped_with_consistent_impact_energy() {
+        let speed = 10.0;
+        let mut meteor = Meteor {
+            position: Vec3::ZERO, velocity_m_s: Vec3::X * speed,
+            radius_m: 8.0, mass_kg: 2.0 * blast_energy_j(24.0) / (speed * speed),
+            remaining_s: 10.0, class: 2,
+        };
+        assert_eq!(meteor.visible_radius_m(), MAX_METEOR_RADIUS_M);
+        meteor.cap_size();
+        assert_eq!(meteor.radius_m, MAX_METEOR_RADIUS_M);
+        assert!((meteor.energy_j() / blast_energy_j(7.5) - 1.0).abs() < 1e-5);
+        let mass = meteor.mass_kg;
+        meteor.cap_size();
+        assert_eq!(mass, meteor.mass_kg);
+    }
+
+    #[test]
     fn generator_controls_meteor_sizes_and_can_disable_falls() {
         use vi_world::test_util::{load_config, load_materials};
         let mut cfg = load_config(96);
@@ -483,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flight_over_cold_terrain_leaves_mineable_meteoritic_iron() {
+    fn a_flight_over_cold_terrain_leaves_mineable_core_iron() {
         for class in 0..3 {
             let mut world = moon_world(1200);
             // No random arrivals: only the forced fall is in the sky.
@@ -494,6 +548,7 @@ mod tests {
             let r = world.generator().surface_radius(up);
             let start = world.center() + up * (r + 40.0 / world.body().voxel_m() * 0.25);
             system.spawn_towards(class, start, -up, &world);
+            assert!(system.active[0].radius_m * 2.0 <= 5.0);
             let mut strikes = Vec::new();
             for _ in 0..600 {
                 strikes.extend(system.step(&mut world, 1.0 / 30.0));
@@ -505,8 +560,8 @@ mod tests {
             assert!(strikes[0].broken > 0, "class {class} broke nothing");
             assert!(strikes[0].deposited > 0, "class {class} left no ore");
             assert!(system.active.is_empty());
-            let iron = world.materials().require("meteoritic_iron").unwrap();
-            let grit = world.materials().require("meteoritic_iron_grit").unwrap();
+            let iron = world.materials().require("iron_nickel").unwrap();
+            let grit = world.materials().require("iron_grit").unwrap();
             let impact = system.last_impact.unwrap().0.as_ivec3();
             let radial = (impact.as_vec3() - world.center()).abs();
             assert!(radial.y >= radial.x && radial.y >= radial.z);

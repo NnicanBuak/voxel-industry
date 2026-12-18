@@ -319,12 +319,6 @@ impl ObjectInstance {
     pub const METEOR: u32 = 1 << 11;
     /// Two bits above the meteor flag select a plasma color (zero for ordinary rock).
     pub const METEOR_PLASMA_SHIFT: u32 = 12;
-
-    /// Markers and meteors have dedicated object shaders. Sending a meteor
-    /// through the generic glTF bridge strips the plasma bits and far range.
-    pub fn uses_object_pass(&self) -> bool {
-        self.block < 0.0 || self.material & Self::METEOR != 0
-    }
 }
 
 /// Per-frame scene inputs besides the camera.
@@ -6187,9 +6181,6 @@ mod tests {
             ObjectInstance { material: near.material | flag, ..near },
             ObjectInstance { material: far.material | flag, ..far },
         ];
-        assert!(!objects[0].uses_object_pass());
-        assert!(objects[1].uses_object_pass() && objects[2].uses_object_pass());
-        assert!(!objects[1].block.is_sign_negative(), "meteor uses the depth-tested world pass, not the marker overlay");
         let (visible, _) = visible_objects(&objects, Vec3::ZERO, projection, 64.0 * metre);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].center, near.center);

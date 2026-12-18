@@ -6,6 +6,8 @@ use crate::{game::Game, tools::Tool};
 /// do not replace each other's sample, bearing or decay.
 pub const VOICES: usize = 8;
 pub const METEOR_VOICE: usize = 2;
+/// Duration of the embedded meteor rock-impact clip.
+pub const METEOR_STRIKE_SECONDS: f32 = 1.8;
 pub const DYNAMITE_VOICE: usize = 7;
 
 #[derive(Default)]
@@ -152,6 +154,7 @@ mod tests {
 pub struct Mix {
     gains: [f32; VOICES],
     impact: f32,
+    meteor_age: f32,
     suit_hit: ContactPulse,
     dynamite_strength: f32,
     dynamite_age: f32,
@@ -175,18 +178,29 @@ impl Mix {
             let attack = ((age + dt.max(0.0)) / 0.025).min(1.0);
             self.dynamite_strength * attack * (1.0 - age).powi(2) * 1.8
         } else { 0.0 };
+        // Match the actual finite sample. An exponential envelope outlived
+        // the clip for seconds, ducking tools even after the strike was silent.
+        self.meteor_age += dt.max(0.0);
+        if signal.impact > 0.0 {
+            self.impact = signal.impact;
+            self.meteor_age = 0.0;
+        }
+        let meteor_fade = ((METEOR_STRIKE_SECONDS - self.meteor_age)
+            / (METEOR_STRIKE_SECONDS - 0.6)).clamp(0.0, 1.0);
         let dt = dt.clamp(0.0, 0.1);
-        // Retain a brief environmental impact tail.
-        self.impact = (self.impact * (-dt / 1.8).exp()).max(signal.impact);
         let rate = if self.tool_rate == 0.0 { signal.tool_rate } else { self.tool_rate };
         self.tool_rate = rate + (signal.tool_rate - rate) * (1.0 - (-dt / 0.18).exp());
-        let targets = [signal.drill * 0.48, signal.tool * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0, 0.0];
+        let targets = [signal.drill * 0.48, signal.tool * 0.60, self.impact * 1.80 * meteor_fade, signal.jetpack * 0.65, 0.0, 0.0, 0.0, 0.0];
         for (index, (gain, target)) in self.gains.iter_mut().zip(targets).enumerate() {
             let time = if target > *gain { if index == 4 { 0.008 } else if index == 2 { 0.035 } else { 0.09 } } else { 0.22 };
             *gain += (target - *gain) * (1.0 - (-dt / time).exp());
         }
         // Keep a nearby factory plus a tool plus a blast from becoming overpowering.
         let mut output = self.gains;
+        if self.meteor_age >= METEOR_STRIKE_SECONDS {
+            self.gains[METEOR_VOICE] = 0.0;
+            output[METEOR_VOICE] = 0.0;
+        }
         output[DYNAMITE_VOICE] = dynamite_gain;
         output[4] = suit_hit_gain;
         output[5] = jump_gain;
@@ -240,15 +254,18 @@ mod jetpack_tests {
 mod blast_tests {
     use super::*;
     #[test]
-    fn a_meteor_has_a_strong_onset_and_a_long_tail() {
-        let mut mix = Mix::default();
-        let blast = SoundEvents { impact: 1.0, tool_rate: 1.0, ..Default::default() };
-        assert!(mix.update(&blast, 0.016)[2] > 0.5);
-        let tail = SoundEvents { tool_rate: 1.0, ..Default::default() };
-        for _ in 0..125 { mix.update(&tail, 0.016); }
-        assert!(mix.update(&tail, 0.016)[2] > 0.5, "the wave should remain substantial after two seconds");
-        for _ in 0..750 { mix.update(&tail, 0.016); }
-        assert!(mix.update(&tail, 0.016)[2] < 0.001);
+    fn a_meteor_has_a_strong_onset_and_a_finite_tail() {
+        for dt in [1. / 30., 1. / 60., 1. / 144.] {
+            let mut mix = Mix::default();
+            let blast = SoundEvents { impact: 1.0, tool_rate: 1.0, ..Default::default() };
+            assert!(mix.update(&blast, dt)[METEOR_VOICE] > 0.25);
+            let tail = SoundEvents { tool_rate: 1.0, ..Default::default() };
+            for _ in 0..(0.5/dt) as usize { mix.update(&tail, dt); }
+            assert!(mix.update(&tail, dt)[METEOR_VOICE] > 0.5);
+            for _ in 0..(METEOR_STRIKE_SECONDS/dt) as usize { mix.update(&tail, dt); }
+            assert_eq!(mix.update(&tail, dt)[METEOR_VOICE], 0.0,
+                "a silent meteor must no longer duck other sound voices");
+        }
     }
 }
 

@@ -27,8 +27,13 @@ ffmpeg -i "$movementMp3" -map_metadata -1 -vn -ac 1 -ar 32000 -c:a libvorbis -b:
 
 Run `python scripts/generate_suit_audio.py` with NumPy and ffmpeg available to synthesize
 the four continuous motor/air loops and five finite action clips at 24 kHz.
-The nearest meteor drives a distance and approach-dependent air layer.
-Its impact switches to a separate rock and metal sample.
+The nearest meteor drives a quieter, size- and distance-dependent 21-second
+airflow loop: overlapping broadband noise, slow irregular turbulence, and
+only a subtle approach-speed pitch shift. Its impact is a separate 1.8-second
+low rock thump, crunch and scattering-grit sample without a tonal metallic
+ring. The mixer releases the strike voice when the clip ends.
+Rebuild only those two recordings with
+`python scripts/generate_suit_audio.py --only meteor meteor_hit`.
 The two supplied recordings above are untouched. Playback uses Rodio.
 Clustered terrain cells and machine collision boxes approximate walls. Ten
 listener rays estimate the room response. Direct rays reduce level and treble

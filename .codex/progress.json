@@ -112,7 +112,10 @@
           "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
           "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
           "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
-          "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending."
+          "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending.",
+          "User correction: normal meteor diameter ≤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
+          "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle ±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
+          "Final combined code: 10 production meteor-module tests passed with real vi_core/world/physics/machines rlibs; all three classes land, leave iron_nickel mined to iron_grit, and an oversized saved meteor caps radius and energy. Actual visual box sphere test typechecked. No live playtest."
         ]
       },
       {
@@ -1155,6 +1158,63 @@
         }
       ],
       "scope_change": "User also requested immediate local prediction and rollback/resimulation after unconfirmed actions on 2026-12-18; do not treat cosmetic animation smoothing as acceptance."
+    },
+    {
+      "id": "PRODUCTION-GOALS",
+      "goal": "Guide players from manual collection through research to working automated extraction and processing.",
+      "scope_change": "User requested production missions building on verified PLAYER-GOALS. Preserve ongoing shader work on main.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Combined runtime save and replay tests and physical multiplayer/HUD playtest remain pending.",
+      "criteria": [
+        {
+          "id": "FLOW",
+          "requirement": "Actionable sequential goals with real prerequisites, benefits, progress, and completed state. Preserve pins and equipment.",
+          "status": "passed",
+          "evidence": [
+            "hud::production::tests exercise the seven-stage path using research_purchase, threshold boundaries and prior work. Pin and equipment tests pass. Final cargo test --offline -p vi_game --bin voxel-industry: 497 passed, 8 ignored."
+          ]
+        },
+        {
+          "id": "OUTPUT",
+          "requirement": "Credit actual machine work, never idle or merely constructed machines. Preserve earned milestones.",
+          "status": "passed",
+          "evidence": [
+            "vi_machines: 131 passed, 1 ignored. Rotated drill, construction, rail transfer, hand-fed compression and full buffer tests cover actual output, idle and partial acceptance."
+          ]
+        },
+        {
+          "id": "SAVE",
+          "requirement": "Round-trip progress, handle older saves and preserve deterministic authoritative state.",
+          "status": "passed",
+          "evidence": [
+            "Production hash sensitivity, v7 reference, save roundtrip and missing-field migration passed. No live multiplayer session exercised."
+          ]
+        },
+        {
+          "id": "HUD",
+          "requirement": "Review transparent post-tutorial HUD in a runtime capture and run affected tests.",
+          "status": "passed",
+          "evidence": [
+            "Reviewed production.png from rocket scenario --radius 160 --size 1152x648 --quality potato --hud: first goal, required sample, equipment and wallet legible over world. python scripts/changed_tests.py --base cf0784e passed 1095 Rust and 43 Python tests, 75 ignored Rust. Rechecked game tests after drone label localization."
+          ]
+        },
+        {
+          "id": "INTEGRATION",
+          "requirement": "Resolve concurrent main changes without removing any active or pending criteria; verify production counters, saves, replay and versions on the combined candidate.",
+          "status": "pending",
+          "evidence": [
+            "Integrated both main 5e8a1c9 and task/production-goals d3c4f5d with no dropped main ledger criteria, preserving both histories and source index. Live rule versions sim9/net11, wire5 unchanged; v7 historical fixture alone uses test-only nonserialized uncapped meteor sizing and pre-existing production hash projection, asserts zero impacts; expected v7 rows unchanged. Actual combined replay and save test execution remains pending, both typechecked.",
+            "Combined cargo check --locked -p vi_game --tests --bin voxel-industry passed; 30 assembled shader modules and 199 portable SPIR-V stages validated. Actual vi_machines 131 passed (1 ignored), vi_core determinism lint 2 passed, and both production stage tests passed using exact Stage and tests with real machine/core rlibs. Code map current, no manual paid CI."
+          ]
+        }
+      ],
+      "historical_branch_verification": {
+        "revision": "7edc4866b0725c24e78fd4bf00bf7f7c44612dc6",
+        "snapshot": "4f5dfbbcef94353818724ae2a2a654fd2ecd9a9b5f9f647ab6342d61fc58d0e1",
+        "status": "verified"
+      }
     }
   ],
   "model_baseline": {

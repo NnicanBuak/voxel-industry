@@ -21,8 +21,10 @@ struct Flyby {
 
 fn approach(distance_m: f32, closing: f32) -> (f32, f32) {
     let proximity = 1.0 / (1.0 + (distance_m / 39.0).powi(2));
-    let gain = 0.78 * proximity * (1.0 - distance_m / 190.0).clamp(0.0, 1.0);
-    let pitch = 0.76 + 0.26 * proximity + 0.075 * closing.clamp(-1.0, 1.0);
+    let gain = 0.72 * proximity * (1.0 - distance_m / 190.0).clamp(0.0, 1.0);
+    // A six-metre-per-second flyby gives only a subtle Doppler change.
+    // Avoid sweeping the timbre up from a low pitch as distance closes.
+    let pitch = 1.0 + 0.018 * closing.clamp(-1.0, 1.0);
     (gain, pitch)
 }
 
@@ -50,7 +52,10 @@ impl Flyby {
                 self.control.set(path.blocked, room);
                 self.sink.set_emitter_position(path.bearing);
                 self.sink.set_speed(pitch);
-                target = gain * if path.blocked { 0.38 } else { 1. };
+                // Smaller bodies have a gentler air layer; a 5 m diameter
+                // meteor reaches the reference gain.
+                let size_gain = (meteor.radius_m / 2.5).clamp(0.08, 1.0).sqrt();
+                target = gain * size_gain * if path.blocked { 0.38 } else { 1. };
             }
         }
         let tau = if target > self.gain { 0.24 } else { 0.085 };
@@ -320,6 +325,11 @@ mod tests {
         assert_eq!(approach(200., 1.).0, 0.);
         assert!(approach(90., 1.).0 < approach(12., 1.).0);
         assert!(approach(12., 1.).1 > approach(12., -1.).1);
+        assert_eq!(approach(90., 0.).1, approach(12., 0.).1);
+        assert!((approach(12., 1.).1 - approach(12., -1.).1) < 0.04);
+        let strike = decode(STRIKE).unwrap();
+        let duration = strike.total_duration().unwrap().as_secs_f32();
+        assert!((duration - crate::sound_events::METEOR_STRIKE_SECONDS).abs() < 0.01);
         for bytes in [ENTRY, STRIKE] {
             let clip = decode(bytes).unwrap();
             assert_eq!(clip.channels(), 1);

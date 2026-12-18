@@ -65,6 +65,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/hardware/windows.rs`
 - `crates/vi_game/src/headless.rs`
 - `crates/vi_game/src/hud.rs`
+- `crates/vi_game/src/hud/production.rs`
 - `crates/vi_game/src/lobby_transfer.rs`
 - `crates/vi_game/src/locomotion_tests.rs`
 - `crates/vi_game/src/machine_models.rs`

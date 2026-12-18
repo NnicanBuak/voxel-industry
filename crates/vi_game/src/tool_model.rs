@@ -570,11 +570,12 @@ impl ToolPalette {
     pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor], time: f32) {
         for meteor in meteors {
             let first = out.len();
-            self.append_rock(out, meteor.position, meteor.radius_m);
+            let radius_m = meteor.visible_radius_m();
+            self.append_rock(out, meteor.position, radius_m);
             for facet in &mut out[first..] {
                 facet.material |= ObjectInstance::METEOR;
             }
-            Self::append_meteor_wake(out, meteor.position, meteor.direction(), meteor.radius_m, time);
+            Self::append_meteor_wake(out, meteor.position, meteor.direction(), radius_m, time);
         }
     }
 
@@ -641,7 +642,9 @@ impl ToolPalette {
     }
 
     pub fn append_rock(&self, out: &mut Vec<ObjectInstance>, position: Vec3, radius_m: f32) {
-        let r = radius_m * vi_core::units::VOXELS_PER_METRE;
+        // The farthest corner of these combined boxes is 1.335 model
+        // radii from the centre. Fit the rock inside its collision sphere.
+        let r = radius_m.min(crate::meteors::MAX_METEOR_RADIUS_M) * vi_core::units::VOXELS_PER_METRE / 1.35;
         for (offset, half, material) in [
             (Vec3::ZERO, Vec3::new(0.8, 0.7, 0.8), self.rock),
             (Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.8, 0.45, 0.5), self.crust),
@@ -784,6 +787,18 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn rock_geometry_fits_inside_five_metre_diameter() {
+        let mut boxes = Vec::new();
+        palette().append_rock(&mut boxes, Vec3::ZERO, 10.0);
+        let radius = crate::meteors::MAX_METEOR_RADIUS_M * vi_core::units::VOXELS_PER_METRE;
+        assert!(!boxes.is_empty());
+        for b in boxes {
+            let farthest = Vec3::from_array(b.center).abs() + Vec3::from_array(b.half_extents);
+            assert!(farthest.length() <= radius);
+        }
     }
 
     #[test]

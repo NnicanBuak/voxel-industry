@@ -122,12 +122,20 @@ fn lockstep_replay_keeps_two_simulators_in_sync() {
 }
 
 fn run_inline(threads: usize, ticks: u64, budget: Option<SimBudget>) -> Vec<StateHashes> {
+    run_inline_hashing(threads, ticks, budget, AuthoritativeSim::state_hashes, false)
+}
+
+fn run_inline_hashing(
+    threads: usize, ticks: u64, budget: Option<SimBudget>,
+    hash: fn(&AuthoritativeSim) -> StateHashes, legacy_sizing: bool,
+) -> Vec<StateHashes> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     pool.install(|| {
         let (mut state, focus) = scenario();
+        if legacy_sizing { state.meteors.use_legacy_reference_sizing(); }
         (1..=ticks).map(|tick| {
             state.tick(&command(tick, focus, budget), 0.0);
-            state.state_hashes()
+            hash(&state)
         }).collect()
     })
 }
@@ -309,6 +317,28 @@ fn a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count() {
     assert!(distinct.len() > 20, "the cart must move and change machine state");
 }
 
+#[test]
+fn production_progress_changes_machine_and_total_hashes() {
+    use vi_machines::progression::ProductionProgress;
+
+    let (mut state, _) = scenario();
+    let before = state.state_hashes();
+    let legacy = state.state_hashes_v7_reference();
+    for progress in [
+        ProductionProgress { drilled: 1, ..Default::default() },
+        ProductionProgress { delivered: 1, ..Default::default() },
+        ProductionProgress { compressed: 1, ..Default::default() },
+    ] {
+        let mut campaign = state.machines.campaign().clone();
+        campaign.production = progress;
+        state.machines.set_campaign(campaign);
+        let after = state.state_hashes();
+        assert_ne!(before.machines, after.machines);
+        assert_ne!(before.total, after.total);
+        assert_eq!(legacy, state.state_hashes_v7_reference());
+    }
+}
+
 /// Pin the simulation across engine migrations, even if a change is repeatable.
 #[test]
 fn bevy_replays_match_the_reference_ticks() {
@@ -319,7 +349,7 @@ fn bevy_replays_match_the_reference_ticks() {
         .filter(|line| line.starts_with("HASH ")).collect();
     assert_eq!(expected.len(), 13);
     // Keep the independent v7 reference for scenes without an impact while hashing
-    // live v8 simulations with their actual rule version.
+    // live v9 simulations with their actual rule version.
     assert_eq!(baseline_hashes(Some(7)), expected);
 }
 
@@ -351,13 +381,26 @@ fn baseline_hashes(reference_rules: Option<u32>) -> Vec<String> {
     };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     pool.install(|| {
-        dump("scenario_90", &run_inline(4, 90, None), 30);
-        dump("scenario_budget7_60", &run_inline(4, 60, Some(SimBudget { max_bricks: 7 })), 20);
+        let legacy_sizing = reference_rules == Some(7);
+        let hash: fn(&AuthoritativeSim) -> StateHashes = if legacy_sizing {
+            |state| {
+                // The old baseline predates impact deposits; don't silently compare a
+                // scene that has crossed that versioned gameplay boundary.
+                assert_eq!(state.meteors.impacts, 0, "v7 reference must not contain meteor impacts");
+                state.state_hashes_v7_reference()
+            }
+        } else {
+            AuthoritativeSim::state_hashes
+        };
+        dump("scenario_90", &run_inline_hashing(4, 90, None, hash, legacy_sizing), 30);
+        dump("scenario_budget7_60", &run_inline_hashing(4, 60, Some(SimBudget { max_bricks: 7 }), hash, legacy_sizing), 20);
         let (mut state, focus) = scenario();
-        let throw: Vec<_> = (1..=45u64).map(|t| { state.tick(&command_with_clicks(t, focus, None, |t| t == 2), 0.0); state.state_hashes() }).collect();
+        if legacy_sizing { state.meteors.use_legacy_reference_sizing(); }
+        let throw: Vec<_> = (1..=45u64).map(|t| { state.tick(&command_with_clicks(t, focus, None, |t| t == 2), 0.0); hash(&state) }).collect();
         dump("throw_45", &throw, 15);
         let (mut state, focus) = rail_scenario();
-        let rail: Vec<_> = (1..=200u64).map(|t| { state.tick(&command(t, focus, None), 0.0); state.state_hashes() }).collect();
+        if legacy_sizing { state.meteors.use_legacy_reference_sizing(); }
+        let rail: Vec<_> = (1..=200u64).map(|t| { state.tick(&command(t, focus, None), 0.0); hash(&state) }).collect();
         dump("rail_200", &rail, 50);
     });
     rows
