@@ -30,12 +30,15 @@ jobs:
           name: voxel-industry-macos-arm64
           path: dist/v*/voxel-industry-macos-arm64*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
+          # The tar.gz is already compressed; do not spend runner time recompressing it.
+          compression-level: 0
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]
-    runs-on: macos-15
+    # Publishing the existing archive does not require the macOS SDK.
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:

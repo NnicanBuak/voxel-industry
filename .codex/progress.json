@@ -586,7 +586,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "GitHub notified the owner that 2,000 monthly included Actions minutes were exhausted on 2026-12-18; reset scheduled 2027-01-01. Remote runner acceptance pending.",
+      "blocker": "GitHub notified the owner that 2,000 monthly included Actions minutes were exhausted on 2026-12-18; reset scheduled 2027-01-01. Remote runner acceptance pending. Existing artifact deletion needs authenticated GitHub Actions DELETE access.",
       "criteria": [
         {
           "id": "LOCAL-GATE",
@@ -601,7 +601,8 @@
           "requirement": "Do not run heavy macOS package workflow on ordinary pushes; preserve explicit build-all workflow dispatch and version-tag releases, with bounded artifact retention.",
           "status": "pending",
           "evidence": [
-            "Release workflow dispatch and v* tag push only; 7-day artifact retention; Code map/integration concurrency cancel superseded PR or branch checks. Local YAML assertions passed."
+            "Release workflow dispatch and v* tag push only; 7-day artifact retention; Code map/integration concurrency cancel superseded PR or branch checks. Local YAML assertions passed.",
+            "User shortened retention to one day on 2026-12-18; existing archives are not retroactively affected. Avoid recompressing already compressed tar.gz, publish existing release assets from Ubuntu instead of macOS. Existing Actions artifact inventory: 75 older archives, 1,644,536,107 bytes; deletion explicitly authorized but API connector lacks delete-artifact and cloud gh CLI is unauthenticated."
           ]
         },
         {
