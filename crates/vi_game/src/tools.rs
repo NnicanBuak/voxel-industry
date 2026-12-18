@@ -498,8 +498,8 @@ struct Pending {
 
 /// Where the player carries material that a building panel moves in or out. The vacuum has no
 /// store of its own: whatever it sucks up lands in the backpack, so both share one slot.
-#[cfg(any(debug_assertions, test))]
-/// Controls copied into the authoritative tick, serializable for recordings.
+#[cfg(any(debug_assertions, test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+/// Controls copied into the authoritative tick, serializable for recordings and multiplayer.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlsRecord {
     pub tool: Tool,
@@ -776,8 +776,8 @@ impl Toolbelt {
         self.rail_mode = source.rail_mode;
     }
 
-    #[cfg(any(debug_assertions, test))]
-    /// The controls that enter an authoritative tick, for recordings.
+    #[cfg(any(debug_assertions, test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+    /// The controls that enter an authoritative tick, for recordings and multiplayer.
     pub(crate) fn controls_record(&self) -> ControlsRecord {
         ControlsRecord {
             tool: self.tool, selected: self.selected, adjust: self.adjust, grid_align: self.grid_align,
@@ -785,8 +785,8 @@ impl Toolbelt {
         }
     }
 
-    #[cfg(any(debug_assertions, test))]
-    /// A toolbelt holding only the recorded controls; ticks copy just these (see `copy_controls_from`).
+    #[cfg(any(debug_assertions, test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+    /// A toolbelt holding only the serialized controls; ticks copy just these (see `copy_controls_from`).
     pub(crate) fn from_controls_record(record: &ControlsRecord) -> Self {
         let mut belt = Self::new();
         belt.tool = record.tool;

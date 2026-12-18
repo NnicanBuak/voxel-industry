@@ -409,7 +409,6 @@ impl ToolPalette {
         let id = |name: &str, fallback: u32| materials.id(name).map_or(fallback, u32::from);
         let dark = id("machine_dark", 0);
         let accent = id("player_accent", dark);
-        let spark_fallback = id("spark", accent);
         Self {
             frame: id("machine_frame", dark),
             dark,
