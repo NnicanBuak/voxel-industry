@@ -407,6 +407,28 @@
         }
       ],
       "blocker": null
+    },
+    {
+      "id": "LOCAL-NICKNAME",
+      "goal": "Persist the multiplayer nickname locally across game versions.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "C1",
+          "requirement": "Save and restore the player nickname in version-independent user data, including after restart and upgrade.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C2",
+          "requirement": "Handle absent or unreadable settings safely and verify relevant tests.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "blocker": null
     }
   ],
   "model_baseline": {

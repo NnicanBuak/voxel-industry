@@ -246,6 +246,15 @@ pub struct MainMenu {
 }
 impl MainMenu {
     pub fn new(root: PathBuf, config: WorldConfig) -> Self {
+        let nickname = match std::fs::read_to_string(root.join("nickname.txt")) {
+            Ok(name) => normalize_lobby_name(&name),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("Failed to read the local nickname: {error}");
+                }
+                String::new()
+            }
+        };
         Self {
             active: true,
             in_game: false,
@@ -263,11 +272,19 @@ impl MainMenu {
             delete_target: None,
             seed: config.seed.to_string(),
             join_code: None,
-            nickname: String::new(),
+            nickname,
             lobby: None,
             selecting_lobby_save: false,
             lobby_save_catalog: None,
         }
+    }
+    fn save_nickname(&mut self) -> String {
+        let name = normalize_lobby_name(&self.nickname);
+        if let Err(error) = std::fs::write(self.root.join("nickname.txt"), &name) {
+            log::warn!("Failed to save the local nickname: {error}");
+            self.error = Some("Не удалось сохранить ник на этом компьютере.".into());
+        }
+        name
     }
     pub fn enter_game(&mut self) {
         self.active = false;
@@ -341,11 +358,14 @@ impl MainMenu {
             let Some(lobby) = &self.lobby else {
                 ui.label(egui::RichText::new("Создай лобби или подключись по коду").color(muted));
                 ui.label("Твой ник");
-                ui.add_sized(
+                let nickname = ui.add_sized(
                     [ui.available_width(), 32.0],
                     egui::TextEdit::singleline(&mut self.nickname)
                         .hint_text("До 24 символов").char_limit(24),
                 );
+                if nickname.changed() {
+                    self.save_nickname();
+                }
                 ui.add_space(10.0);
                 if wide_button(ui, "Создать лобби") {
                     self.error = None;
@@ -380,7 +400,7 @@ impl MainMenu {
                 apply_name = ui.add_enabled(!name.is_empty(), egui::Button::new("Сохранить")).clicked();
             });
             if apply_name {
-                return Some(Action::SetLobbyName(normalize_lobby_name(&self.nickname)));
+                return Some(Action::SetLobbyName(self.save_nickname()));
             }
 
             ui.add_space(8.0);
@@ -905,6 +925,24 @@ mod tests {
         assert_eq!(normalize_lobby_name("  Лунный\n шахтёр  "), "Лунный шахтёр");
         assert_eq!(normalize_lobby_name("  \u{0}\t "), "");
         assert_eq!(normalize_lobby_name(&"🚀".repeat(30)), "🚀".repeat(24));
+    }
+
+    #[test]
+    fn nickname_is_restored_from_user_data() {
+        let root = std::env::temp_dir().join(format!("vi-nickname-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut menu = MainMenu::new(root.clone(), WorldConfig::default());
+        menu.nickname = "  Лунный шахтёр ".into();
+        menu.save_nickname();
+        assert!(menu.error.is_none());
+
+        let mut reopened = MainMenu::new(root.clone(), WorldConfig::default());
+        assert_eq!(reopened.nickname, "Лунный шахтёр");
+        reopened.nickname.clear();
+        reopened.save_nickname();
+        assert!(MainMenu::new(root.clone(), WorldConfig::default()).nickname.is_empty());
+        std::fs::remove_file(root.join("nickname.txt")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
