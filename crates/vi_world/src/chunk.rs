@@ -1,4 +1,5 @@
 use vi_core::MaterialId;
+use std::sync::Arc;
 
 /// Chunk edge, voxels.
 pub const CHUNK_SIZE: i32 = 32;
@@ -78,8 +79,9 @@ pub enum Chunk {
     Procedural,
     /// Render-only 4³ silhouette; exact CPU reads use the generator or an archived edit.
     Coarse(Box<[MaterialId; BRICKS_PER_CHUNK]>),
-    /// 4×4×4 bricks.
-    Bricked(Box<[Brick; BRICKS_PER_CHUNK]>),
+    /// 4×4×4 bricks. Read-only worker/render/prediction snapshots share the
+    /// region; the first real write takes an independent copy.
+    Bricked(Arc<[Brick; BRICKS_PER_CHUNK]>),
 }
 
 /// Brick index for chunk-local coordinates.
@@ -182,11 +184,16 @@ impl Chunk {
                 let mut bricks: Box<[Brick; BRICKS_PER_CHUNK]> =
                     Box::new(std::array::from_fn(|_| Brick::Uniform(fill)));
                 bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), value);
-                *self = Chunk::Bricked(bricks);
+                *self = Chunk::Bricked(bricks.into());
                 true
             }
             Chunk::Procedural | Chunk::Coarse(_) => panic!("write to unmaterialized chunk"),
-            Chunk::Bricked(bricks) => bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), value),
+            Chunk::Bricked(bricks) => {
+                let b = brick_index(x, y, z);
+                let v = voxel_index(x, y, z);
+                if bricks[b].get(v) == value { return false; }
+                Arc::make_mut(bricks)[b].set(v, value)
+            }
         }
     }
 
@@ -201,7 +208,7 @@ impl Chunk {
     /// Compacts bricks and collapses the chunk to `Uniform` when possible.
     pub fn compact(&mut self) {
         if let Chunk::Bricked(bricks) = self {
-            for brick in bricks.iter_mut() {
+            for brick in Arc::make_mut(bricks).iter_mut() {
                 brick.compact();
             }
             let first = match bricks[0] {

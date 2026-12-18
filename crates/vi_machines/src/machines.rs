@@ -2038,6 +2038,12 @@ impl MachineSystem {
         self.machines.iter().find(|m| m.id == id).map(|m| ron::to_string(&m.state).unwrap())
     }
 
+    /// Observation used to guard network actions against ID reassignment
+    /// after a speculative building is rejected or another actor builds first.
+    pub fn placement_by_id(&self, id: u32) -> Option<Placement> {
+        self.machines.iter().find(|machine| machine.id == id).map(|machine| machine.placement)
+    }
+
     /// Whether a building with this id still stands (built or under construction).
     pub fn exists(&self, id: u32) -> bool {
         self.machines.iter().any(|m| m.id == id)

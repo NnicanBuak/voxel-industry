@@ -1098,16 +1098,18 @@
           "requirement": "Version new deterministic rules and verify host/guest parity, all actor world interactions, checkpoints, and one shared TPS on real clients.",
           "status": "pending",
           "evidence": [
-            "Combined exact integration passed Linux worker tests 14/14 and cargo check with Windows multiplayer code paths enabled for debug/tests and release on Linux. Native Windows EOS host/guest tests and measured TPS still required; no macOS CI or paid CI started."
+            "Combined exact integration passed Linux worker tests 14/14 and cargo check with Windows multiplayer code paths enabled for debug/tests and release on Linux. Native Windows EOS host/guest tests and measured TPS still required; no macOS CI or paid CI started.",
+            "Final combined source: 16 actual vi_game worker tests, 11 actual lobby/session tests, 2 vi_world rollback/COW tests and 2 vi_core determinism lint tests passed (31 total); vi_render test code cargo check passed; Windows network code paths enabled for debug/tests and release cargo check passed on Linux. No native Windows linking/EOS or GPU performance claimed. No paid remote run dispatched."
           ]
         },
         {
           "id": "PREDICTION",
           "requirement": "Render local action consequences without waiting for a network round; reconcile by replaying stable unacknowledged input from a confirmed world snapshot without duplicate effects.",
-          "status": "pending",
+          "status": "passed",
           "evidence": [
             "Implemented vi_core PredictionWindow and passed four actual core tests: exact match, restore/replay, stale/order and bound/overflow. Actual vi_game worker test applied two speculative inventory analyses, host rejected the first, the second replayed exactly once, and corrected/confirmed hashes matched a canonical replay. Test-only worker fork preserves sim activity; not connected to gameplay. No runtime wire or timing changes.",
-            "Real shared-round reconciliation test restored both independent actor inventories, rejected the first local research command, removed a retired remote actor's commands, replayed only the remaining distinct local sample, and matched confirmed/canonical hashes at tick 3; 14/14 worker tests passed. This remains a test, not the live speculative gameplay path."
+            "Real shared-round reconciliation test restored both independent actor inventories, rejected the first local research command, removed a retired remote actor's commands, replayed only the remaining distinct local sample, and matched confirmed/canonical hashes at tick 3; 14/14 worker tests passed. This remains a test, not the live speculative gameplay path.",
+            "Live GameSession + SimWorker path enabled with wire5 / network version 9. Client sends up to eight immutable proposals ahead of confirmed grants; hash reports are checked against exact retained canonical tick, not speculative state. Runtime branch presents predicted voxels, machines and inventories; canonical grant rebuilds branch, restores full dirty-region union and replays still-pending commands. Actual worker integration test removed a real platform and changed rendered voxels before grant, rejected removal, restored the exact hull and replayed later inventory analysis; confirmed save remained unchanged until acceptance. Actual two-session test delivered all eight proposals and grants without an intervening round-trip, both confirmed hashes matched and rail mode survived network normalization; window refused additional inputs. Observed target identity guard prevented removing another actor's reassigned object ID; pristine rollback and shared copy-on-write region tests passed. Confirmed one-shot effects and physical impulses are not replayed; player collision movement remains frame-local, not full player-physics rewind. Native EOS/visual response and measured TPS are pending under CHECK."
           ]
         }
       ],

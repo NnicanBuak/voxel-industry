@@ -1812,7 +1812,7 @@ impl GpuWorld {
                 &proxy
             }
             Chunk::Uniform(m) if !hidden.is_empty() && *m != AIR => {
-                expanded = Chunk::Bricked(Box::new(std::array::from_fn(|_| Brick::Uniform(*m))));
+                expanded = Chunk::Bricked(std::sync::Arc::new(std::array::from_fn(|_| Brick::Uniform(*m))));
                 &expanded
             }
             chunk => chunk,
@@ -1834,7 +1834,7 @@ impl GpuWorld {
                         // chunk just to hide a single moving voxel; clean subtrees retain
                         // their previous (already masked) references.
                         masked = match chunk {
-                            Chunk::Bricked(bricks) => Chunk::Bricked(Box::new(std::array::from_fn(|b| {
+                            Chunk::Bricked(bricks) => Chunk::Bricked(std::sync::Arc::new(std::array::from_fn(|b| {
                                 if read_mask & (1u64 << b) != 0 { bricks[b].clone() } else { Brick::Uniform(AIR) }
                             }))),
                             Chunk::Uniform(m) => Chunk::Uniform(*m),
@@ -2700,7 +2700,7 @@ mod tests {
                 let v = local & 7;
                 let mut brick = edited_bricks[b].clone();
                 brick.set((v.x + v.y * 8 + v.z * 64) as usize, if rnd() % 2 == 0 { AIR } else { rock });
-                edited_bricks[b] = brick;
+                std::sync::Arc::make_mut(&mut edited_bricks)[b] = brick;
                 let edited = Chunk::Bricked(edited_bricks.clone());
                 // Dirty mask: the chunk and its 26 neighbours (cell normals look across borders).
                 let mut mask = 0u64;

@@ -195,6 +195,44 @@ mod tests {
     }
 
     #[test]
+    fn bricked_prediction_snapshot_shares_storage_until_first_write() {
+        let mut world = small_world(96);
+        let p = world.center().as_ivec3() + IVec3::Y * 40;
+        let i = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
+        world.materialize(i);
+        // Ensure a bricked region, even if the generator had uniform storage.
+        let original = world.get(p);
+        let replacement = if original == AIR { world.materials().require("regolith").unwrap() } else { AIR };
+        assert!(world.set(p, replacement));
+        let mut fork = world.simulation_snapshot();
+        let Chunk::Bricked(a) = world.chunk(i) else { panic!("expected edited region"); };
+        let Chunk::Bricked(b) = fork.chunk(i) else { panic!("expected forked region"); };
+        assert!(std::sync::Arc::ptr_eq(a, b));
+        assert!(fork.set(p, original));
+        assert_eq!(world.get(p), replacement);
+        assert_eq!(fork.get(p), original);
+        let Chunk::Bricked(b) = fork.chunk(i) else { panic!("expected forked region"); };
+        assert!(!std::sync::Arc::ptr_eq(a, b));
+    }
+
+    #[test]
+    fn rollback_restores_pristine_procedural_region_and_clears_edit_flag() {
+        let confirmed = small_world(96);
+        let mut view = confirmed.simulation_snapshot();
+        let p = confirmed.center().as_ivec3() + IVec3::Y * 40;
+        let i = confirmed.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
+        assert_ne!(confirmed.get(p), AIR);
+        assert!(!confirmed.is_modified(i));
+        assert!(view.set(p, AIR));
+        assert!(view.is_modified(i));
+        view.apply_simulation_updates(vec![confirmed.reconciliation_update(i as u32)]);
+        assert_eq!(view.get(p), confirmed.get(p));
+        assert!(!view.is_modified(i));
+        assert_eq!(view.export_edits(), confirmed.export_edits());
+        assert_eq!(view.drain_dirty().iter().find(|d| d.0 == i as u32).unwrap().1, u64::MAX);
+    }
+
+    #[test]
     fn dirty_origin_separates_edits_simulation_and_streaming() {
         let mut sim = small_world(96);
         let mut view = sim.simulation_snapshot();

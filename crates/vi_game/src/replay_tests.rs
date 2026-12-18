@@ -79,7 +79,7 @@ fn command_with_clicks(tick: u64, focus: Vec3, budget: Option<SimBudget>, click:
         reward_toggles: Vec::new(),
         reward_pickups: Vec::new(),
         inventory_actions: Vec::new(),
-        budget,
+        network_observations: None, budget,
     }
 }
 

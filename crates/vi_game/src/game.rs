@@ -1872,13 +1872,14 @@ impl Game {
                     reward_toggles: std::mem::take(&mut self.reward_toggles_pending),
                     reward_pickups: std::mem::take(&mut self.reward_pickups_pending),
                     inventory_actions: std::mem::take(&mut self.inventory_actions_pending),
-                    budget: self.sim_budget,
+                    network_observations: None, budget: self.sim_budget,
                 };
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.on_tick(&request); }
                 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
                 if let Some(session) = &mut self.network {
-                    session.submit(&request, crate::lobby_transfer::PeerPose::from_player(&self.player))?;
+                    let observations = request.observed_targets(&self.machines);
+                    session.submit(worker, &request, crate::lobby_transfer::PeerPose::from_player(&self.player), observations)?;
                 } else { worker.submit(request)?; }
                 #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
                 worker.submit(request)?;
@@ -1892,7 +1893,8 @@ impl Game {
                 self.remove_latched = None;
                 self.sim_acc -= round_dt;
             }
-            // Keep one pending round; a slow peer cannot create a catch-up queue.
+            // Keep bounded pending input and preserve unsampled action latches.
+            // Never create a large catch-up queue after a stall.
             self.sim_acc = self.sim_acc.min(round_dt);
             return Ok(());
         }
@@ -1952,9 +1954,8 @@ impl Game {
     }
 
     fn poll_simulation(&mut self) -> Result<()> {
-        // A lockstep worker job may finish multiple actor steps between render
-        // frames. Apply them all in order instead of artificially limiting
-        // multiplayer simulation to one result per displayed frame.
+        // Apply the shared-world result or a disposable local prediction.
+        // Only confirmed results contribute to the global TPS.
         for _ in 0..vi_core::lockstep::MAX_PLAYERS {
             let Some(result) = self
             .worker
@@ -2003,7 +2004,7 @@ impl Game {
             self.sim.stats = result.stats;
             self.background_active = result.active;
             self.background_tick_ms = result.tick_ms;
-            self.background_ticks += 1;
+            if result.confirmed { self.background_ticks += 1; }
         }
         Ok(())
     }

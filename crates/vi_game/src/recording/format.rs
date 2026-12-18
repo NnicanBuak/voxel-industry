@@ -159,7 +159,7 @@ impl TickCommand {
             day_night_cycle: self.day_night_cycle, ship_fraction: self.ship_fraction, send_rocket: self.send_rocket,
             grant_progression: self.grant_progression, reward_toggles: self.reward_toggles.clone(),
             reward_pickups: self.reward_pickups.clone(), inventory_actions: self.inventory_actions.clone(),
-            budget: self.budget_bricks.map(|max_bricks| SimBudget { max_bricks }),
+            network_observations: None, budget: self.budget_bricks.map(|max_bricks| SimBudget { max_bricks }),
         }
     }
 }

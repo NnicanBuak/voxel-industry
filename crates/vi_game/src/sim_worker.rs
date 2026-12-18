@@ -1,6 +1,6 @@
 //! One simulation tick in flight; rendering and player movement use the last complete snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
@@ -99,7 +99,74 @@ pub struct TickRequest {
     pub reward_toggles: Vec<usize>,
     pub reward_pickups: Vec<u64>,
     pub(crate) inventory_actions: Vec<InventoryAction>,
+    /// None for singleplayer/replays. Network proposals always carry guards.
+    pub(crate) network_observations: Option<Vec<ObservedTarget>>,
     pub budget: Option<SimBudget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ObservedObject {
+    Machine(u32),
+    Rail(u32),
+    Cart(u32),
+    Endpoint(vi_machines::rail::RailEndpoint),
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ObservedTarget { object: ObservedObject, signature: u64 }
+
+impl ObservedObject {
+    fn for_action(action: InventoryAction) -> Option<Self> {
+        match action {
+            InventoryAction::Machine { id, .. } | InventoryAction::ControlRig { id, .. }
+                | InventoryAction::ControlExcavator { id, .. } => Some(Self::Machine(id)),
+            InventoryAction::RemoveRail { id } => Some(Self::Rail(id)),
+            InventoryAction::RemoveRailCart { id } => Some(Self::Cart(id)),
+            InventoryAction::RemoveTurnaround { endpoint } => Some(Self::Endpoint(endpoint)),
+            _ => None,
+        }
+    }
+
+    fn signature(self, machines: &MachineSystem) -> Option<u64> {
+        let bytes = match self {
+            Self::Machine(id) => bincode::serialize(&machines.placement_by_id(id)?).ok()?,
+            Self::Rail(id) => {
+                if let Some(section) = machines.rails().sections().iter().find(|s| s.id == id) {
+                    let a = section.path.sample(0.0);
+                    let b = section.path.sample(section.path.len_m());
+                    bincode::serialize(&(section.from, section.to, a.position, a.rotation, b.position, b.rotation)).ok()?
+                } else {
+                    bincode::serialize(machines.rails().supports().iter().find(|s| s.id == id)?).ok()?
+                }
+            }
+            Self::Cart(id) => {
+                let cart = machines.rails().carts().iter().find(|c| c.id == id)?;
+                // Exact observed pose/phase avoids removing a different provisional
+                // cart with the same ID on the same section. If a correction
+                // changes its movement, the stale remove is conservatively rejected.
+                bincode::serialize(&(cart.section, cart.lane, cart.distance_m, cart.phase, Self::Rail(cart.section).signature(machines)?)).ok()?
+            }
+            Self::Endpoint(endpoint) => bincode::serialize(&machines.rail_endpoint_anchor(endpoint)?).ok()?,
+        };
+        let mut h = StateHasher::new();
+        h.write_bytes(&bytes);
+        Some(h.finish())
+    }
+}
+
+impl TickRequest {
+    pub(crate) fn observed_targets(&self, machines: &MachineSystem) -> Vec<ObservedTarget> {
+        self.input.remove.map(ObservedObject::Machine).into_iter()
+            .chain(self.inventory_actions.iter().copied().filter_map(ObservedObject::for_action))
+            .filter_map(|object| object.signature(machines).map(|signature| ObservedTarget { object, signature }))
+            .collect()
+    }
+
+    fn target_matches(&self, machines: &MachineSystem, object: ObservedObject) -> bool {
+        let Some(observations) = self.network_observations.as_ref() else { return true };
+        let Some(signature) = object.signature(machines) else { return false };
+        observations.iter().any(|o| o.object == object && o.signature == signature)
+    }
 }
 
 /// Work for the simulation thread.
@@ -107,7 +174,9 @@ enum Job {
     Tick(Box<TickRequest>),
     /// One agreed lockstep world tick including all active actor requests.
     /// Its hash is taken at the exact shared step boundary.
-    NetworkBatch { requests: Vec<(u32, TickRequest)>, reply: Sender<StateHashes> },
+    NetworkBatch { requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>, reply: Sender<StateHashes> },
+    /// A locally captured, immutable action sequence. Never emits a hash or save.
+    Predict { sequence: TickId, actor: u32, active_mask: u8, request: Box<TickRequest> },
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
     Save { eye: Vec3, look: Vec3, host_checkpoint: bool, reply: Sender<WorldCapture> },
     /// Hash the authoritative state between ticks.
@@ -117,6 +186,8 @@ enum Job {
 pub struct TickResult {
     /// Tick this result completes.
     pub tick: TickId,
+    /// False for local speculative presentation; canonical TPS does not count it.
+    pub confirmed: bool,
     pub updates: Vec<(u32, u64, Chunk, bool)>,
     pub machines: MachineSystem,
     pub tools: Toolbelt,
@@ -180,7 +251,6 @@ impl AuthoritativeSim {
 
     /// Fork this worker simulation for deterministic replay, never by mutating
     /// the confirmed instance or carrying over asynchronous render streaming.
-    #[cfg(test)]
     fn fork_for_replay(&self) -> Self {
         Self {
             world: self.world.simulation_snapshot(),
@@ -301,7 +371,7 @@ impl AuthoritativeSim {
             grains: world.grain_count(),
             tick_ms: 0.0,
             timings,
-            network_actors: Vec::new(),
+            network_actors: Vec::new(), confirmed: true,
         };
         result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
         result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -319,6 +389,16 @@ impl AuthoritativeSim {
         actor_tools: &mut BTreeMap<u32, Toolbelt>,
         actor_positions: &mut BTreeMap<u32, Vec3>,
         wait_ms: f32,
+    ) -> Result<TickResult> {
+        self.network_round_inner(requests, actor_tools, actor_positions, wait_ms, true)
+    }
+
+    fn network_round_inner(
+        &mut self,
+        requests: &[(u32, TickRequest)],
+        actor_tools: &mut BTreeMap<u32, Toolbelt>,
+        actor_positions: &mut BTreeMap<u32, Vec3>,
+        wait_ms: f32, stream: bool,
     ) -> Result<TickResult> {
         anyhow::ensure!((1..=vi_core::lockstep::MAX_PLAYERS).contains(&requests.len())
             && requests.windows(2).all(|pair| pair[0].0 < pair[1].0), "invalid canonical actor batch");
@@ -359,8 +439,18 @@ impl AuthoritativeSim {
                 machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
                 progression.shovel_capacity_voxels, progression.dynamite_energy,
             );
-            for &action in &request.inventory_actions { inventory.apply_inventory_action(action, machines, world); }
-            inventory.apply_tick(world, machines, request.target, request.eye, request.look, request.input, dt, true);
+            for &action in &request.inventory_actions {
+                if ObservedObject::for_action(action).is_none_or(|object| request.target_matches(machines, object)) {
+                    inventory.apply_inventory_action(action, machines, world);
+                }
+            }
+            let mut input = request.input;
+            if input.remove.is_some_and(|id| !request.target_matches(machines, ObservedObject::Machine(id))) {
+                input.remove = None;
+                input.primary = false; input.secondary = false;
+                input.primary_pressed = false; input.secondary_pressed = false;
+            }
+            inventory.apply_tick(world, machines, request.target, request.eye, request.look, input, dt, true);
             let drone_eye = request.focus + world.up_at(request.focus) * (1.5 * vi_core::units::VOXELS_PER_METRE);
             inventory.step_drone(world, drone_eye, request.look, dt);
             if !request.player_noclip && request.foot_pressure.feet != 0 {
@@ -437,7 +527,7 @@ impl AuthoritativeSim {
         }
         visible.sort_unstable();
         visible.dedup();
-        world.stream_visible(&visible, focuses[0]);
+        if stream { world.stream_visible(&visible, focuses[0]); }
         let updates = world.drain_simulation_updates();
         timings.world_updates_ms = world_started.elapsed().as_secs_f32() * 1000.0;
         let snapshot_started = Instant::now();
@@ -448,7 +538,7 @@ impl AuthoritativeSim {
             tick: *tick, updates, machines: machines.clone(), tools: tools.clone(), meteors: meteors.clone(),
             stats: sim.stats, active: sim.active_chunks().to_vec(), flights: world.flights().to_vec(),
             fragments: world.fragments().to_vec(), body: world.body_query_copy(), grains: world.grain_count(),
-            tick_ms: 0.0, timings, player_impulse_m_s: Vec3::ZERO, network_actors,
+            tick_ms: 0.0, timings, player_impulse_m_s: Vec3::ZERO, network_actors, confirmed: true,
         };
         result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
         result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -506,6 +596,128 @@ impl AuthoritativeSim {
     }
 }
 
+/// The speculative branch owns independent voxel storage and its own actor
+/// inventories. The worker's original state is always canonical, including
+/// hashes, save captures and the irreversible effect counters.
+struct PredictionBranch {
+    state: AuthoritativeSim,
+    actors: BTreeMap<u32, Toolbelt>,
+    positions: BTreeMap<u32, Vec3>,
+}
+
+#[derive(Default)]
+struct NetworkPrediction {
+    pending: VecDeque<(TickId, TickRequest)>,
+    branch: Option<PredictionBranch>,
+    // Most recent authoritative remote poses/controls, with no repeated clicks.
+    remote: BTreeMap<u32, TickRequest>,
+    touched: BTreeSet<u32>,
+}
+
+fn neutral_remote(request: &TickRequest) -> TickRequest {
+    let mut r = request.clone();
+    r.input = ToolInput { anchor: r.input.anchor, player_capsule: r.input.player_capsule, ..Default::default() };
+    r.foot_pressure = FootPressure::default();
+    r.inventory_actions.clear();
+    r.reward_toggles.clear();
+    r.reward_pickups.clear();
+    r.ship_fraction = None;
+    r.send_rocket = false;
+    r.grant_progression = false;
+    r
+}
+
+impl NetworkPrediction {
+    fn fork(state: &AuthoritativeSim, actors: &BTreeMap<u32, Toolbelt>,
+        positions: &BTreeMap<u32, Vec3>) -> PredictionBranch {
+        PredictionBranch { state: state.fork_for_replay(), actors: actors.clone(), positions: positions.clone() }
+    }
+
+    fn step(branch: &mut PredictionBranch, remote: &BTreeMap<u32, TickRequest>, actor: u32,
+        mask: u8, local: &TickRequest) -> Result<TickResult> {
+        let mut batch: Vec<_> = remote.iter().filter(|(id, _)| **id != actor && mask & (1 << **id) != 0)
+            .map(|(&id, r)| (id, neutral_remote(r))).collect();
+        batch.push((actor, local.clone()));
+        batch.sort_unstable_by_key(|(id, _)| *id);
+        branch.state.network_round_inner(&batch, &mut branch.actors, &mut branch.positions, 0.0, false)
+    }
+
+    fn confirmed_effects(result: &mut TickResult, state: &AuthoritativeSim,
+        actors: &BTreeMap<u32, Toolbelt>, local: u32, impulse: Vec3) {
+        // Inventories, terrain, machine placements and tools are predicted.
+        // Discrete external sounds/VFX and physical impulses are delivered
+        // only once, from the canonical result, never from replayed guesses.
+        result.meteors = state.meteors.clone();
+        let fallback = Toolbelt::new();
+        let canonical = actors.get(&local).unwrap_or(if local == 0 { &state.tools } else { &fallback });
+        if let Some(view) = result.network_actors.iter_mut().find(|r| r.actor == local) {
+            view.tools.copy_confirmed_effects_from(canonical);
+            view.player_impulse_m_s = impulse;
+        }
+    }
+
+    fn predict(&mut self, state: &AuthoritativeSim, actors: &BTreeMap<u32, Toolbelt>,
+        positions: &BTreeMap<u32, Vec3>, sequence: TickId, actor: u32, mask: u8,
+        request: TickRequest) -> Result<TickResult> {
+        anyhow::ensure!(self.pending.len() < vi_core::prediction::MAX_PREDICTED_ROUNDS,
+            "Prediction window is full");
+        anyhow::ensure!(sequence.0 == state.tick.0 + self.pending.len() as u64 + 1,
+            "Non-consecutive prediction");
+        let branch = self.branch.get_or_insert_with(|| Self::fork(state, actors, positions));
+        let mut result = Self::step(branch, &self.remote, actor, mask, &request)?;
+        self.touched.extend(result.updates.iter().map(|u| u.0));
+        self.pending.push_back((sequence, request));
+        result.confirmed = false;
+        Self::confirmed_effects(&mut result, state, actors, actor, Vec3::ZERO);
+        if let Some(view) = result.network_actors.iter_mut().find(|r| r.actor == actor) {
+            view.tools.message = None;
+            #[cfg(any(debug_assertions, test))]
+            view.tools.debug_results.clear();
+        }
+        Ok(result)
+    }
+
+    fn reconcile(&mut self, state: &AuthoritativeSim, actors: &BTreeMap<u32, Toolbelt>,
+        positions: &BTreeMap<u32, Vec3>, sequence: TickId, actor: u32,
+        canonical: &[(u32, TickRequest)], mut result: TickResult) -> Result<TickResult> {
+        anyhow::ensure!(result.tick == sequence, "Incorrect confirmed tick");
+        let Some((head, _)) = self.pending.pop_front() else { anyhow::bail!("Missing local prediction"); };
+        anyhow::ensure!(head == sequence, "Incorrect prediction acknowledgement");
+        self.remote = canonical.iter().map(|(id, r)| (*id, r.clone())).collect();
+        let mask = canonical.iter().fold(0u8, |mask, (id, _)| mask | (1 << id));
+        let timings = result.timings;
+        let tick_ms = result.tick_ms;
+        let impulse = result.network_actors.iter().find(|r| r.actor == actor)
+            .map_or(Vec3::ZERO, |r| r.player_impulse_m_s);
+        // Full-replace the union of previously displayed speculative chunks,
+        // new canonical changes and newly replayed speculative changes.
+        let mut replace = std::mem::take(&mut self.touched);
+        replace.extend(result.updates.iter().map(|u| u.0));
+        self.branch = None;
+        if !self.pending.is_empty() {
+            let mut branch = Self::fork(state, actors, positions);
+            for (seq, request) in &self.pending {
+                let replay = Self::step(&mut branch, &self.remote, actor, mask, request)?;
+                anyhow::ensure!(replay.tick == *seq, "Incorrect replay tick");
+                self.touched.extend(replay.updates.iter().map(|u| u.0));
+                result = replay;
+            }
+            replace.extend(self.touched.iter().copied());
+            result.updates = replace.into_iter().map(|i| branch.state.world.reconciliation_update(i)).collect();
+            self.branch = Some(branch);
+        } else {
+            result.updates = replace.into_iter().map(|i| state.world.reconciliation_update(i)).collect();
+        }
+        // Expose the authoritative tick number even when presentation is ahead.
+        result.tick = sequence;
+        result.confirmed = true;
+        result.timings = timings;
+        result.tick_ms = tick_ms;
+        Self::confirmed_effects(&mut result, state, actors, actor, impulse);
+        Ok(result)
+    }
+}
+
 pub struct SimWorker {
     requests: Option<SyncSender<Job>>,
     results: Receiver<TickResult>,
@@ -553,6 +765,7 @@ impl SimWorker {
                 let mut idle_since = Instant::now();
                 let mut actor_tools = BTreeMap::<u32, Toolbelt>::new();
                 let mut actor_positions = BTreeMap::<u32, Vec3>::new();
+                let mut prediction = NetworkPrediction::default();
                 while let Ok(job) = receiver.recv() {
                     let waited = idle_since.elapsed();
                     match job {
@@ -562,12 +775,24 @@ impl SimWorker {
                                 break;
                             }
                         }
-                        Job::NetworkBatch { requests, reply } => {
+                        Job::Predict { sequence, actor, active_mask, request } => {
+                            match prediction.predict(&state, &actor_tools, &actor_positions, sequence, actor, active_mask, *request) {
+                                Ok(result) => { if sender.send(result).is_err() { break; } }
+                                Err(error) => { log::error!("Prediction failed: {error:#}"); break; }
+                            }
+                        }
+                        Job::NetworkBatch { requests, prediction: ack, reply } => {
                             let result = match state.network_round(&requests, &mut actor_tools, &mut actor_positions,
                                 waited.as_secs_f32() * 1000.0) {
                                 Ok(result) => result,
                                 Err(error) => { log::error!("network round rejected: {error:#}"); break; }
                             };
+                            let result = if let Some((sequence, actor)) = ack {
+                                match prediction.reconcile(&state, &actor_tools, &actor_positions, sequence, actor, &requests, result) {
+                                    Ok(result) => result,
+                                    Err(error) => { log::error!("Reconciliation failed: {error:#}"); break; }
+                                }
+                            } else { result };
                             if sender.send(result).is_err() { break; }
                             let hashing = Instant::now();
                             let hashes = network_hashes(&state, &actor_tools, &actor_positions);
@@ -634,15 +859,32 @@ impl SimWorker {
     /// single world tick. Neither side may queue a second round while the
     /// current shared result remains to apply.
     pub fn submit_network_batch(&mut self, requests: Vec<(u32, TickRequest)>) -> Result<Receiver<StateHashes>> {
+        self.submit_network_batch_inner(requests, None)
+    }
+
+    pub(crate) fn submit_predicted_batch(&mut self, requests: Vec<(u32, TickRequest)>, sequence: TickId, actor: u32) -> Result<Receiver<StateHashes>> {
+        self.submit_network_batch_inner(requests, Some((sequence, actor)))
+    }
+
+    fn submit_network_batch_inner(&mut self, requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>) -> Result<Receiver<StateHashes>> {
         anyhow::ensure!(!self.busy(), "simulation round already in flight");
         anyhow::ensure!((1..=vi_core::lockstep::MAX_PLAYERS).contains(&requests.len())
             && requests.windows(2).all(|pair| pair[0].0 < pair[1].0), "invalid canonical actor batch");
         let (reply, receiver) = mpsc::channel();
         self.requests.as_ref().expect("live simulation worker")
-            .send(Job::NetworkBatch { requests, reply })
+            .send(Job::NetworkBatch { requests, prediction, reply })
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         self.pending_results = 1;
         Ok(receiver)
+    }
+
+    pub(crate) fn submit_prediction(&mut self, sequence: TickId, actor: u32, active_mask: u8, request: TickRequest) -> Result<()> {
+        anyhow::ensure!(!self.busy(), "simulation work already in flight");
+        self.requests.as_ref().expect("live simulation worker")
+            .send(Job::Predict { sequence, actor, active_mask, request: Box::new(request) })
+            .map_err(|_| anyhow!("simulation worker stopped"))?;
+        self.pending_results = 1;
+        Ok(())
     }
 
     /// Asks for the world part of a save, captured after the tick in flight (if any).
@@ -693,7 +935,7 @@ impl Drop for SimWorker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use glam::{IVec3, Quat};
@@ -732,7 +974,7 @@ mod tests {
         assert_ne!(world.get(landing - IVec3::Y), AIR);
     }
 
-    fn request(focus: Vec3, paused: bool) -> TickRequest {
+    pub(crate) fn request(focus: Vec3, paused: bool) -> TickRequest {
         TickRequest {
             capsule_landed: true,
             player_mass_kg: 100.0,
@@ -769,11 +1011,12 @@ mod tests {
             reward_toggles: Vec::new(),
             reward_pickups: Vec::new(),
             inventory_actions: Vec::new(),
+            network_observations: None,
             budget: None,
         }
     }
 
-    fn finish(worker: &mut SimWorker) -> TickResult {
+    pub(crate) fn finish(worker: &mut SimWorker) -> TickResult {
         let started = Instant::now();
         loop {
             if let Some(result) = worker.poll().unwrap() {
@@ -785,6 +1028,83 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn guarded_network_remove_does_not_delete_reassigned_speculative_id() {
+        let mut world = small_world(640);
+        let focus = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 32.0);
+        let mut actual = MachineSystem::new(world.materials()).unwrap();
+        let mut imagined = actual.clone();
+        let mut imagined_world = world.simulation_snapshot();
+        let id = imagined.place(&mut imagined_world,
+            Placement::new(MachineKind::Platform, focus - Vec3::Y * 16.0, Quat::IDENTITY)).unwrap();
+        let actual_id = actual.place(&mut world,
+            Placement::new(MachineKind::Platform, focus - Vec3::Y * 16.0 + Vec3::X * 100.0, Quat::IDENTITY)).unwrap();
+        assert_eq!(actual_id, id);
+        let mut remove = request(focus, false);
+        remove.input.remove = Some(id);
+        remove.network_observations = Some(remove.observed_targets(&imagined));
+        assert!(!remove.target_matches(&actual, ObservedObject::Machine(id)));
+        let sim = GranularSim::new(&world);
+        let mut canonical = AuthoritativeSim::new(world, sim, actual, Toolbelt::new(), MeteorSystem::quiet(), 0);
+        canonical.network_round(&[(0, remove)], &mut BTreeMap::new(), &mut BTreeMap::new(), 0.0).unwrap();
+        assert!(canonical.machines.exists(actual_id), "do not remove a different actor's building");
+    }
+
+    #[test]
+    fn live_worker_predicts_inventory_and_rolls_back_rejected_world_edit() {
+        let mut world = small_world(640);
+        let focus = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 32.0);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = focus - Vec3::Y * 16.0;
+        let id = machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
+        let original_edits = world.export_edits();
+        assert!(!original_edits.is_empty());
+        let mut view = world.simulation_snapshot();
+        let a = world.materials().require("regolith").unwrap();
+        let mut tools = Toolbelt::new();
+        tools.backpack.insert(a, 4);
+        let sim = GranularSim::new(&world);
+        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, tools, MeteorSystem::quiet(), 0).unwrap();
+        let initial = worker.request_state_hashes().unwrap().recv().unwrap();
+        let neutral = request(focus, false);
+        let mut remove = neutral.clone();
+        remove.input.remove = Some(id);
+        worker.submit_prediction(TickId(1), 0, 0b11, remove).unwrap();
+        let first = finish(&mut worker);
+        assert!(!first.confirmed);
+        assert_eq!(first.machines.count(), 0);
+        view.apply_simulation_updates(first.updates);
+        assert_ne!(view.export_edits(), original_edits, "speculative removal must change actual voxels");
+        assert_eq!(worker.request_state_hashes().unwrap().recv().unwrap(), initial);
+        let mut analyze = neutral.clone();
+        analyze.inventory_actions.push(InventoryAction::Analyze { material: a });
+        worker.submit_prediction(TickId(2), 0, 0b11, analyze.clone()).unwrap();
+        let second = finish(&mut worker);
+        assert!(!second.confirmed);
+        assert_eq!(second.network_actors[0].tools.backpack[&a], 3);
+        assert_eq!(worker.request_host_save(focus, Vec3::Z).unwrap().recv().unwrap().saved_backpack_count(a), 4);
+        view.apply_simulation_updates(second.updates);
+        // Reject the building removal but keep the subsequent sample analysis.
+        let receipt = worker.submit_predicted_batch(vec![(0, neutral.clone()), (1, neutral.clone())], TickId(1), 0).unwrap();
+        let corrected = finish(&mut worker);
+        let hash1 = receipt.recv().unwrap();
+        assert!(corrected.confirmed);
+        assert_eq!(corrected.tick, TickId(1));
+        assert_eq!(corrected.machines.count(), 1);
+        assert_eq!(corrected.network_actors[0].tools.backpack[&a], 3);
+        view.apply_simulation_updates(corrected.updates);
+        assert_eq!(view.export_edits(), original_edits, "reconciliation restores the removed voxel hull");
+        let receipt = worker.submit_predicted_batch(vec![(0, analyze), (1, neutral)], TickId(2), 0).unwrap();
+        let confirmed = finish(&mut worker);
+        assert_eq!(confirmed.tick, TickId(2));
+        assert_eq!(confirmed.network_actors[0].tools.backpack[&a], 3);
+        assert_eq!(confirmed.machines.count(), 1);
+        assert_eq!(hash1.tick, TickId(1));
+        assert_eq!(receipt.recv().unwrap().tick, TickId(2));
+        view.apply_simulation_updates(confirmed.updates);
+        assert_eq!(view.export_edits(), original_edits);
     }
 
     #[test]

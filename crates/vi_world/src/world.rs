@@ -1442,6 +1442,15 @@ impl VoxelWorld {
             .collect()
     }
 
+    /// Full replacement of a region for reconciliation, including pristine
+    /// procedural or archived data. The renderer must discard speculative
+    /// bricks even when the authoritative region was never edited.
+    pub fn reconciliation_update(&self, index: u32) -> (u32, u64, Chunk, bool) {
+        let i = index as usize;
+        let chunk = self.archives.get(&i).map_or_else(|| self.chunk(i).clone(), Archive::restore);
+        (index, u64::MAX, chunk, self.modified.contains(&i))
+    }
+
     pub fn apply_simulation_updates(&mut self, updates: Vec<(u32, u64, Chunk, bool)>) {
         for (i, mask, chunk, modified) in updates {
             let index = i as usize;
@@ -1456,6 +1465,8 @@ impl VoxelWorld {
             self.mark_resident(index);
             if modified {
                 self.modified.insert(index);
+            } else {
+                self.modified.remove(&index);
             }
             self.mark_dirty_from(index, mask, DirtyOrigin::SIM);
         }

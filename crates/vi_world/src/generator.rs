@@ -861,7 +861,7 @@ impl Generator {
             brick.compact();
             brick
         }));
-        let mut chunk = Chunk::Bricked(bricks);
+        let mut chunk = Chunk::Bricked(bricks.into());
         chunk.compact();
         chunk
     }

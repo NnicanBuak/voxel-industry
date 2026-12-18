@@ -765,6 +765,21 @@ impl Toolbelt {
         }
     }
 
+    /// Effects have canonical identities: speculative/replayed counters must
+    /// never reach the sound or particle trackers and trigger the same event twice.
+    pub(crate) fn copy_confirmed_effects_from(&mut self, source: &Self) {
+        self.blast_count = source.blast_count;
+        self.last_blast = source.last_blast;
+        self.tool_contact_count = source.tool_contact_count;
+        self.tool_contact_kind = source.tool_contact_kind;
+        self.last_tool_contact = source.last_tool_contact;
+        self.suit_hit_count = source.suit_hit_count;
+        self.suit_hit_energy = source.suit_hit_energy;
+        self.message = source.message.clone();
+        #[cfg(any(debug_assertions, test))]
+        { self.debug_results = source.debug_results.clone(); }
+    }
+
     /// Copy current player choices without overwriting inventory or in-flight tool state.
     pub fn copy_controls_from(&mut self, source: &Self) {
         self.select(source.tool);

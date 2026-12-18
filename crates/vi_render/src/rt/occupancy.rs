@@ -115,7 +115,7 @@ mod tests {
     const ROCK: MaterialId = 3;
 
     fn bricked(f: impl Fn(usize) -> Brick) -> Chunk {
-        Chunk::Bricked(Box::new(std::array::from_fn(f)))
+        Chunk::Bricked(std::sync::Arc::new(std::array::from_fn(f)))
     }
 
     #[test]
