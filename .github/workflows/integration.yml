@@ -51,6 +51,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: Provision matching official EOS SDK
+        if: steps.scope.outputs.code == 'true'
+        run: python3 scripts/package.py --prepare-eos
       - name: Test workspace and compile all targets
         if: steps.scope.outputs.code == 'true'
         run: cargo test --locked --workspace --all-targets

@@ -288,9 +288,9 @@ fn run_with(
         first_frame_logged: false,
         autosave: saves.map(AutoSaver::new),
         main_menu,
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         lobby_worker: None,
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         eos_worker_failed: false,
         menu_job: None,
         menu_paused: false,
@@ -536,9 +536,9 @@ fn current_monitor_label(window: &Window) -> Option<String> {
 
 struct App {
     main_menu: Option<crate::main_menu::MainMenu>,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     lobby_worker: Option<LobbyWorker>,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     eos_worker_failed: bool,
     menu_job: Option<MenuJob>,
     menu_paused: bool,
@@ -1698,7 +1698,7 @@ impl Gfx {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 #[derive(Default)]
 struct LobbySaveTransfer {
     selected: Option<std::path::PathBuf>,
@@ -1718,21 +1718,21 @@ struct LobbySaveTransfer {
     start_manifest: Option<crate::lobby_transfer::Manifest>,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 struct LobbyPreparation {
     round: u64,
     reply: std::sync::mpsc::Receiver<anyhow::Result<(Game, Option<std::sync::Arc<Vec<u8>>>)>>,
     acknowledgement: Option<(String, crate::lobby_transfer::Manifest)>,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 struct HostSaveTransfer {
     manifest: crate::lobby_transfer::Manifest,
     image: std::sync::Arc<Vec<u8>>,
     peers: std::collections::BTreeMap<String, (Option<usize>, bool)>,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 impl LobbySaveTransfer {
     fn prepare(
         &mut self,
@@ -1926,7 +1926,7 @@ impl LobbySaveTransfer {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 struct LobbyWorker {
     requests: Option<std::sync::mpsc::Sender<crate::main_menu::Action>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1937,7 +1937,7 @@ struct LobbyWorker {
     starts: std::sync::mpsc::Receiver<Game>,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 struct LobbyWorkerUpdate {
     completed_request: bool,
     completed_selection: bool,
@@ -1945,7 +1945,7 @@ struct LobbyWorkerUpdate {
     lobby: anyhow::Result<Option<crate::main_menu::LobbyView>>,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 impl Drop for LobbyWorker {
     fn drop(&mut self) {
         // Disconnect before joining, so all EOS callbacks/platform destruction finish
@@ -1957,7 +1957,7 @@ impl Drop for LobbyWorker {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 impl LobbyWorker {
     fn send(&self, action: crate::main_menu::Action) -> std::result::Result<(), std::sync::mpsc::SendError<crate::main_menu::Action>> {
         self.requests.as_ref().expect("active lobby worker").send(action)
@@ -2273,7 +2273,7 @@ impl App {
             return;
         }
         let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_) | crate::main_menu::Action::SelectLobbyNewWorld);
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(!self.eos_worker_failed, "Поток EOS аварийно завершился. Перезапустите игру.");
             if self.lobby_worker.is_none() {
@@ -2286,7 +2286,7 @@ impl App {
             }
             Ok(())
         })();
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         let result: anyhow::Result<()> = {
             use crate::main_menu::Action;
             match action {
@@ -2299,7 +2299,7 @@ impl App {
                 Action::ResumeLobbyFromCheckpoint { path, name } => drop((path, name)),
                 _ => {}
             }
-            Err(anyhow::anyhow!("EOS-мультиплеер поддерживается только на Windows x64 (MSVC)."))
+            Err(anyhow::anyhow!("Мультиплеер недоступен: эта сборка не содержит EOS SDK."))
         };
         if let Some(menu) = &mut self.main_menu {
             if is_probe {
@@ -2323,7 +2323,7 @@ impl App {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     fn poll_lobby(&mut self) {
         let start = self.lobby_worker.as_ref().and_then(|worker| worker.starts.try_recv().ok());
         if let Some(game) = start {
@@ -3097,7 +3097,7 @@ impl App {
     }
 
     fn return_world_to_lobby(&mut self) {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(self.game.is_multiplayer_host(), "Только хост может вернуть мир в лобби");
             let worker = self.lobby_worker.as_ref().context("EOS session missing")?;
@@ -3115,7 +3115,7 @@ impl App {
             if result.is_err() { self.game.set_multiplayer_return_pending(false); }
             result
         })();
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         let result: anyhow::Result<()> = Err(anyhow::anyhow!("EOS unavailable"));
         if let Some(menu) = &mut self.main_menu {
             match result {
@@ -3126,10 +3126,10 @@ impl App {
     }
 
     fn end_multiplayer(&mut self, mut reason: String) {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         let returning = self.lobby_worker.as_ref().is_some_and(|worker|
             worker.returning_to_lobby.swap(false, std::sync::atomic::Ordering::AcqRel));
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         let returning = false;
         // Do this while the canonical actor inventory and accepted round are
         // still accessible, even if the network bridge has already failed.
@@ -3149,7 +3149,7 @@ impl App {
         }
         self.game.end_multiplayer();
         self.console.reset_session();
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         {
             if let Some(worker) = self.lobby_worker.as_ref().filter(|_| !returning) {
                 // Keep the worker alive across gameplay disconnects. Its leave is
@@ -3165,7 +3165,7 @@ impl App {
             menu.in_game = false; menu.loading = None;
             menu.network_host = false;
             menu.lobby_selection_pending = false;
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             menu.update_lobby(None);
             menu.error = Some(reason);
         }
@@ -3210,7 +3210,7 @@ impl App {
     }
 
     fn frame(&mut self) {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         self.poll_lobby();
         self.sync_quality();
         let console_open = self.console_open();
@@ -3592,7 +3592,7 @@ impl App {
         let shader_details = gfx.shader_warmup.as_ref().map(crate::main_menu::ShaderWarmup::details);
         let shader_running = gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
         let shader_failed = shader_details.as_ref().is_some_and(|d| d.error.is_some());
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(worker) = &self.lobby_worker {
             let status = if shader_running { 1 } else if shader_failed { 3 } else { 2 };
             worker.shaders.store(status, std::sync::atomic::Ordering::Relaxed);
@@ -3630,7 +3630,7 @@ impl App {
                 hud::reset_tutorial_skip_hold(&ctx);
                 actions.skip_tutorial = false;
             }
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             game.draw_network_names(ui, &camera);
             console_action = console.draw(&ctx, game);
             worldgen.draw(&ctx);
@@ -4117,7 +4117,7 @@ impl ApplicationHandler for App {
         // driver is temporarily blocking presentation while the window has focus.
         let drawable = self.gfx.as_ref().is_some_and(|gfx| gfx.can_present(Instant::now()));
         if !self.focused || !drawable {
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             self.poll_lobby();
             self.poll_background();
             #[cfg(debug_assertions)]

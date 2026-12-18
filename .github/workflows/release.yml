@@ -46,6 +46,14 @@ jobs:
             echo "Release $RELEASE_TAG already exists; refusing compilation."
             exit 1
           fi
+      - name: Validate EOS credentials before compilation
+        env:
+          VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
+          VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
+          VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
+          VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
+          VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
+        run: python3 scripts/package.py --prepare-eos --require-eos-credentials
       - name: Install Rust
         id: toolchain
         shell: bash
@@ -77,7 +85,13 @@ jobs:
           restore-keys: |
             macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build and package
-        run: python3 scripts/package.py
+        env:
+          VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
+          VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
+          VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
+          VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
+          VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
+        run: python3 scripts/package.py --require-eos-credentials
       - name: Check cache size
         id: cache-size
         continue-on-error: true

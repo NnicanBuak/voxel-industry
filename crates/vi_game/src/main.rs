@@ -1,13 +1,13 @@
 //! Voxel Industry: destructible voxel moon with granular simulation and mining machines.
 
 mod app;
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
-#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")), allow(dead_code))]
+#[cfg(any(test, vi_eos))]
+#[cfg_attr(not(vi_eos), allow(dead_code))]
 mod lobby_transfer;
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
-#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")), allow(dead_code))]
+#[cfg(any(test, vi_eos))]
+#[cfg_attr(not(vi_eos), allow(dead_code))]
 mod peer_pose;
-#[cfg(all(not(any(debug_assertions, test)), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(not(any(debug_assertions, test)), vi_eos))]
 #[path = "recording/format.rs"]
 mod network_tick;
 mod args;
@@ -31,8 +31,8 @@ mod build;
 mod build_pose;
 mod debug_console;
 mod diagnostics;
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
-#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")), allow(dead_code))]
+#[cfg(any(test, vi_eos))]
+#[cfg_attr(not(vi_eos), allow(dead_code))]
 mod eos;
 mod drone;
 mod exposure;
@@ -116,10 +116,10 @@ fn run() -> Result<()> {
     }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--eos-connect-check") {
         anyhow::ensure!(std::env::args_os().len() == 2, "--eos-connect-check does not accept additional arguments");
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         return eos::connect_check();
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
-        anyhow::bail!("--eos-connect-check is supported on Windows x64 MSVC only");
+        #[cfg(not(vi_eos))]
+        anyhow::bail!("--eos-connect-check requires a build with the EOS SDK enabled");
     }
     #[cfg(any(debug_assertions, test))]
     {

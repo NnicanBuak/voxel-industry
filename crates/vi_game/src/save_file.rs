@@ -305,7 +305,7 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
     decode_document(crate::save_container::decode(bytes)?)
 }
 
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(any(test, vi_eos))]
 pub fn prepare_lobby_game(
     bytes: &[u8],
     materials: std::sync::Arc<vi_core::MaterialRegistry>,

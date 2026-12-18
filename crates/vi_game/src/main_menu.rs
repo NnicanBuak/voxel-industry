@@ -500,7 +500,7 @@ impl MainMenu {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     pub fn update_lobby(&mut self, lobby: Option<LobbyView>) {
         let same_owner_lobby = self.lobby.as_ref().zip(lobby.as_ref()).is_some_and(|(previous, next)| {
             previous.code == next.code && previous.local_id == next.local_id
@@ -587,6 +587,11 @@ impl MainMenu {
             let muted = egui::Color32::from_rgb(165, 178, 192);
             ui.label(egui::RichText::new("МУЛЬТИПЛЕЕР").size(23.0).strong().color(amber));
             ui.add_space(6.0);
+            if !cfg!(any(vi_eos, test)) {
+                ui.label(egui::RichText::new("Мультиплеер недоступен: эта сборка не содержит EOS SDK.").color(muted));
+                if wide_button(ui, "Назад") { return self.back(); }
+                return None;
+            }
             let Some(lobby) = &self.lobby else {
                 ui.label(egui::RichText::new("Создай лобби или подключись по коду").color(muted));
                 ui.label("Твой ник");
@@ -599,7 +604,7 @@ impl MainMenu {
                     self.save_nickname();
                 }
                 ui.add_space(10.0);
-                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                #[cfg(vi_eos)]
                 if let Some(ticket) = self.confirmed_reconnect(Instant::now()) {
                     ui.label(format!("Предыдущее лобби: {}", ticket.code));
                     if wide_button(ui, "Переподключиться") {
@@ -621,7 +626,7 @@ impl MainMenu {
                 if wide_button(ui, "Назад") {
                     return self.back();
                 }
-                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                #[cfg(vi_eos)]
                 if self.join_code.is_none() && self.loading.is_none() {
                     if let Some(action) = self.probe_due(Instant::now()) { return Some(action); }
                 }

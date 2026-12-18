@@ -11,9 +11,11 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import call, patch
 
 import package
+import eos_sdk
 from distribution import distribution_dir, release_tag
 
 spec = importlib.util.spec_from_file_location("build_all", Path(__file__).with_name("build-all.py"))
@@ -22,6 +24,33 @@ spec.loader.exec_module(build_all)
 
 
 class PackagingTests(unittest.TestCase):
+    def setUp(self):
+        # Test the package workflow without network/compiler; fixture libraries
+        # have their own digests and cannot be mistaken for production SDKs.
+        fixtures = tempfile.TemporaryDirectory()
+        self.addCleanup(fixtures.cleanup)
+        self.sdk = Path(fixtures.name)
+        (self.sdk / eos_sdk.NOTICE).write_text("EOS fixture notice")
+        mock_sdk = patch.object(eos_sdk, "resolve_sdk", return_value=self.sdk)
+        mock_sdk.start()
+        self.addCleanup(mock_sdk.stop)
+        hashes = patch.dict(eos_sdk.RUNTIME_SHA256, {
+            name: hashlib.sha256(name.encode()).hexdigest() for name in eos_sdk.RUNTIME_SHA256
+        }, clear=True)
+        hashes.start()
+        self.addCleanup(hashes.stop)
+
+    def linked_fixture(self, data, name):
+        runtime = package.EOS_PACKAGES[name]
+        link = f"@rpath/{runtime}\0@loader_path\0" if name.startswith("macos-") else (
+            f"{runtime}\0$ORIGIN\0" if name.startswith("linux-") else f"{runtime}\0")
+        return data + link.encode()
+
+    def fake_eos_build(self, path, target):
+        runtime = eos_sdk.RUNTIMES[target]
+        (path / runtime).write_bytes(runtime.encode())
+        (path / "vi-eos-runtime.txt").write_text(runtime)
+
     def test_cargo_failure_keeps_original_diagnostic_and_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -68,7 +97,7 @@ class PackagingTests(unittest.TestCase):
             self.versioned_output(root)
             scripts = root / "scripts"
             scripts.mkdir()
-            for filename in ("build-all.py", "distribution.py"):
+            for filename in ("build-all.py", "distribution.py", "eos_sdk.py"):
                 (scripts / filename).write_bytes(Path(__file__).with_name(filename).read_bytes())
             (scripts / "package.py").write_text(
                 "import sys\n"
@@ -199,7 +228,8 @@ class PackagingTests(unittest.TestCase):
             for profile in ("debug", "release"):
                 path = root / "target/package" / target / profile / package.BIN
                 path.parent.mkdir(parents=True)
-                path.write_bytes(profile.encode())
+                path.write_bytes(self.linked_fixture(profile.encode(), "linux-x64"))
+                self.fake_eos_build(path.parent, target)
             for profile in ("debug", "release"):
                 args = ["package.py", "--target", target] + (["--debug"] if profile == "debug" else [])
                 with patch.object(package, "ROOT", root), patch.object(sys, "argv", args), \
@@ -215,11 +245,13 @@ class PackagingTests(unittest.TestCase):
                         self.assertIn("--strip-debug", run.call_args_list[1].args[0])
             for profile in ("debug", "release"):
                 output = distribution_dir(root, profile)
-                self.assertEqual((output / "linux-x64" / package.BIN).read_bytes(), profile.encode())
+                self.assertEqual((output / "linux-x64" / package.BIN).read_bytes(), self.linked_fixture(profile.encode(), "linux-x64"))
                 archive = build_all.package_archive(output, "linux-x64")
                 build_all.verified_archive(archive)
                 with tarfile.open(archive) as tar:
-                    self.assertEqual(tar.extractfile("voxel-industry-linux-x64/voxel-industry").read(), profile.encode())
+                    self.assertEqual(tar.extractfile("voxel-industry-linux-x64/voxel-industry").read(), self.linked_fixture(profile.encode(), "linux-x64"))
+                    self.assertEqual(tar.extractfile("voxel-industry-linux-x64/libEOSSDK-Linux-Shipping.so").read(),
+                                     b"libEOSSDK-Linux-Shipping.so")
             self.assertEqual(release_tag(root), "v1.2.3")
 
     def test_windows_debug_package_keeps_eos_and_symbols(self):
@@ -232,13 +264,16 @@ class PackagingTests(unittest.TestCase):
             path.mkdir(parents=True)
             for name in (package.BIN + ".exe", package.EOS_DLL, "voxel_industry.pdb"):
                 (path / name).write_bytes(name.encode())
+            (path / (package.BIN + ".exe")).write_bytes(self.linked_fixture((package.BIN + ".exe").encode(), "windows-x64"))
+            self.fake_eos_build(path, package.EOS_TARGET)
             args = ["package.py", "--debug", "--skip-build", "--target", package.EOS_TARGET]
             with patch.object(package, "ROOT", root), patch.object(sys, "argv", args), \
                     patch.object(package.platform, "system", return_value="Windows"), contextlib.redirect_stdout(io.StringIO()):
                 package.main()
             output = distribution_dir(root, "debug")
             for name in (package.BIN + ".exe", package.EOS_DLL, "voxel_industry.pdb"):
-                self.assertEqual((output / "windows-x64" / name).read_bytes(), name.encode())
+                expected = self.linked_fixture(name.encode(), "windows-x64") if name.endswith(".exe") else name.encode()
+                self.assertEqual((output / "windows-x64" / name).read_bytes(), expected)
             self.assertFalse(distribution_dir(root).exists())
             with patch.object(package, "ROOT", root), patch.object(sys, "argv", ["package.py", "--debug", "--archive-only", "windows-x64"]), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -435,10 +470,55 @@ class PackagingTests(unittest.TestCase):
         (folder / "assets").mkdir(parents=True)
         (folder / "assets" / "materials.ron").write_text("fixture", encoding="ascii")
         binary = folder / ("voxel-industry.exe" if name.startswith("windows-") else "voxel-industry")
-        binary.write_bytes(b"test executable")
+        binary.write_bytes(self.linked_fixture(b"test executable", name))
+        runtime = package.EOS_PACKAGES[name]
+        (folder / runtime).write_bytes(runtime.encode())
+        (folder / eos_sdk.NOTICE).write_text("EOS notice")
         with contextlib.redirect_stdout(io.StringIO()):
             archive = package.archive_package(folder, name)
         return archive
+
+    def test_archive_rejects_missing_or_wrong_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64"):
+                self.make_package(root, name)
+                runtime = root / name / package.EOS_PACKAGES[name]
+                runtime.unlink()
+                with self.assertRaisesRegex(SystemExit, "EOS runtime not found"):
+                    package.archive_package(root / name, name)
+                runtime.write_bytes(b"incorrect")
+                with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                    package.archive_package(root / name, name)
+
+    def test_offline_build_cannot_be_packaged_even_with_stale_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            target = "x86_64-unknown-linux-gnu"
+            path = root / "target/package" / target / "debug"
+            path.mkdir(parents=True)
+            (path / package.BIN).write_bytes(b"offline")
+            self.fake_eos_build(path, target)
+            (path / "vi-eos-runtime.txt").unlink()
+            with patch.object(package, "ROOT", root), patch.object(sys, "argv",
+                    ["package.py", "--debug", "--skip-build", "--target", target]):
+                with self.assertRaisesRegex(SystemExit, "EOS-enabled build not found"):
+                    package.main()
+                self.fake_eos_build(path, target)
+                with self.assertRaisesRegex(SystemExit, "lacks EOS runtime linkage"):
+                    package.main()
+
+    def test_wsl_propagates_only_requested_eos_variables(self):
+        with patch.dict(os.environ, {"WSLENV": "OTHER/p",
+                        "VI_EOS_SDK": r"C:\EOS\SDK",
+                        "VI_EOS_CLIENT_ID": "fixture",
+                        "VI_EOS_CLIENT_SECRET": "fixture"}, clear=True):
+            build_all.propagate_wsl_eos_environment()
+            build_all.propagate_wsl_eos_environment()
+            entries = os.environ["WSLENV"].split(":")
+            self.assertEqual(set(entries), {"OTHER/p", "VI_EOS_SDK/p", "VI_EOS_CLIENT_ID", "VI_EOS_CLIENT_SECRET"})
+            self.assertEqual(len(entries), 4)
 
     def test_target_os_controls_filename_and_suffix(self):
         self.assertEqual(package.target_platform("x86_64-unknown-linux-gnu"), ("linux-x64", ""))
@@ -467,7 +547,7 @@ class PackagingTests(unittest.TestCase):
                 build_all.retain_download(download, "macos-arm64")
             self.assertEqual((output / archive.name).read_bytes(), archive.read_bytes())
             self.assertTrue((output / (archive.name + ".sha256")).is_file())
-            self.assertEqual((output / "macos-arm64/voxel-industry").read_bytes(), b"test executable")
+            self.assertEqual((output / "macos-arm64/voxel-industry").read_bytes(), self.linked_fixture(b"test executable", "macos-arm64"))
 
     def test_bad_checksum_does_not_replace_existing_package(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -561,6 +641,50 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(build_all.wsl_root("Ubuntu"), "/mnt/c/project")
             run.assert_any_call("wsl", "-d", "Ubuntu", "--cd", "/mnt/c/project", "--exec",
                                 "python3", "scripts/package.py", "--check-toolchain")
+
+
+class EosSdkTests(unittest.TestCase):
+    def test_pinned_archive_extraction_and_tamper_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "sdk.zip"
+            header = "".join(f"#define EOS_{part}_VERSION {value}\n"
+                             for part, value in zip(("MAJOR", "MINOR", "PATCH", "HOTFIX"),
+                                                    eos_sdk.VERSION.split(".")))
+            with zipfile.ZipFile(archive, "w") as out:
+                out.writestr("SDK/Include/eos_version.h", header)
+                out.writestr("SDK/Include/eos_sdk.h", "//fixture")
+                for name in eos_sdk.RUNTIME_SHA256:
+                    out.writestr("SDK/Bin/" + name, name)
+                out.writestr("SDK/Lib/" + eos_sdk.IMPORT_LIB, "import lib")
+                out.writestr("ThirdPartyNotices/" + eos_sdk.NOTICE, "notice")
+                out.writestr("Samples/unused.txt", "unused")
+            hashes = {name: hashlib.sha256(name.encode()).hexdigest() for name in eos_sdk.RUNTIME_SHA256}
+            with patch.object(eos_sdk, "ARCHIVE_SHA256", eos_sdk.sha256(archive)), \
+                    patch.dict(eos_sdk.RUNTIME_SHA256, hashes, clear=True):
+                destination = root / "cache/SDK"
+                eos_sdk.install_archive(archive, destination)
+                self.assertTrue(all(eos_sdk.validate_sdk(destination, target) for target in eos_sdk.RUNTIMES))
+                self.assertFalse((destination / "Samples").exists())
+                self.assertEqual(eos_sdk.notice_path(destination).read_text(), "notice")
+                (destination / "Bin" / package.EOS_PACKAGES["linux-x64"]).write_bytes(b"tamper")
+                self.assertFalse(eos_sdk.validate_sdk(destination, "x86_64-unknown-linux-gnu"))
+                archive.write_bytes(b"tamper")
+                with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                    eos_sdk.install_archive(archive, destination)
+
+    def test_credentials_fail_before_remote_compilation(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(build_all, "capture") as capture:
+            with self.assertRaisesRegex(SystemExit, "restricted game-client credentials"):
+                build_all.require_release_eos("owner/repo")
+            capture.assert_not_called()
+        config = {name: "fixture" for name in eos_sdk.CREDENTIALS}
+        with patch.dict(os.environ, config, clear=True), patch.object(build_all, "capture", return_value="[]"):
+            with self.assertRaisesRegex(SystemExit, "GitHub Actions secrets"):
+                build_all.require_release_eos("owner/repo")
+        names = json.dumps([{"name": name} for name in config])
+        with patch.dict(os.environ, config, clear=True), patch.object(build_all, "capture", return_value=names):
+            build_all.require_release_eos("owner/repo")
 
 
 if __name__ == "__main__":

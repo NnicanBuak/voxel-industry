@@ -3,7 +3,7 @@
 
 The folder holds the executable, the default assets (also embedded in the executable, which
 restores them on the first launch of a new build, then preserves edits until the next build).
-Windows x64 builds include the EOS runtime DLL next to the executable. Windows builds render
+Desktop builds include the matching EOS runtime beside the executable. Windows builds render
 through Vulkan only; DirectX 12 is not supported, so no shader compiler DLLs ship. An archive of the folder is written next to it for
 transfer and CI artifacts.
 Build natively or with a configured cross-toolchain; macOS packaging requires macOS.
@@ -11,6 +11,7 @@ Use scripts/build-all.py for local builds or --release for all platform packages
 """
 import argparse
 import hashlib
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -23,12 +24,20 @@ import tomllib
 import zipfile
 
 from distribution import distribution_dir, report_process_failure
+import eos_sdk
 
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = "voxel-industry"
 EOS_DLL = "EOSSDK-Win64-Shipping.dll"
 EOS_TARGET = "x86_64-pc-windows-msvc"
+EOS_PACKAGES = {
+    "windows-x64": EOS_DLL,
+    "linux-x64": eos_sdk.RUNTIMES["x86_64-unknown-linux-gnu"],
+    "linux-arm64": eos_sdk.RUNTIMES["aarch64-unknown-linux-gnu"],
+    "macos-x64": eos_sdk.RUNTIMES["x86_64-apple-darwin"],
+    "macos-arm64": eos_sdk.RUNTIMES["aarch64-apple-darwin"],
+}
 # Assets the executable embeds and extracts beside itself (see vi_core::assets).
 ASSETS = ("materials.ron",)
 
@@ -66,6 +75,24 @@ def sha256_file(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def verify_executable_eos(executable, name):
+    """Catch stale offline or wrongly linked executables (including --skip-build)."""
+    library = EOS_PACKAGES[name]
+    if name.startswith("macos-"):
+        required = (f"@rpath/{library}", "@loader_path")
+    elif name.startswith("linux-"):
+        required = (library, "$ORIGIN")
+    else:
+        required = (library,)
+    with executable.open("rb") as source:
+        if not executable.stat().st_size:
+            raise SystemExit(f"Empty executable: {executable}")
+        with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            # Dynamic dependency and rpath names are NUL-terminated strings.
+            if any(data.find(value.encode("ascii") + b"\0") < 0 for value in required):
+                raise SystemExit(f"Executable lacks EOS runtime linkage or local loader path: {executable}")
+
+
 def archive_package(package, name):
     """Archives an existing package, including Unix executable permissions on Windows hosts."""
     output = package.parent
@@ -73,8 +100,16 @@ def archive_package(package, name):
     executable = package / (BIN + (".exe" if name.startswith("windows-") else ""))
     if not executable.is_file():
         raise SystemExit(f"Executable not found: {executable}")
-    if name == "windows-x64" and not (package / EOS_DLL).is_file():
-        raise SystemExit(f"EOS runtime DLL not found: {package / EOS_DLL}")
+    runtime = EOS_PACKAGES.get(name)
+    if runtime is None:
+        raise SystemExit(f"Unsupported EOS distribution: {name}")
+    if not (package / runtime).is_file():
+        raise SystemExit(f"EOS runtime not found: {package / runtime}")
+    if sha256_file(package / runtime) != eos_sdk.RUNTIME_SHA256[runtime]:
+        raise SystemExit(f"EOS runtime SHA-256 mismatch: {package / runtime}")
+    if not (package / eos_sdk.NOTICE).is_file():
+        raise SystemExit(f"EOS third-party notice missing: {package / eos_sdk.NOTICE}")
+    verify_executable_eos(executable, name)
     top = f"{BIN}-{name}"
     if name.startswith("windows-"):
         archive = output / f"{top}.zip"
@@ -95,6 +130,30 @@ def archive_package(package, name):
     print(f"Folder:  {package}")
     print(f"Archive: {archive}")
     return archive
+
+
+def verify_archive_eos(archive, name):
+    """Reject an offline or incorrect remotely built package before retaining it."""
+    runtime = EOS_PACKAGES[name]
+    top = f"{BIN}-{name}"
+    try:
+        if name.startswith("windows-"):
+            with zipfile.ZipFile(archive) as source:
+                with source.open(f"{top}/{runtime}") as library:
+                    digest = hashlib.file_digest(library, "sha256").hexdigest()
+                source.getinfo(f"{top}/{eos_sdk.NOTICE}")
+        else:
+            with tarfile.open(archive, "r:gz") as source:
+                for file in (runtime, eos_sdk.NOTICE):
+                    member = source.getmember(f"{top}/{file}")
+                    if not member.isfile():
+                        raise ValueError(f"{file} is not a regular file")
+                with source.extractfile(f"{top}/{runtime}") as library:
+                    digest = hashlib.file_digest(library, "sha256").hexdigest()
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, tarfile.TarError) as error:
+        raise SystemExit(f"EOS package incomplete: {archive}: {error}") from None
+    if digest != eos_sdk.RUNTIME_SHA256[runtime]:
+        raise SystemExit(f"EOS runtime SHA-256 mismatch in {archive}")
 
 
 def require_linux_audio_development_files():
@@ -173,7 +232,9 @@ def main():
     parser.add_argument("--strip-tool", help="Target-compatible strip tool for Linux cross-compilation.")
     parser.add_argument("--check-toolchain", action="store_true", help="Prepare the Rust toolchain and target, then exit without building.")
     parser.add_argument("--skip-build", action="store_true", help="Package the existing build output.")
-    parser.add_argument("--archive-only", choices=("windows-x64", "linux-x64", "macos-arm64"),
+    parser.add_argument("--prepare-eos", action="store_true", help="Install or validate the pinned EOS SDK without compiling.")
+    parser.add_argument("--require-eos-credentials", action="store_true", help="Fail if the complete game-client configuration is not available.")
+    parser.add_argument("--archive-only", choices=tuple(EOS_PACKAGES),
                         help="Archive an existing dist folder without rebuilding or changing its contents.")
     args = parser.parse_args()
     profile = "debug" if args.debug else "release"
@@ -185,14 +246,19 @@ def main():
     native_target, name, suffix = host_platform(platform.machine())
     target = args.target or native_target
     name, suffix = target_platform(target)
-    if name == "windows-x64" and target != EOS_TARGET:
-        raise SystemExit(f"Windows x64 EOS packages require {EOS_TARGET}")
+    if target not in eos_sdk.RUNTIMES:
+        raise SystemExit(f"EOS distribution is not supported for {target}")
     host_system = platform.system()
     system = "Windows" if name.startswith("windows-") else "Darwin" if name.startswith("macos-") else "Linux"
     if system == "Darwin" and host_system != "Darwin":
         raise SystemExit("macOS packaging requires Apple's SDK and signing tools; use the macOS workflow.")
 
-    eos = target == EOS_TARGET
+    if args.require_eos_credentials:
+        eos_sdk.require_credentials()
+    runtime = eos_sdk.RUNTIMES[target]
+    if args.prepare_eos:
+        eos_sdk.notice_path(eos_sdk.resolve_sdk(ROOT, target))
+        return
 
     # Separate target dir keeps packaging independent of the caller's cargo config.
     target_dir = ROOT / "target" / "package"
@@ -201,7 +267,12 @@ def main():
         return
     if not args.skip_build:
         cargo = prepare_build_toolchain(target, system)
-        env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+        sdk = eos_sdk.resolve_sdk(ROOT, target)
+        eos_sdk.notice_path(sdk)
+        if not args.require_eos_credentials and any(not os.environ.get(name, "").strip() for name in eos_sdk.CREDENTIALS):
+            print("EOS will be linked; set all five VI_EOS_* game-client credentials at runtime if not embedded.", flush=True)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir),
+                   VI_EOS_SDK=str(sdk), VI_EOS_OFFLINE="0")
         if target.endswith("-windows-msvc"):
             # Avoid missing internal LLVM symbols when reusing incremental codegen
             # units on MSVC (rust-lang/rust#86049). Unchanged compiled dependencies
@@ -218,9 +289,14 @@ def main():
     binary = target_dir / target / profile / f"{BIN}{suffix}"
     if not binary.is_file():
         raise SystemExit(f"Executable not found: {binary}")
-    eos_runtime = binary.parent / EOS_DLL
-    if eos and not eos_runtime.is_file():
-        raise SystemExit(f"EOS runtime DLL not found: {eos_runtime}; rebuild the Windows package.")
+    eos_runtime = binary.parent / runtime
+    marker = binary.parent / "vi-eos-runtime.txt"
+    if not eos_runtime.is_file() or not marker.is_file() or marker.read_text() != runtime:
+        raise SystemExit(f"EOS-enabled build not found for {target}; rebuild the package without VI_EOS_OFFLINE.")
+    if sha256_file(eos_runtime) != eos_sdk.RUNTIME_SHA256[runtime]:
+        raise SystemExit(f"EOS runtime {runtime} does not match the pinned SDK; rebuild the package.")
+    sdk = eos_sdk.resolve_sdk(ROOT, target) if args.skip_build else sdk
+    verify_executable_eos(binary, name)
 
     output = distribution_dir(ROOT, profile)
     package = output / name
@@ -232,8 +308,8 @@ def main():
     executable = package / f"{BIN}{suffix}"
     shutil.copy2(binary, executable)
     executable.chmod(0o755)
-    if eos:
-        shutil.copy2(eos_runtime, package / EOS_DLL)
+    shutil.copy2(eos_runtime, package / runtime)
+    shutil.copy2(eos_sdk.notice_path(sdk), package / eos_sdk.NOTICE)
     if args.debug and system == "Windows":
         for pdb in {binary.with_suffix(".pdb"), binary.with_name(BIN.replace("-", "_") + ".pdb")}:
             if pdb.is_file():
@@ -247,6 +323,13 @@ def main():
         arch = subprocess.check_output(["lipo", "-archs", str(executable)], text=True).strip()
         if arch != expected:
             raise SystemExit(f"Expected {expected} executable, got {arch!r}")
+        # Keep Epic's signed universal dylib unmodified. Its install name is
+        # @rpath/libEOSSDK-Mac-Shipping.dylib; Cargo embeds @loader_path.
+        dylib = package / runtime
+        dylib_arch = subprocess.check_output(["lipo", "-archs", str(dylib)], text=True).split()
+        if expected not in dylib_arch:
+            raise SystemExit(f"EOS dylib does not support {expected}: {dylib_arch}")
+        subprocess.run(["codesign", "--verify", "--strict", str(dylib)], check=True)
         # Ad-hoc signature only: Apple Silicon refuses unsigned binaries. No notarization.
         subprocess.run(["codesign", "--force", "--sign", "-", str(executable)], check=True)
         subprocess.run(["codesign", "--verify", "--strict", str(executable)], check=True)

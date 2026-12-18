@@ -990,7 +990,7 @@ pub struct Game {
     remove_zone: Option<(u32, vi_machines::Obb, f32)>,
     rail_remove_zone: Option<(crate::rail_build::RailRemoval, f32)>,
     worker: Option<SimWorker>,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     network: Option<crate::lobby_transfer::GameSession>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
@@ -1116,7 +1116,7 @@ impl Game {
             remove_zone: None,
             rail_remove_zone: None,
             worker: None,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             network: None,
             background_active: Vec::new(),
             background_grains: 0,
@@ -1148,16 +1148,16 @@ impl Game {
     }
 
     pub fn is_multiplayer(&self) -> bool {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         { return self.network.is_some(); }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         { false }
     }
 
     pub fn is_multiplayer_host(&self) -> bool {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         { return self.network.as_ref().is_some_and(|session| session.local_actor == 0); }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         { false }
     }
 
@@ -1168,21 +1168,21 @@ impl Game {
     /// The host checkpoints immediately when a canonical roster change removes
     /// a participant, even if the remaining players keep playing.
     pub(crate) fn take_multiplayer_roster_changed(&mut self) -> bool {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &mut self.network {
             if session.local_actor == 0 { return session.take_roster_changed(); }
         }
         false
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     pub(crate) fn set_multiplayer_return_pending(&mut self, pending: bool) {
         if let Some(session) = &mut self.network { session.set_closing(pending); }
     }
 
     /// Snapshots occur only between fully applied canonical batches.
     pub(crate) fn save_boundary(&self) -> bool {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network {
             return self.is_multiplayer_host()
                 && session.save_boundary()
@@ -1195,7 +1195,7 @@ impl Game {
     /// If this fails, the previously published host checkpoint is kept.
     pub(crate) fn finish_multiplayer_round_for_save(&mut self) -> Result<()> {
         anyhow::ensure!(self.is_multiplayer_host(), "Only the host can finish a network checkpoint");
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         {
             let started = std::time::Instant::now();
             loop {
@@ -1208,50 +1208,50 @@ impl Game {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         anyhow::bail!("network checkpoints require EOS")
     }
 
     /// Chat is local presentation state, independent of the lockstep simulation.
     pub fn send_chat(&mut self, text: &str) -> Result<()> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &mut self.network { return session.send_chat(text); }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         let _ = text;
         anyhow::bail!("Чат доступен только в сетевой игре")
     }
 
     pub fn drain_chat(&mut self) -> Vec<(String, String)> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &mut self.network { return session.drain_chat(); }
         Vec::new()
     }
 
     pub(crate) fn voice_session(&self) -> Option<u64> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network { return session.voice_session(); }
         None
     }
 
     pub(crate) fn send_voice(&self, frame: crate::voice::Frame, captured: std::time::Instant) {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network { session.send_voice(frame, captured); }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         let _ = (frame, captured);
     }
 
     pub(crate) fn drain_voice(&self) -> Vec<(u32, Vec3, crate::voice::Frame)> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network { return session.drain_voice(); }
         Vec::new()
     }
 
     pub fn end_multiplayer(&mut self) {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         { self.network = None; }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     pub fn start_multiplayer(&mut self, session: crate::lobby_transfer::GameSession, resume_host_checkpoint: bool) -> Result<()> {
         if session.local_actor == 0 && !resume_host_checkpoint { self.fork_multiplayer_save()?; }
         // The owner retains the original spawn. Other actors receive separate
@@ -1273,7 +1273,7 @@ impl Game {
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn debug_players(&self) -> Vec<String> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network {
             return session.names.iter().enumerate().filter(|(index, _)| session.actor_active(*index as u32)).map(|(index, name)| {
                 let actor = index as u32;
@@ -1293,16 +1293,16 @@ impl Game {
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn debug_resolve_player(&self, query: &str) -> Result<u32, &'static str> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network { return session.resolve_debug_player(query); }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         let _ = query;
         Err("Именованные игроки доступны только в сетевой игре")
     }
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn debug_is_local_actor(&self, actor: u32) -> bool {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network { return session.local_actor == actor; }
         let _ = actor;
         false
@@ -1310,7 +1310,7 @@ impl Game {
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn debug_player_pose(&self, actor: u32) -> Result<(Vec3, Vec3), &'static str> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network {
             if actor == session.local_actor { return Ok((self.player.feet, self.player.heading)); }
             return session.debug_authoritative_pose(actor, std::time::Instant::now())
@@ -1327,7 +1327,7 @@ impl Game {
         -> Result<String, &'static str>
     {
         if actor.is_some_and(|actor| !self.debug_is_local_actor(actor)) {
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             if let Some(session) = &mut self.network {
                 use crate::debug_console::PlayerControl;
                 if let PlayerControl::Teleport(feet) | PlayerControl::TeleportNear { feet, .. } = control {
@@ -1435,7 +1435,7 @@ impl Game {
         // new player position. No authoritative simulation timer is reset.
     }
 
-    #[cfg(all(any(debug_assertions, test), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(all(any(debug_assertions, test), vi_eos))]
     fn poll_debug_player_controls(&mut self) {
         let controls = self.network.as_mut().map_or_else(Vec::new, |session| session.drain_player_controls());
         for control in controls {
@@ -1449,7 +1449,7 @@ impl Game {
 
     #[cfg(any(debug_assertions, test))]
     pub fn toggle_debug_puppet(&mut self) -> Result<bool, &'static str> {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         {
             if self.network.is_none() { return Err("Манекен доступен только в сетевой игре"); }
             let up = self.player.up(&self.world);
@@ -1460,11 +1460,11 @@ impl Game {
             let offset = (forward * 3.0 + right * 1.25) * VPM;
             return Ok(self.network.as_mut().unwrap().toggle_puppet(offset));
         }
-        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        #[cfg(not(vi_eos))]
         { Err("Манекен доступен только в сетевой игре") }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     pub fn draw_network_names(&self, ui: &egui::Ui, camera: &Camera) {
         let Some(session) = &self.network else { return };
         let rect = ui.ctx().content_rect();
@@ -1509,7 +1509,7 @@ impl Game {
             ));
         }
         models.push(body.clone());
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if let Some(session) = &self.network {
             for (_, state) in session.render_peers(std::time::Instant::now()) {
                 // Cosmetic input is never allowed to create models at invalid/extreme positions.
@@ -1765,7 +1765,7 @@ impl Game {
             return Ok(());
         }
         self.poll_simulation()?;
-        #[cfg(all(any(debug_assertions, test), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(all(any(debug_assertions, test), vi_eos))]
         self.poll_debug_player_controls();
         self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
@@ -1870,7 +1870,7 @@ impl Game {
         self.refresh_target();
         self.update_body_rig(dt);
         self.update_tutorial(dt);
-        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        #[cfg(vi_eos)]
         if self.network.is_some() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
             if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) { held.visual_swing = Some(self.hand_swing); }
@@ -1894,14 +1894,14 @@ impl Game {
         let anchor = self.tool_anchor();
         let (aim_eye, aim_look) = self.aim_eye_look();
         if let Some(worker) = &mut self.worker {
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             if let Some(session) = &mut self.network { session.service(worker)?; }
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             let (round_dt, can_submit) = self.network.as_ref().map_or((sim_dt, true), |session| {
                 // Every active player contributes to the same fixed world tick.
                 (sim_dt, session.can_submit())
             });
-            #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+            #[cfg(not(vi_eos))]
             let (round_dt, can_submit) = (sim_dt, true);
             if self.sim_acc >= round_dt && !worker.busy() && can_submit {
                 let player_capsule = self.player.collider(&self.world);
@@ -1944,12 +1944,12 @@ impl Game {
                 };
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.on_tick(&request); }
-                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                #[cfg(vi_eos)]
                 if let Some(session) = &mut self.network {
                     let observations = request.observed_targets(&self.machines);
                     session.submit(worker, &request, crate::lobby_transfer::PeerPose::from_player(&self.player), observations)?;
                 } else { worker.submit(request)?; }
-                #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+                #[cfg(not(vi_eos))]
                 worker.submit(request)?;
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.after_submit(worker); }
@@ -2010,7 +2010,7 @@ impl Game {
                 self.generator_revision,
             )?);
             self.world.drain_wake_bricks();
-            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            #[cfg(vi_eos)]
             if self.network.as_ref().is_some_and(|session| session.local_actor != 0) {
                 self.tools = Toolbelt::new();
                 let progression = self.machines.progression().clone();
@@ -2048,11 +2048,11 @@ impl Game {
             } else {
                 // The shared world snapshot is applied once. Only this client's
                 // actor-local tool/impulse outcome can change its player state.
-                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                #[cfg(vi_eos)]
                 { self.network.as_ref().and_then(|session| result.network_actors.into_iter()
                     .find(|actor| actor.actor == session.local_actor)
                     .map(|actor| (actor.tools, actor.player_impulse_m_s))) }
-                #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+                #[cfg(not(vi_eos))]
                 { None }
             };
             if let Some((tools, impulse)) = local {

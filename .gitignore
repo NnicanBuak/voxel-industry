@@ -22,3 +22,8 @@ __pycache__/
 .idea/encodings.xml
 /recordings/
 assets/.build-id
+
+# Official EOS SDK and local credentials must not be committed.
+/SDK/
+/eos-sdk/
+/.env

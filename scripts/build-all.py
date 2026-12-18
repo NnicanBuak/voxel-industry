@@ -15,6 +15,7 @@ checksums together as a GitHub Release tagged with the Cargo workspace version.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -28,11 +29,13 @@ import uuid
 import zipfile
 
 from distribution import distribution_dir, release_tag, process_exit_status, report_process_failure
+import eos_sdk
 
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = "release.yml"
 PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64")
+LOCAL_PLATFORMS = (*PLATFORMS, "linux-arm64", "macos-x64")
 
 
 def run(*cmd, **kwargs):
@@ -114,7 +117,18 @@ def prepare_release():
     require_release_checkout(sha)
     checked_existing_tag(tag, sha)
     require_pushed_revision(branch, sha)
+    require_release_eos(repo)
     return repo, branch, sha, tag
+
+
+def require_release_eos(repo):
+    eos_sdk.require_credentials()
+    secret_names = {entry["name"] for entry in json.loads(
+        capture("gh", "secret", "list", "--repo", repo, "--json", "name"))}
+    missing = set(eos_sdk.CREDENTIALS) - secret_names
+    if missing:
+        raise SystemExit("Set the matching restricted EOS game-client GitHub Actions secrets before release: "
+                         + ", ".join(sorted(missing)))
 
 
 def dispatch_and_wait(repo, branch, sha, tag):
@@ -212,6 +226,8 @@ def retain_download(download, name):
         raise SystemExit(f"Expected one archive for {name}, found {len(matches)}")
     archive = matches[0]
     archive, checksum = verified_archive(archive)
+    from package import verify_archive_eos
+    verify_archive_eos(archive, name)
     output = distribution_dir(ROOT)
     output.mkdir(parents=True, exist_ok=True)
     for path in (archive, checksum):
@@ -219,10 +235,23 @@ def retain_download(download, name):
     unpack(output / archive.name, output / name)
 
 
+def propagate_wsl_eos_environment():
+    # WSL only inherits explicitly listed variables from Windows. Do not copy
+    # credentials into command arguments, workflow inputs, or temporary files.
+    selected = {name: name for name in eos_sdk.CREDENTIALS if name in os.environ}
+    if os.environ.get("VI_EOS_SDK"):
+        selected["VI_EOS_SDK"] = "VI_EOS_SDK/p"
+    entries = [part for part in os.environ.get("WSLENV", "").split(":")
+               if part and part.split("/")[0] not in selected]
+    entries.extend(selected.values())
+    os.environ["WSLENV"] = ":".join(part for part in entries if part)
+
+
 def wsl_root(distro):
     """Checks the WSL toolchain before any slow builds or remote dispatch."""
     if not shutil.which("wsl"):
         raise SystemExit("Linux builds require WSL Ubuntu; use --platforms windows-x64 for Windows only.")
+    propagate_wsl_eos_environment()
     prefix = ("wsl", "-d", distro, "--exec")
     path = capture(*prefix, "wslpath", "-a", str(ROOT))
     run("wsl", "-d", distro, "--cd", path, "--exec", "bash", "-lc",
@@ -261,7 +290,7 @@ def main():
         requested = list(PLATFORMS)
     else:
         requested = list(dict.fromkeys(args.platforms.split(",") if args.platforms else available))
-    unknown = set(requested) - set(PLATFORMS)
+    unknown = set(requested) - set(LOCAL_PLATFORMS)
     if unknown:
         raise SystemExit(f"Unsupported platforms: {', '.join(sorted(unknown))}")
     remote = [name for name in requested if name not in available]
@@ -271,6 +300,8 @@ def main():
         host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
     ) else None
     done = []
+    if args.release:
+        profile_args.append("--require-eos-credentials")
     for name in requested:
         if name == host:
             run_package(sys.executable, str(ROOT / "scripts" / "package.py"), *profile_args)

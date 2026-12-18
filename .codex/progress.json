@@ -1353,6 +1353,49 @@
           ]
         }
       ]
+    },
+    {
+      "id": "EOS-DESKTOP",
+      "goal": "Use EOS in Windows, Linux and macOS desktop distributions with identical multiplayer protocol and bundled platform runtime libraries.",
+      "scope_change": "User requested the supplied macOS and Linux EOS binaries be used in distributions and Windows-only restriction removed; retain existing active and pending task criteria.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Linux x64 actual package and native SDK lifecycle passed; Windows/MSVC, macOS/Metal or Linux ARM64 native package/link and real mixed-platform lobby/voice tests require other machines and valid restricted client credentials. GitHub release needs matching five repository Actions secrets. Existing active POTATO-SHADER task remains pending; do not claim completion.",
+      "criteria": [
+        {
+          "id": "PORT",
+          "requirement": "Enable real EOS path on supported targets, use portable native primitives and preserve native lifecycle and ABI.",
+          "status": "pending",
+          "evidence": [
+            "All former EOS-only Windows target guards replaced with cfg(vi_eos); true Windows-only renderer/crash paths preserved. Native bridge uses Unix C11 atomics and monotonic clock/nanosleep plus existing Win32 equivalents, exact i32 ABI, bounded string copying and platform-specific DeviceModel. Official 1.20.1.3 Linux x64 headers compiled with cc -std=c11 -Wall -Wextra -Werror, linked exact shared library, EOS_GetVersion confirms 1.20.1.3-61511980@Public; EOS_Initialize, guarded double shutdown, clock and CAS smoke passed. Snapshot repr(C) size 684/align 4. Native Mac/MSVC/ARM64 verification pending."
+          ]
+        },
+        {
+          "id": "SDK",
+          "requirement": "Use official matching desktop SDK, verified against user-supplied binaries, stage the appropriate redistributable runtime next to the executable; no SDK or credentials in Git.",
+          "status": "passed",
+          "evidence": [
+            "Official Epic archive_id=969 C SDK 1.20.1.3 download SHA256 5f9a3ca3614ea574debf7fa6f150ec38b48a899d91450d6c757c7b51137f2f5b; all three developer-supplied runtime hashes match byte-for-byte; Mac Mach-O is arm64+x86_64, Linux ELFs x86_64 and aarch64. Real archive extraction and validation passed for five target tuples. Script copies only headers/libraries/notice into ignored cache; packages receive runtime+notice; no SDK or credentials in Git."
+          ]
+        },
+        {
+          "id": "BUILD",
+          "requirement": "Local package and release workflows include EOS, correct loader paths, no silently offline packages or premature paid CI dispatch; preserve debug/release behavior.",
+          "status": "pending",
+          "evidence": [
+            "Actual Linux x64 python scripts/build-all.py --debug --platforms linux-x64 succeeded with test-only unoptimized/dev-debug=0 Cargo configuration; generated dist/debug-v0.6.6 tar.gz and SHA256 verified; archive contains executable, exact Linux so, ThirdPartySoftwareNotice.txt and assets. ELF inspection DT_NEEDED libEOSSDK-Linux-Shipping.so and RUNPATH $ORIGIN; isolated copy without LD_LIBRARY_PATH executed --eos-connect-check and reached actual EOS config validation (expected missing credentials). Mac embeds @loader_path and verifies universal dylib slice/signature before packaging. WSLENV forwards configured credentials; release preflight checks matching named Actions secrets; CI release provisions SDK before compile. Real Mac/Windows packaging and remote release not attempted. Cargo.lock repaired from stale workspace v0.6.5 entries to already declared v0.6.6, no dependency revisions changed."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Check native and Rust build paths and package tests; verify actual cross-platform lobby, multiplayer and voice on Windows/Linux/macOS.",
+          "status": "pending",
+          "evidence": [
+            "Linux game and test targets compiled via cargo check; locked release cfg compiled via cargo check --locked --release -p vi_game --bin voxel-industry, test-only optimization override. Full locked Linux debug linker/package and local EOS init smoke passed. 59 Python tooling/packaging tests passed; code map/index current, git diff --check clean. Actual login, mixed-platform deterministic multiplayer and voice, Mac/Windows native builds remain pending."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

@@ -150,7 +150,7 @@ impl TickCommand {
     }
 
     /// Reject unbounded or non-finite collision/pressure inputs before world simulation.
-    #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+    #[cfg(any(test, vi_eos))]
     pub fn network_geometry_valid(&self) -> bool {
         let c = self.player_capsule;
         let pressure = self.foot_pressure;

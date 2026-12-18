@@ -34,7 +34,7 @@ const LEGACY_FORMAT_VERSION: u32 = 5;
 #[path = "save_file.rs"]
 mod file;
 pub use file::{delete_save, list_saves, load_game, SaveEntry, SaveHeader, SaveId};
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(vi_eos)]
 pub use file::prepare_lobby_game;
 pub(crate) fn file_time() -> u64 {
     std::time::SystemTime::now()
@@ -484,7 +484,7 @@ impl PendingSave {
 }
 
 /// Build the same starting world as single-player and serialize it without writing a save.
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(any(test, vi_eos))]
 pub(crate) fn create_lobby_world(
     config: WorldConfig,
     materials: std::sync::Arc<vi_core::MaterialRegistry>,
@@ -636,7 +636,7 @@ pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::Mat
     Ok(game)
 }
 
-#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(any(test, vi_eos))]
 fn fork_multiplayer_identity(name: &str) -> Result<(SaveId, String)> {
     const SUFFIX: &str = " (сетевая игра)";
     let name = name.strip_suffix(SUFFIX).unwrap_or(name);
@@ -659,7 +659,7 @@ impl Game {
 
     /// Each hosted playthrough owns a new local save; selecting a world in the
     /// lobby must not overwrite the source single-player save or a guest's file.
-    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(vi_eos)]
     pub(crate) fn fork_multiplayer_save(&mut self) -> Result<()> {
         (self.save_id, self.save_name) = fork_multiplayer_identity(&self.save_name)?;
         self.save_created_unix = file_time();
