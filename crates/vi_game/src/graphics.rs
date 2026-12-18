@@ -176,6 +176,9 @@ pub struct GraphicsSettings {
     pub rt_split: u32,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
+    /// Optional glTF surface texel splatting at the world voxel scale (0.1 m).
+    /// A player-selected art option: presets and auto calibration leave it alone.
+    pub model_texel_splatting: bool,
     /// Light dust accompanying moving voxels.
     pub dust: bool,
     /// Specular reflections of the voxel world in glTF models, and the voxel material model.
@@ -254,6 +257,7 @@ impl Default for GraphicsSettings {
             mouse_sensitivity: 1.0,
             rt_split: 1,
             object_draw_radius_m: 64,
+            model_texel_splatting: false,
             ranges: DrawRanges::default(),
             dust: true,
             reflections: true,
@@ -509,6 +513,7 @@ impl GraphicsSettings {
             interpolation: self.smoothness.interpolation(),
         });
         renderer.object_draw_radius = self.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
+        renderer.model_texel_splatting = self.model_texel_splatting;
         renderer.dust = self.dust;
         // Material detail rides on the smoothness choice: flat faces (Off) have none.
         renderer.material_detail = self.smoothness != SmoothnessQuality::Off;
@@ -556,6 +561,17 @@ impl GraphicsSettings {
     pub fn note_manual_edit(&mut self, before: QualityOptions, quality_before: Quality) {
         if self.quality == quality_before && self.quality != Quality::Custom && QualityOptions::of(self) != before {
             self.quality = Quality::Custom;
+        }
+    }
+
+    /// The art option is independent of quality presets, but changing its cost requires a fresh
+    /// measurement when automatic quality is active.
+    fn set_model_texel_splatting(&mut self, enabled: bool) {
+        if self.model_texel_splatting != enabled {
+            self.model_texel_splatting = enabled;
+            if self.quality == Quality::Auto {
+                self.choose_auto_quality();
+            }
         }
     }
 
@@ -894,6 +910,16 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             })
             .response
             .on_hover_text("How far buildings and models are drawn.");
+        ui.end_row();
+
+        ui.label("Texel Splatting");
+        let mut splatting = settings.model_texel_splatting;
+        if ui.checkbox(&mut splatting, "On")
+            .on_hover_text("Экспериментальный режим: квады glTF-моделей размером 0,1 м, привязанные к мировой сетке. Исходные модели, коллизии и воксельный мир не меняются. Прозрачные, дальние (более 20 м) и слишком сложные модели рисуются обычным способом.")
+            .changed()
+        {
+            settings.set_model_texel_splatting(splatting);
+        }
         ui.end_row();
 
         ui.label("Smoothness Quality");
@@ -1504,6 +1530,44 @@ mod tests {
         let settings = GraphicsSettings { day_night_cycle: false, ..Default::default() };
         let saved = ron::to_string(&settings).unwrap();
         assert!(!ron::from_str::<GraphicsSettings>(&saved).unwrap().day_night_cycle);
+    }
+
+    #[test]
+    fn model_texel_splatting_defaults_off_and_survives_presets() {
+        assert!(!GraphicsSettings::default().model_texel_splatting);
+        assert!(!GraphicsSettings::from_ron("(vsync: false)").unwrap().model_texel_splatting);
+        for enabled in [false, true] {
+            let mut settings = GraphicsSettings { model_texel_splatting: enabled, ..Default::default() };
+            for preset in [Preset::Potato].into_iter().chain(Preset::ALL) {
+                settings.choose_preset(preset);
+                assert_eq!(settings.model_texel_splatting, enabled);
+                let saved = ron::to_string(&settings).unwrap();
+                assert_eq!(GraphicsSettings::from_ron(&saved).unwrap().model_texel_splatting, enabled);
+                preset.options().apply(&mut settings);
+                assert_eq!(settings.model_texel_splatting, enabled);
+            }
+            settings.choose_auto_quality();
+            assert_eq!(settings.model_texel_splatting, enabled);
+        }
+    }
+
+    #[test]
+    fn editing_model_texel_splatting_preserves_presets_but_restarts_auto_measurement() {
+        let mut settings = GraphicsSettings::default();
+        settings.choose_preset(Preset::High);
+        let before = QualityOptions::of(&settings);
+        let quality = settings.quality;
+        settings.set_model_texel_splatting(true);
+        settings.note_manual_edit(before, quality);
+        assert_eq!(settings.quality, Quality::Preset(Preset::High));
+        assert_eq!(QualityOptions::of(&settings), before);
+        settings.choose_auto_quality();
+        settings.auto_adapter = 42;
+        settings.auto_preset = Some(Preset::Medium);
+        settings.set_model_texel_splatting(true); // Same value: do not invalidate a measurement.
+        assert_eq!((settings.auto_adapter, settings.auto_preset), (42, Some(Preset::Medium)));
+        settings.set_model_texel_splatting(false);
+        assert_eq!((settings.quality, settings.auto_adapter, settings.auto_preset), (Quality::Auto, 0, None));
     }
 
     #[test]

@@ -162,6 +162,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_render/src/model.rs`
 - `crates/vi_render/src/model_gpu.rs`
 - `crates/vi_render/src/model_reflection.rs`
+- `crates/vi_render/src/model_splats.rs`
 - `crates/vi_render/src/model_tests.rs`
 - `crates/vi_render/src/post_tests.rs`
 - `crates/vi_render/src/renderer.rs`

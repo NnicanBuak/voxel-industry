@@ -107,6 +107,14 @@ fn gltf_pbr_gpu_regression() {
             .count()
     };
     assert!(difference(&start, &baseline) > 500, "model not visible");
+    renderer.model_texel_splatting = true;
+    let splatted = draw(&mut renderer, &mut world);
+    let quads = renderer.model_texel_splat_count();
+    assert!(quads > 0, "experimental model path must emit actual world texel quads");
+    assert!(difference(&splatted, &baseline) > 500, "splat model is not visible");
+    renderer.model_texel_splatting = false;
+    assert_eq!(draw(&mut renderer, &mut world), start, "disabling splats restores the original PBR mesh");
+    assert_eq!(renderer.model_texel_splat_count(), 0, "disabled splats retain no active geometry");
     assert!(
         start
             .chunks_exact(4)

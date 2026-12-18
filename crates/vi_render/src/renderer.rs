@@ -1307,6 +1307,8 @@ pub struct VoxelRenderer {
     /// Maximum distance to object bounds, in world voxels.
     pub object_draw_radius: f32,
     pub model_pbr: crate::ModelPbrSettings,
+    /// Experimental world-voxel lattice surface texels for glTF models only.
+    pub model_texel_splatting: bool,
     objects_dirty: bool,
     object_view: Option<[f32; 20]>,
     feedback_frame: u32,
@@ -2063,6 +2065,7 @@ impl VoxelRenderer {
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
             model_pbr: Default::default(),
+            model_texel_splatting: false,
             object_draw_radius: 64.0 * vi_core::units::VOXELS_PER_METRE,
             objects_dirty: true,
             object_view: None,
@@ -3463,6 +3466,12 @@ impl VoxelRenderer {
     }
 
     /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
+    /// Number of active model texel quads in the most recently prepared frame.
+    /// Zero when disabled or every eligible primitive retained its original mesh.
+    pub fn model_texel_splat_count(&self) -> u32 {
+        self.models.as_ref().map_or(0, |models| models.texel_splat_count())
+    }
+
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
         crate::model_gpu::ModelRenderer::validate_instances(instances)?;
         if self.models.is_none() && !instances.is_empty() {
@@ -3679,6 +3688,8 @@ impl VoxelRenderer {
             if let Err(error) = models.prepare_instances(device, queue) {
                 log::error!("preparing models: {error:#}");
             }
+            models.prepare_texel_splats(device, camera.position, self.object_draw_radius,
+                self.model_texel_splatting && !self.wireframe);
             if self.reflections && !self.wireframe {
                 models.prepare_reflections(device, queue, camera.position, self.object_draw_radius);
             }

@@ -820,6 +820,50 @@
           ]
         }
       ]
+    },
+    {
+      "id": "MODEL-TEXEL-SPLATTING",
+      "goal": "Offer an experimental optional glTF surface texel splat style at one world voxel (0.1m) matching the existing voxel world.",
+      "scope_change": "User requested Texel Splatting inspired by the 3D pixel-art demonstration on 2026-12-18; independent graphical checkbox. Adapt world-space quad idea to fixed dominant-world-axis surface lattice. No claim of exact cubemap probe implementation.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Native GPU visual/performance acceptance remains pending. Software Vulkan comparison attempted; no normal hardware FPS claim.",
+      "criteria": [
+        {
+          "id": "SETTING",
+          "requirement": "Persistent optional graphics toggle, default disabled and backward compatible, independent of quality presets.",
+          "status": "pending",
+          "evidence": [
+            "Actual vi_game graphics::tests model_texel_splatting (2 tests) passed: old RON default false, roundtrip and preset preservation, automatic quality resets only on toggle change."
+          ]
+        },
+        {
+          "id": "SPLAT",
+          "requirement": "Actual reconstructed world-space quads with one-voxel projected footprint and constant material attributes, stable against camera rotation/translation for stationary geometry, preserve physical scale and model scene depth.",
+          "status": "pending",
+          "evidence": [
+            "CPU capture samples triangle dominant-axis projection at fixed world lattice centres, reconstructs onto surface plane, emits real quads in node-local coordinates to reuse PBR. Five exact geometry tests passed in standalone harness using original Vertex and glam/bytemuck (world size, constant UV, winding/plane, silhouette bound, work cap, layers/fallback). Existing shadows/reflections use original triangles; within-quad PBR lighting can vary."
+          ]
+        },
+        {
+          "id": "BOUND",
+          "requirement": "No changed world voxel passes, collisions or new shader pipelines; default off branch avoids splat allocations. Support posed model vertices where possible and fallback normal rendering for nonopaque or beyond bounded resources.",
+          "status": "pending",
+          "evidence": [
+            "20m near-model limit, radius limit 64 voxels, 4096 splats/draw, 16384 total, 100000 triangles/250000 candidate cells per frame. Static draws reuse buffers; animated/skinned nodes invalidate as needed. Mask/blend/build/viewmodel/ineligible draws use original mesh. Hidden material guards and explicit active splat counter."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Check compile, run focused regression tests and inspect on/off actual rendering; measure representative machine/animated model workload on target GPU.",
+          "status": "pending",
+          "evidence": [
+            "Combined Linux cargo check -p vi_game -p vi_render --tests succeeded; actual temporary software-Vulkan preview binary uses real user human/Trolley GLBs, Mesa llvmpipe CPU, isolated shader cache. Full-world software render exceeded time budget after successful pipeline creation; model diagnostic preview in progress. Added ignored GPU glTF regression toggle and visibility/restore assertions, not yet run. Source index/nav validated.",
+            "Final combined Rust check after adding explicit active counter, hidden material guard and ignored GPU regression typechecked; 7 focused tests passed (5 lattice harness, 2 actual game settings). Software Vulkan driver successfully created the existing PBR and DDA pipelines; full scene capture timed out, so do not claim a visual result yet."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

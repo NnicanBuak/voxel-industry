@@ -8,6 +8,7 @@ mod box_models;
 pub mod debris_gpu;
 mod model;
 mod model_gpu;
+mod model_splats;
 mod model_reflection;
 mod scene_shadows;
 #[cfg(test)]
