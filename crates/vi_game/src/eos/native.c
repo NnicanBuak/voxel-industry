@@ -454,12 +454,14 @@ typedef struct {
     char revision[17];
     uint8_t ready[4];
     char member_names[4][97];
+    uint8_t shaders[4];
 } LobbySnapshot;
 
 static const char save_key[] = "vi_save_name";
 static const char revision_key[] = "vi_save_revision";
 static const char ready_key[] = "vi_ready_revision";
 static const char name_key[] = "vi_player_name";
+static const char shaders_key[] = "vi_player_shaders";
 
 static void read_attribute(EOS_Lobby_Attribute *attribute, char *out, size_t capacity) {
     if (attribute != NULL && attribute->Data->ValueType == EOS_AT_STRING) {
@@ -588,6 +590,11 @@ const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
         result = write_id(id, snapshot->members[i]);
         snapshot->ready[i] = (uint8_t)member_ready(details, id, snapshot->revision);
         read_member_attribute(details, id, name_key, snapshot->member_names[i], sizeof(snapshot->member_names[i]));
+        char shaders[8] = {0};
+        read_member_attribute(details, id, shaders_key, shaders, sizeof(shaders));
+        if (strcmp(shaders, "1") == 0) snapshot->shaders[i] = 1;
+        if (strcmp(shaders, "2") == 0) snapshot->shaders[i] = 2;
+        if (strcmp(shaders, "3") == 0) snapshot->shaders[i] = 3;
         if (result == EOS_Success && strcmp(snapshot->members[i], snapshot->local_id) == 0) {
             local_found = EOS_TRUE;
         }
@@ -604,6 +611,12 @@ const char *vi_eos_snapshot(LobbyClient *client, LobbySnapshot *snapshot) {
 
 const char *vi_eos_select_save(LobbyClient *client, const char *name, const char *revision) {
     return update_attributes(client, name, revision, NULL);
+}
+
+const char *vi_eos_set_shaders(LobbyClient *client, uint8_t shaders) {
+    static const char *const values[] = {"0", "1", "2", "3"};
+    if (shaders >= sizeof(values) / sizeof(values[0])) return "Invalid shader status";
+    return update_attributes(client, NULL, values[shaders], shaders_key);
 }
 
 const char *vi_eos_ready(LobbyClient *client, BOOL ready) {

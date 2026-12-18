@@ -15,6 +15,7 @@ struct NativeSnapshot {
     revision: [c_char; 17],
     ready: [u8; 4],
     member_names: [[c_char; 97]; 4],
+    shaders: [u8; 4],
 }
 
 extern "C" {
@@ -38,6 +39,7 @@ extern "C" {
         revision: *const c_char,
     ) -> *const c_char;
     fn vi_eos_ready(session: *mut c_void, ready: i32) -> *const c_char;
+    fn vi_eos_set_shaders(session: *mut c_void, shaders: u8) -> *const c_char;
     fn vi_eos_set_name(session: *mut c_void, name: *const c_char) -> *const c_char;
     fn vi_eos_send(
         session: *mut c_void,
@@ -97,6 +99,7 @@ pub struct LobbySnapshot {
     pub owner_id: String,
     pub members: Vec<String>,
     pub member_names: Vec<String>,
+    pub member_shaders: [u8; 4],
     pub save_name: Option<String>,
     pub save_revision: Option<String>,
     pub ready_ids: Vec<String>,
@@ -174,6 +177,10 @@ impl LobbyClient {
         status(unsafe { vi_eos_ready(self.0.as_ptr(), i32::from(ready)) })
     }
 
+    pub fn set_shaders(&mut self, shaders: u8) -> Result<()> {
+        status(unsafe { vi_eos_set_shaders(self.0.as_ptr(), shaders) })
+    }
+
     pub fn set_name(&mut self, name: &str) -> Result<()> {
         let name = crate::main_menu::normalize_lobby_name(name);
         anyhow::ensure!(!name.is_empty(), "Player name must not be empty");
@@ -228,6 +235,7 @@ impl LobbyClient {
             revision: [0; 17],
             ready: [0; 4],
             member_names: [[0; 97]; 4],
+            shaders: [0; 4],
         };
         status(unsafe { vi_eos_snapshot(self.0.as_ptr(), &mut output) })?;
         if output.count == 0 {
@@ -256,6 +264,7 @@ impl LobbyClient {
             owner_id: parse_id(&output.owner_id)?,
             members,
             member_names,
+            member_shaders: output.shaders,
             save_name: (!save_name.is_empty() && !revision.starts_with('n')).then_some(save_name),
             save_revision: (!revision.is_empty()).then_some(revision),
             ready_ids,

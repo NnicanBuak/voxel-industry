@@ -837,11 +837,13 @@ impl LobbySaveTransfer {
 struct LobbyWorker {
     requests: std::sync::mpsc::Sender<crate::main_menu::Action>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
+    shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 struct LobbyWorkerUpdate {
     completed_request: bool,
+    completed_selection: bool,
     session_reset: bool,
     lobby: anyhow::Result<Option<crate::main_menu::LobbyView>>,
 }
@@ -851,12 +853,17 @@ impl LobbyWorker {
     fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (updates_tx, updates) = std::sync::mpsc::channel();
+        let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let local_shaders = shaders.clone();
         std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
-            use crate::main_menu::{Action, LobbyMember, LobbyView};
+            use crate::main_menu::{Action, LobbyMember, LobbyShaders, LobbyView};
+            use std::sync::atomic::Ordering;
             use std::sync::mpsc::RecvTimeoutError;
             let mut client = None;
             let mut code = String::new();
             let mut transfer = LobbySaveTransfer::default();
+            let mut published_shaders = 0;
+            let mut shader_retry_at = Instant::now();
             loop {
                 let request = match requests_rx.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(request) => Some(request),
@@ -872,6 +879,7 @@ impl LobbyWorker {
                     continue;
                 }
                 let completed_request = request.is_some();
+                let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_) | Action::SelectLobbyNewWorld));
                 let mut session_reset = false;
                 let result = (|| {
                     if let Some(request) = request {
@@ -891,6 +899,8 @@ impl LobbyWorker {
                                     symbol
                                 }).collect();
                                 client.create(&new_code)?;
+                                published_shaders = 0;
+                                shader_retry_at = Instant::now();
                                 code = new_code;
                                 transfer = LobbySaveTransfer::default();
                                 client.select_new_world()?;
@@ -898,6 +908,8 @@ impl LobbyWorker {
                             }
                             Action::JoinLobby(new_code, name) => {
                                 client.join(&new_code)?;
+                                published_shaders = 0;
+                                shader_retry_at = Instant::now();
                                 code = new_code;
                                 if !name.is_empty() { client.set_name(&name)?; }
                             }
@@ -925,7 +937,19 @@ impl LobbyWorker {
                         transfer = LobbySaveTransfer::default();
                         return Ok(None);
                     };
+                    let local_status = local_shaders.load(Ordering::Relaxed);
+                    if !completed_request && local_status != published_shaders && Instant::now() >= shader_retry_at {
+                        match client.set_shaders(local_status) {
+                            Ok(()) => published_shaders = local_status,
+                            Err(error) => {
+                                log::warn!("Failed to publish lobby shader status: {error}");
+                                shader_retry_at = Instant::now() + std::time::Duration::from_secs(2);
+                            }
+                        }
+                    }
                     transfer.tick(client, &snapshot, &materials)?;
+                    let local_id = snapshot.local_id.clone();
+                    let member_shaders = snapshot.member_shaders;
                     Ok(Some(LobbyView {
                         code: code.clone(),
                         local_id: snapshot.local_id,
@@ -934,6 +958,12 @@ impl LobbyWorker {
                         save_verified: transfer.verified,
                         members: snapshot.members.into_iter().zip(snapshot.member_names).enumerate().map(|(index, (id, name))| LobbyMember {
                             ready: snapshot.ready_ids.contains(&id),
+                            shaders: match if id == local_id { local_status } else { member_shaders[index] } {
+                                1 => LobbyShaders::Preparing,
+                                2 => LobbyShaders::Ready,
+                                3 => LobbyShaders::Failed,
+                                _ => LobbyShaders::Unknown,
+                            },
                             id,
                             name: if name.is_empty() { format!("Игрок {}", index + 1) } else { name },
                         }).collect(),
@@ -944,17 +974,18 @@ impl LobbyWorker {
                     transfer = LobbySaveTransfer::default();
                     code.clear();
                 }
-                if updates_tx.send(LobbyWorkerUpdate { completed_request, session_reset, lobby: result }).is_err() {
+                if updates_tx.send(LobbyWorkerUpdate { completed_request, completed_selection, session_reset, lobby: result }).is_err() {
                     break;
                 }
             }
         })?;
-        Ok(Self { requests, updates })
+        Ok(Self { requests, updates, shaders })
     }
 }
 
 impl App {
     fn lobby_action(&mut self, action: crate::main_menu::Action) {
+        let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_) | crate::main_menu::Action::SelectLobbyNewWorld);
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         let result = (|| -> anyhow::Result<()> {
             if self.lobby_worker.is_none() {
@@ -979,7 +1010,11 @@ impl App {
             match result {
                 Ok(()) => {
                     menu.error = None;
-                    menu.loading = Some("Связь с Epic Online Services…".into());
+                    if selects_world {
+                        menu.lobby_selection_pending = true;
+                    } else {
+                        menu.loading = Some("Связь с Epic Online Services…".into());
+                    }
                 }
                 Err(error) => menu.error = Some(error.to_string()),
             }
@@ -995,14 +1030,18 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     menu.loading = None;
+                    menu.lobby_selection_pending = false;
                     menu.update_lobby(None);
                     menu.error = Some("Связь с Epic Online Services прервана.".into());
                     self.lobby_worker = None;
                     break;
                 }
             };
-            if update.completed_request || update.session_reset {
+            if (update.completed_request && !update.completed_selection) || update.session_reset {
                 menu.loading = None;
+            }
+            if update.completed_selection || update.session_reset {
+                menu.lobby_selection_pending = false;
             }
             if update.session_reset {
                 menu.update_lobby(None);
@@ -2095,9 +2134,15 @@ impl App {
         let shader_progress = gfx.shader_warmup.as_ref().and_then(crate::main_menu::ShaderWarmup::progress);
         let shader_details = gfx.shader_warmup.as_ref().map(crate::main_menu::ShaderWarmup::details);
         let shader_running = gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
+        let shader_failed = shader_details.as_ref().is_some_and(|d| d.error.is_some());
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(worker) = &self.lobby_worker {
+            let status = if shader_running { 1 } else if shader_failed { 3 } else { 2 };
+            worker.shaders.store(status, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(menu) = main_menu.as_mut() {
             menu.shader_wait = shader_progress.filter(|_| shader_running);
-            menu.shader_failed = shader_details.as_ref().is_some_and(|d| d.error.is_some());
+            menu.shader_failed = shader_failed;
         }
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();

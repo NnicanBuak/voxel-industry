@@ -373,6 +373,40 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "LOBBY-UX-062",
+      "goal": "Improve lobby world selection, player preparation status and start availability feedback.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "C1",
+          "requirement": "Show new-world action immediately and make save selection responsive.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C2",
+          "requirement": "Show player shader compilation status and readiness accurately across the lobby.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C3",
+          "requirement": "Show the start action and a specific reason whenever starting is unavailable.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "C4",
+          "requirement": "Verify relevant tests and state any runtime verification limits.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "blocker": null
     }
   ],
   "model_baseline": {
