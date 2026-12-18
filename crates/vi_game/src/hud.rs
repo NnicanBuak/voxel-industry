@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, Color32, RichText};
 use vi_core::{MaterialId, MaterialRegistry};
-use vi_machines::research::ResearchProject;
+use vi_machines::{progression::CreditProgress, research::ResearchProject};
 use vi_machines::{MachineKind, Reward, RocketPhase, RocketStatus};
 use vi_render::UploadStats;
 
 use crate::game::{Game, MoonReport};
 use crate::tools::{CarrySlot, InventoryAction, Tool};
+use crate::tutorial::Step;
 
 const MESSAGE_SECONDS: f32 = 3.5;
 const FRAMETIME_GRAPH_MS: f32 = 50.0;
@@ -73,7 +74,10 @@ fn compact_text(text: &str) -> String {
 }
 
 /// UI-only state.
+type ResearchPin = Option<(ResearchProject, u8)>;
+
 pub struct HudState {
+    pinned: ResearchPin,
     pub debug_view: &'static str,
     pub fps: f32,
     pub sound_captions: crate::sound_captions::Captions,
@@ -126,11 +130,103 @@ pub struct HudActions {
     pub(crate) inventory_actions: Vec<crate::tools::InventoryAction>,
 }
 
+struct ResearchObjective {
+    title: String,
+    detail: String,
+    resource: String,
+    progress: f32,
+    effect: String,
+}
+
+fn research_project_info(project: ResearchProject, next: u8) -> (&'static str, String) {
+    use ResearchProject as R;
+    match project {
+        R::Building(kind) => (building_name(kind), machine_description(kind).to_owned()),
+        R::Drone => ("Дрон", "МУЛ следует за вами и открывает улучшения дрона.".to_owned()),
+        R::DroneSuction => ("Сбор", "МУЛ собирает разрешённые сыпучие материалы.".to_owned()),
+        R::DroneStorage => ("Инвентарь", format!("Вместимость МУЛа на ур. {next} — {} ед.", crate::drone::Drone::capacity(next))),
+        R::DroneDrill => ("Бур", format!("На ур. {next} МУЛ дробит породу твёрдостью до {}.", vi_machines::progression::MINING_HARDNESS[(next - 1) as usize])),
+    }
+}
+
+fn research_resource_name<'a>(name: &'a str, materials: &'a MaterialRegistry, id: Option<MaterialId>) -> &'a str {
+    match name {
+        "regolith" => "Реголитовый песок",
+        "breccia_rubble" => "Щебень брекчии",
+        "anorthosite_sand" => "Анортозитовый песок",
+        "ilmenite_ore_grit" => "Крошка ильменитовой руды",
+        _ => id.map_or(name, |id| materials.get(id).display_name.as_str()),
+    }
+}
+
+fn carried_research_material(game: &Game, id: MaterialId) -> u32 {
+    [CarrySlot::Backpack, CarrySlot::Shovel].into_iter()
+        .map(|slot| game.tools.carry_contents(slot).get(&id).copied().unwrap_or(0))
+        .fold(0u32, u32::saturating_add)
+}
+
+fn research_objective(game: &Game, pinned: ResearchPin) -> Option<ResearchObjective> {
+    research_objective_for(
+        game.machines.campaign(),
+        &game.materials,
+        pinned,
+        game.research_menu_open,
+        |id| carried_research_material(game, id),
+    )
+}
+
+fn research_objective_for(
+    campaign: &vi_machines::progression::CampaignProgress,
+    materials: &MaterialRegistry,
+    pinned: ResearchPin,
+    at_table: bool,
+    carried: impl FnOnce(MaterialId) -> u32,
+) -> Option<ResearchObjective> {
+    use ResearchProject as R;
+    let (project, level, material, count, id) = [R::Drone, R::DroneSuction].into_iter()
+        .chain(vi_machines::BUILDING_ORDER.into_iter().map(R::Building))
+        .chain([R::DroneStorage, R::DroneDrill])
+        .filter_map(|project| {
+            let (material, count) = campaign.research_cost(project).ok()?;
+            let id = materials.id(material);
+            (count == 0 || id.is_some()).then_some((project, campaign.research_level(project), material, count, id))
+        })
+        .min_by_key(|&(project, level, _, _, _)| (pinned != Some((project, level)), level))?;
+    let next = level + 1;
+    let (label, effect) = research_project_info(project, next);
+    let action = if level == 0 { "Изучить" } else { "Улучшить" };
+    let title = format!("{action} «{label}» · ур. {next}");
+    let (detail, resource, progress) = if count == 0 {
+        let detail = if at_table { "Нажмите «Изучить» в строке дрона" } else { "Откройте стол исследований [E]" };
+        (detail, "Бесплатно".to_owned(), 1.0)
+    } else {
+        let sample_needed = !campaign.research.analyzed.iter().any(|known| known == material);
+        let required = count + u32::from(sample_needed);
+        let have = id.map_or(0, carried);
+        let name = research_resource_name(material, materials, id);
+        let sample = if sample_needed { " · 1 ед. на анализ" } else { "" };
+        let detail = if sample_needed && have > 0 {
+            if at_table { "Нажмите «Анализ 1 ед.» в строке проекта" } else { "Проанализируйте образец на столе исследований [E]" }
+        } else if have < required {
+            "Соберите материал на лопату или в рюкзак"
+        } else if at_table && level > 0 {
+            "Нажмите «Улучшить» в строке проекта"
+        } else if at_table {
+            "Нажмите «Изучить» в строке проекта"
+        } else {
+            "Откройте стол исследований [E]"
+        };
+        (detail, format!("{name} · {have}/{required} ед.{sample}"), (have as f32 / required as f32).min(1.0))
+    };
+    Some(ResearchObjective { title, detail: detail.into(), resource, progress, effect })
+}
+
 fn research_node(
     ui: &mut egui::Ui,
     game: &Game,
     materials: &MaterialRegistry,
     project: ResearchProject,
+    pinned: &mut ResearchPin,
     actions: &mut HudActions,
 ) {
     use ResearchProject as R;
@@ -138,13 +234,7 @@ fn research_node(
     let level = campaign.research_level(project);
     let next = (level + 1).min(4);
     let max = if project == R::Drone { 1 } else { 4 };
-    let (label, effect) = match project {
-        R::Building(kind) => (building_name(kind), machine_description(kind).to_owned()),
-        R::Drone => ("Дрон", "МУЛ следует за вами и открывает улучшения дрона.".to_owned()),
-        R::DroneSuction => ("Сбор", "МУЛ собирает разрешённые сыпучие материалы.".to_owned()),
-        R::DroneStorage => ("Инвентарь", format!("Вместимость МУЛа на ур. {next} — {} ед.", crate::drone::Drone::capacity(next))),
-        R::DroneDrill => ("Бур", format!("На ур. {next} МУЛ дробит породу твёрдостью до {}.", vi_machines::progression::MINING_HARDNESS[(next - 1) as usize])),
-    };
+    let (label, effect) = research_project_info(project, next);
     let research = if level == 0 { "Изучить" } else { "Улучшить" };
     let purchase = Some(InventoryAction::Research { project });
     let (button, action, caption, detail, color) = match campaign.research_cost(project) {
@@ -152,12 +242,8 @@ fn research_node(
         Ok((_, 0)) => (research, purchase, "Бесплатно".to_owned(), "Материалы не расходуются.".to_owned(), MINT),
         Ok((name, count)) => {
             let id = materials.id(name);
-            let resource = id.map_or(name, |id| materials.get(id).display_name.as_str());
-            let have = id.map_or(0, |id| {
-                [CarrySlot::Backpack, CarrySlot::Shovel].into_iter()
-                    .map(|slot| game.tools.carry_contents(slot).get(&id).copied().unwrap_or(0))
-                    .fold(0u32, u32::saturating_add)
-            });
+            let resource = research_resource_name(name, materials, id);
+            let have = id.map_or(0, |id| carried_research_material(game, id));
             let caption = format!("{resource} {have}/{count}");
             if campaign.research.analyzed.iter().any(|item| item == name) {
                 let ready = have >= count;
@@ -191,28 +277,37 @@ fn research_node(
         if response.clicked() {
             actions.inventory_actions.extend(action);
         }
+        if campaign.research_cost(project).is_ok() {
+            let selected = *pinned == Some((project, level));
+            if ui.selectable_label(selected, if selected { "Открепить" } else { "В цель" })
+                .on_hover_text("Отслеживать этот уровень до завершения исследования").clicked()
+            {
+                *pinned = (!selected).then_some((project, level));
+            }
+        }
         if !caption.is_empty() {
             ui.colored_label(color, caption).on_hover_text(&tip);
         }
     });
 }
 
-fn research_tree(ui: &mut egui::Ui, game: &Game, materials: &MaterialRegistry, actions: &mut HudActions) {
+fn research_tree(ui: &mut egui::Ui, game: &Game, materials: &MaterialRegistry, pinned: &mut ResearchPin, actions: &mut HudActions) {
     use ResearchProject as R;
     ui.strong("Постройки");
     for kind in vi_machines::BUILDING_ORDER {
-        research_node(ui, game, materials, R::Building(kind), actions);
+        research_node(ui, game, materials, R::Building(kind), pinned, actions);
     }
     ui.separator();
     ui.strong("Дрон");
     for project in [R::Drone, R::DroneSuction, R::DroneStorage, R::DroneDrill] {
-        research_node(ui, game, materials, project, actions);
+        research_node(ui, game, materials, project, pinned, actions);
     }
 }
 
 impl HudState {
     pub fn new() -> Self {
         Self {
+            pinned: None,
             debug_view: "default",
             fps: 0.0,
             sound_captions: Default::default(),
@@ -697,7 +792,107 @@ fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::Machine
     if ui.button("Close [E]").clicked() { actions.close_rocket_menu = true; }
 }
 
-/// Kilograms as `1.2 t` or `850 kg`.
+#[derive(Debug, PartialEq)]
+enum CreditObjective {
+    Sell { target: f64, remaining: f64, progress: f32 },
+    Choose { pending: u32 },
+    NoOffers,
+}
+
+fn credit_objective(
+    credit: &CreditProgress,
+    balance: f64,
+    has_offers: bool,
+    equipment_maxed: bool,
+) -> CreditObjective {
+    if credit.pending > 0 {
+        return if has_offers {
+            CreditObjective::Choose { pending: credit.pending }
+        } else {
+            CreditObjective::NoOffers
+        };
+    }
+
+    let target = credit.next_milestone;
+    if equipment_maxed || !target.is_finite() || target <= 0.0 {
+        return CreditObjective::NoOffers;
+    }
+    CreditObjective::Sell {
+        target,
+        remaining: (target - balance).max(0.0),
+        progress: (balance / target).clamp(0.0, 1.0) as f32,
+    }
+}
+
+fn objective_credits(value: f64) -> String {
+    if value > 0.0 && value < 0.01 {
+        return "менее 0,01".into();
+    }
+    if value.abs() >= 1_000_000.0 || !value.is_finite() {
+        return compact_number(value);
+    }
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').replace('.', ",")
+}
+
+// A narrow outline keeps the world visible even against bright terrain.
+fn goal_line(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
+    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(size), color, ui.available_width());
+    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    let painter = ui.painter();
+    for (x, y) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (1., 2.)] {
+        painter.galley_with_override_text_color(rect.min + egui::vec2(x, y), galley.clone(), Color32::from_black_alpha(185));
+    }
+    painter.galley(rect.min, galley, color);
+}
+
+fn goal_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.), egui::Sense::hover());
+    ui.painter().rect_filled(rect.expand(1.), 2., Color32::from_black_alpha(155));
+    ui.painter().rect_filled(rect, 1., Color32::from_white_alpha(65));
+    if progress > 0. {
+        let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * progress.min(1.), rect.height()));
+        ui.painter().rect_filled(fill, 1., color);
+    }
+}
+
+fn player_objective(ui: &mut egui::Ui, game: &Game, rocket: Option<&RocketStatus>, pinned: ResearchPin) {
+    if let Some(goal) = research_objective(game, pinned) {
+        goal_line(ui, "ИССЛЕДОВАНИЕ", 12., MINT);
+        goal_line(ui, &goal.title, 19., Color32::WHITE);
+        goal_line(ui, &goal.effect, 14., Color32::WHITE);
+        ui.add_space(3.);
+        goal_line(ui, &goal.resource, 15., MINT);
+        goal_bar(ui, goal.progress, MINT);
+        goal_line(ui, &goal.detail, 14., Color32::WHITE);
+    } else {
+        goal_line(ui, "Все исследования завершены", 16., MINT);
+    }
+    ui.add_space(12.);
+    let campaign = game.machines.campaign();
+    let equipment_maxed = [
+        campaign.pickaxe, campaign.shovel, campaign.vacuum, campaign.backpack,
+        campaign.drill, campaign.dynamite, campaign.jetpack, campaign.light_cube,
+    ].into_iter().all(|level| level >= 4);
+    let balance = game.machines.credits;
+    let has_offers = rocket.is_some_and(|status| !status.offers.is_empty());
+    match credit_objective(&campaign.credit_progress, balance, has_offers, equipment_maxed) {
+        CreditObjective::Sell { target, remaining, progress } => {
+            goal_line(ui, "СНАРЯЖЕНИЕ", 12., AMBER);
+            goal_line(ui, &format!("Накопите {} кр. для улучшения", objective_credits(target)), 16., Color32::WHITE);
+            goal_bar(ui, progress, AMBER);
+            goal_line(ui, &format!("Продайте ресурсов ещё на {} кр.", objective_credits(remaining)), 14., Color32::WHITE);
+        }
+        CreditObjective::Choose { pending } => {
+            goal_line(ui, &format!("Выберите улучшение  ×{pending}"), 17., AMBER);
+            let ship = if game.machines.cargo_capsule_placement().is_some() { "капсуле" } else { "ракете" };
+            goal_line(ui, &format!("Подойдите к {ship} и нажмите [E]"), 14., Color32::WHITE);
+        }
+        CreditObjective::NoOffers => {}
+    }
+
+}
+
 fn cargo_ship_name(game: &Game) -> &'static str {
     if game.machines.cargo_capsule_placement().is_some() {
         building_name(MachineKind::CargoCapsule)
@@ -930,7 +1125,6 @@ fn rocket_bearing(screen: egui::Rect, camera: &vi_render::Camera, target: glam::
 }
 
 fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
-    use crate::tutorial::Step;
     let step = game.tutorial.step;
     if step == Step::Complete { return; }
     let screen = ctx.content_rect();
@@ -1698,26 +1892,39 @@ pub fn draw(
             });
     }
 
-    egui::Window::new("cargo")
-        .title_bar(false)
-        .resizable(false)
-        .anchor(Align2::RIGHT_TOP, [-10.0, 22.0])
-        .default_width(260.0)
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new(format!("Credits: {}", compact_number(game.machines.credits as f64)))
-                    .strong()
-                    .size(18.0),
-            );
-            ui.separator();
-            if let Some(rocket) = game.machines.rocket() {
-                ui.separator();
-                rocket_panel(ui, cargo_ship_name(game), &rocket, &materials);
-                if rocket.phase == RocketPhase::Loading || rocket.phase == RocketPhase::Closing {
-                    cargo_list(ui, &materials, &game.machines.rocket_contents(), None);
+    if let Some((project, level)) = hud.pinned {
+        let campaign = game.machines.campaign();
+        if campaign.research_level(project) != level || campaign.research_cost(project).is_err() {
+            hud.pinned = None;
+        }
+    }
+    if !show_debug && !game.research_menu_open && !game.rocket_menu_open {
+        let width = (ctx.content_rect().width() * 0.29).clamp(195., 300.);
+        egui::Area::new("player_goals".into())
+            .anchor(Align2::RIGHT_TOP, [-22., 32.])
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 4.;
+                let rocket = game.machines.rocket();
+                if game.tutorial.step == Step::Complete {
+                    player_objective(ui, game, rocket.as_ref(), hud.pinned);
+                    ui.add_space(6.);
                 }
-            }
-        });
+                goal_line(ui, &format!("Баланс  {} кр.", objective_credits(game.machines.credits)), 14., AMBER);
+                if let Some(rocket) = rocket {
+                    if rocket.phase != RocketPhase::Loading {
+                        rocket_panel(ui, cargo_ship_name(game), &rocket, &materials);
+                    }
+                    if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
+                        let contents = game.machines.rocket_contents();
+                        if !contents.is_empty() {
+                            cargo_list(ui, &materials, &contents, None);
+                        }
+                    }
+                }
+            });
+    }
 
     let reveal_time = game.reward_reveal_started.elapsed().as_secs_f32();
     let reveal_index = (reveal_time / 2.5) as usize;
@@ -1755,7 +1962,7 @@ pub fn draw(
                 ui.set_width((ctx.content_rect().width() - 70.0).clamp(245.0, 525.0));
                 egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 165.0).max(100.0))
                     .show(ui, |ui| {
-                        research_tree(ui, game, &materials, &mut actions);
+                        research_tree(ui, game, &materials, &mut hud.pinned, &mut actions);
                         let analyzed = &game.machines.campaign().research.analyzed;
                         let mut candidates: Vec<_> = game.tools.backpack.iter().chain(game.tools.shovel_load.iter())
                             .filter(|&(&id, &count)| count > 0 && id != vi_core::AIR && !materials.is_machine(id)
@@ -2115,6 +2322,41 @@ fn tutorial_skip_button(ctx: &egui::Context) -> bool {
 }
 
 #[cfg(test)]
+mod player_objective_tests {
+    use super::{credit_objective, objective_credits, CreditObjective, CreditProgress};
+
+    #[test]
+    fn sales_objective_uses_current_balance_after_spending() {
+        let credit = CreditProgress { record: 300.0, next_milestone: 400.0, pending: 0 };
+        assert_eq!(
+            credit_objective(&credit, 100.0, false, false),
+            CreditObjective::Sell { target: 400.0, remaining: 300.0, progress: 0.25 }
+        );
+    }
+
+    #[test]
+    fn queued_choices_take_priority_when_offers_are_available() {
+        let credit = CreditProgress { record: 800.0, next_milestone: 1600.0, pending: 3 };
+        assert_eq!(credit_objective(&credit, 100.0, true, false), CreditObjective::Choose { pending: 3 });
+        assert_eq!(credit_objective(&credit, 100.0, false, false), CreditObjective::NoOffers);
+    }
+
+    #[test]
+    fn maxed_equipment_stops_promising_new_choices() {
+        assert_eq!(credit_objective(&CreditProgress::default(), 100.0, false, true), CreditObjective::NoOffers);
+    }
+
+    #[test]
+    fn sub_credit_remainder_stays_visible() {
+        assert_eq!(objective_credits(0.001), "менее 0,01");
+        assert_eq!(objective_credits(0.25), "0,25");
+        assert_eq!(objective_credits(199.75), "199,75");
+        assert_eq!(objective_credits(200.0), "200");
+    }
+
+}
+
+#[cfg(test)]
 mod compact_number_tests {
     use super::{compact_number, compact_text};
 
@@ -2280,5 +2522,94 @@ mod tutorial_skip_tests {
         assert!(!frame(&ctx, 1.0, None, false).0);
         assert!(!frame(&ctx, 3.0, None, true).0);
         assert!(frame(&ctx, 5.1, None, true).0);
+    }
+}
+
+#[cfg(test)]
+mod research_objective_tests {
+    use super::*;
+    use vi_machines::progression::CampaignProgress;
+
+    fn materials() -> MaterialRegistry {
+        MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap()
+    }
+
+    #[test]
+    fn pinned_project_takes_priority_until_its_selected_level_is_finished() {
+        let materials = materials();
+        let mut campaign = CampaignProgress::default();
+        let pinned = Some((ResearchProject::Building(MachineKind::Platform), 0));
+        let platform = research_objective_for(&campaign, &materials, pinned, false, |_| 0).unwrap();
+        assert!(platform.title.contains("Фундамент"));
+
+        campaign.grant(Reward::Building(MachineKind::Platform));
+        let fallback = research_objective_for(&campaign, &materials, pinned, false, |_| 0).unwrap();
+        assert!(fallback.title.contains("Дрон"));
+    }
+
+    #[test]
+    fn starts_with_free_drone_then_recommends_suction() {
+        let materials = materials();
+        let mut campaign = CampaignProgress::default();
+        let drone = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
+        assert!(drone.title.contains("Дрон"));
+        assert_eq!(drone.resource, "Бесплатно");
+        assert!(drone.detail.contains("[E]"));
+        assert_eq!(drone.progress, 1.0);
+        assert!(!drone.effect.is_empty());
+
+        campaign.research.drone = 1;
+        let suction = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
+        assert!(suction.title.contains("Сбор"));
+        assert_eq!(suction.resource, "Реголитовый песок · 0/101 ед. · 1 ед. на анализ");
+    }
+
+    #[test]
+    fn analyzing_the_separate_sample_reveals_purchase_action() {
+        let materials = materials();
+        let mut campaign = CampaignProgress::default();
+        campaign.research.drone = 1;
+        let regolith = materials.id("regolith").unwrap();
+        let analyze = research_objective_for(&campaign, &materials, None, true, |id| {
+            assert_eq!(id, regolith);
+            100
+        }).unwrap();
+        assert!(analyze.detail.contains("Анализ 1 ед."));
+        assert!(analyze.progress < 1.0);
+
+        campaign.research.analyzed.push("regolith".into());
+        let collect = research_objective_for(&campaign, &materials, None, false, |_| 99).unwrap();
+        assert!(collect.detail.contains("Соберите материал"));
+        assert_eq!(collect.resource, "Реголитовый песок · 99/100 ед.");
+        let study = research_objective_for(&campaign, &materials, None, true, |_| 100).unwrap();
+        assert!(study.detail.contains("Нажмите «Изучить»"));
+        assert_eq!(study.progress, 1.0);
+    }
+
+    #[test]
+    fn first_levels_precede_upgrades_and_completed_projects_disappear() {
+        let materials = materials();
+        let mut campaign = CampaignProgress::default();
+        campaign.research.drone = 1;
+        campaign.research.suction = 1;
+        for kind in vi_machines::BUILDING_ORDER {
+            let objective = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
+            assert_eq!(objective.title, format!("Изучить «{}» · ур. 1", building_name(kind)));
+            campaign.grant(Reward::Building(kind));
+        }
+        let storage = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
+        assert!(storage.title.contains("Инвентарь"));
+        campaign.research.storage = 1;
+        let drill = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
+        assert!(drill.title.contains("Бур"));
+        campaign.research.drill = 1;
+        let upgrade = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
+        assert!(upgrade.title.starts_with("Улучшить"));
+
+        campaign.grant_all_upgrades_and_buildings();
+        campaign.research.storage = 4;
+        campaign.research.drill = 4;
+        campaign.research.suction = 4;
+        assert!(research_objective_for(&campaign, &materials, None, false, |_| 0).is_none());
     }
 }
