@@ -234,6 +234,14 @@ impl VoxelWorld {
     /// skipped. Each source voxel yields exactly one loose voxel, so mass is never created.
     pub fn spawn_granular_from_voxels(&mut self, cells: &[(IVec3, Vec3)], max_grains: usize) -> GranularRelease {
         let mut out = GranularRelease::default();
+        let mut source_normals = HashMap::new();
+        for &(cell, velocity) in cells {
+            if source_normals.len() == max_grains { break; }
+            let material = self.materials.get(self.get(cell));
+            if material.state == MaterialState::Solid && self.materials.is_granular(material.fracture_product) {
+                source_normals.entry(cell).or_insert_with(|| self.grain_source_normal(cell, velocity));
+            }
+        }
         // Per material: cell sum, velocity sum, count.
         let mut batches: BTreeMap<MaterialId, (Vec3, Vec3, u32, Vec<IVec3>)> = BTreeMap::new();
         for &(cell, velocity) in cells {
@@ -260,7 +268,8 @@ impl VoxelWorld {
                 // preserving the speed, so the kick per unit mass does not depend on the spread.
                 let speed = velocity.length();
                 let direction = (velocity.normalize_or_zero() + (rand3(cell, 0x5a4d_0001) - Vec3::splat(0.5)) * 0.5).normalize_or_zero();
-                self.launch_grain(cell, product, direction * speed);
+                let source_normal = source_normals.get(&cell).copied().unwrap_or_else(|| velocity.normalize_or_zero());
+                self.launch_grain_with_normal(cell, product, direction * speed, source_normal);
                 out.grains += 1;
             } else {
                 let entry = batches.entry(product).or_insert((Vec3::ZERO, Vec3::ZERO, 0, Vec::new()));
@@ -316,6 +325,40 @@ mod tests {
         let mut restored = CrackField::default();
         restored.import(&saved);
         assert_eq!(restored.export(), saved);
+    }
+
+    #[test]
+    fn fractured_grain_keeps_the_source_normal_across_ticks() {
+        let mut world = small_world(96);
+        let origin = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 20.0)).floor().as_ivec3();
+        let rock = world.materials().require("anorthosite").unwrap();
+        assert!(world.set(origin, rock));
+        assert!(world.set(origin - IVec3::X, rock));
+        let release = world.spawn_granular_from_voxels(&[(origin, Vec3::Z * 2.0)], 1);
+        assert_eq!(release.grains, 1);
+        assert!(world.set(origin - IVec3::X, AIR));
+        for _ in 0..3 {
+            world.advance_flights();
+            world.step_debris(1.0 / 30.0);
+            assert_eq!(world.flights().len(), 1);
+            assert_eq!(world.flights()[0].source_normal, Vec3::X);
+        }
+    }
+
+    #[test]
+    fn adjacent_fracture_normals_come_from_the_intact_surface() {
+        let mut world = small_world(96);
+        let left = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 20.0)).floor().as_ivec3();
+        let right = left + IVec3::X;
+        let rock = world.materials().require("anorthosite").unwrap();
+        for cell in [left, right] {
+            assert!(world.set(cell, rock));
+        }
+        let release = world.spawn_granular_from_voxels(&[(left, Vec3::Z * 2.0), (right, Vec3::Z * 2.0)], 2);
+        assert_eq!(release.grains, 2);
+        world.step_debris(1.0 / 30.0);
+        let normals = world.flights().iter().map(|f| f.source_normal).collect::<Vec<_>>();
+        assert_eq!(normals, [Vec3::NEG_X, Vec3::X]);
     }
 
     #[test]

@@ -506,8 +506,14 @@ struct GpuFlight {
     radius: f32,
     /// Vertex count of this size batch, also the stride between Samples phases.
     vertices: u32,
-    _pad: f32,
+    /// Three signed normalized bytes and the flight tag in the high byte.
+    normal_and_tag: u32,
     duration: f32,
+}
+
+fn flight_normal_and_tag(normal: Vec3, tag: u8) -> u32 {
+    let [x, y, z] = normal.to_array().map(|n| (n.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
+    u32::from_le_bytes([x, y, z, tag])
 }
 
 /// Six directions, one quad per column of the discrete sphere's bounding grid.
@@ -3388,7 +3394,8 @@ impl VoxelRenderer {
         }
         let instances: Vec<GpuFlight> = selected.into_iter().map(|f| GpuFlight {
             from: f.from.to_array(), material: f.material as u32, to: f.to.to_array(),
-            age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius), _pad: f.tag as f32, duration: f.duration.max(1) as f32,
+            age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius),
+            normal_and_tag: flight_normal_and_tag(f.source_normal, f.tag), duration: f.duration.max(1) as f32,
         }).collect();
         if bytemuck::cast_slice::<_, u8>(&instances) != bytemuck::cast_slice::<_, u8>(&self.drawn_flights) {
             if !instances.is_empty() {
@@ -6508,7 +6515,86 @@ mod tests {
 
     fn flight(radius: f32) -> Flight {
         Flight { from: Vec3::ZERO, to: Vec3::ZERO, material: 1, age: 0,
-            duration: 1, hides_destination: false, tag: 0, radius }
+            duration: 1, hides_destination: false, tag: 0, radius, source_normal: Vec3::ZERO }
+    }
+
+    #[test]
+    fn flight_normal_packing_preserves_sign_and_tag_without_changing_stride() {
+        let packed = flight_normal_and_tag(Vec3::new(-1.0, 0.0, 0.5), 2);
+        assert_eq!(packed.to_le_bytes(), [129, 0, 64, 2]);
+        assert_eq!(flight_normal_and_tag(Vec3::ZERO, 2), 2 << 24);
+        assert_eq!(std::mem::size_of::<GpuFlight>(), 48);
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; compares GPU particle pass with and without source normals"]
+    fn flying_particle_source_normal_and_gpu_cost() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let material = world.materials().require("regolith").unwrap();
+        let eye = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0);
+        let mut camera = Camera { position: eye, forward: Vec3::Z, up: Vec3::Y, fov_y: 60f32.to_radians() };
+        let size = (960, 540);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("particle source normal benchmark"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, texture.format(), &world, gpu.pipeline_cache.clone());
+        renderer.progressive = 1;
+        renderer.dust = false;
+        renderer.normals.set_settings(crate::voxel_normals::NormalSettings { strength: 1.0, filter_radius: 1, interpolation: true });
+        renderer.set_profiling(true);
+        renderer.blocking_timer_readback = true;
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: -Vec3::Z,
+            sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Y, earth_radius: 0.02,
+            earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
+            time: 0.0, tick_alpha: 0.5 };
+        let draw = |renderer: &mut VoxelRenderer, camera: &Camera| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let times = renderer.read_pass_times(&gpu.device).unwrap();
+            (times.particles, times.frame)
+        };
+        let particle = |offset: Vec3, source_normal| {
+            let from = eye + offset;
+            Flight { from, to: from + Vec3::X, material, source_normal, ..flight(0.0) }
+        };
+        renderer.wait_for_active_pipelines(&gpu.device);
+        for has_normal in [false, true, true, false] {
+            let source_normal = if has_normal { Vec3::X } else { Vec3::ZERO };
+            world.set_flights((-9..9).flat_map(|y| (-16..16).map(move |x|
+                particle(Vec3::new(x as f32 * 1.25, y as f32 * 1.25, 20.0), source_normal))).collect());
+            renderer.sync(&gpu.device, &gpu.queue, &mut world);
+            let (mut gpu_ms, mut frame_ms): (Vec<_>, Vec<_>) =
+                (0..80).map(|_| draw(&mut renderer, &camera)).skip(16).unzip();
+            assert_eq!(renderer.opaque_particles(), 576);
+            gpu_ms.sort_by(f32::total_cmp);
+            frame_ms.sort_by(f32::total_cmp);
+            println!("576 visible grains, 960x540, source_normal={has_normal}, GPU particle p50 {:.3} ms p95 {:.3} ms, GPU frame p50 {:.3} ms p95 {:.3} ms",
+                gpu_ms[32], gpu_ms[60], frame_ms[32], frame_ms[60]);
+        }
+
+        renderer.normals_debug = true;
+        renderer.wait_for_active_pipelines(&gpu.device);
+        let mut sample = particle(Vec3::new(-1.0, -0.5, 6.0), Vec3::X);
+        for height in [0.0, 5.0] {
+            sample.from.y = eye.y - 0.5 + height;
+            sample.to.y = sample.from.y;
+            camera.position = eye + Vec3::Y * height;
+            world.set_flights(vec![sample]);
+            renderer.sync(&gpu.device, &gpu.queue, &mut world);
+            draw(&mut renderer, &camera);
+            let rgba = crate::read_texture_rgba8(&gpu, &texture).unwrap();
+            let center = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
+            let [r, g, b, _] = rgba[center..center + 4].try_into().unwrap();
+            assert!(r > 250 && (180..=195).contains(&g) && (180..=195).contains(&b), "launch normal at height {height}: {r}, {g}, {b}");
+        }
     }
     #[test]
     #[ignore = "requires Vulkan; compares particle overdraw orders with unchanged visible geometry"]
@@ -6537,7 +6623,7 @@ mod tests {
         for reverse in [true,false] {
             let mut flights:Vec<_>=(0..256).map(|i| {
                 let from=eye+Vec3::new(-0.5,-0.5,2.0+i as f32/256.0);
-                Flight {from,to:from,material,age:0,duration:1,hides_destination:false,tag:0,radius:0.0}
+                Flight {from,to:from,material,age:0,duration:1,hides_destination:false,tag:0,radius:0.0,source_normal:Vec3::ZERO}
             }).collect();
             if reverse {flights.reverse();}
             world.set_flights(flights);

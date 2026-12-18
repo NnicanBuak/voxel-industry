@@ -30,6 +30,11 @@ pub fn fracture(world: &mut VoxelWorld, p: IVec3) -> bool {
 /// Fractures one rock voxel and transfers the kick to its real loose material.
 /// Velocity is in m/s; mass moves from the grid to debris exactly once.
 pub fn fracture_with_impulse(world: &mut VoxelWorld, p: IVec3, velocity_m_s: Vec3) -> bool {
+    let source_normal = world.grain_source_normal(p, velocity_m_s);
+    fracture_with_normal(world, p, velocity_m_s, source_normal)
+}
+
+pub(crate) fn fracture_with_normal(world: &mut VoxelWorld, p: IVec3, velocity_m_s: Vec3, source_normal: Vec3) -> bool {
     let material = world.materials().get(world.get(p));
     if material.state != MaterialState::Solid {
         return false;
@@ -46,7 +51,7 @@ pub fn fracture_with_impulse(world: &mut VoxelWorld, p: IVec3, velocity_m_s: Vec
     let speed = velocity_m_s.length();
     let direction = (velocity_m_s.normalize_or_zero() + (rand3(p, 0xc41f_1200) - Vec3::splat(0.5)) * 0.5)
         .normalize_or_zero();
-    world.launch_grain(p, product, direction * speed);
+    world.launch_grain_with_normal(p, product, direction * speed, source_normal);
     true
 }
 
@@ -88,6 +93,7 @@ impl Miner {
         self.work += self.power * dt;
         let depth = ((self.work / disk.len().max(1) as f32).ceil() as i32 + 1).clamp(1, 1000);
         let mut found = false;
+        let source_normal = normal.as_vec3().normalize_or(velocity_m_s.normalize_or_zero());
         for layer in 0..depth {
             for (index, &(_, x, y)) in disk.iter().enumerate() {
                 if blocked[index] { continue; }
@@ -102,7 +108,7 @@ impl Miner {
                 found = true;
                 let hardness = material.hardness.max(0.05);
                 if self.work < hardness { blocked[index] = true; continue; }
-                if fracture_with_impulse(world, p, velocity_m_s) {
+                if fracture_with_normal(world, p, velocity_m_s, source_normal) {
                     self.work -= hardness;
                     outcome.broken += 1;
                 }
@@ -117,7 +123,7 @@ impl Miner {
     /// Every broken voxel becomes physical debris with the supplied chip velocity in m/s.
     pub fn mine(&mut self, world: &mut VoxelWorld, target: IVec3, radius: i32, dt: f32, velocity_m_s: Vec3) -> MineOutcome {
         let mut outcome = MineOutcome::default();
-        let mut candidates: Vec<(i32, IVec3, f32)> = Vec::new();
+        let mut candidates: Vec<(i32, IVec3, f32, Vec3)> = Vec::new();
         for z in -radius..=radius {
             for y in -radius..=radius {
                 for x in -radius..=radius {
@@ -135,7 +141,8 @@ impl Miner {
                         outcome.too_hard = true;
                         continue;
                     }
-                    candidates.push((d2, p, material.hardness.max(0.05)));
+                    let source_normal = world.grain_source_normal(p, velocity_m_s);
+                    candidates.push((d2, p, material.hardness.max(0.05), source_normal));
                 }
             }
         }
@@ -145,11 +152,11 @@ impl Miner {
         }
         candidates.sort_by_key(|c| c.0);
         self.work += self.power * dt;
-        for (_, p, hardness) in candidates {
+        for (_, p, hardness, source_normal) in candidates {
             if self.work < hardness {
                 break;
             }
-            if fracture_with_impulse(world, p, velocity_m_s) {
+            if fracture_with_normal(world, p, velocity_m_s, source_normal) {
                 self.work -= hardness;
                 outcome.broken += 1;
             }
@@ -352,6 +359,13 @@ fn explode_impl(world: &mut VoxelWorld, center: IVec3, radius: f32, max_hardness
     };
     let throwable = cells.iter().filter(|(cell, frac, _)| *frac >= THROW_FRACTION && product_of(world, *cell).1 != AIR).count();
     let stride = throwable.div_ceil(MAX_THROWN).max(1);
+    // Sample all selected launch normals before edits open any new faces in the crater.
+    let source_up = world.up_at(origin);
+    let source_normals = cells.iter()
+        .filter(|(cell, frac, _)| *frac >= THROW_FRACTION && product_of(world, *cell).1 != AIR)
+        .step_by(stride)
+        .map(|(cell, _, dir)| (*cell, world.grain_source_normal(*cell, *dir + source_up * 0.5)))
+        .collect::<HashMap<_, _>>();
     let mut debris: Vec<(IVec3, MaterialId, Vec3)> = Vec::new();
     let mut broken = 0;
     let mut candidate = 0;
@@ -389,7 +403,8 @@ fn explode_impl(world: &mut VoxelWorld, center: IVec3, radius: f32, max_hardness
     for (i, (cell, m, dir)) in debris.into_iter().enumerate() {
         let rnd = rand3(center, 0xe1ec_7a00 ^ i as u32);
         let velocity = (dir + up * 0.5).normalize() * speed * (0.5 + 0.9 * rnd.x);
-        world.launch_grain(cell, m, velocity);
+        let normal = source_normals.get(&cell).copied().unwrap_or_else(|| velocity.normalize_or_zero());
+        world.launch_grain_with_normal(cell, m, velocity, normal);
     }
     broken
 }
@@ -407,6 +422,7 @@ mod tests {
         let rock = world.materials().require("anorthosite").unwrap();
         let rubble = world.materials().get(rock).fracture_product;
         world.set(target, rock);
+        world.set(target - IVec3::Y, rock);
         let mut miner = Miner::new(100.0, 7.0);
         let out = miner.mine(&mut world, target, 0, 1.0, Vec3::X * 3.5);
         assert_eq!(out.broken, 1);
@@ -418,6 +434,7 @@ mod tests {
         assert!((energy - 0.5 * mass * 3.5f64.powi(2)).abs() < 1e-5);
         assert!((momentum - mass * 3.5).abs() < 1e-5);
         world.step_debris(1.0 / 30.0);
+        assert_eq!(world.flights()[0].source_normal, Vec3::Y);
         let caught = world.catch_grains_with_positions(target.as_vec3(), 20.0);
         assert_eq!(caught.len(), 1);
         assert_eq!(caught[0].1, rubble);

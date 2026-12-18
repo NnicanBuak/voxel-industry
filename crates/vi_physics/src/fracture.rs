@@ -516,7 +516,8 @@ fn break_fragment(world: &mut VoxelWorld, index: usize, event: &ImpactEvent, cru
         let velocity = fragment.velocity * voxel_m + (out_dir + (rand3(shape.cell(i), seed) - Vec3::splat(0.5)) * 0.6).normalize_or(out_dir) * event.chip_speed_m_s * 0.5;
         out.sand_kg += world.voxel_kg(m);
         if world.materials().is_granular(product) {
-            world.launch_grain(world_pos.floor().as_ivec3(), product, velocity);
+            let normal = (fragment.rotation * shape.source_normal(i)).normalize_or(out_dir);
+            world.launch_grain_with_normal(world_pos.floor().as_ivec3(), product, velocity, normal);
             sand_cells += 1;
         }
     }

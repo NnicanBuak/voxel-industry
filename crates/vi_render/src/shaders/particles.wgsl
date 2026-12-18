@@ -10,7 +10,7 @@ struct Flight {
     age: f32,
     radius: f32,
     vertices: u32,
-    pad1: f32,
+    normal_and_tag: u32,
     duration: f32,
 };
 
@@ -26,6 +26,7 @@ struct ParticleOut {
     @location(4) @interpolate(flat) center: vec3f,
     @location(5) bary: vec3f,
     @location(6) @interpolate(flat) radius: f32,
+    @location(7) @interpolate(flat) source_normal: vec3f,
 };
 
 const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
@@ -34,9 +35,10 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     let fl = flights[ii];
     let t = clamp((fl.age + frame.anim.x) / fl.duration, 0.0, 1.0);
     // Receiver flights accelerate toward the mouth, as do the vortex influences.
-    let p = select(t, t * t, fl.pad1 == 2.0);
+    let receiver = fl.normal_and_tag >> 24u == 2u;
+    let p = select(t, t * t, receiver);
     var origin = mix(fl.start, fl.to, p);
-    if (fl.pad1 == 2.0) {
+    if (receiver) {
         let path = fl.to - fl.start;
         let distance = length(path);
         if (distance > 0.01) {
@@ -110,6 +112,7 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     o.material = fl.material;
     o.center = center;
     o.radius = fl.radius;
+    o.source_normal = unpack4x8snorm(fl.normal_and_tag).xyz;
     o.bary = triangle_bary(vi);
     return o;
 }
@@ -146,6 +149,13 @@ fn particle_surface(in: ParticleOut) -> ParticleSurface {
     return surface;
 }
 
+fn particle_shading_normal(in: ParticleOut, geometric: vec3f, natural: bool) -> vec3f {
+    if (in.radius != 0.0 || !normals_enabled() || exact_voxels()) { return geometric; }
+    if (dot(in.source_normal, in.source_normal) > 0.0) { return normalize(in.source_normal); }
+    if (natural) { return local_surface_normal(in.center, geometric); }
+    return geometric;
+}
+
 @fragment
 fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
     if (normals_debug()) {
@@ -157,8 +167,7 @@ fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
     let mat = materials[in.material];
     var out: ParticleColor;
     let ao = 0.85;
-    var ns = surface.normal;
-    if (mat.w < -0.5 && in.radius == 0.0) { ns = local_surface_normal(in.center,surface.normal); }
+    let ns = particle_shading_normal(in, surface.normal, mat.w < -0.5);
     let visible = select(0.0,1.0,dot(surface.normal,frame.sun_dir.xyz)>0.0);
     out.color = vec4f(mat.rgb * lighting(surface.world, ns, visible, ao), 1.0);
     return out;
@@ -182,13 +191,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     // Smooth mode has no ambient occlusion, like the smoothed ground the grains land on.
     var ao = 1.0;
     if (true) { ao = 0.85 * wide_ao(in.center, up, footprint); }
-    // Grains take the smooth normal of the ground around them, like static natural voxels;
-    // away from solid mass that is the radial up vector.
-    var ns = surface.normal;
-    if (natural && in.radius == 0.0) {
-        let sn = local_surface_normal(in.center, surface.normal);
-        ns = sn;
-    }
+    let ns = particle_shading_normal(in, surface.normal, natural);
 
     if (normals_debug()) {
         var out: SurfaceShade; out.color = normal_color(ns); out.normal = ns; out.ao = 1.0;

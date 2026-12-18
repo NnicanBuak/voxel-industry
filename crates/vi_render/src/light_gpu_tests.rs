@@ -49,6 +49,18 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                     if (gid.x >= arrayLength(&queries)) { return; }
                     let p = queries[gid.x].xyz;
                     let up = vec3f(0.0, 1.0, 0.0);
+                    if (queries[gid.x].w == -8.0) {
+                        let field = light_channels(p, up, 0.0).artificial;
+                        let emission = ore_emission(ORE_LIGHT_COLOR);
+                        answers[gid.x] = vec4f(ORE_LIGHT_COLOR * field + emission, emission.b);
+                        return;
+                    }
+                    if (queries[gid.x].w == -9.0) {
+                        let raw = light_levels(p).x;
+                        let sky = surface_sky_level(p, raw);
+                        answers[gid.x] = vec4f(sky, gi_sky_visibility(p), raw, 0.0);
+                        return;
+                    }
                     if (queries[gid.x].w > 6.5) {
                         answers[gid.x] = vec4f(select(0.0, 1.0, surface_reaches_sky(vec3i(floor(p)))), light_levels(p).x, coarse_sky_level(p), f32(world_size()));
                         return;
@@ -633,6 +645,20 @@ fn cavity_scene(gpu: &crate::Gpu, roof: f32) -> (VoxelRenderer, FrameUniforms, V
     (renderer, frame, cavity, sky_point)
 }
 
+/// Worst case for a continuous ore wall: every interpolated sample has maximum glow.
+#[test]
+#[ignore = "requires native GPU"]
+fn dense_ore_keeps_headroom_for_surface_lighting() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let (renderer, mut frame, cavity, _) = cavity_scene(&gpu, 40.0);
+    frame.light_params = [0.0, 1.0, 1.0, 0.0];
+    let samples = vec![(15 << 8) as f32; LIGHT_WINDOW.pow(3) as usize + FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&samples));
+    let [r, g, b, emission] = run_probe(&gpu, &renderer, &frame, &[cavity.extend(-8.0).to_array()])[0];
+    println!("dense ore RGB {r} {g} {b}, blue emission {emission}");
+    assert!(b > r && r > g && emission > 0.04 && b > emission + 0.03 && b < 0.25);
+}
+
 /// A far cave under a thin roof (inside one 32-voxel far-cascade cell with open sky) stays dark when
 /// its light settles: settled and pending light give the same, dark, sky visibility.
 #[test]
@@ -782,6 +808,21 @@ fn sky_visibility_of_open_ground_ignores_light_settle_state() {
     let max_diff = settled.iter().zip(&pending).map(|(s, p)| (s[3] - p[3]).abs()).fold(0.0, f32::max);
     println!("cave mean {cave_mean} sky visibility mean settled {} pending {} max diff {}", mean(&settled), mean(&pending), max_diff);
     assert!(max_diff < 0.05, "pending light changes open-ground sky visibility by {max_diff}");
+
+    // Moving the window can invalidate the entire fine sample while its coarse replacement
+    // still reports sky from outside the roof. Test this with a deliberately bright cascade.
+    let fine = vec![vi_world::light::UNKNOWN_SAMPLE as f32; LIGHT_WINDOW.pow(3) as usize];
+    let coarse = vec![15.0f32; FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&fine));
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_FAR_BASE_VEC4 * 16, bytemuck::cast_slice(&coarse));
+    for query in &mut points { query[3] = -9.0; }
+    let shifted = run_probe(&gpu, &renderer, &frame, &points);
+    for v in &shifted[open_points..] {
+        assert!(v[2] > 0.95 && v[0] < 0.01 && v[1] < 0.01, "coarse sky leaked into an unclassified cave: {v:?}");
+    }
+    for v in &shifted[..open_points] {
+        assert!(v[0] > 0.95 && v[1] > 0.95, "shifting the window darkened open sky: {v:?}");
+    }
 }
 
 /// Mean neighbour-to-neighbour jump of the sun gate (`sun_sky_access`) along a dense grid of ground

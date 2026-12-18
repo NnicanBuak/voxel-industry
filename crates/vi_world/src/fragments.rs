@@ -112,6 +112,14 @@ impl FragmentShape {
         cell_of(self.size, index)
     }
 
+    /// Local outward direction of a voxel before the fragment breaks up.
+    pub fn source_normal(&self, index: usize) -> Vec3 {
+        let cell = self.cell(index);
+        let solid = |p| self.get(p) != AIR;
+        let gradient = BOND_AXES.map(|axis| (solid(cell - axis) as i32 - solid(cell + axis) as i32) as f32);
+        Vec3::from_array(gradient).normalize_or_zero()
+    }
+
     /// Material at local cell `p`; outside the grid is air.
     pub fn get(&self, p: IVec3) -> MaterialId {
         self.index(p).map_or(AIR, |i| self.cells[i])
@@ -313,7 +321,7 @@ impl VoxelWorld {
             if self.in_bounds(cell) && self.get(cell) == AIR && !placed.iter().any(|&(c, _)| c == cell) && self.set(cell, m) {
                 placed.push((cell, i));
             } else {
-                displaced.push((cell, self.materials.get(m).fracture_product));
+                displaced.push((cell, i, self.materials.get(m).fracture_product));
             }
         }
         let baked: std::collections::HashMap<IVec3, usize> = placed.iter().copied().collect();
@@ -331,10 +339,10 @@ impl VoxelWorld {
                 }
             }
         }
-        for (cell, product) in displaced {
+        for (cell, i, product) in displaced {
             if self.materials.is_granular(product) {
                 // A grain dropped into an occupied cell lands at once and settles beside it.
-                self.launch_grain(cell, product, Vec3::ZERO);
+                self.launch_grain_with_normal(cell, product, Vec3::ZERO, fragment.rotation * shape.source_normal(i));
             } else {
                 // No loose product: keep the mass as a one-voxel rock.
                 log::warn!("bake_fragment: material without loose product dropped at {cell}");

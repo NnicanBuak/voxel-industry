@@ -219,7 +219,7 @@ impl VoxelWorld {
             }
             let r = ball.radius();
             self.flights.push(Flight { from: before - Vec3::splat(r), to: ball.pos - Vec3::splat(r),
-                material: ball.material, age: 0, duration: 1, hides_destination: false, tag: 0, radius: r });
+                material: ball.material, age: 0, duration: 1, hides_destination: false, tag: 0, radius: r, source_normal: Vec3::ZERO });
             self.flights_version += 1;
             self.sand_balls.push(ball);
         }
@@ -234,7 +234,7 @@ impl VoxelWorld {
             let corner = pos - Vec3::splat(0.5);
             (corner, corner + velocity * dt, pos, velocity)
         }).collect();
-        self.record_flights(fragments.iter().map(|(from, to, _, _)| (*from, *to, ball.material)));
+        self.record_flights(fragments.iter().map(|(from, to, _, _)| (*from, *to, ball.material, Vec3::ZERO)));
         let grains: Vec<_> = fragments.into_iter().map(|(_, _, pos, velocity)| (pos, velocity, ball.material)).collect();
         self.import_grains(&grains);
     }

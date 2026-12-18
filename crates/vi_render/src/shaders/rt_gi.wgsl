@@ -96,7 +96,7 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
     let cell = h.cell;
     let axis = h.axis;
     let mat = h.mat;
-    if (!found) { return sky(rd) * 0.12 * sky_miss_scale(ro); }
+    if (!found) { return sky(rd) * 0.12 * gi_sky_visibility(ro); }
     let q = ro + rd * t;
     var n = normalize(q-frame.world.xyz);
     if (axis>=0) { n=vec3f(axis_vec(axis))*select(1.0,-1.0,rd[axis]>0.0); }

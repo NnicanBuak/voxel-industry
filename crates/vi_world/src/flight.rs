@@ -32,6 +32,8 @@ pub struct Flight {
     pub tag: u8,
     /// Zero for a voxel cube; positive radius for a coherent voxel-surfaced sand ball, voxels.
     pub radius: f32,
+    /// Outward normal at the grain's source, or zero when it has no source surface.
+    pub source_normal: Vec3,
 }
 
 /// Cosmetic cubes of matter being pulled into a hand tool.
@@ -80,6 +82,7 @@ impl VoxelWorld {
             hides_destination: false,
             tag: 0,
             radius: 0.0,
+            source_normal: Vec3::ZERO,
         });
         self.flights_version += 1;
     }
@@ -95,6 +98,7 @@ impl VoxelWorld {
             hides_destination: false,
             tag: FLIGHT_TAG_INTAKE,
             radius: 0.0,
+            source_normal: Vec3::ZERO,
         });
         self.flights_version += 1;
     }
@@ -111,6 +115,7 @@ impl VoxelWorld {
             hides_destination: true,
             tag: 0,
             radius: 0.0,
+            source_normal: Vec3::ZERO,
         });
         self.flights_version += 1;
     }
@@ -126,6 +131,7 @@ impl VoxelWorld {
             hides_destination: false,
             tag: 0,
             radius: 0.0,
+            source_normal: Vec3::ZERO,
         });
         self.flights_version += 1;
     }
@@ -167,6 +173,7 @@ impl VoxelWorld {
                 hides_destination: true,
                 tag: 0,
                 radius: 0.0,
+                source_normal: Vec3::ZERO,
             });
         }
         if self.flights.len() != before {
@@ -175,10 +182,10 @@ impl VoxelWorld {
     }
 
     /// Records the motion of airborne matter over this tick as one-tick flights.
-    pub(crate) fn record_flights(&mut self, flights: impl Iterator<Item = (Vec3, Vec3, MaterialId)>) {
+    pub(crate) fn record_flights(&mut self, flights: impl Iterator<Item = (Vec3, Vec3, MaterialId, Vec3)>) {
         let before = self.flights.len();
-        for (from, to, material) in flights {
-            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false, tag: 0, radius: 0.0 });
+        for (from, to, material, source_normal) in flights {
+            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false, tag: 0, radius: 0.0, source_normal });
         }
         if self.flights.len() != before {
             self.flights_version += 1;

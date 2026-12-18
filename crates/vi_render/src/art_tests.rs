@@ -135,7 +135,7 @@ fn lamps_and_ore_are_saturated() {
     let src = common();
     let lamp = vec3(&src, "LAMP_COLOR");
     assert!(lamp[0] > 1.5 * lamp[2] && lamp[0] > lamp[1], "lamp is orange: {lamp:?}");
-    assert!(number(&src, "EMISSIVE_SATURATION") > 1.0 && number(&src, "ORE_EMISSION") > 0.35);
+    assert!(number(&src, "EMISSIVE_SATURATION") > 1.0);
 }
 
 #[test]

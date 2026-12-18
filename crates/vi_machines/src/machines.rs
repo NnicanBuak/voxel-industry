@@ -10,7 +10,7 @@ use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_moon::{Cargo, MassProfile};
 use vi_world::VoxelWorld;
 
-use crate::mining::fracture_with_impulse;
+use crate::mining::fracture_with_normal;
 use crate::placement::{dominant_axis, ray_box_entry, PortPose};
 use crate::progression::{CampaignProgress, ProgressionConfig};
 
@@ -3659,8 +3659,9 @@ fn drill_dig(
                 }
                 MaterialState::Solid if has_room && *work >= material.hardness => {
                     *work -= material.hardness;
-                    let velocity = bore.transform.rotation * Vec3::Y * DRILL_CHIP_SPEED_M_S;
-                    fracture_with_impulse(world, c, velocity);
+                    let source_normal = bore.transform.rotation * Vec3::Y;
+                    let velocity = source_normal * DRILL_CHIP_SPEED_M_S;
+                    fracture_with_normal(world, c, velocity, source_normal);
                     thrown += 1;
                     // Don't stamp casing over chips or advance past their pickup layer.
                     left = true;

@@ -241,8 +241,9 @@ const CAVE_LIFT_COLOR: vec3f = vec3f(1.0, 1.0, 1.1);
 // Glowing ore: saturation boost of its colour, gain of the light it casts through the field,
 // and radiance of the voxel itself as a multiple of the boosted colour (feeds bloom).
 const EMISSIVE_SATURATION: f32 = 1.6;
-const ORE_FIELD_GAIN: f32 = 2.2;
-const ORE_EMISSION: f32 = 1.4;
+// In a dense deposit the same face receives maximum field light and emits.
+const ORE_FIELD_GAIN: f32 = 0.18;
+const ORE_EMISSION: f32 = 0.16;
 // Fog tint multiplies the user's fog colour: rose towards the sun, violet-teal away from it.
 const FOG_SUNWARD_TINT: vec3f = vec3f(1.40, 0.86, 0.74);
 const FOG_ANTISUN_TINT: vec3f = vec3f(0.66, 0.88, 1.26);
@@ -2043,8 +2044,9 @@ fn surface_reaches_sky(start: vec3i) -> bool { return surface_sky_probe(start) =
 // A shade can ask for both direct and ambient sky at the same air voxel.
 var<private> sky_probe_cell: vec3i = vec3i(-1);
 var<private> sky_probe_open: bool = false;
+var<private> sky_probe_fine_only: bool = false;
 fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
-    if (sky >= 0.9 || (frame.light_origin.w >= 0 && frame.light_far.w >= 0)) { return sky; }
+    if (frame.light_origin.w > 0 && frame.light_far.w > 0) { return sky; }
     // A surface hit lies on a voxel face: floor(p) alone flips between the solid voxel and the air
     // above it from pixel to pixel. Lift by 3/4 voxel along the radial up so the probe starts in air
     // above a top face and still inside rock under a ceiling.
@@ -2053,11 +2055,20 @@ fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
     let cell = vec3i(floor(lifted));
     if (any(cell != sky_probe_cell)) {
         sky_probe_cell = cell;
-        // Proven open sky wins. An inconclusive probe (step budget, coarse proxy) is open only where
-        // the fine window holds no finished light: where it does, a cave must keep its dark level.
         let proof = surface_sky_probe(cell);
+        // Keep the open-ground fallback around the procedural silhouette. Deep underground an
+        // inconclusive probe gives no evidence of daylight, and a coarse cell may straddle a roof.
+        sky_probe_open = proof == 1u;
+        sky_probe_fine_only = false;
+        if (proof != 1u && world_size() > 0) {
+            let depth = surface_height(radial) - length(radial);
+            sky_probe_open = proof == 2u && depth <= 1.0;
+            sky_probe_fine_only = proof == 0u || depth > 1.0;
+        }
+    }
+    if (sky_probe_fine_only) {
         let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
-        sky_probe_open = proof == 1u || (proof == 2u && fine.weight < 1.0);
+        return fine.levels.x * fine.weight;
     }
     return select(sky, 1.0, sky_probe_open);
 }
@@ -2098,6 +2109,16 @@ fn glow_curve(level: f32) -> f32 {
 // limit): sealed space gets none, so a large cave never shows "sky" through a short trace.
 fn sky_miss_scale(p: vec3f) -> f32 {
     return light_curve(light_levels(p).x);
+}
+
+// Indirect rays stop at a range or step limit as well as at the edge of the world. The
+// coarse light window can mix open sky through a cave roof, so only use its sky when
+// geometry confirms access. The fine field still transmits light from nearby openings.
+fn gi_sky_visibility(p: vec3f) -> f32 {
+    let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
+    if (fine.weight >= 1.0) { return light_curve(fine.levels.x); }
+    if (surface_reaches_sky(vec3i(floor(p)))) { return 1.0; }
+    return light_curve(fine.levels.x * fine.weight);
 }
 
 // Block light (0..1) of `p` corrected for the exact flashlight position (High). The grid flood puts

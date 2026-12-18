@@ -57,6 +57,8 @@ const CARGO_CELL_SHIFT: i32 = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Grain {
+    /// Render metadata. Physics and save data do not depend on shading normals.
+    pub(crate) source_normal: Vec3,
     /// World voxel coordinates of the grain's centre.
     pos: Vec3,
     /// Voxels per second.
@@ -215,9 +217,23 @@ impl VoxelWorld {
     /// Throws a grain of granular `material` from `cell` at `velocity` m/s (relative to the
     /// ground). The caller has already emptied the cell, so the grain's mass is cargo.
     pub fn launch_grain(&mut self, cell: IVec3, material: MaterialId, velocity: Vec3) {
+        self.launch_grain_with_normal(cell, material, velocity, Vec3::ZERO);
+    }
+
+    /// Shade the grain with a world-space normal sampled before its source was removed.
+    pub fn launch_grain_with_normal(&mut self, cell: IVec3, material: MaterialId, velocity: Vec3, source_normal: Vec3) {
         let voxel_m = self.body.voxel_m();
-        self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
+        self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0, source_normal });
         self.debris_stats.flying = self.grain_count();
+    }
+
+    /// Estimate the outward normal from the solid-to-air boundary around a source voxel.
+    /// Use the caller's outward direction if no boundary is resolved.
+    pub fn grain_source_normal(&self, cell: IVec3, fallback: Vec3) -> Vec3 {
+        let gradient = [IVec3::X, IVec3::Y, IVec3::Z].map(|axis| {
+            ((self.get(cell - axis) != AIR) as i32 - (self.get(cell + axis) != AIR) as i32) as f32
+        });
+        Vec3::from_array(gradient).normalize_or(fallback.normalize_or_zero())
     }
 
     /// Launches grains from distinct empty cells, skipping cells occupied by matter already
@@ -231,7 +247,7 @@ impl VoxelWorld {
                 continue;
             }
             let voxel_m = self.body.voxel_m();
-            self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
+            self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0, source_normal: Vec3::ZERO });
             launched.push(true);
         }
         self.debris_stats.flying = self.grain_count();
@@ -246,7 +262,7 @@ impl VoxelWorld {
         for (cell, material, velocity) in grains {
             if launched == limit { break; }
             if !self.in_bounds(cell) || self.get(cell) != AIR || !occupied.insert(cell) { continue; }
-            self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
+            self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0, source_normal: Vec3::ZERO });
             launched += 1;
         }
         self.debris_stats.flying = self.grain_count();
@@ -431,11 +447,11 @@ impl VoxelWorld {
                 Fate::SuitHit(energy) => {
                     // A shower of tiny grains must not become one explosion-sized sound.
                     impact_energy = impact_energy.max(energy);
-                    trail.push((before, grain.pos, grain.material));
+                    trail.push((before, grain.pos, grain.material, grain.source_normal));
                     flying.push(grain);
                 }
                 Fate::Flying => {
-                    trail.push((before, grain.pos, grain.material));
+                    trail.push((before, grain.pos, grain.material, grain.source_normal));
                     flying.push(grain);
                 }
                 // A waiting grain retries only every few ticks: the search is the costly part,
@@ -472,7 +488,7 @@ impl VoxelWorld {
         self.debris_stats = stats;
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
-        self.record_flights(trail.into_iter().map(|(from, to, m)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m)));
+        self.record_flights(trail.into_iter().map(|(from, to, m, normal)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m, normal)));
         self.step_sand_balls(dt, ball_player, ball_obstacles, buildings);
         self.debris_stats.flying = self.grain_count();
         impact_energy
@@ -491,7 +507,7 @@ impl VoxelWorld {
 
     /// Puts saved grains back in flight; see [`Self::export_grains`].
     pub fn import_grains(&mut self, grains: &[(Vec3, Vec3, MaterialId)]) {
-        self.grains.extend(grains.iter().map(|&(pos, vel, material)| Grain { pos, vel, material, waited: 0 }));
+        self.grains.extend(grains.iter().map(|&(pos, vel, material)| Grain { pos, vel, material, waited: 0, source_normal: Vec3::ZERO }));
         self.debris_stats.flying = self.grain_count();
     }
 
@@ -783,6 +799,28 @@ mod tests {
 
     fn voxel_m() -> f32 {
         vi_core::units::WORLD_VOXEL_SIZE_M
+    }
+
+    #[test]
+    fn landing_discards_launch_normal_and_uses_the_new_surface() {
+        let mut world = moon_world(1200);
+        let floor = launch_cell(&world);
+        let rock = world.materials().require("regolith").unwrap();
+        assert!(world.set(floor, rock));
+        world.launch_grain_with_normal(floor + IVec3::Y * 4, rock, -Vec3::Y * 2.0, Vec3::X);
+        let mut airborne = false;
+        for _ in 0..60 {
+            world.advance_flights();
+            world.step_debris(1.0 / 30.0);
+            if world.grain_count() == 0 { break; }
+            assert_eq!(world.flights()[0].source_normal, Vec3::X);
+            airborne = true;
+        }
+        assert!(airborne && world.flights().is_empty());
+        assert_eq!(world.grain_count(), 0);
+        let landed = floor + IVec3::Y;
+        assert_eq!(world.get(landed), rock);
+        assert_eq!(world.grain_source_normal(landed, Vec3::ZERO), Vec3::Y);
     }
 
     #[test]

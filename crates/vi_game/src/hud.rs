@@ -2073,7 +2073,7 @@ pub fn draw(
 pub const PREPARING_RENDERER: &str = "Preparing renderer";
 
 /// The skip control is live during the lesson, even while pipelines are still compiling.
-/// NOTE: only world generation and handover hide it; a long shader warm-up used to block Enter.
+/// NOTE: only world generation and handover hide it; a long shader warm-up used to block the skip key.
 fn tutorial_skip_available(loading: Option<&str>, step: crate::tutorial::Step) -> bool {
     step != crate::tutorial::Step::Complete && loading.is_none_or(|text| text == PREPARING_RENDERER)
 }
@@ -2083,7 +2083,7 @@ fn tutorial_skip_button(ctx: &egui::Context) -> bool {
     const HOLD_SECONDS: f64 = 2.0;
     let id = egui::Id::new("tutorial_skip_hold_started");
     let now = ctx.input(|input| input.time);
-    let held = ctx.input(|input| input.key_down(egui::Key::Enter));
+    let held = ctx.input(|input| input.key_down(egui::Key::Backspace));
     let started = if held {
         let started = ctx.data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(now);
         ctx.data_mut(|data| data.insert_temp(id, started));
@@ -2100,7 +2100,7 @@ fn tutorial_skip_button(ctx: &egui::Context) -> bool {
                 .stroke(egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 55)))
                 .corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
                     ui.set_min_width(190.0);
-                    ui.label(RichText::new("Enter to skip tutorial").strong().size(15.0).color(Color32::WHITE));
+                    ui.label(RichText::new("Hold Backspace to skip tutorial").strong().size(15.0).color(Color32::WHITE));
                     ui.add(egui::ProgressBar::new(progress).desired_width(190.0));
                 });
         });
@@ -2209,11 +2209,11 @@ mod tutorial_skip_tests {
         assert!(!tutorial_skip_available(None, Step::Complete));
     }
 
-    fn frame(ctx: &egui::Context, time: f64, enter: bool) -> bool {
+    fn frame(ctx: &egui::Context, time: f64, backspace: bool) -> bool {
         let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
         raw.events.push(egui::Event::Key {
-            key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
-            pressed: enter, repeat: false, modifiers: egui::Modifiers::NONE,
+            key: egui::Key::Backspace, physical_key: Some(egui::Key::Backspace),
+            pressed: backspace, repeat: false, modifiers: egui::Modifiers::NONE,
         });
         let mut done = false;
         let mut out = ctx.run_ui(raw, |ui| { done = tutorial_skip_button(ui.ctx()); });
@@ -2222,7 +2222,7 @@ mod tutorial_skip_tests {
     }
 
     #[test]
-    fn holding_enter_completes_skip() {
+    fn holding_backspace_completes_skip() {
         let ctx = egui::Context::default();
         assert!(!frame(&ctx, 0.0, true));
         assert!(!frame(&ctx, 0.5, true));
