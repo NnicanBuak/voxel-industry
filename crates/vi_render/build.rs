@@ -86,12 +86,8 @@ fn main() {
         for entry in ["dda_primary", "dda_sun", "dda_reflect"] {
             sources.push((format!("DDA {entry}"), dda_trace.clone(), vec![entry]));
         }
-        let dda_common = common.replace("reflection_radiance(origin, direction, distance)", "select(dda_cached_mirror, dda_cached_behind, exit_ray)");
-        let mut dda_world = world.clone();
-        let start = dda_world.find("    var shadow = 0.0;\n    if (SHADOW_FROM_BUFFER)").expect("world shadow branch");
-        let end = start + dda_world[start..].find("    if (!terrain_sun_uses_shading_normal(natural) && frame.params.w >= 0.0)").expect("world shadow end");
-        dda_world.replace_range(start..end,"    var shadow = shadow_in;\n    if (frame.params.w < 0.0) {\n        let surface = p + n * 0.05;\n        shadow = mix(sun_sky_access(surface), far_sun_access(surface), far_shadow_fade(hit.t));\n    }\n");
-        sources.push(("DDA light".into(), format!("{prefix}\n{dda_common}\n{dda_world}\n{gbuffer}\n{}", read("dda_light")), vec!["vs_fullscreen", "fs_world_dda"]));
+        let dda_light = shader_shake::dda_light_source(building_grid_inv, &common, &world, &gbuffer, &read("dda_light"));
+        sources.push(("DDA light".into(), dda_light, vec!["vs_fullscreen", "fs_world_dda"]));
     }
 
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

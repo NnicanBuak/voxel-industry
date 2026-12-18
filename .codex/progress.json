@@ -555,7 +555,8 @@
           "requirement": "Build-time WGSL validation and Vulkan SPIR-V/validated shader artifact generation; source changes invalidate artifacts, preserve specialization and Metal, demonstrate runtime use and measure actual translation separately.",
           "status": "pending",
           "evidence": [
-            "Combined build generated 30 shader modules and 199 portable SPIR-V stages; nine embedded compatible SPIR-V modules, remaining runtime paths use validated Naga IR. dda_runtime_sources_match_embedded_spirv and embedded_shader_artifacts_are_ordered_and_decode passed."
+            "Combined build generated 30 shader modules and 199 portable SPIR-V stages; nine embedded compatible SPIR-V modules, remaining runtime paths use validated Naga IR. dda_runtime_sources_match_embedded_spirv and embedded_shader_artifacts_are_ordered_and_decode passed.",
+            "Windows build log failed at build.rs:91 (world shadow branch) due to CRLF checkout. Shared DDA source assembly normalizes the multiline anchor; all shader shaking canonicalizes CRLF. WGSL Git attributes enforce LF. Actual build script with all shader files converted to CRLF and with LF ran successfully in a standalone Linux build-script fixture, both generated 30 modules/199 SPIR-V stages with byte-identical artifact registry. Native Windows release still pending."
           ]
         },
         {

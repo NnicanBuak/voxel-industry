@@ -121,3 +121,25 @@ fn selecting_entry_points_excludes_unrelated_shader_chains() {
     assert_eq!(module.entry_points.len(), 1);
     assert_eq!(module.entry_points[0].name, "selected");
 }
+
+#[test]
+fn windows_line_endings_do_not_change_shader_sources() {
+    for (name, source) in module_sources(&common()) {
+        let lf = source.replace("\r\n", "\n");
+        assert_eq!(shake(&lf), shake(&lf.replace('\n', "\r\n")), "{name}");
+    }
+    let inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
+    let common = common().replace("\r\n", "\n");
+    let world = read("world").replace("\r\n", "\n");
+    let gbuffer = read("rt_gbuffer").replace("\r\n", "\n");
+    let light = read("dda_light").replace("\r\n", "\n");
+    let crlf = |source: &str| source.replace('\n', "\r\n");
+    let assemble = crate::shader_shake::dda_light_source;
+    let a = assemble(inv, &common, &world, &gbuffer, &light);
+    let b = assemble(inv, &crlf(&common), &crlf(&world), &crlf(&gbuffer), &crlf(&light));
+    let selected = ["vs_fullscreen", "fs_world_dda"];
+    let a = crate::shader_shake::shake_selected(&a, &selected);
+    let b = crate::shader_shake::shake_selected(&b, &selected);
+    assert_eq!(a, b);
+    validate("DDA light CRLF", &b);
+}

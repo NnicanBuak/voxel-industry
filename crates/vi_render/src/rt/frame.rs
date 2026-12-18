@@ -425,15 +425,9 @@ pub fn dda_trace_source(building_grid_inv: f32) -> String {
 
 /// Retain the exact shared material code but remove its inline sun / secondary ray work.
 pub fn dda_light_source(building_grid_inv: f32) -> String {
-    let common = crate::shader_src::COMMON.replace(
-        "reflection_radiance(origin, direction, distance)",
-        "select(dda_cached_mirror, dda_cached_behind, exit_ray)");
-    let mut dda_world = include_str!("../shaders/world.wgsl").to_owned();
-    let start = dda_world.find("    var shadow = 0.0;\n    if (SHADOW_FROM_BUFFER)").expect("world shadow branch");
-    let end = start + dda_world[start..].find("    if (!terrain_sun_uses_shading_normal(natural) && frame.params.w >= 0.0)").expect("world shadow end");
-    dda_world.replace_range(start..end, "    var shadow = shadow_in;\n    if (frame.params.w < 0.0) {\n        let surface = p + n * 0.05;\n        shadow = mix(sun_sky_access(surface), far_sun_access(surface), far_shadow_fade(hit.t));\n    }\n");
-    format!("const BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{common}\n{dda_world}\n{}\n{}",
-        include_str!("../shaders/rt_gbuffer.wgsl"), include_str!("../shaders/dda_light.wgsl"))
+    crate::shader_shake::dda_light_source(building_grid_inv, crate::shader_src::COMMON,
+        include_str!("../shaders/world.wgsl"), include_str!("../shaders/rt_gbuffer.wgsl"),
+        include_str!("../shaders/dda_light.wgsl"))
 }
 
 #[derive(Clone)]

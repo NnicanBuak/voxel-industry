@@ -1,0 +1,2 @@
+# Keep shader text consistent across Git checkouts.
+*.wgsl text eol=lf

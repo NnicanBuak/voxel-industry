@@ -15,6 +15,21 @@
 /// Shared fallback for devices that cannot bind the model reflection BVH.
 pub const MODEL_REFLECTION_FALLBACK: &str = "fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f { return vec3f(0.0); }";
 
+/// Assemble the split DDA lighting module identically at build time and runtime.
+/// Git may check out WGSL with CRLF on Windows. Normalize before searching multiline
+/// anchors, and let the shaker canonicalize the complete assembled source for cache keys.
+pub fn dda_light_source(building_grid_inv: f32, common: &str, world: &str, gbuffer: &str, lighting: &str) -> String {
+    let common = common.replace(
+        "reflection_radiance(origin, direction, distance)",
+        "select(dda_cached_mirror, dda_cached_behind, exit_ray)");
+    let mut dda_world = world.replace("\r\n", "\n");
+    let start = dda_world.find("    var shadow = 0.0;\n    if (SHADOW_FROM_BUFFER)").expect("world shadow branch");
+    let end = start + dda_world[start..].find("    if (!terrain_sun_uses_shading_normal(natural) && frame.params.w >= 0.0)").expect("world shadow end");
+    dda_world.replace_range(start..end, "    var shadow = shadow_in;\n    if (frame.params.w < 0.0) {\n        let surface = p + n * 0.05;\n        shadow = mix(sun_sky_access(surface), far_sun_access(surface), far_shadow_fade(hit.t));\n    }\n");
+    format!("const BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{common}\n{dda_world}\n{}\n{}",
+        gbuffer, lighting)
+}
+
 /// Returns `source` without comments and without top-level declarations unreachable from
 /// entry points, global variables, overrides and directives. Output order matches the input.
 pub fn shake(source: &str) -> String {
@@ -30,7 +45,9 @@ pub fn shake_selected(source: &str, entries: &[&str]) -> String {
 }
 
 fn shake_impl(source: &str, entries: Option<&[&str]>) -> String {
-    let clean = strip_comments(source);
+    // Canonical source keys must not depend on Git's core.autocrlf or the host OS.
+    let normalized = source.replace("\r\n", "\n");
+    let clean = strip_comments(&normalized);
     let decls = split_declarations(&clean);
     let mut by_name = std::collections::HashMap::new();
     for (i, d) in decls.iter().enumerate() {
