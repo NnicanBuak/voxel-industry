@@ -3,7 +3,7 @@ use glam::Vec3;
 use vi_core::units::RAIL_SCALE;
 use vi_machines::MachineSystem;
 use vi_machines::rail::{RailBuild, RailEndpoint, RailLane, RailPlan};
-use vi_machines::rail_geometry::{RailAnchor, RailMode};
+use vi_machines::rail_geometry::{RailAnchor, RailMode, RailPath};
 use vi_world::{RayHit, VoxelWorld};
 use crate::tools::{RailTool, Tool, ToolInput, Toolbelt};
 use crate::build_pose::BUILD_REACH_M;
@@ -21,7 +21,8 @@ fn rotate_ground(end: RailEndpoint, pivot: Option<Vec3>, yaw: f32) -> RailEndpoi
     RailEndpoint::Ground { anchor }
 }
 
-fn corner_anchors(mut start: RailAnchor, target: Vec3, free_start: bool, radius: f32) -> Option<(RailAnchor, RailAnchor)> {
+fn corner_anchors(mut start: RailAnchor, target: RailAnchor, free_start: bool, free_target: bool, voxel_m: f32) -> Option<(RailAnchor, RailAnchor)> {
+    let radius = vi_machines::rail_geometry::CORNER_RADIUS_M / voxel_m;
     let forward = start.outward.try_normalize()?;
     let right = start.up.cross(forward).try_normalize()?;
     let headings: &[Vec3] = if free_start { &[forward, right, -right, -forward] } else { &[forward] };
@@ -30,13 +31,22 @@ fn corner_anchors(mut start: RailAnchor, target: Vec3, free_start: bool, radius:
         let side = start.up.cross(heading).try_normalize()?;
         for sign in [1.0, -1.0] {
             let end = RailAnchor { position: start.position + (heading + side * sign) * radius, outward: -side * sign, up: start.up };
-            let error = end.position.distance_squared(target);
+            // A socket fixes the exit heading as well as its position. Two
+            // quarter-turns can reach the same point from a free start;
+            // prefer the one whose exact poses pass the real path solver.
+            if !free_target {
+                let candidate = RailAnchor { outward: heading, ..start };
+                if RailPath::between(candidate, target, RailMode::Corner, voxel_m).is_some() {
+                    return Some((candidate, target));
+                }
+            }
+            let error = end.position.distance_squared(target.position);
             if best.as_ref().is_none_or(|(old, _, _)| error < *old) { best = Some((error, heading, end)); }
         }
     }
     let (_, heading, end) = best?;
     start.outward = heading;
-    Some((start, end))
+    Some((start, if free_target { end } else { target }))
 }
 
 fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Option<f32> {
@@ -190,8 +200,10 @@ fn preview_command(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSyste
             let to = if mode == RailMode::Corner {
                 let a = machines.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
                 let target = machines.rail_endpoint_anchor(aimed).ok_or(E::InvalidEndpoint)?;
-                let radius = vi_machines::rail_geometry::CORNER_RADIUS_M / world.body().voxel_m();
-                let (start, end) = corner_anchors(a, target.position, matches!(from, RailEndpoint::Ground { .. }), radius).ok_or(E::InvalidGeometry)?;
+                let (start, end) = corner_anchors(a, target,
+                    matches!(from, RailEndpoint::Ground { .. }),
+                    matches!(aimed, RailEndpoint::Ground { .. }),
+                    world.body().voxel_m()).ok_or(E::InvalidGeometry)?;
                 if matches!(from, RailEndpoint::Ground { .. }) { from = RailEndpoint::Ground { anchor: start }; }
                 if matches!(aimed, RailEndpoint::Ground { .. }) { RailEndpoint::Ground { anchor: end } } else { aimed }
             } else {
@@ -449,15 +461,40 @@ mod tests {
         for sign in [-1.0, 1.0] {
             let target = Vec3::Z * 10.0 + Vec3::X * (10.0 * sign);
             for free in [false, true] {
-                let (a, b) = corner_anchors(start, target, free, 10.0).unwrap();
+                let target_anchor = RailAnchor { position: target, ..start };
+                let (a, b) = corner_anchors(start, target_anchor, free, true, vi_machines::rail_geometry::CORNER_RADIUS_M / 10.0).unwrap();
                 assert!(a.outward.abs_diff_eq(Vec3::Z, 1e-5));
                 assert!(b.position.abs_diff_eq(target, 1e-5));
                 assert!(b.outward.abs_diff_eq(-Vec3::X * sign, 1e-5));
             }
         }
-        let (a, b) = corner_anchors(start, Vec3::X * 10.0 - Vec3::Z * 10.0, true, 10.0).unwrap();
+        let target = RailAnchor { position: Vec3::X * 10.0 - Vec3::Z * 10.0, ..start };
+        let (a, b) = corner_anchors(start, target, true, true, vi_machines::rail_geometry::CORNER_RADIUS_M / 10.0).unwrap();
         assert!(b.position.abs_diff_eq(Vec3::X * 10.0 - Vec3::Z * 10.0, 1e-5));
         assert!(a.outward != Vec3::Z);
+    }
+
+    #[test]
+    fn free_start_corner_respects_fixed_destination_heading() {
+        let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
+        let radius = vi_machines::rail_geometry::CORNER_RADIUS_M / voxel_m;
+        let start = RailAnchor { position: Vec3::ZERO, outward: Vec3::Z, up: Vec3::Y };
+        for x in [-1.0, 1.0] {
+            for z in [-1.0, 1.0] {
+                for (start_heading, exit_heading) in [(Vec3::X * x, -Vec3::Z * z), (Vec3::Z * z, -Vec3::X * x)] {
+                    let target = RailAnchor { position: (Vec3::X * x + Vec3::Z * z) * radius, outward: exit_heading, up: Vec3::Y };
+                    let (a, b) = corner_anchors(start, target, true, false, voxel_m).unwrap();
+                    assert!(a.outward.abs_diff_eq(start_heading, 1e-5), "{a:?} -> {b:?}");
+                    assert_eq!(b, target);
+                    assert!(RailPath::between(a, b, RailMode::Corner, voxel_m).is_some());
+                }
+            }
+        }
+        // A socket cannot move or rotate merely to make an invalid corner fit.
+        let bad = RailAnchor { position: Vec3::X * radius * 2.0, outward: -Vec3::Z, up: Vec3::Y };
+        let (a, b) = corner_anchors(start, bad, true, false, voxel_m).unwrap();
+        assert_eq!(b, bad);
+        assert!(RailPath::between(a, b, RailMode::Corner, voxel_m).is_none());
     }
 
     #[test]

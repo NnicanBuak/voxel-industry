@@ -220,17 +220,18 @@
     {
       "id": "MONORAIL-SINGLE",
       "goal": "Simplify rail transport, placement and invalid construction previews.",
-      "status": "in_progress",
+      "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": null,
+      "blocker": "Fresh Windows visual run and full game save round-trip not repeated; two large GLB assets could not be fetched in cloud.",
       "criteria": [
         {
           "id": "R1",
           "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
           "status": "pending",
           "evidence": [
-            "Historical PR #11 candidate 3a9d691: cargo test --locked -p vi_game -p vi_machines --all-targets passed. rail_tests cover conservation, delivery, opposing traffic, TrackBusy and serialized legacy states. Loaded travelling cart round-trip passed. User accepted the interactive monorail scenario on f8d5de1. Follow-up fixes cover legacy states and HUD."
+            "Historical PR #11 candidate 3a9d691: cargo test --locked -p vi_game -p vi_machines --all-targets passed. rail_tests cover conservation, delivery, opposing traffic, TrackBusy and serialized legacy states. Loaded travelling cart round-trip passed. User accepted the interactive monorail scenario on f8d5de1. Follow-up fixes cover legacy states and HUD.",
+            "At 0.6.4, cargo test --locked -p vi_machines --lib rail_tests passed 12 tests including legacy rail saves, opposing traffic, mass conservation, full receiver, demolition."
           ]
         },
         {
@@ -246,7 +247,8 @@
           "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
           "status": "pending",
           "evidence": [
-            "Historical PR #11 candidate 3a9d691: Fixed support corner, pivot, auto heading and rail placement tests passed in vi_game. User approved the interactive build."
+            "Historical PR #11 candidate 3a9d691: Fixed support corner, pivot, auto heading and rail placement tests passed in vi_game. User approved the interactive build.",
+            "Independent review found a valid fixed destination socket could be rejected by choosing only endpoint position. Corrected selection by validating exact fixed target anchor/heading with RailPath::between. Actual cargo test --locked -p vi_game --bin voxel-industry rail_build::tests passed all 9 tests, including eight orientation permutations and impossible socket rejection."
           ]
         },
         {
@@ -254,7 +256,8 @@
           "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
           "status": "pending",
           "evidence": [
-            "Historical PR #11 candidate 3a9d691: Invalid drill and invalid route tinted preview tests passed in vi_game. User approved the rail build. No separate pixel comparison."
+            "Historical PR #11 candidate 3a9d691: Invalid drill and invalid route tinted preview tests passed in vi_game. User approved the rail build. No separate pixel comparison.",
+            "Actual rail_ghost::tests::invalid_route_returns_tinted_models passed with exact tracked rail GLB assets."
           ]
         },
         {
@@ -263,7 +266,8 @@
           "status": "pending",
           "evidence": [
             "Historical PR #11 candidate 3a9d691: cargo build --locked -p vi_game --bin voxel-industry passed. cargo test --locked -p vi_game -p vi_machines --all-targets passed 568, ignored 9, including 13 v7 replay totals. python scripts/generate_code_map.py --check and 29 Python tests passed.",
-            "At dbc0ca2, 12/19 PR blobs match current main and all six diverged source files three-way merge cleanly to the exact current main bytes. Only the progress ledger conflicted. Preserve current ongoing tasks, source tree, and v7 replay baseline; no source changes needed to integrate PR ancestry. Fresh rail tests and independent corner review underway."
+            "At dbc0ca2, 12/19 PR blobs match current main and all six diverged source files three-way merge cleanly to the exact current main bytes. Only the progress ledger conflicted. Preserve current ongoing tasks, source tree, and v7 replay baseline; no source changes needed to integrate PR ancestry. Fresh rail tests and independent corner review underway.",
+            "PR #11 resolved and GitHub reports merged, merge commit e362c32822005523f229282b8df002177aa1fd99. Current v7 source baseline/replay hashes byte-identical to PR. 22 actual focused tests passed on 0.6.4; visual native verification and full game save model-dependent test not repeated. Preserve the current ledger and latest source."
           ]
         }
       ]
