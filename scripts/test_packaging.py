@@ -74,6 +74,60 @@ class PackagingTests(unittest.TestCase):
             self.assertIsNone(build_all.choose_drive_folder(args))
             prompt.assert_not_called()
 
+    def test_synced_folder_path_requires_no_rclone(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "Google Drive" / "Voxel Industry"
+            target.mkdir(parents=True)
+            args = Namespace(drive_folder='"' + str(target) + '"', no_drive=False)
+            self.assertEqual(build_all.choose_drive_folder(args), target)
+            with patch.object(build_all.shutil, "which") as which, patch.object(build_all, "capture") as capture:
+                self.assertEqual(build_all.prepare_drive(target, "vi-drive"), target)
+                which.assert_not_called()
+                capture.assert_not_called()
+            with self.assertRaises(SystemExit):
+                build_all.prepare_drive(target / "missing", "vi-drive")
+
+    def test_synced_folder_upload_copies_verified_files_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            output = distribution_dir(root, "debug")
+            target = root / "sync folder"
+            target.mkdir()
+            expected = []
+            for name in ("windows-x64", "macos-arm64"):
+                archive = self.make_package(output, name, "debug")
+                expected.extend(build_all.verified_archive(archive))
+            self.make_package(output, "linux-x64", "debug")
+            dest = target / output.name
+            dest.mkdir()
+            sentinel = dest / "keep.txt"
+            sentinel.write_bytes(b"keep")
+            with patch.object(build_all, "run") as run, contextlib.redirect_stdout(io.StringIO()) as stdout:
+                build_all.upload_drive(target, output, ["windows-x64", "macos-arm64"], "debug")
+                run.assert_not_called()
+                self.assertIn("Check Google Drive for desktop for cloud sync completion", stdout.getvalue())
+            self.assertEqual({p.name for p in dest.iterdir()}, {"keep.txt", *(p.name for p in expected)})
+            for path in expected:
+                self.assertEqual(path.read_bytes(), (dest / path.name).read_bytes())
+            self.assertEqual(sentinel.read_bytes(), b"keep")
+
+    def test_synced_folder_corrupt_staged_copy_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, target = root / "source", root / "target"
+            source.write_bytes(b"new")
+            target.write_bytes(b"old")
+            with patch.object(build_all.shutil, "copyfile", side_effect=lambda src, dest: Path(dest).write_bytes(b"bad")):
+                with self.assertRaisesRegex(OSError, "checksum mismatch"):
+                    build_all.copy_to_synced_folder(source, target)
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(set(root.iterdir()), {source, target})
+            build_all.copy_to_synced_folder(source, target)
+            self.assertEqual(target.read_bytes(), b"new")
+
     def test_drive_preflight_requires_actual_drive_remote(self):
         with patch.object(build_all.shutil, "which", return_value="rclone"), \
                 patch.object(build_all, "capture", side_effect=["vi-drive: drive\nother: local", ""]) as capture:

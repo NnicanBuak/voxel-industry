@@ -232,14 +232,27 @@ def choose_drive_folder(args):
     value = args.drive_folder
     if value is None and sys.stdin.isatty():
         try:
-            value = input("Google Drive parent folder URL or ID (Enter to skip upload): ")
+            value = input("Google Drive parent folder URL, ID or synced folder path (Enter to skip): ")
         except EOFError:
             value = None
-    return drive_folder_id(value) if value and value.strip() else None
+    if not value or not value.strip():
+        return None
+    value = value.strip()
+    # Explorer's Copy as path includes quotes; accept that form at the prompt.
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1]
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    return drive_folder_id(value)
 
 
 def prepare_drive(folder_id, remote):
     """Check the selected remote and folder before spending time building."""
+    if isinstance(folder_id, Path):
+        if not folder_id.is_dir():
+            raise SystemExit(f"Synced Google Drive folder does not exist: {folder_id}")
+        return folder_id
     if not shutil.which("rclone"):
         raise SystemExit("Google Drive upload requires rclone (https://rclone.org/downloads/). "
                          "Install it, run rclone config, or use --no-drive.")
@@ -254,19 +267,47 @@ def prepare_drive(folder_id, remote):
     return (remote, folder_id)
 
 
+def copy_to_synced_folder(source, target):
+    """Verify a staged copy before replacing the selected package filename."""
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+
+    expected = digest(source)
+    if target.is_file() and target.stat().st_size == source.stat().st_size and digest(target) == expected:
+        return
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".vi-upload-", suffix=".tmp",
+                                     delete=False) as staging:
+        temporary = Path(staging.name)
+    try:
+        shutil.copyfile(source, temporary)
+        if digest(temporary) != expected:
+            raise OSError(f"Copied package checksum mismatch: {source}")
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def upload_drive(destination, output, names, profile, folder_name=None):
     """Publish the exact completed packages and checksums, never dist wholesale."""
-    remote, folder_id = destination
     assets = [file for name in names
               for file in verified_profile_archive(package_archive(output, name), name, profile)]
     folder_name = folder_name or output.name
-    target = f"{remote}:{folder_name}"
     try:
-        # copyto overwrites the matching name only, preserves unrelated files,
-        # and verifies the uploaded content using Drive's supported checksum.
-        for path in assets:
-            run("rclone", "copyto", str(path), f"{target}/{path.name}",
-                "--drive-root-folder-id", folder_id, "--checksum", "--progress")
+        if isinstance(destination, Path):
+            # Drive for desktop handles authentication and background sync.
+            # Do not recreate a missing mount or parent path on another disk.
+            target = destination / folder_name
+            target.mkdir(exist_ok=True)
+            for path in assets:
+                copy_to_synced_folder(path, target / path.name)
+        else:
+            remote, folder_id = destination
+            target = f"{remote}:{folder_name}"
+            # Only replace selected files; rclone verifies Drive's checksum.
+            for path in assets:
+                run("rclone", "copyto", str(path), f"{target}/{path.name}",
+                    "--drive-root-folder-id", folder_id, "--checksum", "--progress")
     except (subprocess.CalledProcessError, OSError):
         retry = "python scripts/build-all.py --upload-only"
         if profile == "debug":
@@ -275,7 +316,11 @@ def upload_drive(destination, output, names, profile, folder_name=None):
         print(f"Google Drive upload failed; local verified archives remain in {output}. "
               f"Retry the upload without rebuilding: {retry}", file=sys.stderr)
         raise
-    print(f"Google Drive upload complete: {folder_name} ({len(assets)} files)")
+    if isinstance(destination, Path):
+        print(f"Copied to synced folder: {target} ({len(assets)} files). "
+              "Check Google Drive for desktop for cloud sync completion.")
+    else:
+        print(f"Google Drive upload complete: {folder_name} ({len(assets)} files)")
 
 
 def publish_release(repo, tag, sha):
@@ -375,7 +420,7 @@ def main():
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
     parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
     drive = parser.add_mutually_exclusive_group()
-    drive.add_argument("--drive-folder", help="Google Drive parent folder URL or ID. Prompt if omitted in an interactive terminal.")
+    drive.add_argument("--drive-folder", help="Google Drive parent folder URL, ID or absolute synced folder path. Prompt if omitted in an interactive terminal.")
     drive.add_argument("--no-drive", action="store_true", help="Skip the Google Drive prompt and upload.")
     parser.add_argument("--drive-remote", default="vi-drive", help="Authenticated rclone Google Drive remote name (default: vi-drive).")
     args = parser.parse_args()

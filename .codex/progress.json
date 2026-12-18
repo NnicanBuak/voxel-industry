@@ -1505,11 +1505,11 @@
     {
       "id": "DRIVE-PACKAGING",
       "goal": "Optionally upload verified local and downloaded packages to a selected Google Drive parent folder after build-all completes.",
-      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing. User subsequently required version-first alphabetic folder names; local dist and Drive use vX.Y.Z-debug / vX.Y.Z-release. Existing folders are preserved.",
+      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing. User subsequently required version-first alphabetic folder names; local dist and Drive use vX.Y.Z-debug / vX.Y.Z-release. Existing folders are preserved. Google blocked the shared rclone OAuth client; support an existing absolute synced folder path as a first-party Drive desktop alternative without rclone or custom OAuth.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Actual upload requires the owner to authorize an rclone Drive remote on the invoking machine. No Drive files were modified; existing POTATO-SHADER live acceptance remains outstanding.",
+      "blocker": "Live Google Drive sync or direct API upload requires the owner to sign in on the invoking machine. Shared rclone OAuth has reached its cap; first-party Drive desktop path is supported. No owner Drive files were modified.",
       "criteria": [
         {
           "id": "SELECT",
@@ -1533,7 +1533,8 @@
           "status": "pending",
           "evidence": [
             "72 Python tests passed, code-map check and diff check passed. Real owner-authenticated Google Drive upload not executed.",
-            "After version-first request, 73 Python tests passed, including legacy upload-only path."
+            "After version-first request, 73 Python tests passed, including legacy upload-only path.",
+            "After Drive desktop fallback, 76 Python tests passed; actual Google Drive desktop cloud sync not verified."
           ]
         },
         {
@@ -1542,6 +1543,14 @@
           "status": "passed",
           "evidence": [
             "distribution_dir, macOS workflow artifact glob, Drive destination, docs and fixture expectations now use vX.Y.Z-profile. Legacy folder is never renamed; upload-only uses legacy folder only when new folder is absent, and publishes version-first. 73 Python tests passed."
+          ]
+        },
+        {
+          "id": "SYNC-PATH",
+          "requirement": "Accept an existing absolute local Drive sync folder; copy only verified archives and checksum sidecars safely, without requiring rclone. Distinguish local copy success from completed cloud sync.",
+          "status": "passed",
+          "evidence": [
+            "Existing absolute and quoted paths bypass rclone preflight; nonexistent path rejected. Actual fixture Windows/Mac archives and sidecars copied to version-first local directory, unrelated file preserved, unselected platform omitted. Corrupt staged copy was rejected and old target preserved; successful SHA-256 verified replacement works. Script explicitly distinguishes local copy from asynchronous cloud sync. 76 Python tests passed."
           ]
         }
       ]
