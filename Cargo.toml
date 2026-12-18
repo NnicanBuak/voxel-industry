@@ -5,7 +5,7 @@ members = ["crates/*"]
 default-members = ["crates/vi_game"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 rust-version = "1.97.1"
 
