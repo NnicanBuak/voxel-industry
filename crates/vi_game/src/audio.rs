@@ -2,6 +2,7 @@
 use std::io::Cursor;
 use crate::tools::Tool;
 use crate::acoustics::{self, Room, Control};
+use crate::sound_events::{VOICES, METEOR_VOICE, DYNAMITE_VOICE};
 
 
 use anyhow::Result;
@@ -16,7 +17,6 @@ struct Flyby {
     sink: SpatialSink,
     control: Control,
     gain: f32,
-    strike: SamplesBuffer,
 }
 
 fn approach(distance_m: f32, closing: f32) -> (f32, f32) {
@@ -33,7 +33,7 @@ impl Flyby {
         sink.pause();
         sink.set_volume(0.);
         sink.append(control.source(decode(ENTRY)?.repeat_infinite()));
-        Ok(Self { sink, control, gain: 0., strike: decode(STRIKE)? })
+        Ok(Self { sink, control, gain: 0. })
     }
 
     fn update(&mut self, game: &crate::game::Game, room: Room, volume: f32, dt: f32) {
@@ -65,12 +65,12 @@ pub struct SuitAudio {
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
-    sound_events: [SpatialSink; 7],
-    clips: [SamplesBuffer; 7],
-    controls: [Control; 7],
+    sound_events: [SpatialSink; VOICES],
+    clips: [SamplesBuffer; VOICES],
+    controls: [Control; VOICES],
     tracker: crate::sound_events::Tracker,
     mix: crate::sound_events::Mix,
-    impact_position: Option<glam::Vec3>,
+    impact_positions: [Option<glam::Vec3>; VOICES],
     footsteps: Sink,
     impacts: Sink,
     swings: Sink,
@@ -113,15 +113,16 @@ impl SuitAudio {
         movement.set_volume(0.0);
         breathing.append(breathing_source.repeat_infinite());
         movement.append(movement_source.repeat_infinite());
-        let controls: [Control; 7] = Default::default();
+        let controls: [Control; VOICES] = Default::default();
         let clips = [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
-            include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
+            STRIKE,
             include_bytes!("../../../assets/audio/suit_jetpack.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_collision.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_jump.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_landing.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
         ].map(|bytes| decode(bytes).expect("embedded sound asset"));
         let sound_events = std::array::from_fn(|i| {
             let sink = SpatialSink::connect_new(stream.mixer(), [0.0, 0.0, -1.0], [-0.1, 0.0, 0.0], [0.1, 0.0, 0.0]);
@@ -134,7 +135,7 @@ impl SuitAudio {
         let impacts = Sink::connect_new(stream.mixer());
         let swings = Sink::connect_new(stream.mixer());
         log::info!("spatial sound ready");
-        Ok(Self { flyby, breathing, movement, movement_gain: 0.0, sound_events, clips, controls, tracker: Default::default(), mix: Default::default(), impact_position: None, footsteps, impacts, swings, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, room: Room::default(), _stream: stream })
+        Ok(Self { flyby, breathing, movement, movement_gain: 0.0, sound_events, clips, controls, tracker: Default::default(), mix: Default::default(), impact_positions: [None; VOICES], footsteps, impacts, swings, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, room: Room::default(), _stream: stream })
     }
 
     pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::sound_events::SoundEvents {
@@ -153,7 +154,9 @@ impl SuitAudio {
         self.flyby.update(game, self.room, volume, dt);
         let signal = self.tracker.sample(game, primary, secondary, dt);
         let targets = self.mix.update(&signal, dt);
-        if signal.positions[2].is_some() { self.impact_position = signal.positions[2]; }
+        for index in [METEOR_VOICE, DYNAMITE_VOICE] {
+            if signal.positions[index].is_some() { self.impact_positions[index] = signal.positions[index]; }
+        }
         self.sound_events[1].set_speed(self.mix.tool_rate);
 
         self.step_timer -= dt.max(0.0);
@@ -174,19 +177,18 @@ impl SuitAudio {
             self.sound_seed = self.sound_seed.wrapping_add(1);
         }
         // Restart finite events at the designed attack, even on rapid retriggers.
-        for (i, strength) in [(2, signal.impact + signal.dynamite), (4, signal.suit_hit), (5, signal.jump), (6, signal.landing)] {
+        for (i, strength) in [(METEOR_VOICE, signal.impact), (DYNAMITE_VOICE, signal.dynamite), (4, signal.suit_hit), (5, signal.jump), (6, signal.landing)] {
             if strength <= 0. { continue; }
             let sink = SpatialSink::connect_new(self.mixer(), [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
             sink.pause();
-            let clip = if i == 2 && signal.impact > 0. && signal.dynamite == 0. {
-                &self.flyby.strike
-            } else { &self.clips[i] };
-            sink.append(self.controls[i].source(clip.clone()));
+            sink.append(self.controls[i].source(self.clips[i].clone()));
             self.sound_events[i] = sink;
         }
         for (index, (sink, gain)) in self.sound_events.iter().zip(targets).enumerate() {
             if gain < 0.0001 { sink.set_volume(0.0); continue; }
-            let position = if index == 2 { self.impact_position } else { signal.positions[index] };
+            let position = if matches!(index, METEOR_VOICE | DYNAMITE_VOICE) {
+                self.impact_positions[index]
+            } else { signal.positions[index] };
             let path = position.map(|pos| acoustics::path(game, pos)).unwrap_or_default();
             sink.set_emitter_position(path.bearing);
             self.controls[index].set(path.blocked, self.room);
@@ -211,11 +213,13 @@ impl SuitAudio {
     pub fn pause(&mut self) {
         self.flyby.sink.pause();
         self.flyby.gain = 0.;
+        self.flyby.sink.set_volume(0.);
         self.breathing.pause();
         self.movement.pause();
         for sink in &self.sound_events { sink.pause(); }
         self.room_timer = 0.0;
         self.mix = Default::default();
+        self.impact_positions = [None; VOICES];
         for sink in &self.sound_events { sink.set_volume(0.0); }
         self.movement_gain = 0.0;
         self.movement.set_volume(0.0);
@@ -329,6 +333,7 @@ mod tests {
         for bytes in [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
+            STRIKE,
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_jetpack.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_collision.ogg").as_slice(),

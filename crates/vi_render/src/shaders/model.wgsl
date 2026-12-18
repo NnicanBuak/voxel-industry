@@ -43,26 +43,33 @@ struct ModelOut {
     return out;
 }
 fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_set == 1u); }
-fn beacon_emission(v: ModelOut, intensity: f32) -> vec3f {
-    let p = v.local_position * 2.0;
-    let q = abs(p);
+// The lit window resembles a pixelated cast-resin face, while the
+// refracted ray samples a shared 3D luminous core instead of a flat decal.
+fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: vec3f,
+    intensity: f32, time: f32) -> vec4f {
+    let q = abs(local_position * 2.0);
     let uv = select(select(q.xy, q.xz, q.y > q.z), q.yz, q.x >= max(q.y, q.z));
-    let offset = (node.model * vec4f(p, 0.0)).xyz / length(node.model[0].xyz);
     let cell = floor(uv * 8.0);
+    // Three concentric, stepped octagons on each of the six faces.
     let ring = max(max(cell.x, cell.y), cell.x + cell.y - 4.0);
-    let edge = max(uv.x, uv.y);
     let window = 1.0 - smoothstep(4.0, 7.0, ring);
-    let rim = smoothstep(0.935, 0.995, edge);
-    let shell = mix(vec3f(0.005, 0.34, 0.29), vec3f(0.003, 0.065, 0.105), rim);
+    let rim = smoothstep(0.935, 0.995, max(uv.x, uv.y));
 
-    // Closest approach of the refracted view ray to the shared 3D core.
-    let ray = refract(normalize(v.world - frame.cam_pos.xyz), normalize(v.normal), 0.68);
+    let ray = refract(view_ray, normal, 0.68);
     let closest = offset - ray * min(dot(offset, ray), 0.0);
     let r2 = dot(closest, closest);
-    let pulse = 0.5 + 0.5 * sin(frame.resolution.z * 2.1);
-    let core = exp(-r2 * mix(4.6, 2.9, pulse)) * (0.54 + 0.86 * pulse);
-    let resin = vec3f(0.008, 0.73, 0.48) + vec3f(0.09, 1.0, 0.79) * core;
-    return intensity * mix(shell, resin, window);
+    let pulse = 0.5 + 0.5 * sin(time * 2.1);
+    let core = exp(-r2 * mix(5.2, 2.9, pulse)) * (0.32 + 1.20 * pulse);
+    let fresnel = pow(1.0 - clamp(-dot(view_ray, normal), 0.0, 1.0), 3.0);
+
+    let shell = mix(vec3f(0.004, 0.28, 0.26), vec3f(0.003, 0.075, 0.13), rim);
+    let resin = vec3f(0.014, 0.55, 0.43) + vec3f(0.055, 0.95, 0.70) * core;
+    let color = mix(shell, resin, window) + vec3f(0.008, 0.13, 0.15) * fresnel;
+    // The thin central pane transmits a little of the actual background;
+    // stepped walls and grazing angles are denser, like thick tinted resin.
+    // Warning flashes only modulate the emission, never the material opacity.
+    let opacity = clamp(mix(0.97, 0.84, window) + 0.08 * fresnel + 0.02 * rim, 0.84, 0.99);
+    return vec4f(intensity * color, opacity);
 }
 
 @fragment fn fs_model(v: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
@@ -77,8 +84,12 @@ fn beacon_emission(v: ModelOut, intensity: f32) -> vec3f {
     let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
     var emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
     if (material.switches.w == 1u) {
-        emission = beacon_emission(v, base.g);
-        base = vec4f(emission * 0.08, base.a);
+        let p = v.local_position * 2.0;
+        let offset = (node.model * vec4f(p, 0.0)).xyz / max(length(node.model[0].xyz), 1e-6);
+        let resin = beacon_resin(v.local_position, offset, normalize(v.world - frame.cam_pos.xyz),
+            normalize(v.normal), base.g, frame.resolution.z);
+        emission = resin.rgb;
+        base = vec4f(emission * 0.08, resin.a);
     }
     let is_front = front == (v.handedness > 0.0);
     let vertex_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);

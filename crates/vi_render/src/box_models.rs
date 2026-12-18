@@ -47,8 +47,12 @@ fn named_unit_box_glb(color: [f32; 3], emissive: bool, beacon: bool) -> Vec<u8> 
     while bin.len() % 4 != 0 { bin.push(0); }
     let emission = if emissive { format!(r#","emissiveFactor":[{},{},{}]"#, color[0], color[1], color[2]) } else { String::new() };
     let material_name = if beacon { "vi_beacon" } else { "vi_box" };
+    // Only the luminous resin cube participates in the existing translucent
+    // model pass; other box materials retain their opaque/depth-writing path.
+    let alpha = if beacon { r#","alphaMode":"BLEND""# } else { "" };
+    let roughness = if beacon { 0.52 } else { 1.0 };
     let json = format!(
-        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"Box"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"materials":[{{"name":"{material_name}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1],"metallicFactor":0,"roughnessFactor":1}}{emission}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{vertex_bytes},"byteStride":24,"target":34962}},{{"buffer":0,"byteOffset":{vertex_bytes},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"byteOffset":0,"componentType":5126,"count":24,"type":"VEC3","min":[-0.5,-0.5,-0.5],"max":[0.5,0.5,0.5]}},{{"bufferView":0,"byteOffset":12,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}}]}}"#,
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"Box"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"material":0}}]}}],"materials":[{{"name":"{material_name}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1],"metallicFactor":0,"roughnessFactor":{roughness}}}{emission}{alpha}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{vertex_bytes},"byteStride":24,"target":34962}},{{"buffer":0,"byteOffset":{vertex_bytes},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"byteOffset":0,"componentType":5126,"count":24,"type":"VEC3","min":[-0.5,-0.5,-0.5],"max":[0.5,0.5,0.5]}},{{"bufferView":0,"byteOffset":12,"componentType":5126,"count":24,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}}]}}"#,
         color[0], color[1], color[2], bin.len(), indices.len() * 2,
     );
     let mut json = json.into_bytes();
@@ -102,6 +106,88 @@ mod tests {
 
 #[cfg(test)]
 mod beacon_tests {
+    #[test]
+    fn only_green_beacon_uses_translucent_resin_material() {
+        let color = [0.04, 1.0, 0.08];
+        for (is_beacon, alpha_mode) in [
+            (true, gltf::material::AlphaMode::Blend),
+            (false, gltf::material::AlphaMode::Opaque),
+        ] {
+            let bytes = super::named_unit_box_glb(color, true, is_beacon);
+            let model = super::ModelAsset::from_slice(&bytes).unwrap();
+            let material = model.document.materials().next().unwrap();
+            assert_eq!(material.alpha_mode(), alpha_mode);
+            assert_eq!(material.name() == Some("vi_beacon"), is_beacon);
+            assert!(!material.double_sided(), "render front shell only, not a second alpha layer");
+            assert_eq!(model.triangle_count(), 12);
+            assert_eq!(material.pbr_metallic_roughness().roughness_factor(), if is_beacon { 0.52 } else { 1.0 });
+        }
+    }
+
+    /// Dispatch the actual production shader helper against a calm/bright
+    /// pulse, the stepped bezel, oblique refraction and warning intensity.
+    #[test]
+    #[ignore = "requires native Vulkan GPU"]
+    fn beacon_resin_gpu_response() {
+        let source = include_str!("shaders/model.wgsl");
+        let start = source.find("fn beacon_resin(").unwrap();
+        let end = source[start..].find("\n@fragment fn fs_model").unwrap() + start;
+        let shader = format!(r#"
+    {}
+    @group(0) @binding(0) var<storage, read_write> out: array<vec4f>;
+    @compute @workgroup_size(1)
+    fn probe(@builtin(global_invocation_id) id: vec3u) {{
+        let i = id.x;
+        var p = vec3f(0.0, 0.0, 0.5);
+        var view = vec3f(0.0, 0.0, -1.0);
+        var time = 3.0 * 3.14159265 / (2.0 * 2.1);
+        var intensity = 1.0;
+        switch i {{
+            case 1u: {{ time = 3.14159265 / (2.0 * 2.1); }}
+            case 2u: {{ p.x = 0.49; }}
+            case 3u: {{ p.x = 0.34; }}
+            case 4u: {{ p.x = 0.12; view = normalize(vec3f(-0.4, 0.0, -1.0)); }}
+            case 5u: {{ p.x = 0.12; view = normalize(vec3f(0.4, 0.0, -1.0)); }}
+            case 6u: {{ intensity = 0.27; time = 3.14159265 / (2.0 * 2.1); }}
+            case 7u: {{ p.x = 0.24; }}
+            default: {{}}
+        }}
+        out[i] = beacon_resin(p, p*2.0, view, vec3f(0.0,0.0,1.0), intensity, time);
+    }}
+    "#, &source[start..end]);
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("beacon resin"), source: wgpu::ShaderSource::Wgsl(shader.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("beacon test"), layout: None, module: &module, entry_point: Some("probe"), compilation_options: Default::default(), cache: None,
+        });
+        let size = 8 * 16;
+        let output = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry {binding: 0, resource: output.as_entire_binding()}] });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(8,1,1);
+        }
+        enc.copy_buffer_to_buffer(&output,0,&read,0,size);
+        queue.submit([enc.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mapped = read.slice(..).get_mapped_range().unwrap();
+        let values: &[[f32;4]] = bytemuck::cast_slice(&mapped);
+        assert!(values.iter().flatten().all(|v| v.is_finite()));
+        assert!(values[1][1] > values[0][1] * 2.0,"core does not pulse");
+        assert!(values[2][1] < values[3][1] && values[3][1] < values[7][1],"stepped borders are not distinct");
+        assert!(values[4][1] > values[5][1] + 0.10,"refracted core fails to respond to viewing angle");
+        assert!(values[0][3] < 0.90 && values[2][3] > 0.95,"resin pane/rim opacity");
+        assert!((values[6][1]-values[1][1]*0.27).abs()<0.001 && (values[6][3]-values[1][3]).abs()<0.001,"warning blink");
+    }
+
     #[test]
     fn white_beacon_material_is_emissive() {
         assert!(super::is_emissive("light_cube_white"));

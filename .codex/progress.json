@@ -107,7 +107,13 @@
         "id": "METEOR",
         "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "User requested the blue atmospheric wake, nickel–iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
+          "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
+          "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
+          "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
+          "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending."
+        ]
       },
       {
         "id": "HAND-TOOLS",
@@ -183,7 +189,10 @@
           "id": "C3",
           "requirement": "Handheld and deployed light cubes show turquoise stepped pixel borders and a pulsing central light with view-dependent translucent resin depth in fast and standard shading. Preserve final-lifetime warning and world light behavior.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84–0.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
+            "Repository vi_render beacon tests passed (2 GLB/material tests plus the ignored actual Vulkan beacon_resin_gpu_response compute test)."
+          ]
         },
         {
           "id": "C4",

@@ -1,6 +1,13 @@
 //! Event signals for spatial sound and captions.
 use crate::{game::Game, tools::Tool};
 
+/// Distinct mixer voices: the last voice is dynamite; the original impact
+/// voice is reserved for meteor strikes so simultaneous/retriggered events
+/// do not replace each other's sample, bearing or decay.
+pub const VOICES: usize = 8;
+pub const METEOR_VOICE: usize = 2;
+pub const DYNAMITE_VOICE: usize = 7;
+
 #[derive(Default)]
 pub struct SoundEvents {
     pub drill: f32,
@@ -14,7 +21,7 @@ pub struct SoundEvents {
     pub jetpack: f32,
     pub suit_hit: f32,
     pub tool_rate: f32,
-    pub positions: [Option<glam::Vec3>; 7],
+    pub positions: [Option<glam::Vec3>; VOICES],
 }
 
 #[derive(Default)]
@@ -72,27 +79,35 @@ impl Tracker {
                 _ => 0.0,
             }
         } else { 0.0 };
-        let mut impact = 0.0_f32;
         let voxel_m = game.world.body().voxel_m();
-        let attenuation = |event: Option<(glam::Vec3, f32)>| {
-            event.map(|(pos, energy)| {
-                impact_strength(pos.distance(game.player.feet) * voxel_m, energy)
-            }).unwrap_or(0.0)
-        };
-        if game.meteors.impacts != self.meteor { impact += attenuation(game.meteors.last_impact); }
-        let dynamite = if game.tools.blast_count != self.blast {
-            game.tools.last_blast.map(|event| impact_strength(event.0.distance(game.player.feet) * voxel_m, event.1)).unwrap_or(0.0)
-        } else { 0.0 };
-        let impact_position = if game.tools.blast_count != self.blast { game.tools.last_blast.map(|event| event.0) } else if game.meteors.impacts != self.meteor { game.meteors.last_impact.map(|event| event.0) } else { None };
-        self.meteor = game.meteors.impacts;
-        self.blast = game.tools.blast_count;
+        let listener = game.player.eye(&game.world);
+        let (impact, meteor_position) = impact_event(&mut self.meteor, game.meteors.impacts,
+            game.meteors.last_impact, listener, voxel_m);
+        let (dynamite, dynamite_position) = impact_event(&mut self.blast, game.tools.blast_count,
+            game.tools.last_blast, listener, voxel_m);
         let tool_rate = match game.tools.tool {
             Tool::HandDrill => 1.5, Tool::Pickaxe => 0.7, Tool::Shovel => 0.9,
             Tool::Vacuum => 1.15, Tool::Build(_) => 1.3, _ => 1.0,
         };
-        let positions = [game.machines.vibration_origins(game.player.feet)[0], game.target.map(|hit| hit.point), impact_position, None, None, None, None];
+        let positions = [game.machines.vibration_origins(game.player.feet)[0], game.target.map(|hit| hit.point), meteor_position, None, None, None, None, dynamite_position];
         SoundEvents { swing, drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, tool_rate, positions }
     }
+}
+
+/// A consumed counter and its optional world position represent exactly
+/// one event. Ignore rewound counters (world load/reconciliation) rather
+/// than playing a historical strike again.
+fn impact_event(
+    seen: &mut u64, count: u64, event: Option<(glam::Vec3, f32)>,
+    listener: glam::Vec3, voxel_m: f32,
+) -> (f32, Option<glam::Vec3>) {
+    let fresh = count > *seen;
+    *seen = count;
+    if !fresh { return (0.0, None); }
+    event.map_or((0.0, None), |(pos, energy)| {
+        let strength = impact_strength(pos.distance(listener) * voxel_m, energy);
+        (strength, (strength > 0.0).then_some(pos))
+    })
 }
 
 /// Wide dynamic range: ordinary fragments stay quiet, energetic direct hits stay distinct.
@@ -135,7 +150,7 @@ mod tests {
 /// Shared envelopes keep both backends soft on starts, stops and overlapping sources.
 #[derive(Default)]
 pub struct Mix {
-    gains: [f32; 7],
+    gains: [f32; VOICES],
     impact: f32,
     suit_hit: ContactPulse,
     dynamite_strength: f32,
@@ -145,7 +160,7 @@ pub struct Mix {
 }
 
 impl Mix {
-    pub fn update(&mut self, signal: &SoundEvents, dt: f32) -> [f32; 7] {
+    pub fn update(&mut self, signal: &SoundEvents, dt: f32) -> [f32; VOICES] {
         let suit_hit_gain = self.suit_hit.update(signal.suit_hit, dt, 0.11) * 0.85;
         let jump_gain = self.contacts[0].update(signal.jump, dt, 0.22) * 0.45;
         let landing_gain = self.contacts[1].update(signal.landing, dt, 0.48) * 1.15;
@@ -165,14 +180,14 @@ impl Mix {
         self.impact = (self.impact * (-dt / 1.8).exp()).max(signal.impact);
         let rate = if self.tool_rate == 0.0 { signal.tool_rate } else { self.tool_rate };
         self.tool_rate = rate + (signal.tool_rate - rate) * (1.0 - (-dt / 0.18).exp());
-        let targets = [signal.drill * 0.48, signal.tool * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0];
+        let targets = [signal.drill * 0.48, signal.tool * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0, 0.0];
         for (index, (gain, target)) in self.gains.iter_mut().zip(targets).enumerate() {
             let time = if target > *gain { if index == 4 { 0.008 } else if index == 2 { 0.035 } else { 0.09 } } else { 0.22 };
             *gain += (target - *gain) * (1.0 - (-dt / time).exp());
         }
         // Keep a nearby factory plus a tool plus a blast from becoming overpowering.
         let mut output = self.gains;
-        output[2] = output[2].max(dynamite_gain);
+        output[DYNAMITE_VOICE] = dynamite_gain;
         output[4] = suit_hit_gain;
         output[5] = jump_gain;
         output[6] = landing_gain;
@@ -259,15 +274,15 @@ mod dynamite_tests {
         for dt in [1.0 / 30.0, 1.0 / 60.0, 1.0 / 144.0] {
             let mut mix = Mix::default();
             let hit = SoundEvents { dynamite: 1.0, tool_rate: 1.0, ..Default::default() };
-            assert!(mix.update(&hit, dt)[2] > 0.4);
+            assert!(mix.update(&hit, dt)[DYNAMITE_VOICE] > 0.4);
             let quiet = SoundEvents { tool_rate: 1.0, ..Default::default() };
             let mut elapsed = 0.0;
             while elapsed < 1.01 {
-                let gain = mix.update(&quiet, dt)[2];
+                let gain = mix.update(&quiet, dt)[DYNAMITE_VOICE];
                 elapsed += dt;
                 if elapsed >= 1.001 { assert_eq!(gain, 0.0); }
             }
-            assert_eq!(mix.update(&quiet, 0.5)[2], 0.0);
+            assert_eq!(mix.update(&quiet, 0.5)[DYNAMITE_VOICE], 0.0);
         }
     }
 }
@@ -332,5 +347,41 @@ mod debris_audio_tests {
             let tiny = SoundEvents { suit_hit: suit_hit_strength(1.0), tool_rate: 1.0, ..Default::default() };
             assert!(mix.update(&tiny, 0.016)[4] < 0.03, "a rain of small hits stays quiet");
         }
+    }
+}
+
+#[cfg(test)]
+mod independent_impact_tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn separate_impact_counters_keep_their_own_position_and_ignore_rewinds() {
+        let (mut meteor, mut blast) = (0, 0);
+        let strike = Some((Vec3::X * 100.0, 100_000.0));
+        let explosion = Some((-Vec3::Z * 5.0, 80_000.0));
+        let a = impact_event(&mut meteor, 1, strike, Vec3::ZERO, 0.1);
+        let b = impact_event(&mut blast, 4, explosion, Vec3::ZERO, 0.1);
+        assert!(a.0 > 0.0 && b.0 > 0.0);
+        assert_eq!(a.1, strike.map(|e| e.0));
+        assert_eq!(b.1, explosion.map(|e| e.0));
+        assert_eq!(impact_event(&mut meteor, 1, strike, Vec3::ZERO, 0.1), (0.0, None));
+        assert_eq!(impact_event(&mut blast, 2, explosion, Vec3::ZERO, 0.1), (0.0, None));
+        assert!(impact_event(&mut blast, 3, explosion, Vec3::ZERO, 0.1).0 > 0.0);
+    }
+
+    #[test]
+    fn simultaneous_dynamite_and_meteor_have_independent_audible_tails() {
+        let mut mix = Mix::default();
+        let both = SoundEvents { dynamite: 1.0, impact: 1.0, tool_rate: 1.0, ..Default::default() };
+        let onset = mix.update(&both, 0.016);
+        assert!(onset[METEOR_VOICE] > 0.1);
+        assert!(onset[DYNAMITE_VOICE] > 0.1);
+        assert!(onset.iter().sum::<f32>() <= 0.951);
+        let quiet = SoundEvents { tool_rate: 1.0, ..Default::default() };
+        for _ in 0..70 { mix.update(&quiet, 0.016); }
+        let tail = mix.update(&quiet, 0.016);
+        assert_eq!(tail[DYNAMITE_VOICE], 0.0);
+        assert!(tail[METEOR_VOICE] > 0.5);
     }
 }
