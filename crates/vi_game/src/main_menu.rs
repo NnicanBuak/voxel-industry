@@ -71,6 +71,7 @@ pub enum Action {
     KickLobbyMember(String),
     SelectLobbySave(SaveEntry),
     SelectLobbyNewWorld,
+    StartLobbyGame,
 }
 pub(crate) struct ShaderWarmup {
     progress: std::sync::Arc<vi_render::PrecompileProgress>,
@@ -224,6 +225,7 @@ fn playtime_formats_elapsed_hours_and_whole_minutes() {
 pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
+    pub network_active: bool,
     #[cfg(debug_assertions)]
     pub(crate) playtime: std::time::Duration,
     pub loading: Option<String>,
@@ -258,6 +260,7 @@ impl MainMenu {
         Self {
             active: true,
             in_game: false,
+            network_active: false,
             #[cfg(debug_assertions)]
             playtime: std::time::Duration::ZERO,
             loading: None,
@@ -428,9 +431,15 @@ impl MainMenu {
                 };
                 ui.label(egui::RichText::new(status).color(muted));
             }
-            let play = egui::Button::new("Играть — сетевой запуск ещё не реализован")
+            let shaders_ready = lobby.members.iter().all(|member| member.shaders == LobbyShaders::Ready);
+            let can_start = is_owner && member_count >= 2 && ready_count == member_count
+                && lobby.save_verified && shaders_ready && !self.lobby_selection_pending;
+            let play = egui::Button::new(if is_owner { "Играть" } else { "Ожидаем запуска создателем" })
                 .min_size(egui::vec2(ui.available_width(), 38.0));
-            ui.add_enabled(false, play);
+            if ui.add_enabled(can_start, play).clicked() {
+                return Some(Action::StartLobbyGame);
+            }
+            if is_owner && !shaders_ready { ui.label("Ожидаем готовности шейдеров всех игроков."); }
 
             // Render the roster before refreshing the catalog so the lobby borrow ends here.
             ui.add_space(8.0);
@@ -634,17 +643,21 @@ impl MainMenu {
                                 if self.in_game && button(ui, "Продолжить") {
                                     action = Some(Action::Resume);
                                 }
-                                if button(ui, "Новая игра") {
-                                    self.screen = Screen::New;
-                                    self.seed = crate::worldgen::random_seed().to_string();
-                                }
-                                if button(ui, "Загрузить игру") {
-                                    self.refresh();
-                                    self.screen = Screen::Saves;
-                                }
-                                if button(ui, "Мультиплеер") {
-                                    self.screen = Screen::Multiplayer;
-                                    self.error = None;
+                                if self.network_active {
+                                    if button(ui, "Выйти из сетевой игры") { action = Some(Action::LeaveLobby); }
+                                } else {
+                                    if button(ui, "Новая игра") {
+                                        self.screen = Screen::New;
+                                        self.seed = crate::worldgen::random_seed().to_string();
+                                    }
+                                    if button(ui, "Загрузить игру") {
+                                        self.refresh();
+                                        self.screen = Screen::Saves;
+                                    }
+                                    if button(ui, "Мультиплеер") {
+                                        self.screen = Screen::Multiplayer;
+                                        self.error = None;
+                                    }
                                 }
                                 if button(ui, "Настройки") {
                                     action = Some(Action::Settings);
@@ -1073,7 +1086,7 @@ mod tests {
         }).collect();
         assert!(texts.contains(&"Когда все будут готовы, загрузим выбранное сохранение."));
         assert!(!texts.contains(&"Исключить"));
-        assert!(texts.contains(&"Играть — сетевой запуск ещё не реализован"));
+        assert!(texts.contains(&"Ожидаем запуска создателем"));
         assert!(texts.contains(&"Компиляция шейдеров…"));
         assert!(texts.contains(&"Готов"));
     }

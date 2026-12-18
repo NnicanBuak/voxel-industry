@@ -104,6 +104,7 @@ pub struct TickRequest {
 /// Work for the simulation thread.
 enum Job {
     Tick(Box<TickRequest>),
+    NetworkTick { actor: u32, request: Box<TickRequest> },
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
     Save { eye: Vec3, look: Vec3, reply: Sender<WorldCapture> },
     /// Hash the authoritative state between ticks.
@@ -111,6 +112,7 @@ enum Job {
 }
 
 pub struct TickResult {
+    pub actor: Option<u32>,
     /// Tick this result completes.
     pub tick: TickId,
     pub updates: Vec<(u32, u64, Chunk, bool)>,
@@ -157,19 +159,20 @@ pub(crate) struct AuthoritativeSim {
     pub meteors: MeteorSystem,
     pub generator_revision: u64,
     pub tick: TickId,
+    network_tick: bool,
 }
 
 impl AuthoritativeSim {
     pub fn new(world: VoxelWorld, sim: GranularSim, machines: MachineSystem, tools: Toolbelt,
         meteors: MeteorSystem, generator_revision: u64) -> Self {
-        Self { world, sim, machines, tools, meteors, generator_revision, tick: TickId(0) }
+        Self { world, sim, machines, tools, meteors, generator_revision, tick: TickId(0), network_tick: false }
     }
 
     /// Runs one tick. Stage order is the protocol (see `SIMULATION_RULES_VERSION`): commands
     /// and tools, then granular matter, machines, meteors, loose debris, and the moon.
     /// `wait_ms` is profiling only and never read by the rules.
     pub fn tick(&mut self, request: &TickRequest, wait_ms: f32) -> TickResult {
-        let Self { world, sim, machines, tools, meteors, generator_revision, tick } = self;
+        let Self { world, sim, machines, tools, meteors, generator_revision, tick, network_tick } = self;
         *tick = tick.next();
         let started = Instant::now();
         let mut timings = SimTimings { wait_ms, ..Default::default() };
@@ -218,7 +221,11 @@ impl AuthoritativeSim {
             if !request.player_noclip {
                 sim.wake_player_contacts(world, &request.collision_shapes);
             }
-            configure_simulation_area(sim, world, machines, request.focus);
+            if *network_tick {
+                sim.set_simulation_area(world, request.focus, crate::graphics::DEFAULT_SIMULATION_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
+            } else {
+                configure_simulation_area(sim, world, machines, request.focus);
+            }
             let obstacles = granular_obstacles(machines);
             let granular_started = Instant::now();
             if let Some(budget) = request.budget {
@@ -259,6 +266,7 @@ impl AuthoritativeSim {
         timings.world_updates_ms = world_started.elapsed().as_secs_f32() * 1000.0;
         let snapshot_started = Instant::now();
         let mut result = TickResult {
+            actor: None,
             tick: *tick,
             player_impulse_m_s,
             updates,
@@ -353,6 +361,7 @@ impl SimWorker {
             .name("voxel-simulation".into())
             .spawn(move || {
                 let mut idle_since = Instant::now();
+                let mut actor_tools = std::collections::BTreeMap::<u32, Toolbelt>::new();
                 while let Ok(job) = receiver.recv() {
                     let waited = idle_since.elapsed();
                     match job {
@@ -362,6 +371,20 @@ impl SimWorker {
                                 break;
                             }
                         }
+                        Job::NetworkTick { actor, request } => {
+                            // Each actor owns a separate inventory. The world advances in a
+                            // canonical sequence agreed by the lockstep barrier.
+                            let tools = actor_tools.remove(&actor).unwrap_or_else(|| {
+                                if actor == 0 { state.tools.clone() } else { Toolbelt::new() }
+                            });
+                            let base = std::mem::replace(&mut state.tools, tools);
+                            state.network_tick = true;
+                            let mut result = state.tick(&request, waited.as_secs_f32() * 1000.0);
+                            state.network_tick = false;
+                            actor_tools.insert(actor, std::mem::replace(&mut state.tools, base));
+                            result.actor = Some(actor);
+                            if sender.send(result).is_err() { break; }
+                        }
                         Job::Save { eye, look, reply } => {
                             // Released tool matter reaches the render
                             // world with the next tick's updates.
@@ -369,7 +392,17 @@ impl SimWorker {
                             let _ = reply.send(capture_world(world, machines, tools, eye, look, meteors));
                         }
                         Job::Hash { reply } => {
-                            let _ = reply.send(state.state_hashes());
+                            let mut hashes = state.state_hashes();
+                            if !actor_tools.is_empty() {
+                                let mut h = StateHasher::new();
+                                h.write_u64(hashes.total);
+                                for (&actor, tools) in &actor_tools {
+                                    h.write_u32(actor);
+                                    tools.hash_state(&mut h);
+                                }
+                                hashes.total = h.finish();
+                            }
+                            let _ = reply.send(hashes);
                         }
                     }
                     idle_since = Instant::now();
@@ -406,6 +439,15 @@ impl SimWorker {
             .as_ref()
             .expect("live simulation worker")
             .send(Job::Tick(Box::new(request)))
+            .map_err(|_| anyhow!("simulation worker stopped"))?;
+        self.busy = true;
+        Ok(())
+    }
+
+    pub fn submit_network(&mut self, actor: u32, request: TickRequest) -> Result<()> {
+        anyhow::ensure!(!self.busy, "simulation tick already in flight");
+        self.requests.as_ref().expect("live simulation worker")
+            .send(Job::NetworkTick { actor, request: Box::new(request) })
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         self.busy = true;
         Ok(())

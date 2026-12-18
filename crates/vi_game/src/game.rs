@@ -872,6 +872,8 @@ pub struct Game {
     remove_zone: Option<(u32, vi_machines::Obb, f32)>,
     rail_remove_zone: Option<(crate::rail_build::RailRemoval, f32)>,
     worker: Option<SimWorker>,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    network: Option<crate::lobby_transfer::GameSession>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
     background_grains: usize,
@@ -996,6 +998,8 @@ impl Game {
             remove_zone: None,
             rail_remove_zone: None,
             worker: None,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            network: None,
             background_active: Vec::new(),
             background_grains: 0,
             debug_ship_pending: None,
@@ -1025,6 +1029,58 @@ impl Game {
         })
     }
 
+    pub fn is_multiplayer(&self) -> bool {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        { return self.network.is_some(); }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        { false }
+    }
+
+    pub fn end_multiplayer(&mut self) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        { self.network = None; }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    pub fn start_multiplayer(&mut self, session: crate::lobby_transfer::GameSession) {
+        // The owner retains the original spawn. Other actors receive separate
+        // physical players near that spawn whenever terrain permits.
+        let up = self.player.up(&self.world);
+        let right = self.player.heading.cross(up).normalize_or_zero();
+        let base = self.player.feet;
+        if session.local_actor != 0 {
+            for step in 1..=6 {
+                let lateral = right * (session.local_actor as f32 * 1.5 * VPM);
+                let candidate = base + lateral + up * (step as f32 * 0.25 * VPM);
+                if self.player.can_stand_at(&self.world, candidate) { self.player.feet = candidate; break; }
+            }
+        }
+        self.paused = false;
+        self.network = Some(session);
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    pub fn draw_network_names(&self, ui: &egui::Ui, camera: &Camera) {
+        let Some(session) = &self.network else { return };
+        let rect = ui.ctx().content_rect();
+        let right = camera.forward.cross(camera.up).normalize_or_zero();
+        let up = right.cross(camera.forward).normalize_or_zero();
+        let scale = rect.height() / (2.0 * (camera.fov_y * 0.5).tan());
+        for (&actor, state) in &session.poses {
+            if actor == session.local_actor { continue; }
+            let point = state.feet + self.world.up_at(state.feet) * (2.1 * VPM);
+            let d = point - camera.position;
+            let depth = d.dot(camera.forward);
+            if depth <= 1.0 || d.length() > 80.0 * VPM { continue; }
+            let screen = rect.center() + egui::vec2(d.dot(right), -d.dot(up)) * (scale / depth);
+            if !rect.contains(screen) { continue; }
+            let name = &session.names[actor as usize];
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("network_names")));
+            painter.text(screen + egui::vec2(1.0, 1.0), egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(16.0), egui::Color32::BLACK);
+            painter.text(screen, egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(16.0), egui::Color32::WHITE);
+        }
+    }
+
     /// Scene models, with first-person tools assigned to the foreground pass.
     pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
         #[cfg(any(debug_assertions, test))]
@@ -1050,6 +1106,19 @@ impl Game {
             ));
         }
         models.push(body.clone());
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network {
+            for (&actor, state) in &session.poses {
+                if actor == session.local_actor { continue; }
+                let mut remote = Player::new(state.feet, state.heading.normalize(), self.player.config);
+                remote.pitch = state.pitch;
+                remote.grounded = state.grounded;
+                let pose = crate::body_rig::BodyRig::standing(remote.heading, remote.pitch, remote.up(&self.world));
+                let mut instance = self.scene.avatar().model.body_instance(&remote, &self.world, &pose, false);
+                instance.layer = vi_render::ModelLayer::World;
+                models.push(instance);
+            }
+        }
         models.extend(self.drone_model());
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
         if self.operator.is_some() || self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
@@ -1381,7 +1450,15 @@ impl Game {
         let anchor = self.tool_anchor();
         let (aim_eye, aim_look) = self.aim_eye_look();
         if let Some(worker) = &mut self.worker {
-            if self.sim_acc >= sim_dt && !worker.busy() {
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            if let Some(session) = &mut self.network { session.service(worker)?; }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            let (round_dt, can_submit) = self.network.as_ref().map_or((sim_dt, true), |session| {
+                (sim_dt * session.player_count() as f32, session.can_submit())
+            });
+            #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+            let (round_dt, can_submit) = (sim_dt, true);
+            if self.sim_acc >= round_dt && !worker.busy() && can_submit {
                 let collision_shapes = self.player.collision_shapes(&self.world);
                 let foot_shapes = self.player.foot_colliders(&self.world);
                 if !self.paused { self.inventory_actions_pending.extend(rig_action); }
@@ -1423,6 +1500,11 @@ impl Game {
                 };
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.on_tick(&request); }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+                if let Some(session) = &mut self.network {
+                    session.submit(&request, crate::lobby_transfer::PeerPose::from_player(&self.player))?;
+                } else { worker.submit(request)?; }
+                #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
                 worker.submit(request)?;
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.after_submit(worker); }
@@ -1432,10 +1514,10 @@ impl Game {
                 self.primary_latched = false;
                 self.secondary_latched = false;
                 self.remove_latched = None;
-                self.sim_acc -= sim_dt;
+                self.sim_acc -= round_dt;
             }
-            // Keep a single pending tick; a slow worker cannot create a catch-up queue.
-            self.sim_acc = self.sim_acc.min(sim_dt);
+            // Keep one pending round; a slow peer cannot create a catch-up queue.
+            self.sim_acc = self.sim_acc.min(round_dt);
             return Ok(());
         }
         let mut ticks = 0;
@@ -1482,6 +1564,13 @@ impl Game {
                 self.generator_revision,
             )?);
             self.world.drain_wake_bricks();
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            if self.network.as_ref().is_some_and(|session| session.local_actor != 0) {
+                self.tools = Toolbelt::new();
+                let progression = self.machines.progression().clone();
+                self.tools.sync_campaign(self.machines.campaign().clone(), progression.tool_strength,
+                    progression.backpack_capacity_voxels, progression.shovel_capacity_voxels, progression.dynamite_energy);
+            }
         }
         Ok(())
     }
@@ -1503,9 +1592,14 @@ impl Game {
             self.world.set_flights(result.flights);
             self.world.set_fragments(result.fragments);
             self.world.set_body(result.body);
-            self.player.apply_impulse_m_s(result.player_impulse_m_s);
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            let local_result = result.actor.is_none() || self.network.as_ref().is_some_and(|session| Some(session.local_actor) == result.actor);
+            #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+            let local_result = true;
+            if local_result { self.player.apply_impulse_m_s(result.player_impulse_m_s); }
             self.background_grains = result.grains;
             self.machines = result.machines;
+            if local_result {
             let controls = self.tools.clone();
             #[cfg(any(debug_assertions, test))]
             let mut debug_results = std::mem::take(&mut self.tools.debug_results);
@@ -1516,6 +1610,7 @@ impl Game {
                 self.tools.debug_results = debug_results;
             }
             self.tools.copy_controls_from(&controls);
+            }
             self.meteors = result.meteors;
             self.sim.stats = result.stats;
             self.background_active = result.active;
@@ -1540,6 +1635,7 @@ impl Game {
     /// Starts an F6 recording into the recordings folder.
     #[cfg(any(debug_assertions, test))]
     pub fn start_recording(&mut self, mode: crate::recording::Mode, ctx: crate::recording::StartContext) -> Result<()> {
+        anyhow::ensure!(!self.is_multiplayer(), "Recording a multiplayer session is not supported yet");
         anyhow::ensure!(self.recorder.is_none(), "a recording is already running");
         let dir = crate::recording::store::recordings_dir()?;
         let recorder = crate::recording::Recorder::start(self, mode, ctx, &dir)?;

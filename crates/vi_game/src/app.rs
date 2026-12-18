@@ -636,6 +636,8 @@ struct LobbySaveTransfer {
     pending_ack: Option<(String, crate::lobby_transfer::Manifest)>,
     round: u64,
     preparation_failed: bool,
+    ready_manifest: Option<crate::lobby_transfer::Manifest>,
+    start_manifest: Option<crate::lobby_transfer::Manifest>,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
@@ -727,6 +729,8 @@ impl LobbySaveTransfer {
             self.generated_image = None;
             self.pending_ack = None;
             self.preparation_failed = false;
+            self.ready_manifest = None;
+            self.start_manifest = None;
         }
         if let Some(preparation) = self.preparation.take() {
             let result = match preparation.reply.try_recv() {
@@ -749,6 +753,7 @@ impl LobbySaveTransfer {
         }
         if let Some((owner, manifest)) = &self.pending_ack {
             client.send(owner, &manifest.ack())?;
+            self.ready_manifest = Some(*manifest);
             self.pending_ack = None;
             self.verified = true;
         }
@@ -797,6 +802,11 @@ impl LobbySaveTransfer {
                         }
                     }
                 }
+                Some(Frame::Start(manifest)) if !is_owner && sender == lobby.owner_id => {
+                    anyhow::ensure!(self.verified && self.ready_manifest == Some(manifest) && manifest.context == context && self.prepared_game.is_some(), "Invalid lobby start");
+                    self.start_manifest = Some(manifest);
+                    return Ok(());
+                }
                 Some(Frame::Begin(manifest))
                     if !is_owner && sender == lobby.owner_id && manifest.context == context =>
                 {
@@ -828,6 +838,7 @@ impl LobbySaveTransfer {
                 }
             }
             self.verified = host.peers.values().all(|(_, verified)| *verified);
+            if self.verified { self.ready_manifest = Some(host.manifest); }
         }
         Ok(())
     }
@@ -838,6 +849,7 @@ struct LobbyWorker {
     requests: std::sync::mpsc::Sender<crate::main_menu::Action>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
     shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    starts: std::sync::mpsc::Receiver<Game>,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
@@ -853,19 +865,22 @@ impl LobbyWorker {
     fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (updates_tx, updates) = std::sync::mpsc::channel();
+        let (starts_tx, starts) = std::sync::mpsc::channel();
         let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let local_shaders = shaders.clone();
         std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
             use crate::main_menu::{Action, LobbyMember, LobbyShaders, LobbyView};
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::RecvTimeoutError;
-            let mut client = None;
+            let mut client: Option<crate::eos::LobbyClient> = None;
             let mut code = String::new();
             let mut transfer = LobbySaveTransfer::default();
             let mut published_shaders = 0;
             let mut shader_retry_at = Instant::now();
+            let mut session: Option<crate::lobby_transfer::SessionBridge> = None;
+            let mut next_roster_check = Instant::now();
             loop {
-                let request = match requests_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                let request = match requests_rx.recv_timeout(std::time::Duration::from_millis(if session.is_some() { 8 } else { 100 })) {
                     Ok(request) => Some(request),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => {
@@ -875,10 +890,29 @@ impl LobbyWorker {
                         break;
                     }
                 };
+                if let Some(bridge) = &session {
+                    let result = (|| -> anyhow::Result<()> {
+                        if matches!(&request, Some(Action::LeaveLobby)) { anyhow::bail!("Game session ended"); }
+                        let client = client.as_mut().context("EOS session missing")?;
+                        if Instant::now() >= next_roster_check {
+                            let snapshot = client.snapshot()?.context("Lobby ended")?;
+                            anyhow::ensure!(snapshot.members.len() == bridge.roster.len() && snapshot.members.iter().all(|id| bridge.roster.contains(id)), "A player left the game");
+                            next_roster_check = Instant::now() + Duration::from_secs(2);
+                        }
+                        bridge.pump(client)
+                    })();
+                    if let Err(error) = result {
+                        log::warn!("Multiplayer disconnected: {error:#}");
+                        if let Some(client) = client.as_mut() { let _ = client.leave(); }
+                        break;
+                    }
+                    continue;
+                }
                 if request.is_none() && client.is_none() {
                     continue;
                 }
                 let completed_request = request.is_some();
+                let start_requested = matches!(&request, Some(Action::StartLobbyGame));
                 let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_) | Action::SelectLobbyNewWorld));
                 let mut session_reset = false;
                 let result = (|| {
@@ -913,6 +947,7 @@ impl LobbyWorker {
                                 code = new_code;
                                 if !name.is_empty() { client.set_name(&name)?; }
                             }
+                            Action::StartLobbyGame => {},
                             Action::SetLobbyName(name) => client.set_name(&name)?,
                             Action::LeaveLobby => {
                                 client.leave()?;
@@ -948,6 +983,26 @@ impl LobbyWorker {
                         }
                     }
                     transfer.tick(client, &snapshot, &materials)?;
+                    if start_requested {
+                        anyhow::ensure!(snapshot.local_id == snapshot.owner_id && transfer.verified
+                            && snapshot.members.len() >= 2 && snapshot.ready_ids.len() == snapshot.members.len()
+                            && local_status == 2 && snapshot.members.iter().enumerate().all(|(index, id)| id == &snapshot.local_id || snapshot.member_shaders[index] == 2),
+                            "Не все игроки готовы к запуску");
+                        let manifest = transfer.ready_manifest.context("Подготовленный мир недоступен")?;
+                        for peer in snapshot.members.iter().filter(|id| *id != &snapshot.local_id) {
+                            client.send(peer, &manifest.start())?;
+                        }
+                        transfer.start_manifest = Some(manifest);
+                    }
+                    if let Some(manifest) = transfer.start_manifest.take() {
+                        let mut game = transfer.prepared_game.take().context("Подготовленный мир недоступен")?;
+                        let (game_session, bridge) = crate::lobby_transfer::GameSession::new(manifest, &snapshot)?;
+                        game.start_multiplayer(game_session);
+                        starts_tx.send(game).map_err(|_| anyhow::anyhow!("Поток игры завершился"))?;
+                        session = Some(bridge);
+                        next_roster_check = Instant::now();
+                        return Ok(None);
+                    }
                     let local_id = snapshot.local_id.clone();
                     let member_shaders = snapshot.member_shaders;
                     Ok(Some(LobbyView {
@@ -979,12 +1034,17 @@ impl LobbyWorker {
                 }
             }
         })?;
-        Ok(Self { requests, updates, shaders })
+        Ok(Self { requests, updates, shaders, starts })
     }
 }
 
 impl App {
     fn lobby_action(&mut self, action: crate::main_menu::Action) {
+        if self.game.is_multiplayer() {
+            if matches!(&action, crate::main_menu::Action::LeaveLobby) { self.end_multiplayer("Вы вышли из сетевой игры".into()); }
+            else if let Some(menu) = &mut self.main_menu { menu.error = Some("Сначала выйдите из текущей сетевой игры".into()); }
+            return;
+        }
         let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_) | crate::main_menu::Action::SelectLobbyNewWorld);
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         let result = (|| -> anyhow::Result<()> {
@@ -1023,6 +1083,13 @@ impl App {
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     fn poll_lobby(&mut self) {
+        let start = self.lobby_worker.as_ref().and_then(|worker| worker.starts.try_recv().ok());
+        if let Some(game) = start {
+            if let Some(menu) = &mut self.main_menu { menu.loading = Some("Готовим общую игру…".into()); }
+            self.begin_handover(game);
+            return;
+        }
+        if self.game.is_multiplayer() || self.handover.is_some() { return; }
         let (Some(worker), Some(menu)) = (&self.lobby_worker, &mut self.main_menu) else { return };
         loop {
             let update = match worker.updates.try_recv() {
@@ -1073,7 +1140,8 @@ impl App {
             | Action::ToggleLobbyReady(_)
             | Action::KickLobbyMember(_)
             | Action::SelectLobbySave(_)
-            | Action::SelectLobbyNewWorld) => self.lobby_action(action),
+            | Action::SelectLobbyNewWorld
+            | Action::StartLobbyGame) => self.lobby_action(action),
             Action::Delete { root, entry } => {
                 if self.menu_job.is_some() || self.handover.is_some() {
                     return;
@@ -1110,6 +1178,10 @@ impl App {
                 }
             }
             action => {
+                if self.game.is_multiplayer() {
+                    if let Some(menu) = &mut self.main_menu { menu.error = Some("Сначала выйдите из сетевой игры".into()); }
+                    return;
+                }
                 if self.menu_job.is_some() || self.handover.is_some() {
                     return;
                 }
@@ -1524,6 +1596,7 @@ impl App {
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
             KeyCode::F2 => {
+                if self.game.is_multiplayer() { return; }
                 self.worldgen.open = !self.worldgen.open;
                 if self.worldgen.open {
                     self.set_grab(false);
@@ -1704,7 +1777,7 @@ impl App {
                 game.graphics = self.game.graphics;
                 self.loading_preview = None;
                 // Publish the playthrough before replacing the currently displayed world.
-                if let Some(autosave) = &mut self.autosave {
+                if let Some(autosave) = self.autosave.as_mut().filter(|_| !game.is_multiplayer()) {
                         if let Err(error) = self.worldgen.persist_generated(&mut game, autosave) {
                             log::error!("could not save generated moon: {error:#}");
                         if let Some(menu) = &mut self.main_menu {
@@ -1764,9 +1837,23 @@ impl App {
         self.game.playtime.set_running(running, Instant::now());
     }
 
+    fn end_multiplayer(&mut self, reason: String) {
+        self.game.end_multiplayer();
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        { self.lobby_worker = None; }
+        self.stand_in = true;
+        if let Some(menu) = &mut self.main_menu {
+            menu.open(); menu.in_game = false; menu.loading = None;
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            menu.update_lobby(None);
+            menu.error = Some(reason);
+        }
+        self.reset_frame_input(); self.set_grab(false);
+    }
+
     /// Runs the periodic save while a real moon is being played.
     fn update_autosave(&mut self) {
-        if self.stand_in || self.handover.is_some()
+        if self.game.is_multiplayer() || self.stand_in || self.handover.is_some()
             || self.main_menu.as_ref().is_some_and(|m| m.active) {
             return;
         }
@@ -1780,7 +1867,7 @@ impl App {
     fn save_on_exit(&mut self) {
         #[cfg(debug_assertions)]
         self.game.playtime.set_running(false, Instant::now());
-        if self.stand_in {
+        if self.stand_in || self.game.is_multiplayer() {
             return;
         }
         let Some(mut autosave) = self.autosave.take() else { return };
@@ -1887,9 +1974,10 @@ impl App {
                 return;
             }
         }
-        if !self.replaying() && self.focused && !self.stand_in && !self.main_menu.as_ref().is_some_and(|m| m.active) {
+        if !self.replaying() && self.focused && !self.stand_in && (self.game.is_multiplayer() || !self.main_menu.as_ref().is_some_and(|m| m.active)) {
             if let Err(error) = self.game.update(dt, &input) {
-                self.error = Some(error);
+                if self.game.is_multiplayer() { self.end_multiplayer(format!("Сетевая игра остановлена: {error:#}")); }
+                else { self.error = Some(error); }
                 return;
             }
         }
@@ -2141,6 +2229,7 @@ impl App {
             worker.shaders.store(status, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(menu) = main_menu.as_mut() {
+            menu.network_active = game.is_multiplayer();
             menu.shader_wait = shader_progress.filter(|_| shader_running);
             menu.shader_failed = shader_failed;
         }
@@ -2164,6 +2253,8 @@ impl App {
                 show_debug,
                 frametimes_ms,
             );
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            game.draw_network_names(ui, &camera);
             #[cfg(debug_assertions)]
             { console_action = console.draw(&ctx, game); }
             worldgen.draw(&ctx);
@@ -2599,8 +2690,8 @@ impl ApplicationHandler for App {
                         BACKGROUND_SIMULATION_INTERVAL.as_secs_f32(),
                         &FrameInput::default(),
                     ) {
-                        self.error = Some(error);
-                        event_loop.exit();
+                        if self.game.is_multiplayer() { self.end_multiplayer(format!("Сетевая игра остановлена: {error:#}")); }
+                        else { self.error = Some(error); event_loop.exit(); }
                         return;
                     }
                 }

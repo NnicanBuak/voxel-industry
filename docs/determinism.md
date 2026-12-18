@@ -1,6 +1,6 @@
 # Determinism and versioning
 
-Authoritative state (world, granules, machines, tools, meteors, player physics, progression, economy and random events) must be bit-identical for the same initial state and command sequence. Networking is not yet implemented. Primitives and lint live in vi_core; replay checks live in vi_game.
+Authoritative state (world, granules, machines, tools, meteors, player physics, progression, economy and random events) must be bit-identical for the same initial state and command sequence. A Windows EOS multiplayer candidate connects the transferred save to the game and orders per-actor input batches through the existing lockstep barrier. Every peer applies the same actor steps to its local copy of the authoritative world, with independent actor inventories and state-hash checks between rounds. The lobby owner coordinates launch, not simulation authority. This first implementation advances one simulation step per actor in the canonical batch; live two/four-client performance and physics fidelity remain to be verified. Multiplayer saves are intentionally disabled until the save format can retain the complete roster and its inventories. Primitives and lint live in vi_core; replay checks live in vi_game.
 
 ## Contracts
 

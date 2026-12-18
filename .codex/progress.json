@@ -278,7 +278,7 @@
       "status": "in_progress",
       "revision": null,
       "snapshot": null,
-      "blocker": "Live EOS login and multi-client verification require runtime deployment credentials and separate Windows profiles or devices. Shared world handover, per-player simulation and network command application remain unimplemented.",
+      "blocker": "Candidate shared world handover, per-actor command rounds and EOS transport implemented. Live Windows EOS testing, performance, save persistence and acceptance remain pending.",
       "criteria": [
         {
           "id": "C1",
@@ -296,7 +296,9 @@
           "id": "C3",
           "requirement": "Both running game clients initialize the same world and execute both participants' commands locally in canonical tick order; lobby ownership grants no simulation authority.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Candidate shared world and authenticated peer tick batches, ordered actor steps applied to shared world on all clients."
+          ]
         },
         {
           "id": "C4",
@@ -358,7 +360,9 @@
           "id": "C12",
           "requirement": "After the multiplayer world handover, each remote player character displays its synchronized nickname as a camera-facing billboard associated with its stable player identity.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Candidate remote player world models and projected EOS nickname labels."
+          ]
         },
         {
           "id": "C13",
@@ -433,7 +437,7 @@
     {
       "id": "MULTIPLAYER-SESSION",
       "goal": "Start a shared multiplayer game from the lobby and allow participants to play together.",
-      "status": "in_progress",
+      "status": "implemented",
       "revision": null,
       "snapshot": null,
       "criteria": [
@@ -441,28 +445,36 @@
           "id": "C1",
           "requirement": "Host can start once all participants and the shared world are ready; all players enter the same world.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Candidate: owner-only StartLobbyGame checks verified save and ready/shader roster; Start frame identifies exact manifest; LobbyWorker hands prepared Game to App::begin_handover on each peer."
+          ]
         },
         {
           "id": "C2",
           "requirement": "Player actions and world simulation synchronize across participants with appropriate deterministic ordering and compatibility checks.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Candidate: bounded EOS command frames and lockstep batch barrier; canonical per-actor steps, separate worker toolbelts and local player poses; actual worker hashes checked between rounds. Performance and multi-actor physics fidelity pending."
+          ]
         },
         {
           "id": "C3",
           "requirement": "Handle disconnects and errors explicitly without falsely reporting successful synchronization.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Candidate: fixed roster; transport errors/timeouts/desync stop session; exit without writing single-player save."
+          ]
         },
         {
           "id": "C4",
           "requirement": "Verify network and simulation tests and an actual two-client session, documenting any limits.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Protocol test added. No compile, runtime or live EOS test reported as passed."
+          ]
         }
       ],
-      "blocker": null
+      "blocker": "Windows MSVC compile and live EOS two/four-client acceptance are pending; user requested to run verification locally. Multiplayer persistence (all actor inventories) is not implemented; no single-player save is overwritten."
     }
   ],
   "model_baseline": {

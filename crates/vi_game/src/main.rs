@@ -3,6 +3,9 @@
 mod app;
 #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 mod lobby_transfer;
+#[cfg(all(not(any(debug_assertions, test)), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[path = "recording/format.rs"]
+mod network_tick;
 mod args;
 // NOTE: not used by the winit shell yet; the `bevy-spike` bin runs it.
 #[allow(dead_code)]
