@@ -129,6 +129,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn debug_control_wire_is_host_only_exact_target_and_finite() {
+        let control = PlayerControl::TeleportNear { feet: Vec3::new(10.0, 20.0, 30.0), heading: Vec3::Z };
+        let packet = encode_control(71, 2, 5, control).unwrap();
+        assert_eq!(decode_control(71, 2, 0, &packet), Some((5, control)));
+        assert!(decode_control(71, 2, 1, &packet).is_none());
+        assert!(decode_control(71, 1, 0, &packet).is_none());
+        assert!(decode_control(72, 2, 0, &packet).is_none());
+        assert!(decode_control(71, 0, 0, &packet).is_none());
+        assert!(decode_control(71, 2, 0, &packet[..packet.len() - 1]).is_none());
+        let mut malformed = packet.clone();
+        malformed[23] = 77;
+        assert!(decode_control(71, 2, 0, &malformed).is_none());
+        malformed = packet.clone();
+        malformed[CONTROL_HEADER..CONTROL_HEADER+4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_control(71, 2, 0, &malformed).is_none());
+        assert!(encode_control(71, 2, 6, PlayerControl::Teleport(Vec3::splat(f32::INFINITY))).is_none());
+        let fly = encode_control(71, 2, 6, PlayerControl::ToggleFly).unwrap();
+        assert_eq!(decode_control(71, 2, 0, &fly), Some((6, PlayerControl::ToggleFly)));
+    }
+
+    #[test]
+    fn player_resolution_is_case_aware_and_duplicate_names_need_roster_number() {
+        let names = vec!["Alpha Base".to_owned(), "alpha base".to_owned(), "Боб".to_owned()];
+        assert!(resolve_player_index(&names, "ALPHA BASE").is_err());
+        assert!(resolve_player_index(&names, "Манекен").is_err());
+        assert_eq!(resolve_player_index(&names, "#2"), Ok(1));
+        assert_eq!(resolve_player_index(&names, "боб"), Ok(2));
+        assert!(resolve_player_index(&names, "#0").is_err());
+        assert!(resolve_player_index(&names, "#4").is_err());
+    }
+
+    #[test]
+    fn debug_controls_target_only_one_peer_and_ignore_forgery_replay() {
+        let manifest = Manifest::from_bytes(71, b"world", [0; 32]).unwrap();
+        let snapshot = |local: &str| crate::eos::LobbySnapshot {
+            local_id: local.into(), owner_id: "host".into(), members: vec!["host".into(), "peer".into(), "other".into()],
+            member_names: vec!["Host".into(), "Peer".into(), "Other".into()], member_shaders: [2; 4],
+            save_name: None, save_revision: None, ready_ids: Vec::new(),
+        };
+        let (mut host, host_bridge) = GameSession::new(manifest, &snapshot("host")).unwrap();
+        let (mut peer, peer_bridge) = GameSession::new(manifest, &snapshot("peer")).unwrap();
+        let actor = host.resolve_debug_player("Peer").unwrap();
+        assert_eq!(peer.local_actor, actor);
+        assert!(peer.send_player_control(0, PlayerControl::ToggleFly).is_err());
+        host.send_player_control(actor, PlayerControl::ToggleFly).unwrap();
+        let (destination, packet) = host_bridge.control_outgoing.try_recv().unwrap();
+        assert_eq!(destination, "peer");
+        peer_bridge.control_incoming.try_send(("other".into(), packet.clone())).unwrap();
+        peer_bridge.control_incoming.try_send(("host".into(), packet.clone())).unwrap();
+        peer_bridge.control_incoming.try_send(("host".into(), packet)).unwrap();
+        assert_eq!(peer.drain_player_controls(), vec![PlayerControl::ToggleFly]);
+        assert!(peer.drain_player_controls().is_empty());
+        assert!(matches!(host_bridge.outgoing.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
     fn chat_frame_is_session_bound_single_line_and_bounded_utf8() {
         let packet = encode_chat(7, "  Привет, Луна!  ").unwrap();
         assert_eq!(decode_chat(7, &packet), Some("Привет, Луна!"));
@@ -292,6 +348,89 @@ impl ChatRate {
     }
 }
 
+// Debug controls are allow-listed, targeted, session-scoped, and never tick input.
+#[cfg(any(debug_assertions, test))]
+use crate::debug_console::PlayerControl;
+#[cfg(any(debug_assertions, test))]
+const CONTROL_PREFIX: &[u8; 3] = b"VD1";
+#[cfg(any(debug_assertions, test))]
+const CONTROL_HEADER: usize = 3 + 8 + 4 + 8 + 1;
+#[cfg(any(debug_assertions, test))]
+const CONTROL_MAX_PACKET: usize = CONTROL_HEADER + 24;
+#[cfg(any(debug_assertions, test))]
+const CONTROL_PENDING: usize = 16;
+#[cfg(any(debug_assertions, test))]
+const PEER_POSE_MAX_AGE: Duration = Duration::from_secs(5);
+
+#[cfg(any(debug_assertions, test))]
+fn encode_control(manifest: u64, actor: u32, sequence: u64, control: PlayerControl) -> Option<Vec<u8>> {
+    let mut packet = CONTROL_PREFIX.to_vec();
+    packet.extend_from_slice(&manifest.to_le_bytes());
+    packet.extend_from_slice(&actor.to_le_bytes());
+    packet.extend_from_slice(&sequence.to_le_bytes());
+    match control {
+        PlayerControl::ToggleFly => packet.push(1),
+        PlayerControl::Teleport(feet) if feet.is_finite() => {
+            packet.push(2);
+            for v in feet.to_array() { packet.extend_from_slice(&v.to_le_bytes()); }
+        }
+        PlayerControl::TeleportNear { feet, heading } if feet.is_finite() && heading.is_finite()
+            && heading.length_squared().is_finite() && heading.length_squared() > 0.01 => {
+            packet.push(3);
+            for v in feet.to_array().into_iter().chain(heading.to_array()) { packet.extend_from_slice(&v.to_le_bytes()); }
+        }
+        _ => return None,
+    }
+    Some(packet)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn decode_control(manifest: u64, actor: u32, sender_actor: u32, packet: &[u8]) -> Option<(u64, PlayerControl)> {
+    // Sender identity comes from the authenticated EOS transport, not bytes.
+    if sender_actor != 0 || actor == 0 || !packet.starts_with(CONTROL_PREFIX)
+        || !(CONTROL_HEADER..=CONTROL_MAX_PACKET).contains(&packet.len()) { return None; }
+    if u64::from_le_bytes(packet[3..11].try_into().ok()?) != manifest
+        || u32::from_le_bytes(packet[11..15].try_into().ok()?) != actor { return None; }
+    let sequence = u64::from_le_bytes(packet[15..23].try_into().ok()?);
+    let vec = |offset: usize| -> Option<Vec3> {
+        let v = |offset: usize| -> Option<f32> {
+            let value = f32::from_le_bytes(packet.get(offset..offset + 4)?.try_into().ok()?);
+            value.is_finite().then_some(value)
+        };
+        Some(Vec3::new(v(offset)?, v(offset + 4)?, v(offset + 8)?))
+    };
+    let control = match (packet[23], packet.len() - CONTROL_HEADER) {
+        (1, 0) => PlayerControl::ToggleFly,
+        (2, 12) => PlayerControl::Teleport(vec(CONTROL_HEADER)?),
+        (3, 24) => {
+            let feet = vec(CONTROL_HEADER)?;
+            let heading = vec(CONTROL_HEADER + 12)?;
+            if !heading.length_squared().is_finite() || heading.length_squared() <= 0.01 { return None; }
+            PlayerControl::TeleportNear { feet, heading }
+        }
+        _ => return None,
+    };
+    Some((sequence, control))
+}
+
+/// Exact roster identifiers are available through #1, #2, ...; duplicate
+/// nickname matching never silently selects one player. No visual puppet is listed.
+#[cfg(any(debug_assertions, test))]
+fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static str> {
+    let query = query.trim();
+    if let Some(number) = query.strip_prefix('#') {
+        if let Ok(index) = number.parse::<usize>() {
+            return index.checked_sub(1).filter(|index| *index < names.len())
+                .map(|index| index as u32).ok_or("Нет игрока с таким номером. См. /players");
+        }
+    }
+    let folded = query.to_lowercase();
+    let mut matches = names.iter().enumerate().filter(|(_,name)| name.to_lowercase() == folded);
+    let Some((index,_)) = matches.next() else { return Err("Игрок не найден. См. /players"); };
+    if matches.next().is_some() { return Err("Имя неоднозначно; используйте #номер из /players"); }
+    Ok(index as u32)
+}
+
 const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire2");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
@@ -333,6 +472,10 @@ pub(crate) struct SessionBridge {
     incoming: Sender<(String, Vec<u8>)>,
     chat_outgoing: Receiver<Vec<u8>>,
     chat_incoming: SyncSender<(String, Vec<u8>)>,
+    #[cfg(any(debug_assertions, test))]
+    control_outgoing: Receiver<(String, Vec<u8>)>,
+    #[cfg(any(debug_assertions, test))]
+    control_incoming: SyncSender<(String, Vec<u8>)>,
     pose_outgoing: PoseOutbox,
     pose_incoming: PoseInbox,
     pose_manifest: u64,
@@ -364,6 +507,18 @@ impl SessionBridge {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        #[cfg(any(debug_assertions, test))]
+        for _ in 0..4 {
+            match self.control_outgoing.try_recv() {
+                Ok((peer, packet)) => {
+                    // Host-only, exact target, no broadcast.
+                    if self.roster.first() == Some(&self.local_id) && self.roster.contains(&peer) && peer != self.local_id {
+                        if let Err(error) = client.send(&peer, &packet) { log::warn!("Debug player control send failed: {error:#}"); }
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
         // Send at most the latest cosmetic snapshot after authoritative packets.
         let visual = self.pose_outgoing.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(packet) = visual {
@@ -379,6 +534,14 @@ impl SessionBridge {
             } else if packet.starts_with(CHAT_PREFIX) && packet.len() <= CHAT_HEADER + MAX_CHAT_BYTES {
                 // A flooded or departed chat receiver must not block gameplay.
                 let _ = self.chat_incoming.try_send((sender, packet));
+            } else {
+                // In release this independent debug wire has no receiver at all.
+                #[cfg(any(debug_assertions, test))]
+                if self.roster.first() == Some(&sender) && packet.starts_with(CONTROL_PREFIX)
+                    && packet.len() <= CONTROL_MAX_PACKET
+                {
+                    let _ = self.control_incoming.try_send((sender, packet));
+                }
             }
         }
         // Drain the separate unreliable visual channel only after reliable packets.
@@ -411,6 +574,20 @@ pub(crate) struct GameSession {
     next_pose_at: Instant,
     #[cfg(any(debug_assertions, test))]
     puppet: Option<peer_pose::DebugPuppet>,
+    #[cfg(any(debug_assertions, test))]
+    control_outgoing: SyncSender<(String, Vec<u8>)>,
+    #[cfg(any(debug_assertions, test))]
+    control_incoming: Receiver<(String, Vec<u8>)>,
+    #[cfg(any(debug_assertions, test))]
+    control_sequence: u64,
+    #[cfg(any(debug_assertions, test))]
+    last_control_sequence: Option<u64>,
+    #[cfg(any(debug_assertions, test))]
+    control_send_rate: ChatRate,
+    #[cfg(any(debug_assertions, test))]
+    control_receive_rate: ChatRate,
+    #[cfg(any(debug_assertions, test))]
+    peer_pose_at: BTreeMap<u32, Instant>,
     roster: Vec<String>,
     manifest_id: u64,
     barrier: Lockstep<Vec<u8>>,
@@ -441,11 +618,19 @@ impl GameSession {
         let (bridge_tx, incoming) = mpsc::channel();
         let (chat_outgoing, chat_bridge_rx) = mpsc::sync_channel(MAX_CHAT_PENDING);
         let (chat_bridge_tx, chat_incoming) = mpsc::sync_channel(MAX_CHAT_PENDING);
+        #[cfg(any(debug_assertions, test))]
+        let (control_outgoing, control_bridge_rx) = mpsc::sync_channel(CONTROL_PENDING);
+        #[cfg(any(debug_assertions, test))]
+        let (control_bridge_tx, control_incoming) = mpsc::sync_channel(CONTROL_PENDING);
         let pose_outgoing = PoseOutbox::default();
         let pose_incoming = PoseInbox::default();
         let bridge = SessionBridge {
             roster: roster.clone(), local_id: snapshot.local_id.clone(), outgoing: bridge_rx, incoming: bridge_tx,
             chat_outgoing: chat_bridge_rx, chat_incoming: chat_bridge_tx,
+            #[cfg(any(debug_assertions, test))]
+            control_outgoing: control_bridge_rx,
+            #[cfg(any(debug_assertions, test))]
+            control_incoming: control_bridge_tx,
             pose_outgoing: pose_outgoing.clone(), pose_incoming: pose_incoming.clone(), pose_manifest: manifest.id,
         };
         let names = roster.iter().enumerate().map(|(index, id)| {
@@ -458,6 +643,20 @@ impl GameSession {
             visual_poses: BTreeMap::new(), pose_outgoing, pose_incoming, pose_sequence: 0, next_pose_at: Instant::now(),
             #[cfg(any(debug_assertions, test))]
             puppet: None,
+            #[cfg(any(debug_assertions, test))]
+            control_outgoing,
+            #[cfg(any(debug_assertions, test))]
+            control_incoming,
+            #[cfg(any(debug_assertions, test))]
+            control_sequence: 0,
+            #[cfg(any(debug_assertions, test))]
+            last_control_sequence: None,
+            #[cfg(any(debug_assertions, test))]
+            control_send_rate: ChatRate::new(Instant::now()),
+            #[cfg(any(debug_assertions, test))]
+            control_receive_rate: ChatRate::new(Instant::now()),
+            #[cfg(any(debug_assertions, test))]
+            peer_pose_at: BTreeMap::new(),
             outgoing, incoming, chat_outgoing, chat_incoming, chat_rates: BTreeMap::new(), local_chat: VecDeque::new(),
             partial: BTreeMap::new(), queue: VecDeque::new(),
             hash_reply: None, hash: None, sent: false, round_done: false, wait_since: Instant::now(),
@@ -465,6 +664,49 @@ impl GameSession {
         Ok((session, bridge))
     }
     pub fn player_count(&self) -> usize { self.roster.len() }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn resolve_debug_player(&self, query: &str) -> Result<u32, &'static str> {
+        resolve_player_index(&self.names, query)
+    }
+
+    /// The latest accepted lockstep pose, never an extrapolated visual snapshot
+    /// or debug puppet. Refuse stale positions instead of teleporting blindly.
+    #[cfg(any(debug_assertions, test))]
+    pub fn debug_authoritative_pose(&self, actor: u32, now: Instant) -> Option<&PeerPose> {
+        let received = self.peer_pose_at.get(&actor)?;
+        if now.saturating_duration_since(*received) > PEER_POSE_MAX_AGE { return None; }
+        self.poses.get(&actor)
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn send_player_control(&mut self, actor: u32, control: PlayerControl) -> Result<(), &'static str> {
+        if self.local_actor != 0 { return Err("Управлять другими игроками может только хост"); }
+        if actor == self.local_actor { return Err("Локальная команда не отправляется по сети"); }
+        let peer = self.roster.get(actor as usize).ok_or("Игрок не найден")?.clone();
+        let sequence = self.control_sequence;
+        let packet = encode_control(self.manifest_id, actor, sequence, control).ok_or("Некорректная команда игрока")?;
+        if !self.control_send_rate.allow(Instant::now()) { return Err("Слишком много команд; попробуйте чуть позже"); }
+        match self.control_outgoing.try_send((peer, packet)) {
+            Ok(()) => { self.control_sequence = sequence.saturating_add(1); Ok(()) }
+            Err(TrySendError::Full(_)) => Err("Очередь команд заполнена; попробуйте позже"),
+            Err(TrySendError::Disconnected(_)) => Err("Сетевая сессия завершена"),
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn drain_player_controls(&mut self) -> Vec<PlayerControl> {
+        let mut controls = Vec::new();
+        for _ in 0..CONTROL_PENDING {
+            let Ok((sender, packet)) = self.control_incoming.try_recv() else { break };
+            if self.roster.first() != Some(&sender) { continue; }
+            let Some((sequence, control)) = decode_control(self.manifest_id, self.local_actor, 0, &packet) else { continue };
+            if self.last_control_sequence.is_some_and(|last| sequence <= last) { continue; }
+            self.last_control_sequence = Some(sequence);
+            if self.control_receive_rate.allow(Instant::now()) { controls.push(control); }
+        }
+        controls
+    }
 
     pub fn send_chat(&mut self, text: &str) -> Result<()> {
         let packet = encode_chat(self.manifest_id, text)
@@ -632,6 +874,8 @@ impl GameSession {
                     ensure!(!request.inventory_actions.iter().any(|action| matches!(action, crate::tools::InventoryAction::Debug(_))),
                         "Debug command is not valid multiplayer input");
                     self.poses.insert(actor, input.pose);
+                    #[cfg(any(debug_assertions, test))]
+                    self.peer_pose_at.insert(actor, Instant::now());
                     self.queue.push_back((actor, request));
                 }
                 self.round_done = true;

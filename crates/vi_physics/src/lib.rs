@@ -285,6 +285,40 @@ impl Player {
         world.up_at(self.feet)
     }
 
+    /// Collision-free room for a standing player, independent of support.
+    /// Callers must also check world bounds and materialize the destination.
+    pub fn can_fit_at(&self, world: &VoxelWorld, feet: Vec3) -> bool {
+        feet.is_finite() && !self.overlaps_height(world, feet, world.up_at(feet), self.config.height)
+    }
+
+    /// Reset local motion/contact/view interpolation at a validated discontinuity.
+    /// Preserve equipment and monotonic audio event counters; no world edit.
+    pub fn relocate(&mut self, world: &VoxelWorld, feet: Vec3, grounded: bool) {
+        let up = world.up_at(feet);
+        let heading = (self.heading - up * self.heading.dot(up)).normalize_or(up.any_orthonormal_vector());
+        self.feet = feet;
+        self.heading = heading;
+        self.velocity = Vec3::ZERO;
+        self.grounded = grounded;
+        self.last_landing_speed_m_s = 0.0;
+        self.walk_phase = 0.0;
+        self.walk_amount = 0.0;
+        self.crouching = false;
+        self.crouch_amount = 0.0;
+        self.landing_pressure_g = 0.0;
+        self.landing_speed_m_s = 0.0;
+        self.foot_contact_mask = 0;
+        self.next_foot = 0;
+        self.footprint_distance_m = 0.0;
+        self.eye_offset = 0.0;
+        self.jetting = false;
+        self.flight_keys_held = 0;
+        self.jet_armed = false;
+        self.jet_keys = 0;
+        self.jet_dash = 0.0;
+        self.jet_dir = Vec3::ZERO;
+    }
+
     /// Whether a standing player fits at this position and has ground beneath them.
     pub fn can_stand_at(&self, world: &VoxelWorld, feet: Vec3) -> bool {
         let up = world.up_at(feet);
@@ -881,6 +915,33 @@ mod tests {
     use super::*;
     use glam::Quat;
     use vi_world::test_util::{moon_world, small_world};
+
+    #[test]
+    fn relocation_resets_motion_and_preserves_equipment_and_audio_counters() {
+        let world = small_world(32);
+        let mut player = Player::new(world.center() + Vec3::Y * 100.0, Vec3::Z, PlayerConfig::default());
+        player.velocity = Vec3::new(1.0, -50.0, 3.0);
+        player.grounded = true;
+        player.crouching = true;
+        player.crouch_amount = 1.0;
+        player.landing_pressure_g = 40.0;
+        player.jetting = true;
+        player.jump_count = 3;
+        player.landing_count = 4;
+        player.jet_heat = 0.5;
+        player.noclip = true;
+        let feet = world.center() + Vec3::X * 100.0;
+        player.relocate(&world, feet, false);
+        assert_eq!(player.feet, feet);
+        assert_eq!(player.velocity, Vec3::ZERO);
+        assert!(!player.grounded && !player.is_crouching() && !player.jetting);
+        assert_eq!(player.landing_pressure_g, 0.0);
+        assert!(player.heading.dot(player.up(&world)).abs() < 1e-5);
+        assert_eq!(player.jump_count, 3);
+        assert_eq!(player.landing_count, 4);
+        assert_eq!(player.jet_heat, 0.5);
+        assert!(player.noclip);
+    }
 
     #[test]
     fn building_box_blocks_and_supports_player_without_voxels() {

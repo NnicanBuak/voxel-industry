@@ -47,6 +47,67 @@ const DRONE: [(&str, ResearchProject); 4] = [
     ("drone_drill", ResearchProject::DroneDrill),
 ];
 
+/// The only player-control actions allowed on the debug-only host wire.
+#[cfg(any(debug_assertions, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlayerControl {
+    ToggleFly,
+    Teleport(Vec3),
+    TeleportNear { feet: Vec3, heading: Vec3 },
+}
+
+#[cfg(any(debug_assertions, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum PlayerCommand {
+    Players,
+    Fly(Option<String>),
+    TeleportSelfToPlayer(String),
+    TeleportPlayerToPlayer(String, String),
+    TeleportCoordinates(Option<String>, [String; 3]),
+}
+
+/// Preserve nickname case and quoted spaces. Only these explicitly recognized
+/// player commands use this tokenizer; the older diagnostic grammar is unchanged.
+#[cfg(any(debug_assertions, test))]
+fn player_command(input: &str) -> Result<Option<PlayerCommand>, &'static str> {
+    let input = input.trim().trim_start_matches('/');
+    let verb = input.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(verb.as_str(), "players" | "fly" | "tp") { return Ok(None); }
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => { quoted = !quoted; started = true; }
+            '\\' if quoted && matches!(chars.peek().copied(), Some('"' | '\\')) => {
+                word.push(chars.next().unwrap()); started = true;
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if started { words.push(std::mem::take(&mut word)); started = false; }
+            }
+            ch => { word.push(ch); started = true; }
+        }
+    }
+    if quoted { return Err("Закройте кавычки в имени игрока"); }
+    if started { words.push(word); }
+    let args = &words[1..];
+    let command = match (verb.as_str(), args) {
+        ("players", []) => PlayerCommand::Players,
+        ("fly", []) => PlayerCommand::Fly(None),
+        ("fly", [name]) => PlayerCommand::Fly(Some(name.clone())),
+        ("tp", [name]) => PlayerCommand::TeleportSelfToPlayer(name.clone()),
+        ("tp", [source, target]) => PlayerCommand::TeleportPlayerToPlayer(source.clone(), target.clone()),
+        ("tp", [x, y, z]) => PlayerCommand::TeleportCoordinates(None, [x.clone(), y.clone(), z.clone()]),
+        ("tp", [name, x, y, z]) => PlayerCommand::TeleportCoordinates(Some(name.clone()), [x.clone(), y.clone(), z.clone()]),
+        ("players", _) => return Err("Использование: /players"),
+        ("fly", _) => return Err("Использование: /fly [игрок]"),
+        _ => return Err("Использование: /tp <игрок> | <игрок> <игрок> | [игрок] <x> <y> <z>"),
+    };
+    Ok(Some(command))
+}
+
 #[cfg(any(debug_assertions, test))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum WorldCommand {
@@ -312,6 +373,42 @@ impl Console {
 
     #[cfg(any(debug_assertions, test))]
     fn run_command(&mut self, input: &str, game: &mut Game) -> Result<Option<LocalCommand>, &'static str> {
+        if let Some(command) = player_command(input)? {
+            match command {
+                PlayerCommand::Players => {
+                    for line in game.debug_players() { self.say(line); }
+                }
+                PlayerCommand::Fly(name) => {
+                    let actor = name.as_deref().map(|name| game.debug_resolve_player(name)).transpose()?;
+                    self.say(game.debug_player_control(actor, PlayerControl::ToggleFly)?);
+                }
+                PlayerCommand::TeleportSelfToPlayer(name) => {
+                    let actor = game.debug_resolve_player(&name)?;
+                    if game.debug_is_local_actor(actor) { return Err("Вы уже у этого игрока"); }
+                    let (feet, heading) = game.debug_player_pose(actor)?;
+                    self.say(game.debug_player_control(None, PlayerControl::TeleportNear { feet, heading })?);
+                }
+                PlayerCommand::TeleportPlayerToPlayer(source, target) => {
+                    let source = game.debug_resolve_player(&source)?;
+                    let target = game.debug_resolve_player(&target)?;
+                    if source == target { return Err("Укажите двух разных игроков"); }
+                    let (feet, heading) = game.debug_player_pose(target)?;
+                    self.say(game.debug_player_control(Some(source), PlayerControl::TeleportNear { feet, heading })?);
+                }
+                PlayerCommand::TeleportCoordinates(name, values) => {
+                    let actor = name.as_deref().map(|name| game.debug_resolve_player(name)).transpose()?;
+                    let base = if values.iter().any(|v| v.starts_with('~')) {
+                        match actor {
+                            Some(actor) => game.debug_player_pose(actor)?.0,
+                            None => game.player.feet,
+                        }
+                    } else { Vec3::ZERO };
+                    let feet = coordinates_at([&values[0], &values[1], &values[2]], base)?;
+                    self.say(game.debug_player_control(actor, PlayerControl::Teleport(feet))?);
+                }
+            }
+            return Ok(None);
+        }
         let input = input.trim().trim_start_matches('/').to_ascii_lowercase();
         let args: Vec<_> = input.split_whitespace().collect();
         // Mutating debug simulation commands are single-player test aids. Sending
@@ -324,8 +421,11 @@ impl Console {
                 for line in [
                     "/upgrade <id|all>  ·  /research <id|all>",
                     "/spawn <building|light_cube> <x> <y> <z>  ·  /pos  ·  /list",
-                    "Координаты с ~ задаются относительно игрока",
-                    "/fly  ·  /grant all  ·  /launch  ·  /ship  ·  /recordings",
+                    "/players  ·  /fly [игрок]  ·  /tp <игрок>",
+                    "/tp [игрок] <x> <y> <z>  ·  /tp <игрок> <игрок>",
+                    "Других игроков меняет только хост; команды действуют только в debug-сборках.",
+                    "Имена с пробелами — в кавычках; /players показывает #номер. Координаты ~ — относительно игрока.",
+                    "/grant all  ·  /launch  ·  /ship  ·  /recordings",
                     "/puppet — сетевой манекен, RTT 90 мс (debug)",
                 ] {
                     self.say(line);
@@ -343,15 +443,6 @@ impl Console {
                     "Позиция в мировых вокселях: {:.2}",
                     game.player.feet
                 ));
-                return Ok(None);
-            }
-            ["fly"] => {
-                game.player.noclip = !game.player.noclip;
-                self.say(if game.player.noclip {
-                    "Полёт включён"
-                } else {
-                    "Полёт выключен"
-                });
                 return Ok(None);
             }
             ["grant", "all"] => {
@@ -445,6 +536,20 @@ fn coordinates([x, y, z]: [&str; 3]) -> Result<Vec3, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_commands_preserve_quoted_names_and_all_teleport_forms() {
+        assert_eq!(player_command("/PLAYERS"), Ok(Some(PlayerCommand::Players)));
+        assert_eq!(player_command("/fly"), Ok(Some(PlayerCommand::Fly(None))));
+        assert_eq!(player_command("/fly \"Новый Игрок\""), Ok(Some(PlayerCommand::Fly(Some("Новый Игрок".into())))));
+        assert_eq!(player_command("/tp \"Alpha Base\""), Ok(Some(PlayerCommand::TeleportSelfToPlayer("Alpha Base".into()))));
+        assert_eq!(player_command("/tp #2 \"Alpha Base\""), Ok(Some(PlayerCommand::TeleportPlayerToPlayer("#2".into(), "Alpha Base".into()))));
+        assert_eq!(player_command("/tp 1 ~2 3"), Ok(Some(PlayerCommand::TeleportCoordinates(None, ["1".into(), "~2".into(), "3".into()]))));
+        assert_eq!(player_command("/tp \"Alpha Base\" 1 2 3"), Ok(Some(PlayerCommand::TeleportCoordinates(Some("Alpha Base".into()), ["1".into(), "2".into(), "3".into()]))));
+        assert!(player_command("/tp \"unfinished").is_err());
+        assert!(player_command("/players more").is_err());
+        assert_eq!(player_command("/research all"), Ok(None));
+    }
 
     #[test]
     fn plain_text_is_chat_and_slash_commands_require_debug_build() {

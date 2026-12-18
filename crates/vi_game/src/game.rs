@@ -801,6 +801,73 @@ impl Playtime {
     }
 }
 
+// Debug teleport geometry checks are separate from lockstep world mutation.
+#[cfg(any(debug_assertions, test))]
+fn debug_point_in_world(feet: Vec3, size: f32) -> bool {
+    feet.is_finite() && size.is_finite() && size > 0.0
+        && !feet.cmplt(Vec3::ZERO).any() && !feet.cmpge(Vec3::splat(size)).any()
+}
+
+#[cfg(any(debug_assertions, test))]
+fn debug_body_in_world(feet: Vec3, up: Vec3, height: f32, radius: f32, size: f32) -> bool {
+    if !debug_point_in_world(feet, size) || !up.is_finite() || up.length_squared() < 0.5 { return false; }
+    let top = feet + up * height;
+    let padding = Vec3::splat(radius);
+    let lo = feet.min(top) - padding;
+    let hi = feet.max(top) + padding;
+    lo.is_finite() && hi.is_finite() && !lo.cmplt(Vec3::ZERO).any() && !hi.cmpge(Vec3::splat(size)).any()
+}
+
+#[cfg(any(debug_assertions, test))]
+fn debug_near_candidates(origin: Vec3, heading: Vec3, up: Vec3, vpm: f32) -> Vec<Vec3> {
+    // At least two metres apart, never exactly on top of the destination
+    // player. Search a small ring of tangent offsets and supported elevations.
+    if !origin.is_finite() || !heading.is_finite() || !up.is_finite()
+        || up.length_squared() < 0.5 || !vpm.is_finite() || vpm <= 0.0 { return Vec::new(); }
+    let forward = (heading - up * heading.dot(up)).normalize_or(up.any_orthonormal_vector());
+    let right = forward.cross(up).normalize_or(up.any_orthonormal_vector());
+    let mut candidates = Vec::new();
+    for radius in [2.0, 3.0, 4.0] {
+        for step in 0..8 {
+            let angle = (step as f32) * std::f32::consts::TAU / 8.0;
+            let lateral = (right * angle.cos() + forward * angle.sin()) * radius;
+            for height in [0.0, 0.25, -0.25, 0.5, -0.5, 1.0, 2.0] {
+                candidates.push(origin + (lateral + up * height) * vpm);
+            }
+        }
+    }
+    candidates
+}
+
+#[cfg(test)]
+mod debug_teleport_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn teleport_coordinates_and_entire_body_stay_in_world_bounds() {
+        assert!(debug_point_in_world(Vec3::splat(10.0), 100.0));
+        assert!(!debug_point_in_world(Vec3::splat(f32::NAN), 100.0));
+        assert!(!debug_point_in_world(Vec3::new(-1.0, 10.0, 10.0), 100.0));
+        assert!(!debug_point_in_world(Vec3::splat(100.0), 100.0));
+        assert!(debug_body_in_world(Vec3::splat(10.0), Vec3::Y, 20.0, 2.0, 100.0));
+        assert!(!debug_body_in_world(Vec3::new(10.0, 90.0, 10.0), Vec3::Y, 20.0, 2.0, 100.0));
+        assert!(!debug_body_in_world(Vec3::splat(0.5), Vec3::Y, 20.0, 2.0, 100.0));
+    }
+
+    #[test]
+    fn near_player_candidates_never_overlap_destination_and_are_bounded() {
+        let origin = Vec3::new(50.0, 50.0, 50.0);
+        let candidates = debug_near_candidates(origin, Vec3::Z, Vec3::Y, 10.0);
+        assert!(!candidates.is_empty() && candidates.len() <= 168);
+        for feet in candidates {
+            let delta = feet - origin;
+            assert!(Vec2::new(delta.x, delta.z).length() >= 19.99);
+            assert!(delta.length() <= 46.0);
+        }
+        assert!(debug_near_candidates(origin, Vec3::Z, Vec3::ZERO, 10.0).is_empty());
+    }
+}
+
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
     pub build_menu_open: bool,
@@ -1072,6 +1139,182 @@ impl Game {
         }
         self.paused = false;
         self.network = Some(session);
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn debug_players(&self) -> Vec<String> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network {
+            return session.names.iter().enumerate().map(|(index, name)| {
+                let actor = index as u32;
+                let tags = match (actor == 0, actor == session.local_actor) {
+                    (true, true) => " (хост, вы)",
+                    (true, false) => " (хост)",
+                    (false, true) => " (вы)",
+                    _ => "",
+                };
+                let position = self.debug_player_pose(actor).ok().map_or_else(|| "позиция недоступна".into(),
+                    |(feet, _)| format!("{feet:.2}"));
+                format!("#{} {name}{tags} — {position}", index + 1)
+            }).collect();
+        }
+        vec![format!("Вы (одиночная игра) — {:.2}", self.player.feet)]
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn debug_resolve_player(&self, query: &str) -> Result<u32, &'static str> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network { return session.resolve_debug_player(query); }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        let _ = query;
+        Err("Именованные игроки доступны только в сетевой игре")
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn debug_is_local_actor(&self, actor: u32) -> bool {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network { return session.local_actor == actor; }
+        let _ = actor;
+        false
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn debug_player_pose(&self, actor: u32) -> Result<(Vec3, Vec3), &'static str> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network {
+            if actor == session.local_actor { return Ok((self.player.feet, self.player.heading)); }
+            return session.debug_authoritative_pose(actor, std::time::Instant::now())
+                .map(|pose| (pose.feet, pose.heading)).ok_or("Нет свежей позиции игрока");
+        }
+        let _ = actor;
+        Err("Игрок не найден")
+    }
+
+    /// The caller can address self on any debug build. Other players may be
+    /// addressed only by the authenticated host and execute only a typed action.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn debug_player_control(&mut self, actor: Option<u32>, control: crate::debug_console::PlayerControl)
+        -> Result<String, &'static str>
+    {
+        if actor.is_some_and(|actor| !self.debug_is_local_actor(actor)) {
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+            if let Some(session) = &mut self.network {
+                use crate::debug_console::PlayerControl;
+                if let PlayerControl::Teleport(feet) | PlayerControl::TeleportNear { feet, .. } = control {
+                    if !debug_point_in_world(feet, self.world.size_voxels() as f32) {
+                        return Err("Координаты за пределами мира");
+                    }
+                }
+                let actor = actor.unwrap();
+                session.send_player_control(actor, control)?;
+                let name = &session.names[actor as usize];
+                return Ok(format!("Запрос для {name} отправлен; действует только в debug-сборке получателя"));
+            }
+            return Err("Игрок не найден");
+        }
+        self.apply_local_player_control(control)
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn apply_local_player_control(&mut self, control: crate::debug_console::PlayerControl) -> Result<String, &'static str> {
+        use crate::debug_console::PlayerControl;
+        if self.operator.is_some() || self.camera_override.is_some() || self.scenario_camera_active()
+            || self.tutorial.step == crate::tutorial::Step::Descent {
+            return Err("Сначала выйдите из транспорта или завершите посадку/сценарий");
+        }
+        match control {
+            PlayerControl::ToggleFly => {
+                if self.player.noclip {
+                    let feet = self.player.feet;
+                    self.prepare_debug_destination(feet, 0.0)?;
+                    if !self.debug_position_fits(feet, true) {
+                        return Err("Нельзя отключить полёт внутри препятствия или за пределами мира");
+                    }
+                    let grounded = self.player.can_stand_at(&self.world, feet);
+                    self.player.noclip = false;
+                    self.player.relocate(&self.world, feet, grounded);
+                } else {
+                    self.player.noclip = true;
+                    let feet = self.player.feet;
+                    self.player.relocate(&self.world, feet, false);
+                }
+                self.reset_debug_motion();
+                Ok(if self.player.noclip { "Полёт включён" } else { "Полёт выключен" }.into())
+            }
+            PlayerControl::Teleport(feet) => self.debug_teleport_to(feet, None),
+            PlayerControl::TeleportNear { feet, heading } => self.debug_teleport_to(feet, Some(heading)),
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn prepare_debug_destination(&mut self, feet: Vec3, extra_m: f32) -> Result<(), &'static str> {
+        let size = self.world.size_voxels() as f32;
+        if !debug_point_in_world(feet, size) { return Err("Координаты за пределами мира"); }
+        let pad = Vec3::splat((self.player.config.height + self.player.config.radius + extra_m + 0.5) * VPM);
+        self.world.prepare_region((feet - pad).max(Vec3::ZERO), (feet + pad).min(Vec3::splat(size)));
+        self.refresh_player_colliders_at(feet);
+        Ok(())
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn debug_position_fits(&self, feet: Vec3, flying: bool) -> bool {
+        let up = self.world.up_at(feet);
+        if !debug_body_in_world(feet, up, self.player.config.height * VPM, self.player.config.radius * VPM,
+            self.world.size_voxels() as f32) { return false; }
+        if flying { self.player.can_fit_at(&self.world, feet) }
+        else { self.player.can_stand_at(&self.world, feet) }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn debug_teleport_to(&mut self, origin: Vec3, near_heading: Option<Vec3>) -> Result<String, &'static str> {
+        self.prepare_debug_destination(origin, if near_heading.is_some() { 5.0 } else { 0.0 })?;
+        let candidates = if let Some(heading) = near_heading {
+            debug_near_candidates(origin, heading, self.world.up_at(origin), VPM)
+        } else { vec![origin] };
+        // Prefer supported placements beside another player, but an explicit
+        // free-air coordinate is valid too: ordinary gravity resumes from rest.
+        let supported = (!self.player.noclip).then(|| candidates.iter().copied()
+            .find(|&feet| self.debug_position_fits(feet, false))).flatten();
+        let free = supported.or_else(|| candidates.into_iter().find(|&feet| self.debug_position_fits(feet, true)));
+        let Some(feet) = free else {
+            // Destination probing changed only collision caches; restore the
+            // local player's actual neighbourhood on failure.
+            self.refresh_player_colliders();
+            return Err("Нет свободного места для перемещения; выберите другое место");
+        };
+        let grounded = !self.player.noclip && supported.is_some();
+        self.player.relocate(&self.world, feet, grounded);
+        self.refresh_player_colliders();
+        self.reset_debug_motion();
+        Ok(format!("Перемещение в мировых вокселях: {feet:.2}"))
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn reset_debug_motion(&mut self) {
+        self.physics_acc = 0.0;
+        self.primary_latched = false;
+        self.secondary_latched = false;
+        self.remove_latched = None;
+        self.carry_pending = false;
+        self.cancel_remove();
+        self.arm_work = 0.0;
+        self.hand_swing = Default::default();
+        *self.scene.rig_mut() = crate::body_rig::BodyRig::new(self.player.heading);
+        self.refresh_target();
+        // The next render and simulation frame take their focus from the
+        // new player position. No authoritative simulation timer is reset.
+    }
+
+    #[cfg(all(any(debug_assertions, test), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+    fn poll_debug_player_controls(&mut self) {
+        let controls = self.network.as_mut().map_or_else(Vec::new, |session| session.drain_player_controls());
+        for control in controls {
+            let result = match self.apply_local_player_control(control) {
+                Ok(message) => message,
+                Err(error) => format!("Команда хоста отклонена: {error}"),
+            };
+            self.tools.debug_results.push(result);
+        }
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -1393,6 +1636,8 @@ impl Game {
             return Ok(());
         }
         self.poll_simulation()?;
+        #[cfg(all(any(debug_assertions, test), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        self.poll_debug_player_controls();
         self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
         let locked_input = FrameInput::default();
@@ -2827,6 +3072,11 @@ impl Game {
     /// Hands the current model collision boxes to the player; needed before any standing check
     /// that happens outside the regular update.
     fn refresh_player_colliders(&mut self) {
+        self.refresh_player_colliders_at(self.player.feet);
+    }
+
+    /// Build the same collision set around a prospective destination.
+    fn refresh_player_colliders_at(&mut self, feet: Vec3) {
         let mut colliders: Vec<_> = self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
             center: bounds.center,
             axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
@@ -2836,7 +3086,6 @@ impl Game {
             colliders.push(vi_core::shape::OrientedBox { center, axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z], half: Vec3::splat(half) });
         }
         // Rock fragments near the player block movement by their bounding boxes.
-        let feet = self.player.feet;
         let reach = FRAGMENT_COLLIDER_REACH_M * vi_core::units::VOXELS_PER_METRE;
         colliders.extend(self.world.fragments().iter()
             .filter(|f| !f.held && f.position.distance(feet) < reach + f.shape.radius && f.shape.count >= FRAGMENT_COLLIDER_MIN_VOXELS)

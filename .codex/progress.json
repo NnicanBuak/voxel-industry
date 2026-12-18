@@ -864,6 +864,49 @@
           ]
         }
       ]
+    },
+    {
+      "id": "DEBUG-PLAYER-CONTROLS",
+      "goal": "Debug multiplayer player commands for self/peer teleport and flight; host can administer other debug clients.",
+      "scope_change": "User requested /tp between players, player to coordinates, self to coordinates, and /fly taking nickname as optional argument on 2026-12-18.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Native Windows/EOS runtime with two debug clients and one release client still needs verification.",
+      "criteria": [
+        {
+          "id": "COMMANDS",
+          "requirement": "/players, /fly [player], /tp [player] x y z, /tp player, /tp source destination; quotes, duplicate names, roster # IDs, finite/relative coords.",
+          "status": "pending",
+          "evidence": [
+            "Actual five debug_console tests passed: syntax, quotes, all variants, relative and finite coordinates, debug gating."
+          ]
+        },
+        {
+          "id": "TRANSPORT",
+          "requirement": "Host-only typed session-bound targeted control messages, authenticated sender, replay/rate/bounds validation, independent from lockstep; release recipients ignore all remote commands.",
+          "status": "pending",
+          "evidence": [
+            "Actual eight lobby_transfer tests passed, including three new control/roster/host forgery/replay tests. Reliable control packet bounded independently. Host only reports request queued; no execution confirmation."
+          ]
+        },
+        {
+          "id": "SAFE",
+          "requirement": "Validate available destination and entire body bounds, choose collision-free offset near player, reset local motion/contact without changing simulation clock or world state.",
+          "status": "pending",
+          "evidence": [
+            "Two actual game teleport geometry tests and one actual vi_physics relocation reset test passed. Destination caches prepared; unsupported tutorial/rig/camera state rejected; gravity and equipment preserved."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Compile debug and release gated code and test native two-client commands, including release rejection.",
+          "status": "pending",
+          "evidence": [
+            "Forced EOS Rust cfg temporary Linux copy passed debug and release checks; actual game and physics tests 16 passed (5+2+8+1). Native EOS SDK and live clients not tested. No GitHub Actions run dispatched."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {
