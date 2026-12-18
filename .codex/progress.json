@@ -582,7 +582,7 @@
     {
       "id": "CI-RESOURCE-BUDGET",
       "goal": "Keep automated CI independent of local acceptance approvals and avoid unnecessary macOS package builds.",
-      "scope_change": "User explicitly requested no approvals in GitHub CI (2026-12-16) and repair CI (2026-12-18).",
+      "scope_change": "User explicitly requested no approvals in GitHub CI (2026-12-16) and repair CI (2026-12-18). On 2026-12-18 user further restricted macOS builds to explicit build-all.py --release; tags must no longer trigger CI; the local orchestrator publishes a single three-platform release.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
@@ -598,7 +598,7 @@
         },
         {
           "id": "COST",
-          "requirement": "Do not run heavy macOS package workflow on ordinary pushes; preserve explicit build-all workflow dispatch and version-tag releases, with bounded artifact retention.",
+          "requirement": "Do not run heavy macOS package workflow on ordinary pushes or tags; explicit build-all.py --release dispatch only, preserve version-tagged publication through local orchestrator and one-day artifact retention.",
           "status": "pending",
           "evidence": [
             "Release workflow dispatch and v* tag push only; 7-day artifact retention; Code map/integration concurrency cancel superseded PR or branch checks. Local YAML assertions passed.",
@@ -655,6 +655,49 @@
           "status": "pending",
           "evidence": [
             "Exact candidate text sources validated against Git blob hashes; Linux cargo check --locked -p vi_game --tests --bin voxel-industry completed with warnings only, temporary binary asset placeholders for typecheck. Windows target standalone splash check passed; no actual native packaged runtime."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "RELEASE-ORCHESTRATION",
+      "goal": "Separate local distributions from explicit all-platform publication, with duplicate version rejection before any build.",
+      "scope_change": "User explicitly requested ordinary build-all to build Windows/Linux locally, and --release to build all platforms and publish one version-tagged release; reject versions already present in GitHub Releases before CI.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "GitHub Actions monthly allowance exhausted until 2027-01-01. Real Windows/WSL+macOS packaging and publishing were not triggered.",
+      "criteria": [
+        {
+          "id": "LOCAL",
+          "requirement": "Default build-all uses only local native Windows + WSL Linux, or native host elsewhere; cannot dispatch macOS without --release.",
+          "status": "pending",
+          "evidence": [
+            "24 packaging unit tests passed, including default Windows command and explicit non-release macOS rejection; --local remains compatible."
+          ]
+        },
+        {
+          "id": "DUPLICATE",
+          "requirement": "Reject Cargo version already in releases (draft or published, vX.Y.Z or bare X.Y.Z), unclean/mismatched revisions or conflicting tags before builds and before paying for CI.",
+          "status": "pending",
+          "evidence": [
+            "Authentication/API failures propagate; all-page release list checked before WSL setup; local archives verified and version/revision/release existence rechecked immediately before dispatch. Workflow preflight independently rejects wrong SHA/version or existing release. Mock tests and shell guard checks passed."
+          ]
+        },
+        {
+          "id": "PUBLISH",
+          "requirement": "Build all three platform artifacts for the same commit, verify checksums, publish exactly one release under Cargo tag with all three archives and their SHA-256 files; never overwrite existing release.",
+          "status": "pending",
+          "evidence": [
+            "Unique request ID ties workflow run to exact SHA; explicit caller publishes using gh release create --verify-tag only after all assets verify. Tag creation targets SHA, no automatic tag workflow. Unit tests cover complete/invalid assets and mismatch. Actual publishing not attempted."
+          ]
+        },
+        {
+          "id": "CI",
+          "requirement": "macOS workflow dispatch only; keep optional bounded compiled Rust cache and one-day artifact retention. No release-only CI approval gates.",
+          "status": "pending",
+          "evidence": [
+            "YAML parsed with BaseLoader and guard shell tested against simulated valid, duplicated and mismatched versions/SHA. No remote run due budget."
           ]
         }
       ]

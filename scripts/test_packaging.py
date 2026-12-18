@@ -3,13 +3,14 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import sys
 import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import package
 from distribution import distribution_dir
@@ -20,27 +21,191 @@ spec.loader.exec_module(build_all)
 
 
 class PackagingTests(unittest.TestCase):
-    def test_warning_is_silent_without_remote_or_changes(self):
-        for remote, status in (([], " M tracked"), (["macos-arm64"], "")):
-            with self.subTest(remote=remote), \
-                    patch.object(build_all, "capture", return_value=status), \
-                    patch("builtins.input") as prompt, \
-                    contextlib.redirect_stdout(io.StringIO()) as output:
-                build_all.warn_uncommitted_changes(remote)
-                self.assertEqual(output.getvalue(), "")
-                prompt.assert_not_called()
+    def test_default_windows_build_never_dispatches_ci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = self.versioned_output(root)
+            for name in ("windows-x64", "linux-x64"):
+                (output / name).mkdir(parents=True)
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", ["build-all.py"]), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "wsl_root", return_value="/mnt/c/project") as wsl, \
+                    patch.object(build_all, "run") as run, patch.object(build_all, "prepare_release") as prepare, \
+                    patch.object(build_all, "dispatch_and_wait") as dispatch, patch.object(build_all, "publish_release") as publish, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build_all.main()
+                wsl.assert_called_once_with("Ubuntu")
+                self.assertEqual(run.call_args_list, [
+                    call(sys.executable, str(root / "scripts/package.py")),
+                    call("wsl", "-d", "Ubuntu", "--cd", "/mnt/c/project", "--exec", "python3", "scripts/package.py"),
+                ])
+                prepare.assert_not_called()
+                dispatch.assert_not_called()
+                publish.assert_not_called()
 
-    def test_dirty_tree_warns_without_confirmation(self):
-        for status in (" M tracked", "M  staged", "?? new-file"):
-            with self.subTest(status=status), \
-                    patch.object(build_all, "capture", return_value=status) as capture, \
-                    patch("builtins.input") as prompt, \
-                    contextlib.redirect_stdout(io.StringIO()) as output:
-                build_all.warn_uncommitted_changes(["macos-arm64"])
-                capture.assert_called_once_with("git", "status", "--porcelain", "--untracked-files=normal")
-                self.assertIn("запушенный коммит", output.getvalue())
-                self.assertIn("результат будет отличаться", output.getvalue())
-                prompt.assert_not_called()
+    def test_nonrelease_windows_mac_request_cannot_dispatch(self):
+        with patch.object(sys, "argv", ["build-all.py", "--platforms", "macos-arm64"]), \
+                patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                patch.object(build_all, "run") as run, patch.object(build_all, "dispatch_and_wait") as dispatch:
+            with self.assertRaisesRegex(SystemExit, "use --release"):
+                build_all.main()
+            run.assert_not_called()
+            dispatch.assert_not_called()
+
+    def test_existing_release_rejected_before_wsl_or_any_build(self):
+        for tag in ("v1.2.3", "1.2.3"):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.versioned_output(root)
+                with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", ["build-all.py", "--release"]), \
+                        patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                        patch.object(build_all.shutil, "which", return_value="gh"), \
+                        patch.object(build_all, "release_repository", return_value="owner/repo"), \
+                        patch.object(build_all, "capture", return_value=tag), \
+                        patch.object(build_all, "wsl_root") as wsl, patch.object(build_all, "run") as run, \
+                        patch.object(build_all, "dispatch_and_wait") as dispatch:
+                    with self.assertRaisesRegex(SystemExit, "already exists"):
+                        build_all.main()
+                    wsl.assert_not_called()
+                    run.assert_not_called()
+                    dispatch.assert_not_called()
+
+    def test_release_api_failure_does_not_treat_version_as_free(self):
+        with patch.object(build_all, "capture", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                build_all.require_new_release("owner/repo", "v1.2.3")
+
+    def test_release_repository_is_origin_not_default_gh_repository(self):
+        for origin in ("https://github.com/owner/repo.git", "git@github.com:owner/repo.git",
+                       "ssh://git@github.com/owner/repo", "https://github.com/owner/repo"):
+            with self.subTest(origin=origin), patch.object(build_all, "capture", return_value=origin):
+                self.assertEqual(build_all.release_repository(), "owner/repo")
+        with patch.object(build_all, "capture", return_value="https://other.example/owner/repo"):
+            with self.assertRaises(SystemExit):
+                build_all.release_repository()
+
+    def test_dirty_release_checkout_is_refused(self):
+        with patch.object(build_all, "capture", return_value=" M tracked.py"):
+            with self.assertRaisesRegex(SystemExit, "clean working tree"):
+                build_all.require_release_checkout("a" * 40)
+
+    def test_existing_tag_must_match_exact_commit(self):
+        sha = "a" * 40
+        tag_ref = "refs/tags/v1.2.3"
+        with patch.object(build_all, "capture", return_value=f"tag-object {tag_ref}\n{sha} {tag_ref}^{{}}"):
+            self.assertTrue(build_all.checked_existing_tag("v1.2.3", sha))
+        with patch.object(build_all, "capture", return_value=f"{'b' * 40} {tag_ref}"):
+            with self.assertRaisesRegex(SystemExit, "different commit"):
+                build_all.checked_existing_tag("v1.2.3", sha)
+
+    def test_release_builds_all_platforms_then_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = self.versioned_output(root)
+            for name in build_all.PLATFORMS:
+                (output / name).mkdir(parents=True)
+            self.fixture_release_assets(output)
+            sha = "a" * 40
+            events = []
+            def record(name, result=None):
+                def action(*args, **kwargs):
+                    events.append(name)
+                    return result
+                return action
+            def command(*args, **kwargs):
+                events.append("download" if args[:3] == ("gh", "run", "download") else "local-build")
+
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", ["build-all.py", "--release"]), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "prepare_release", side_effect=record("preflight", ("owner/repo", "main", sha, "v1.2.3"))), \
+                    patch.object(build_all, "wsl_root", side_effect=record("wsl", "/mnt/c/project")), \
+                    patch.object(build_all, "require_release_checkout"), patch.object(build_all, "require_pushed_revision"), \
+                    patch.object(build_all, "checked_existing_tag"), patch.object(build_all, "require_new_release", side_effect=record("duplicate-recheck")), \
+                    patch.object(build_all, "run", side_effect=command), \
+                    patch.object(build_all, "dispatch_and_wait", side_effect=record("dispatch", 42)) as dispatch, \
+                    patch.object(build_all, "retain_download", side_effect=record("retain")), \
+                    patch.object(build_all, "publish_release", side_effect=record("publish")) as publish, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build_all.main()
+                self.assertEqual(events, ["preflight", "wsl", "local-build", "local-build", "duplicate-recheck",
+                                          "dispatch", "download", "retain", "publish"])
+                dispatch.assert_called_once_with("owner/repo", "main", sha, "v1.2.3")
+                publish.assert_called_once_with("owner/repo", "v1.2.3", sha)
+
+    def test_dispatch_matches_unique_invocation_and_sha(self):
+        sha = "a" * 40
+        runs = [
+            {"databaseId": 10, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS package v1.2.3 (older)"},
+            {"databaseId": 20, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS package v1.2.3 (nonce)"},
+        ]
+        with patch.object(build_all.uuid, "uuid4") as uuid4, patch.object(build_all.time, "sleep"), \
+                patch.object(build_all, "capture", return_value=json.dumps(runs)), patch.object(build_all, "run") as run:
+            uuid4.return_value.hex = "nonce"
+            self.assertEqual(build_all.dispatch_and_wait("owner/repo", "main", sha, "v1.2.3"), 20)
+            run.assert_any_call("gh", "workflow", "run", "release.yml", "--repo", "owner/repo", "--ref", "main",
+                                "-f", "release_tag=v1.2.3", "-f", f"expected_sha={sha}", "-f", "request_id=nonce")
+            run.assert_any_call("gh", "run", "watch", "20", "--repo", "owner/repo", "--exit-status")
+
+    def test_bad_local_package_blocks_remote_compilation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", ["build-all.py", "--release"]), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "prepare_release", return_value=("owner/repo", "main", "a" * 40, "v1.2.3")), \
+                    patch.object(build_all, "wsl_root", return_value="/mnt/c/project"), \
+                    patch.object(build_all, "run"), patch.object(build_all, "dispatch_and_wait") as dispatch:
+                with self.assertRaisesRegex(SystemExit, "Missing or invalid package"):
+                    build_all.main()
+                dispatch.assert_not_called()
+
+    def test_dispatch_ref_changed_rejected_before_watch(self):
+        runs = [{"databaseId": 99, "event": "workflow_dispatch", "headSha": "b" * 40,
+                 "displayTitle": "macOS package v1.2.3 (nonce)"}]
+        with patch.object(build_all.uuid, "uuid4") as uuid4, patch.object(build_all.time, "sleep"), \
+                patch.object(build_all, "capture", return_value=json.dumps(runs)), patch.object(build_all, "run") as run:
+            uuid4.return_value.hex = "nonce"
+            with self.assertRaisesRegex(SystemExit, "remote branch changed"):
+                build_all.dispatch_and_wait("owner/repo", "main", "a" * 40, "v1.2.3")
+            self.assertEqual(run.call_count, 1)
+
+    def fixture_release_assets(self, output):
+        output.mkdir(parents=True, exist_ok=True)
+        assets = []
+        for name in build_all.PLATFORMS:
+            archive = build_all.package_archive(output, name)
+            archive.write_bytes(name.encode("ascii"))
+            checksum = archive.with_name(archive.name + ".sha256")
+            checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n", encoding="ascii")
+            assets.extend((archive, checksum))
+        return assets
+
+    def test_publish_release_requires_complete_verified_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = self.versioned_output(root)
+            assets = self.fixture_release_assets(output)
+            assets[-2].write_bytes(b"bad")
+            with patch.object(build_all, "ROOT", root), patch.object(build_all, "run") as run:
+                with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                    build_all.publish_release("owner/repo", "v1.2.3", "a" * 40)
+                run.assert_not_called()
+
+    def test_publish_release_creates_version_tag_and_all_six_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = self.fixture_release_assets(self.versioned_output(root))
+            sha = "a" * 40
+            published = {"tagName": "v1.2.3", "isDraft": False, "assets": [{"name": p.name} for p in assets], "url": "https://example.test/release"}
+            with patch.object(build_all, "ROOT", root), patch.object(build_all, "require_release_checkout"), \
+                    patch.object(build_all, "require_new_release"), patch.object(build_all, "checked_existing_tag", return_value=False), \
+                    patch.object(build_all, "run") as run, patch.object(build_all, "capture", return_value=json.dumps(published)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build_all.publish_release("owner/repo", "v1.2.3", sha)
+                self.assertEqual(run.call_args_list, [
+                    call("gh", "api", "--method", "POST", "repos/owner/repo/git/refs", "-f", "ref=refs/tags/v1.2.3", "-f", f"sha={sha}"),
+                    call("gh", "release", "create", "v1.2.3", *map(str, assets), "--repo", "owner/repo", "--verify-tag", "--title", "v1.2.3", "--generate-notes"),
+                ])
 
     def test_manifest_version_selects_separate_output_folders(self):
         with tempfile.TemporaryDirectory() as tmp:

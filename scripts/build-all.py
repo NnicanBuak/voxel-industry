@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
-"""Build every platform with one command into dist/vX.Y.Z/<platform>/.
+"""Build local distributions, or publish a complete versioned release.
 
-Windows is built natively and Linux through Ubuntu WSL on Windows. Only macOS uses the
-"Release builds" GitHub Actions workflow. The workflow builds the pushed commit, so push
-before running. Requires the GitHub CLI (`gh`) logged in for macOS downloads. Archives and
-their verified SHA-256 files are kept in dist/ alongside the unpacked folders.
+Ordinary builds never contact GitHub Actions. Windows builds natively and Linux
+through Ubuntu WSL by default. Release mode requires a clean, pushed Windows x64
+checkout and an authenticated GitHub CLI. It builds Windows and Linux locally,
+dispatches the macOS ARM64 workflow once, then publishes all three archives and
+checksums together as a GitHub Release tagged with the Cargo workspace version.
 
-    python scripts/build-all.py             # local host + the other platforms from CI
-    python scripts/build-all.py --local     # Windows + WSL Linux on Windows
+    python scripts/build-all.py            # Windows + WSL Linux, no CI
+    python scripts/build-all.py --platforms linux-x64
+    python scripts/build-all.py --release  # all platforms + GitHub Release
 """
 import argparse
-import calendar
 import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import uuid
 import zipfile
 
 from distribution import distribution_dir
@@ -45,39 +48,133 @@ def host_platform_name():
     return host_platform(platform.machine())[1]
 
 
-def warn_uncommitted_changes(remote):
-    if not remote or not capture("git", "status", "--porcelain", "--untracked-files=normal"):
-        return
-    print("Предупреждение: есть незакоммиченные изменения (включая новые файлы).")
-    print("Локальные сборки используют текущее содержимое рабочей папки.")
-    print("macOS через GitHub Actions использует только запушенный коммит; "
-          "локальные изменения в него не попадут, поэтому результат будет отличаться "
-          "от локальных сборок.")
+def release_repository():
+    """Publish to the same GitHub repository that will supply the CI commit."""
+    origin = capture("git", "remote", "get-url", "origin")
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", origin)
+    if not match:
+        raise SystemExit("Release mode requires a GitHub origin remote.")
+    return match.group(1)
 
 
-def dispatch_and_wait(branch, sha):
-    """Starts the workflow for `branch` and returns the id of the finished, successful run."""
-    started = time.time()
-    run("gh", "workflow", "run", WORKFLOW, "--ref", branch)
+def require_new_release(repo, tag):
+    """Fail closed on API errors; include drafts and all pages of Releases."""
+    tags = capture("gh", "api", f"repos/{repo}/releases?per_page=100",
+                   "--paginate", "--jq", ".[].tag_name").splitlines()
+    if tag in tags or tag.removeprefix("v") in tags:
+        raise SystemExit(f"Release {tag} already exists. Increment workspace.package.version in Cargo.toml before building.")
+
+
+def checked_existing_tag(tag, sha):
+    """A pre-existing tag is safe only when it already identifies this commit."""
+    ref = f"refs/tags/{tag}"
+    rows = capture("git", "ls-remote", "--tags", "origin", ref, f"{ref}^{{}}").splitlines()
+    refs = {name: commit for commit, name in (line.split() for line in rows)}
+    if not refs:
+        return False
+    if refs.get(f"{ref}^{{}}", refs.get(ref)) != sha:
+        raise SystemExit(f"Tag {tag} already points to a different commit; choose a new Cargo version.")
+    return True
+
+
+def require_release_checkout(sha):
+    if capture("git", "status", "--porcelain", "--untracked-files=normal"):
+        raise SystemExit("Release mode requires a clean working tree. Commit and push your changes first.")
+    if capture("git", "rev-parse", "HEAD") != sha:
+        raise SystemExit("HEAD changed during the release build; aborting to avoid mixed platform revisions.")
+
+
+def require_pushed_revision(branch, sha):
+    run("git", "fetch", "--no-tags", "origin", branch)
+    if capture("git", "rev-parse", "FETCH_HEAD") != sha:
+        raise SystemExit(f"Push/update {branch} first: CI must build the same revision as the local packages.")
+
+
+def prepare_release():
+    """All release identity and duplicate-version checks precede any build."""
+    if not shutil.which("gh"):
+        raise SystemExit("Release mode requires GitHub CLI (gh) with gh auth login.")
+    repo = release_repository()
+    tag = distribution_dir(ROOT).name
+    require_new_release(repo, tag)
+    branch = capture("git", "rev-parse", "--abbrev-ref", "HEAD")
+    if branch == "HEAD":
+        raise SystemExit("Release mode requires a pushed branch, not detached HEAD.")
+    sha = capture("git", "rev-parse", "HEAD")
+    require_release_checkout(sha)
+    checked_existing_tag(tag, sha)
+    require_pushed_revision(branch, sha)
+    return repo, branch, sha, tag
+
+
+def dispatch_and_wait(repo, branch, sha, tag):
+    """Match this particular release invocation, not an earlier or concurrent run."""
+    request_id = uuid.uuid4().hex
+    title = f"macOS package {tag} ({request_id})"
+    run("gh", "workflow", "run", WORKFLOW, "--repo", repo, "--ref", branch,
+        "-f", f"release_tag={tag}", "-f", f"expected_sha={sha}", "-f", f"request_id={request_id}")
     run_id = None
     for _ in range(30):
         time.sleep(4)
         runs = json.loads(capture(
-            "gh", "run", "list", "--workflow", WORKFLOW, "--branch", branch, "--limit", "5",
-            "--json", "databaseId,headSha,createdAt,event",
+            "gh", "run", "list", "--repo", repo, "--workflow", WORKFLOW, "--branch", branch, "--limit", "30",
+            "--json", "databaseId,headSha,displayTitle,event",
         ))
         for item in runs:
-            created = calendar.timegm(time.strptime(item["createdAt"], "%Y-%m-%dT%H:%M:%SZ"))
-            if item["event"] == "workflow_dispatch" and item["headSha"] == sha and created >= started - 60:
+            if item["event"] == "workflow_dispatch" and item["displayTitle"] == title:
+                if item["headSha"] != sha:
+                    raise SystemExit("The remote branch changed before dispatch; macOS revision does not match local packages.")
                 run_id = item["databaseId"]
                 break
-        if run_id:
+        if run_id is not None:
             break
     if run_id is None:
-        raise SystemExit("The dispatched workflow run did not appear")
-    print(f"Waiting for workflow run {run_id} ...")
-    run("gh", "run", "watch", str(run_id), "--exit-status")
+        raise SystemExit("The dispatched release workflow run did not appear; check GitHub Actions before retrying.")
+    print(f"Waiting for workflow run {run_id} ...", flush=True)
+    run("gh", "run", "watch", str(run_id), "--repo", repo, "--exit-status")
     return run_id
+
+
+def package_archive(output, name):
+    extension = ".zip" if name.startswith("windows-") else ".tar.gz"
+    return output / f"voxel-industry-{name}{extension}"
+
+
+def verified_archive(archive):
+    checksum = archive.with_name(archive.name + ".sha256")
+    try:
+        expected, filename = checksum.read_text(encoding="ascii").strip().split(maxsplit=1)
+        with archive.open("rb") as source:
+            actual = hashlib.file_digest(source, "sha256").hexdigest()
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Missing or invalid package/checksum: {archive}: {error}") from None
+    if filename != archive.name or actual != expected:
+        raise SystemExit(f"Archive SHA-256 mismatch: {archive}")
+    return archive, checksum
+
+
+def publish_release(repo, tag, sha):
+    """Publish one release containing every verified platform package."""
+    output = distribution_dir(ROOT)
+    if output.name != tag:
+        raise SystemExit("Cargo version changed during release build.")
+    assets = [file for name in PLATFORMS for file in verified_archive(package_archive(output, name))]
+    require_release_checkout(sha)
+    require_new_release(repo, tag)
+    if not checked_existing_tag(tag, sha):
+        # Create the tag only after every platform package has been built and verified.
+        # The API will reject a competing tag rather than overwrite it.
+        run("gh", "api", "--method", "POST", f"repos/{repo}/git/refs",
+            "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}")
+    # gh creates a draft while uploading assets, then publishes it; never clobber an existing release.
+    run("gh", "release", "create", tag, *map(str, assets), "--repo", repo,
+        "--verify-tag", "--title", tag, "--generate-notes")
+    published = json.loads(capture("gh", "release", "view", tag, "--repo", repo,
+                                   "--json", "tagName,isDraft,assets,url"))
+    names = {asset["name"] for asset in published["assets"]}
+    if published["tagName"] != tag or published["isDraft"] or names != {file.name for file in assets}:
+        raise SystemExit(f"Release verification failed for {tag}; inspect GitHub before retrying.")
+    print(f"Release {tag} published: {published['url']}")
 
 
 def unpack(archive, dest):
@@ -100,15 +197,11 @@ def unpack(archive, dest):
 
 def retain_download(download, name):
     """Validates the downloaded checksum before retaining and unpacking the archive."""
-    extension = ".zip" if name.startswith("windows-") else ".tar.gz"
-    matches = list(download.rglob(f"voxel-industry-{name}{extension}"))
+    matches = list(download.rglob(package_archive(Path("."), name).name))
     if len(matches) != 1:
         raise SystemExit(f"Expected one archive for {name}, found {len(matches)}")
     archive = matches[0]
-    checksum = archive.with_name(archive.name + ".sha256")
-    expected, filename = checksum.read_text(encoding="ascii").strip().split(maxsplit=1)
-    if filename != archive.name or hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-        raise SystemExit(f"Archive SHA-256 mismatch: {archive}")
+    archive, checksum = verified_archive(archive)
     output = distribution_dir(ROOT)
     output.mkdir(parents=True, exist_ok=True)
     for path in (archive, checksum):
@@ -131,8 +224,10 @@ def wsl_root(distro):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--local", action="store_true", help="Build locally available platforms only; no CI.")
-    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to all three.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--release", action="store_true", help="Build all three platforms and publish a new GitHub Release.")
+    mode.add_argument("--local", action="store_true", help="Compatibility flag; ordinary builds are already local-only.")
+    parser.add_argument("--platforms", help="Comma-separated local platforms; on Windows defaults to Windows and Linux.")
     parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
@@ -141,26 +236,25 @@ def main():
 
     host = host_platform_name()
     available = [host] + (["linux-x64"] if host == "windows-x64" else [])
-    defaults = available + (["macos-arm64"] if not args.local else [])
-    requested = list(dict.fromkeys(args.platforms.split(",") if args.platforms else defaults))
+    if args.release:
+        if args.platforms:
+            parser.error("--release always builds all three platforms; do not specify --platforms.")
+        if host != "windows-x64":
+            raise SystemExit("--release requires a Windows x64 host to build Windows and Linux locally, plus macOS in CI.")
+        # Check the version and authenticated repository before WSL setup or any slow build.
+        repo, branch, sha, tag = prepare_release()
+        requested = list(PLATFORMS)
+    else:
+        requested = list(dict.fromkeys(args.platforms.split(",") if args.platforms else available))
     unknown = set(requested) - set(PLATFORMS)
     if unknown:
         raise SystemExit(f"Unsupported platforms: {', '.join(sorted(unknown))}")
     remote = [name for name in requested if name not in available]
-    if any(name != "macos-arm64" for name in remote) or (remote and args.local):
-        raise SystemExit(f"Cannot build {', '.join(remote)} locally on {host}; select --platforms explicitly.")
-    warn_uncommitted_changes(remote)
+    if remote and not args.release:
+        raise SystemExit(f"Cannot build {', '.join(remote)} locally on {host}; use --release on Windows to publish all platforms.")
     linux_path = wsl_root(args.wsl_distro) if (
         host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
     ) else None
-    if remote:
-        # Checked before the slow local build so a missing push fails at once.
-        branch = capture("git", "rev-parse", "--abbrev-ref", "HEAD")
-        sha = capture("git", "rev-parse", "HEAD")
-        run("git", "fetch", "origin", branch)
-        if capture("git", "rev-parse", f"origin/{branch}") != sha:
-            raise SystemExit(f"Push {branch} first: CI builds the pushed commit, and HEAD is not on origin. "
-                             "Use --local to build this OS only.")
     done = []
     for name in requested:
         if name == host:
@@ -182,13 +276,28 @@ def main():
         else:
             continue
         done.append(name)
-    if remote:
-        run_id = dispatch_and_wait(branch, sha)
+    if args.release:
+        # Do not consume any remote minutes if a local archive or checksum is missing or stale.
+        output = distribution_dir(ROOT)
+        if output.name != tag or set(done) != set(PLATFORMS[:2]):
+            raise SystemExit("Local packages or Cargo version do not match the release request.")
+        for name in done:
+            verified_archive(package_archive(output, name))
+        # A concurrent release or source change must not consume paid macOS minutes.
+        require_release_checkout(sha)
+        require_new_release(repo, tag)
+        checked_existing_tag(tag, sha)
+        require_pushed_revision(branch, sha)
+        run_id = dispatch_and_wait(repo, branch, sha, tag)
         for name in remote:
             with tempfile.TemporaryDirectory() as tmp:
-                run("gh", "run", "download", str(run_id), "--name", f"voxel-industry-{name}", "--dir", tmp)
+                run("gh", "run", "download", str(run_id), "--repo", repo,
+                    "--name", f"voxel-industry-{name}", "--dir", tmp)
                 retain_download(Path(tmp), name)
             done.append(name)
+        if set(done) != set(PLATFORMS):
+            raise SystemExit("Not all platform packages were built; release not published.")
+        publish_release(repo, tag, sha)
 
     output = distribution_dir(ROOT)
     print(f"\nBuilds in {output}:")

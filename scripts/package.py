@@ -7,7 +7,7 @@ Windows x64 builds include the EOS runtime DLL next to the executable. Windows b
 through Vulkan only; DirectX 12 is not supported, so no shader compiler DLLs ship. An archive of the folder is written next to it for
 transfer and CI artifacts.
 Build natively or with a configured cross-toolchain; macOS packaging requires macOS.
-Use scripts/build-all.py to combine local builds and macOS artifacts from CI.
+Use scripts/build-all.py for local builds or --release for all platform packages and publication.
 """
 import argparse
 import hashlib

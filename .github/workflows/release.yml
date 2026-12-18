@@ -1,11 +1,23 @@
 name: Release builds
+run-name: macOS package ${{ inputs.release_tag }} (${{ inputs.request_id }})
 
 on:
+  # Only build-all.py --release dispatches this package job. The local script
+  # publishes one release with every platform; a tag itself never starts CI.
   workflow_dispatch:
-  # build-all.py dispatches this explicitly; ordinary pushes do not rebuild macOS.
-  push:
-    # A v* tag publishes the macOS build as a GitHub Release.
-    tags: ['v*']
+    inputs:
+      release_tag:
+        description: Cargo workspace version tag
+        required: true
+        type: string
+      expected_sha:
+        description: Exact pushed commit used for the Windows and Linux packages
+        required: true
+        type: string
+      request_id:
+        description: Unique release invocation identifier
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,6 +30,22 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Validate release identity before expensive compilation
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          test "$GITHUB_SHA" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          version_tag=$(python3 -c 'from scripts.distribution import distribution_dir; from pathlib import Path; print(distribution_dir(Path.cwd()).name)')
+          test "$version_tag" = "$RELEASE_TAG"
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$RELEASE_TAG" <<< "$tags" || grep -Fxq "${RELEASE_TAG#v}" <<< "$tags"; then
+            echo "Release $RELEASE_TAG already exists; refusing compilation."
+            exit 1
+          fi
       - name: Install Rust
         id: toolchain
         shell: bash
@@ -97,23 +125,3 @@ jobs:
           retention-days: 1
           # The tar.gz is already compressed; do not spend runner time recompressing it.
           compression-level: 0
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
-    # Publishing the existing archive does not require the macOS SDK.
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          shopt -s nullglob
-          files=(dist/voxel-industry-* dist/v*/voxel-industry-*)
-          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
