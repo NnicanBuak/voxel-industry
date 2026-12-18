@@ -99,7 +99,7 @@ class PackagingTests(unittest.TestCase):
                 expected = [file for name in selected for file in
                             build_all.verified_archive(build_all.package_archive(output, name))]
                 self.assertEqual(run.call_args_list, [
-                    call("rclone", "copyto", str(file), "vi-drive:debug-v1.2.3/" + file.name,
+                    call("rclone", "copyto", str(file), "vi-drive:v1.2.3-debug/" + file.name,
                          "--drive-root-folder-id", "test-folder", "--checksum", "--progress") for file in expected])
                 run.reset_mock()
                 build_all.package_archive(output, "macos-arm64").write_bytes(b"corrupt")
@@ -136,6 +136,22 @@ class PackagingTests(unittest.TestCase):
                 host.assert_not_called()
                 dispatch.assert_not_called()
                 run.assert_not_called()
+
+    def test_legacy_upload_only_retains_old_local_folder_and_uses_new_drive_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            legacy = root / "dist" / "debug-v1.2.3"
+            legacy.mkdir(parents=True)
+            args = ["build-all.py", "--debug", "--upload-only", "--platforms", "macos-arm64",
+                    "--drive-folder", "folder1"]
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(build_all, "prepare_drive", return_value=("vi-drive", "folder1")), \
+                    patch.object(build_all, "upload_drive") as upload:
+                build_all.main()
+                upload.assert_called_once_with(("vi-drive", "folder1"), legacy, ["macos-arm64"], "debug",
+                                               folder_name="v1.2.3-debug")
+                self.assertTrue(legacy.is_dir())
 
     def test_drive_upload_is_after_remote_archive_retention(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -556,7 +572,7 @@ class PackagingTests(unittest.TestCase):
             previous.mkdir(parents=True)
             (previous / "keep").write_bytes(b"old release")
             self.versioned_output(root, "1.2.4")
-            self.assertEqual(distribution_dir(root), root / "dist/release-v1.2.4")
+            self.assertEqual(distribution_dir(root), root / "dist/v1.2.4-release")
             self.assertEqual((previous / "keep").read_bytes(), b"old release")
 
     def test_version_cannot_escape_distribution_directory(self):
@@ -568,7 +584,7 @@ class PackagingTests(unittest.TestCase):
 
     def versioned_output(self, root, version="1.2.3"):
         (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
-        return root / "dist" / f"release-v{version}"
+        return root / "dist" / f"v{version}-release"
 
     def make_package(self, root, name, profile="release"):
         folder = root / name

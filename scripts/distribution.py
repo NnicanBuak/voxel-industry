@@ -15,7 +15,7 @@ def release_tag(root):
 def distribution_dir(root, profile="release"):
     if profile not in ("debug", "release"):
         raise ValueError(f"Unsupported package profile: {profile}")
-    return root / "dist" / f"{profile}-{release_tag(root)}"
+    return root / "dist" / f"{release_tag(root)}-{profile}"
 
 
 def process_exit_status(error):

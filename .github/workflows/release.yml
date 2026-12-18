@@ -156,7 +156,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: voxel-industry-macos-arm64-${{ inputs.profile }}
-          path: dist/${{ inputs.profile }}-${{ inputs.release_tag }}/voxel-industry-macos-arm64*
+          path: dist/${{ inputs.release_tag }}-${{ inputs.profile }}/voxel-industry-macos-arm64*
           if-no-files-found: error
           retention-days: 1
           # The tar.gz is already compressed; do not spend runner time recompressing it.

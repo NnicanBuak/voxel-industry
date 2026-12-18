@@ -1505,7 +1505,7 @@
     {
       "id": "DRIVE-PACKAGING",
       "goal": "Optionally upload verified local and downloaded packages to a selected Google Drive parent folder after build-all completes.",
-      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing.",
+      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing. User subsequently required version-first alphabetic folder names; local dist and Drive use vX.Y.Z-debug / vX.Y.Z-release. Existing folders are preserved.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
@@ -1532,7 +1532,16 @@
           "requirement": "Exercise scripts with test fixtures; document one-time authentication and limitations; verify live upload with owner credentials before claiming it.",
           "status": "pending",
           "evidence": [
-            "72 Python tests passed, code-map check and diff check passed. Real owner-authenticated Google Drive upload not executed."
+            "72 Python tests passed, code-map check and diff check passed. Real owner-authenticated Google Drive upload not executed.",
+            "After version-first request, 73 Python tests passed, including legacy upload-only path."
+          ]
+        },
+        {
+          "id": "VERSION-FIRST",
+          "requirement": "Use version-first folder names for native and remote builds, CI artifacts and Drive; retain version tags and avoid deleting legacy folders.",
+          "status": "passed",
+          "evidence": [
+            "distribution_dir, macOS workflow artifact glob, Drive destination, docs and fixture expectations now use vX.Y.Z-profile. Legacy folder is never renamed; upload-only uses legacy folder only when new folder is absent, and publishes version-first. 73 Python tests passed."
           ]
         }
       ]

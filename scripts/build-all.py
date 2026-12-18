@@ -254,12 +254,13 @@ def prepare_drive(folder_id, remote):
     return (remote, folder_id)
 
 
-def upload_drive(destination, output, names, profile):
+def upload_drive(destination, output, names, profile, folder_name=None):
     """Publish the exact completed packages and checksums, never dist wholesale."""
     remote, folder_id = destination
     assets = [file for name in names
               for file in verified_profile_archive(package_archive(output, name), name, profile)]
-    target = f"{remote}:{output.name}"
+    folder_name = folder_name or output.name
+    target = f"{remote}:{folder_name}"
     try:
         # copyto overwrites the matching name only, preserves unrelated files,
         # and verifies the uploaded content using Drive's supported checksum.
@@ -274,7 +275,7 @@ def upload_drive(destination, output, names, profile):
         print(f"Google Drive upload failed; local verified archives remain in {output}. "
               f"Retry the upload without rebuilding: {retry}", file=sys.stderr)
         raise
-    print(f"Google Drive upload complete: {output.name} ({len(assets)} files)")
+    print(f"Google Drive upload complete: {folder_name} ({len(assets)} files)")
 
 
 def publish_release(repo, tag, sha):
@@ -388,12 +389,19 @@ def main():
         if not folder_id:
             parser.error("--upload-only requires a Google Drive folder.")
         output = distribution_dir(ROOT, profile)
+        legacy = ROOT / "dist" / f"{profile}-{release_tag(ROOT)}"
+        folder_name = output.name
+        if not output.exists() and legacy.is_dir():
+            output = legacy
         requested = (list(dict.fromkeys(args.platforms.split(","))) if args.platforms else
                      [name for name in LOCAL_PLATFORMS if package_archive(output, name).is_file()])
         if not requested or set(requested) - set(LOCAL_PLATFORMS):
             raise SystemExit("No matching package platforms for upload; select existing archives with --platforms.")
         destination = prepare_drive(folder_id, args.drive_remote)
-        upload_drive(destination, output, requested, profile)
+        if output.name != folder_name:
+            upload_drive(destination, output, requested, profile, folder_name=folder_name)
+        else:
+            upload_drive(destination, output, requested, profile)
         return
 
     host = host_platform_name()
