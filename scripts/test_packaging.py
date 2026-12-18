@@ -144,7 +144,7 @@ class PackagingTests(unittest.TestCase):
             expected = []
             for name in ("windows-x64", "macos-arm64"):
                 archive = self.make_package(output, name, "debug")
-                expected.extend(build_all.verified_archive(archive))
+                expected.append(build_all.verified_archive(archive)[0])
             self.make_package(output, "linux-x64", "debug")
             dest = target / output.name
             dest.mkdir()
@@ -157,6 +157,8 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual({p.name for p in dest.iterdir()}, {"keep.txt", *(p.name for p in expected)})
             for path in expected:
                 self.assertEqual(path.read_bytes(), (dest / path.name).read_bytes())
+                self.assertTrue(path.with_name(path.name + ".sha256").is_file())
+                self.assertFalse((dest / (path.name + ".sha256")).exists())
             self.assertEqual(sentinel.read_bytes(), b"keep")
 
     def test_synced_folder_corrupt_staged_copy_preserves_existing_file(self):
@@ -195,8 +197,8 @@ class PackagingTests(unittest.TestCase):
                 self.make_package(output, name, "debug")
             with patch.object(build_all, "run") as run:
                 build_all.upload_drive(("vi-drive", "test-folder"), output, selected, "debug")
-                expected = [file for name in selected for file in
-                            build_all.verified_archive(build_all.package_archive(output, name))]
+                expected = [build_all.verified_archive(build_all.package_archive(output, name))[0]
+                            for name in selected]
                 self.assertEqual(run.call_args_list, [
                     call("rclone", "copyto", str(file), "vi-drive:v1.2.3-debug/" + file.name,
                          "--drive-root-folder-id", "test-folder", "--checksum", "--progress") for file in expected])

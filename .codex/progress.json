@@ -1505,7 +1505,7 @@
     {
       "id": "DRIVE-PACKAGING",
       "goal": "Optionally upload verified local and downloaded packages to a selected Google Drive parent folder after build-all completes.",
-      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing. User subsequently required version-first alphabetic folder names; local dist and Drive use vX.Y.Z-debug / vX.Y.Z-release. Existing folders are preserved. Google blocked the shared rclone OAuth client; support an existing absolute synced folder path as a first-party Drive desktop alternative without rclone or custom OAuth. User clarified that the first successful folder selection must persist for later invocations, including after a compile failure. Store only folder and remote name locally, excluded from Git.",
+      "scope_change": "Prompt for a folder URL or ID when no explicit argument is provided in an interactive terminal; do not hardcode the user folder. Mirror dist profile/version folders; preserve existing local and release workflows and Drive sharing. User subsequently required version-first alphabetic folder names; local dist and Drive use vX.Y.Z-debug / vX.Y.Z-release. Existing folders are preserved. Google blocked the shared rclone OAuth client; support an existing absolute synced folder path as a first-party Drive desktop alternative without rclone or custom OAuth. User clarified that the first successful folder selection must persist for later invocations, including after a compile failure. Store only folder and remote name locally, excluded from Git. User now excludes SHA-256 sidecars from Google Drive only; keep local integrity validation and GitHub release assets unchanged.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
@@ -1535,7 +1535,8 @@
             "72 Python tests passed, code-map check and diff check passed. Real owner-authenticated Google Drive upload not executed.",
             "After version-first request, 73 Python tests passed, including legacy upload-only path.",
             "After Drive desktop fallback, 76 Python tests passed; actual Google Drive desktop cloud sync not verified.",
-            "After persisted selection, 78 Python tests passed; actual user build and Drive cloud synchronization remain unverified."
+            "After persisted selection, 78 Python tests passed; actual user build and Drive cloud synchronization remain unverified.",
+            "Drive folder v0.6.6-debug readback at 02:24 Moscow independently confirmed Windows and Linux package files existed in cloud. No cloud Mac artifact observed; exact source digest not compared."
           ]
         },
         {
@@ -1560,6 +1561,14 @@
           "status": "passed",
           "evidence": [
             "Per-checkout .build-all.local.json and temporary settings writes ignored by Git; validated first selection saved before build; simulated failure and second invocation verify no new prompt; explicit override, one-run skip and clear-without-build tested. 78 Python tests passed."
+          ]
+        },
+        {
+          "id": "DRIVE-ARCHIVES-ONLY",
+          "requirement": "Verify local checksums but upload only platform archives to Drive via either backend; keep local and release checksums.",
+          "status": "passed",
+          "evidence": [
+            "Both direct rclone and synced folder tests assert archives only; checksums remain local and invalid checksum rejects upload. GitHub release code unchanged. 78 Python tests passed."
           ]
         }
       ]

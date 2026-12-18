@@ -329,8 +329,9 @@ def copy_to_synced_folder(source, target):
 
 def upload_drive(destination, output, names, profile, folder_name=None):
     """Publish the exact completed packages and checksums, never dist wholesale."""
-    assets = [file for name in names
-              for file in verified_profile_archive(package_archive(output, name), name, profile)]
+    # Validate every local checksum, but only distribute the archives on Drive.
+    assets = [verified_profile_archive(package_archive(output, name), name, profile)[0]
+              for name in names]
     folder_name = folder_name or output.name
     try:
         if isinstance(destination, Path):
