@@ -29,6 +29,7 @@ import eos_sdk
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = "voxel-industry"
+PROFILE_FILE = "build-profile.txt"
 EOS_DLL = "EOSSDK-Win64-Shipping.dll"
 EOS_TARGET = "x86_64-pc-windows-msvc"
 EOS_PACKAGES = {
@@ -93,7 +94,7 @@ def verify_executable_eos(executable, name):
                 raise SystemExit(f"Executable lacks EOS runtime linkage or local loader path: {executable}")
 
 
-def archive_package(package, name):
+def archive_package(package, name, profile=None):
     """Archives an existing package, including Unix executable permissions on Windows hosts."""
     output = package.parent
     files = sorted(path for path in package.rglob("*") if path.is_file())
@@ -110,6 +111,10 @@ def archive_package(package, name):
     if not (package / eos_sdk.NOTICE).is_file():
         raise SystemExit(f"EOS third-party notice missing: {package / eos_sdk.NOTICE}")
     verify_executable_eos(executable, name)
+    if profile is not None:
+        marker = package / PROFILE_FILE
+        if not marker.is_file() or marker.read_bytes() != (profile + "\n").encode("ascii"):
+            raise SystemExit(f"Package profile mismatch: expected {profile} in {marker}; rebuild the package.")
     top = f"{BIN}-{name}"
     if name.startswith("windows-"):
         archive = output / f"{top}.zip"
@@ -132,16 +137,20 @@ def archive_package(package, name):
     return archive
 
 
-def verify_archive_eos(archive, name):
-    """Reject an offline or incorrect remotely built package before retaining it."""
+def verify_archive_eos(archive, name, profile=None):
+    """Reject an offline, wrong-profile or incorrect remote package before retaining it."""
     runtime = EOS_PACKAGES[name]
     top = f"{BIN}-{name}"
+    actual_profile = None
     try:
         if name.startswith("windows-"):
             with zipfile.ZipFile(archive) as source:
                 with source.open(f"{top}/{runtime}") as library:
                     digest = hashlib.file_digest(library, "sha256").hexdigest()
                 source.getinfo(f"{top}/{eos_sdk.NOTICE}")
+                if profile is not None:
+                    with source.open(f"{top}/{PROFILE_FILE}") as marker:
+                        actual_profile = marker.read(32)
         else:
             with tarfile.open(archive, "r:gz") as source:
                 for file in (runtime, eos_sdk.NOTICE):
@@ -150,10 +159,18 @@ def verify_archive_eos(archive, name):
                         raise ValueError(f"{file} is not a regular file")
                 with source.extractfile(f"{top}/{runtime}") as library:
                     digest = hashlib.file_digest(library, "sha256").hexdigest()
+                if profile is not None:
+                    member = source.getmember(f"{top}/{PROFILE_FILE}")
+                    if not member.isfile():
+                        raise ValueError(f"{PROFILE_FILE} is not a regular file")
+                    with source.extractfile(member) as marker:
+                        actual_profile = marker.read(32)
     except (OSError, KeyError, ValueError, zipfile.BadZipFile, tarfile.TarError) as error:
         raise SystemExit(f"EOS package incomplete: {archive}: {error}") from None
     if digest != eos_sdk.RUNTIME_SHA256[runtime]:
         raise SystemExit(f"EOS runtime SHA-256 mismatch in {archive}")
+    if profile is not None and actual_profile != (profile + "\n").encode("ascii"):
+        raise SystemExit(f"Package profile mismatch in {archive}: expected {profile}.")
 
 
 def require_linux_audio_development_files():
@@ -240,7 +257,7 @@ def main():
     profile = "debug" if args.debug else "release"
 
     if args.archive_only:
-        archive_package(distribution_dir(ROOT, profile) / args.archive_only, args.archive_only)
+        archive_package(distribution_dir(ROOT, profile) / args.archive_only, args.archive_only, profile)
         return
 
     native_target, name, suffix = host_platform(platform.machine())
@@ -310,6 +327,12 @@ def main():
     executable.chmod(0o755)
     shutil.copy2(eos_runtime, package / runtime)
     shutil.copy2(eos_sdk.notice_path(sdk), package / eos_sdk.NOTICE)
+    if args.debug and system == "Darwin":
+        # Cargo may produce a separate dSYM bundle on macOS. Preserve it when
+        # present, rather than silently losing symbolic backtraces in tests.
+        dsym = binary.with_name(binary.name + ".dSYM")
+        if dsym.is_dir():
+            shutil.copytree(dsym, package / dsym.name)
     if args.debug and system == "Windows":
         for pdb in {binary.with_suffix(".pdb"), binary.with_name(BIN.replace("-", "_") + ".pdb")}:
             if pdb.is_file():
@@ -341,7 +364,8 @@ def main():
             raise SystemExit(f"Linux strip tool not found: {strip}; configure --strip-tool or build in WSL.")
         subprocess.run([strip, "--strip-debug", str(executable)], check=True)
 
-    archive_package(package, name)
+    (package / PROFILE_FILE).write_bytes((profile + "\n").encode("ascii"))
+    archive_package(package, name, profile)
 
 
 def cli():

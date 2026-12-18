@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build local distributions, or publish a complete versioned release.
 
-Ordinary builds never contact GitHub Actions. Windows builds natively and Linux
+Default builds never contact GitHub Actions. Windows builds natively and Linux
 through Ubuntu WSL by default. Release mode requires a clean, pushed Windows x64
 checkout and an authenticated GitHub CLI. It builds Windows and Linux locally,
 dispatches the macOS ARM64 workflow once, then publishes all three archives and
@@ -10,6 +10,7 @@ checksums together as a GitHub Release tagged with the Cargo workspace version.
     python scripts/build-all.py            # Windows + WSL Linux, no CI
     python scripts/build-all.py --debug    # local debug packages, no CI
     python scripts/build-all.py --platforms linux-x64
+    python scripts/build-all.py --debug --platforms macos-arm64  # explicit Mac CI debug package; no release
     python scripts/build-all.py --release  # all platforms + GitHub Release
 """
 import argparse
@@ -123,20 +124,42 @@ def prepare_release():
 
 def require_release_eos(repo):
     eos_sdk.require_credentials()
+    require_ci_eos(repo)
+
+
+def require_ci_eos(repo):
     secret_names = {entry["name"] for entry in json.loads(
         capture("gh", "secret", "list", "--repo", repo, "--json", "name"))}
     missing = set(eos_sdk.CREDENTIALS) - secret_names
     if missing:
-        raise SystemExit("Set the matching restricted EOS game-client GitHub Actions secrets before release: "
+        raise SystemExit("Set the matching restricted EOS game-client GitHub Actions secrets before remote packaging: "
                          + ", ".join(sorted(missing)))
 
 
-def dispatch_and_wait(repo, branch, sha, tag):
-    """Match this particular release invocation, not an earlier or concurrent run."""
+def prepare_remote_debug():
+    """Debug artifacts are not GitHub releases and may reuse an existing version."""
+    if not shutil.which("gh"):
+        raise SystemExit("Remote macOS debug packaging requires GitHub CLI (gh) with gh auth login.")
+    repo = release_repository()
+    branch = capture("git", "rev-parse", "--abbrev-ref", "HEAD")
+    if branch == "HEAD":
+        raise SystemExit("Remote macOS debug packaging requires a pushed branch, not detached HEAD.")
+    sha = capture("git", "rev-parse", "HEAD")
+    require_release_checkout(sha)
+    require_pushed_revision(branch, sha)
+    require_ci_eos(repo)
+    return repo, branch, sha, release_tag(ROOT)
+
+
+def dispatch_and_wait(repo, branch, sha, tag, profile="release"):
+    """Match this profile and invocation, not an earlier or concurrent run."""
+    if profile not in ("debug", "release"):
+        raise SystemExit(f"Unsupported macOS package profile: {profile}")
     request_id = uuid.uuid4().hex
-    title = f"macOS package {tag} ({request_id})"
+    title = f"macOS {profile} package {tag} ({request_id})"
     run("gh", "workflow", "run", WORKFLOW, "--repo", repo, "--ref", branch,
-        "-f", f"release_tag={tag}", "-f", f"expected_sha={sha}", "-f", f"request_id={request_id}")
+        "-f", f"release_tag={tag}", "-f", f"expected_sha={sha}", "-f", f"request_id={request_id}",
+        "-f", f"profile={profile}")
     run_id = None
     for _ in range(30):
         time.sleep(4)
@@ -153,7 +176,7 @@ def dispatch_and_wait(repo, branch, sha, tag):
         if run_id is not None:
             break
     if run_id is None:
-        raise SystemExit("The dispatched release workflow run did not appear; check GitHub Actions before retrying.")
+        raise SystemExit("The dispatched macOS package workflow run did not appear; check GitHub Actions before retrying.")
     print(f"Waiting for workflow run {run_id} ...", flush=True)
     run("gh", "run", "watch", str(run_id), "--repo", repo, "--exit-status")
     return run_id
@@ -177,12 +200,20 @@ def verified_archive(archive):
     return archive, checksum
 
 
+def verified_profile_archive(archive, name, profile):
+    files = verified_archive(archive)
+    from package import verify_archive_eos
+    verify_archive_eos(archive, name, profile)
+    return files
+
+
 def publish_release(repo, tag, sha):
     """Publish one release containing every verified platform package."""
     output = distribution_dir(ROOT)
     if release_tag(ROOT) != tag:
         raise SystemExit("Cargo version changed during release build.")
-    assets = [file for name in PLATFORMS for file in verified_archive(package_archive(output, name))]
+    assets = [file for name in PLATFORMS
+              for file in verified_profile_archive(package_archive(output, name), name, "release")]
     require_release_checkout(sha)
     require_new_release(repo, tag)
     if not checked_existing_tag(tag, sha):
@@ -201,9 +232,9 @@ def publish_release(repo, tag, sha):
     print(f"Release {tag} published: {published['url']}")
 
 
-def unpack(archive, dest):
+def unpack(archive, dest, profile="release"):
     """Extracts a package archive (one top-level folder) into dest, replacing it."""
-    if dest.resolve().parent != distribution_dir(ROOT).resolve() or dest.name not in PLATFORMS:
+    if dest.resolve().parent != distribution_dir(ROOT, profile).resolve() or dest.name not in PLATFORMS:
         raise SystemExit(f"Refusing to replace package outside dist/: {dest}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -219,20 +250,18 @@ def unpack(archive, dest):
         shutil.move(str(top), str(dest))
 
 
-def retain_download(download, name):
+def retain_download(download, name, profile="release"):
     """Validates the downloaded checksum before retaining and unpacking the archive."""
     matches = list(download.rglob(package_archive(Path("."), name).name))
     if len(matches) != 1:
         raise SystemExit(f"Expected one archive for {name}, found {len(matches)}")
     archive = matches[0]
-    archive, checksum = verified_archive(archive)
-    from package import verify_archive_eos
-    verify_archive_eos(archive, name)
-    output = distribution_dir(ROOT)
+    archive, checksum = verified_profile_archive(archive, name, profile)
+    output = distribution_dir(ROOT, profile)
     output.mkdir(parents=True, exist_ok=True)
     for path in (archive, checksum):
         shutil.copy2(path, output / path.name)
-    unpack(output / archive.name, output / name)
+    unpack(output / archive.name, output / name, profile)
 
 
 def propagate_wsl_eos_environment():
@@ -265,9 +294,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--release", action="store_true", help="Build all three platforms and publish a new GitHub Release.")
-    mode.add_argument("--local", action="store_true", help="Compatibility flag; ordinary builds are already local-only.")
-    parser.add_argument("--debug", action="store_true", help="Build local debug packages instead of release packages.")
-    parser.add_argument("--platforms", help="Comma-separated local platforms; on Windows defaults to Windows and Linux.")
+    mode.add_argument("--local", action="store_true", help="Explicitly prohibit CI dispatch.")
+    parser.add_argument("--debug", action="store_true", help="Build debug packages instead of release packages; explicitly select macos-arm64 for remote Mac debug packaging.")
+    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to Windows and Linux. Remote macos-arm64 requires explicit --debug or --release.")
     parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
@@ -294,8 +323,12 @@ def main():
     if unknown:
         raise SystemExit(f"Unsupported platforms: {', '.join(sorted(unknown))}")
     remote = [name for name in requested if name not in available]
-    if remote and not args.release:
-        raise SystemExit(f"Cannot build {', '.join(remote)} locally on {host}; use --release on Windows to publish all platforms.")
+    remote_debug = bool(remote and args.debug and args.platforms and not args.local and remote == ["macos-arm64"])
+    if remote and not args.release and not remote_debug:
+        raise SystemExit(f"Cannot build {', '.join(remote)} locally on {host}; use --debug --platforms macos-arm64 "
+                         "for an explicit remote debug artifact or --release on Windows to publish all platforms.")
+    if remote_debug:
+        repo, branch, sha, tag = prepare_remote_debug()
     linux_path = wsl_root(args.wsl_distro) if (
         host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
     ) else None
@@ -322,19 +355,29 @@ def main():
         if release_tag(ROOT) != tag or set(done) != set(PLATFORMS[:2]):
             raise SystemExit("Local packages or Cargo version do not match the release request.")
         for name in done:
-            verified_archive(package_archive(output, name))
+            verified_profile_archive(package_archive(output, name), name, profile)
         # A concurrent release or source change must not consume paid macOS minutes.
         require_release_checkout(sha)
         require_new_release(repo, tag)
         checked_existing_tag(tag, sha)
         require_pushed_revision(branch, sha)
-        run_id = dispatch_and_wait(repo, branch, sha, tag)
+    if remote_debug:
+        # Never dispatch a debug job if local packages are missing or HEAD changed.
+        if release_tag(ROOT) != tag or set(done) != set(requested) - set(remote):
+            raise SystemExit("Local packages or Cargo version do not match the debug request.")
+        for name in done:
+            verified_profile_archive(package_archive(distribution_dir(ROOT, profile), name), name, profile)
+        require_release_checkout(sha)
+        require_pushed_revision(branch, sha)
+    if remote:
+        run_id = dispatch_and_wait(repo, branch, sha, tag, profile)
         for name in remote:
             with tempfile.TemporaryDirectory() as tmp:
                 run("gh", "run", "download", str(run_id), "--repo", repo,
-                    "--name", f"voxel-industry-{name}", "--dir", tmp)
-                retain_download(Path(tmp), name)
+                    "--name", f"voxel-industry-{name}-{profile}", "--dir", tmp)
+                retain_download(Path(tmp), name, profile)
             done.append(name)
+    if args.release:
         if set(done) != set(PLATFORMS):
             raise SystemExit("Not all platform packages were built; release not published.")
         publish_release(repo, tag, sha)

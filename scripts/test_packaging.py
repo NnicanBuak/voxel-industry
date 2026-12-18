@@ -284,7 +284,7 @@ class PackagingTests(unittest.TestCase):
         with patch.object(sys, "argv", ["build-all.py", "--platforms", "macos-arm64"]), \
                 patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
                 patch.object(build_all, "run") as run, patch.object(build_all, "dispatch_and_wait") as dispatch:
-            with self.assertRaisesRegex(SystemExit, "use --release"):
+            with self.assertRaisesRegex(SystemExit, "or --release"):
                 build_all.main()
             run.assert_not_called()
             dispatch.assert_not_called()
@@ -366,21 +366,21 @@ class PackagingTests(unittest.TestCase):
                 build_all.main()
                 self.assertEqual(events, ["preflight", "wsl", "local-build", "local-build", "duplicate-recheck",
                                           "dispatch", "download", "retain", "publish"])
-                dispatch.assert_called_once_with("owner/repo", "main", sha, "v1.2.3")
+                dispatch.assert_called_once_with("owner/repo", "main", sha, "v1.2.3", "release")
                 publish.assert_called_once_with("owner/repo", "v1.2.3", sha)
 
     def test_dispatch_matches_unique_invocation_and_sha(self):
         sha = "a" * 40
         runs = [
-            {"databaseId": 10, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS package v1.2.3 (older)"},
-            {"databaseId": 20, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS package v1.2.3 (nonce)"},
+            {"databaseId": 10, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS release package v1.2.3 (older)"},
+            {"databaseId": 20, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS release package v1.2.3 (nonce)"},
         ]
         with patch.object(build_all.uuid, "uuid4") as uuid4, patch.object(build_all.time, "sleep"), \
                 patch.object(build_all, "capture", return_value=json.dumps(runs)), patch.object(build_all, "run") as run:
             uuid4.return_value.hex = "nonce"
             self.assertEqual(build_all.dispatch_and_wait("owner/repo", "main", sha, "v1.2.3"), 20)
             run.assert_any_call("gh", "workflow", "run", "release.yml", "--repo", "owner/repo", "--ref", "main",
-                                "-f", "release_tag=v1.2.3", "-f", f"expected_sha={sha}", "-f", "request_id=nonce")
+                                "-f", "release_tag=v1.2.3", "-f", f"expected_sha={sha}", "-f", "request_id=nonce", "-f", "profile=release")
             run.assert_any_call("gh", "run", "watch", "20", "--repo", "owner/repo", "--exit-status")
 
     def test_bad_local_package_blocks_remote_compilation(self):
@@ -398,7 +398,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_dispatch_ref_changed_rejected_before_watch(self):
         runs = [{"databaseId": 99, "event": "workflow_dispatch", "headSha": "b" * 40,
-                 "displayTitle": "macOS package v1.2.3 (nonce)"}]
+                 "displayTitle": "macOS release package v1.2.3 (nonce)"}]
         with patch.object(build_all.uuid, "uuid4") as uuid4, patch.object(build_all.time, "sleep"), \
                 patch.object(build_all, "capture", return_value=json.dumps(runs)), patch.object(build_all, "run") as run:
             uuid4.return_value.hex = "nonce"
@@ -410,10 +410,8 @@ class PackagingTests(unittest.TestCase):
         output.mkdir(parents=True, exist_ok=True)
         assets = []
         for name in build_all.PLATFORMS:
-            archive = build_all.package_archive(output, name)
-            archive.write_bytes(name.encode("ascii"))
+            archive = self.make_package(output, name, "release")
             checksum = archive.with_name(archive.name + ".sha256")
-            checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n", encoding="ascii")
             assets.extend((archive, checksum))
         return assets
 
@@ -465,17 +463,18 @@ class PackagingTests(unittest.TestCase):
         (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
         return root / "dist" / f"release-v{version}"
 
-    def make_package(self, root, name):
+    def make_package(self, root, name, profile="release"):
         folder = root / name
-        (folder / "assets").mkdir(parents=True)
+        (folder / "assets").mkdir(parents=True, exist_ok=True)
         (folder / "assets" / "materials.ron").write_text("fixture", encoding="ascii")
         binary = folder / ("voxel-industry.exe" if name.startswith("windows-") else "voxel-industry")
         binary.write_bytes(self.linked_fixture(b"test executable", name))
         runtime = package.EOS_PACKAGES[name]
         (folder / runtime).write_bytes(runtime.encode())
         (folder / eos_sdk.NOTICE).write_text("EOS notice")
+        (folder / package.PROFILE_FILE).write_bytes((profile + "\n").encode("ascii"))
         with contextlib.redirect_stdout(io.StringIO()):
-            archive = package.archive_package(folder, name)
+            archive = package.archive_package(folder, name, profile)
         return archive
 
     def test_archive_rejects_missing_or_wrong_runtime(self):
@@ -548,6 +547,105 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual((output / archive.name).read_bytes(), archive.read_bytes())
             self.assertTrue((output / (archive.name + ".sha256")).is_file())
             self.assertEqual((output / "macos-arm64/voxel-industry").read_bytes(), self.linked_fixture(b"test executable", "macos-arm64"))
+
+    def test_debug_mac_archive_stays_separate_and_rejects_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release_output = self.versioned_output(root)
+            debug_output = distribution_dir(root, "debug")
+            release_output.mkdir(parents=True)
+            (release_output / "keep").write_text("release")
+            download = root / "debug-download"
+            download.mkdir()
+            archive = self.make_package(download, "macos-arm64", "debug")
+            with patch.object(build_all, "ROOT", root):
+                build_all.retain_download(download, "macos-arm64", "debug")
+                with self.assertRaisesRegex(SystemExit, "Package profile mismatch"):
+                    build_all.retain_download(download, "macos-arm64", "release")
+            self.assertEqual((debug_output / "macos-arm64" / package.PROFILE_FILE).read_text(), "debug\n")
+            self.assertTrue((debug_output / archive.name).is_file())
+            self.assertTrue((release_output / "keep").is_file())
+            self.assertFalse((release_output / archive.name).exists())
+
+    def test_remote_mac_debug_requires_explicit_platform_and_never_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            sha = "a" * 40
+            (distribution_dir(root, "debug") / "macos-arm64").mkdir(parents=True)
+            args = ["build-all.py", "--debug", "--platforms", "macos-arm64"]
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                    patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "prepare_remote_debug", return_value=("owner/repo", "main", sha, "v1.2.3")), \
+                    patch.object(build_all, "require_release_checkout"), patch.object(build_all, "require_pushed_revision"), \
+                    patch.object(build_all, "run") as run, patch.object(build_all, "dispatch_and_wait", return_value=42) as dispatch, \
+                    patch.object(build_all, "retain_download") as retain, patch.object(build_all, "publish_release") as publish, \
+                    patch.object(build_all, "require_new_release") as duplicate, contextlib.redirect_stdout(io.StringIO()):
+                build_all.main()
+                dispatch.assert_called_once_with("owner/repo", "main", sha, "v1.2.3", "debug")
+                self.assertEqual(run.call_args.args[0:7], ("gh", "run", "download", "42", "--repo", "owner/repo", "--name"))
+                self.assertEqual(run.call_args.args[7], "voxel-industry-macos-arm64-debug")
+                self.assertEqual(retain.call_args.args[1:], ("macos-arm64", "debug"))
+                publish.assert_not_called()
+                duplicate.assert_not_called()
+            with patch.object(sys, "argv", args + ["--local"]), patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "prepare_remote_debug") as prepare, self.assertRaises(SystemExit):
+                build_all.main()
+            prepare.assert_not_called()
+
+    def test_remote_mac_debug_matches_only_debug_run(self):
+        sha = "a" * 40
+        runs = [
+            {"databaseId": 10, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS release package v1.2.3 (nonce)"},
+            {"databaseId": 20, "event": "workflow_dispatch", "headSha": sha, "displayTitle": "macOS debug package v1.2.3 (nonce)"},
+        ]
+        with patch.object(build_all.uuid, "uuid4") as uuid4, patch.object(build_all.time, "sleep"), \
+                patch.object(build_all, "capture", return_value=json.dumps(runs)), patch.object(build_all, "run") as run:
+            uuid4.return_value.hex = "nonce"
+            self.assertEqual(build_all.dispatch_and_wait("owner/repo", "main", sha, "v1.2.3", "debug"), 20)
+            self.assertIn("profile=debug", run.call_args_list[0].args)
+
+    def test_macos_package_invokes_matching_cargo_profile_and_retains_debug_symbols(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            (root / "assets").mkdir()
+            (root / "assets/materials.ron").write_text("fixture")
+            target = "aarch64-apple-darwin"
+            for profile in ("debug", "release"):
+                path = root / "target/package" / target / profile
+                path.mkdir(parents=True)
+                (path / package.BIN).write_bytes(self.linked_fixture(profile.encode(), "macos-arm64"))
+                self.fake_eos_build(path, target)
+                if profile == "debug":
+                    dsym = path / (package.BIN + ".dSYM")
+                    dsym.mkdir()
+                    (dsym / "symbols").write_text("fixture")
+                args = ["package.py", "--target", target] + (["--debug"] if profile == "debug" else [])
+                with patch.object(package, "ROOT", root), patch.object(sys, "argv", args), \
+                        patch.object(package.platform, "system", return_value="Darwin"), \
+                        patch.object(package, "prepare_build_toolchain", return_value=["cargo"]), \
+                        patch.object(package.subprocess, "run") as run, \
+                        patch.object(package.subprocess, "check_output", side_effect=["arm64", "x86_64 arm64"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    package.main()
+                    self.assertEqual("--release" in run.call_args_list[0].args[0], profile == "release")
+                result = distribution_dir(root, profile) / "macos-arm64"
+                self.assertEqual((result / package.PROFILE_FILE).read_text(), profile + "\n")
+                self.assertEqual((result / (package.BIN + ".dSYM")).is_dir(), profile == "debug")
+
+    def test_native_macos_debug_never_dispatches_ci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root)
+            (distribution_dir(root, "debug") / "macos-arm64").mkdir(parents=True)
+            with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", ["build-all.py", "--debug"]), \
+                    patch.object(build_all, "host_platform_name", return_value="macos-arm64"), \
+                    patch.object(build_all, "run") as run, patch.object(build_all, "dispatch_and_wait") as dispatch, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build_all.main()
+                run.assert_called_once_with(sys.executable, str(root / "scripts/package.py"), "--debug")
+                dispatch.assert_not_called()
 
     def test_bad_checksum_does_not_replace_existing_package(self):
         with tempfile.TemporaryDirectory() as tmp:

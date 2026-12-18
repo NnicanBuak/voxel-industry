@@ -1396,6 +1396,41 @@
           ]
         }
       ]
+    },
+    {
+      "id": "MAC-PROFILE",
+      "goal": "Build and retain a true macOS debug package separately from the release profile, with explicit CI dispatch only.",
+      "scope_change": "User reported --debug produced a release Mac artifact. Preserve the earlier local-only default on Windows, and enable explicit macOS debug CI without publishing or using release-version gates.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Workflow shell branches and package routing tested without remote dispatch. An actual macOS debug Actions run and debug executable launch still need a user-authorized runner and matching EOS secrets. Existing active task and outstanding criteria retained.",
+      "criteria": [
+        {
+          "id": "PROFILE",
+          "requirement": "Pass the selected profile through workflow input, Cargo package entry point, cache key, versioned dist and artifact names; reject wrong-profile archives.",
+          "status": "passed",
+          "evidence": [
+            "Explicit workflow choice debug/release passes --debug only for debug, includes profile in run/cache/artifact and selects exact dist/<profile>-v<version> output; package writes build-profile.txt and verifies profile before retaining or publishing; macOS dSYM copied if present. Real workflow YAML parsed and exact shell branches executed against fixture commands (debug bypasses duplicate release gate; release rejects already existing version)."
+          ]
+        },
+        {
+          "id": "ROUTE",
+          "requirement": "Default build-all remains local; explicit macOS debug can dispatch without publishing and can build a version already released. Release keeps duplicate-version checks and exact source revision.",
+          "status": "passed",
+          "evidence": [
+            "Default Windows --debug stays local with WSL, native macOS --debug passes --debug without CI, explicit --debug --platforms macos-arm64 matches debug profile and exact pushed SHA, downloads only debug artifact into debug folder, never creates tag/release; --local prevents dispatch. Publication release still checks duplicate release and exact SHA before expensive work. Mocked CLI tests reject wrong-profile archives without replacing existing release."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Exercise routing and artifact profile checks in tests; native remote Mac job is not started without user request.",
+          "status": "pending",
+          "evidence": [
+            "64 Python tests pass, actual workflow YAML/shell profile branches exercised with fixtures, code-map check and git diff --check pass. macOS Cargo compilation, codesign and launch are not run; no expensive remote job started."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

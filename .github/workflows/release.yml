@@ -1,21 +1,29 @@
-name: Release builds
-run-name: macOS package ${{ inputs.release_tag }} (${{ inputs.request_id }})
+name: macOS packages
+run-name: macOS ${{ inputs.profile }} package ${{ inputs.release_tag }} (${{ inputs.request_id }})
 
 on:
-  # Only build-all.py --release dispatches this package job. The local script
-  # publishes one release with every platform; a tag itself never starts CI.
+  # Explicit release or remote debug package only; no automatic push/tag builds.
+  # Only the local release command publishes a GitHub Release.
   workflow_dispatch:
     inputs:
+      profile:
+        description: Cargo build profile
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+        required: true
       release_tag:
         description: Cargo workspace version tag
         required: true
         type: string
       expected_sha:
-        description: Exact pushed commit used for the Windows and Linux packages
+        description: Exact pushed commit to package
         required: true
         type: string
       request_id:
-        description: Unique release invocation identifier
+        description: Unique package invocation identifier
         required: true
         type: string
 
@@ -24,16 +32,17 @@ permissions:
 
 jobs:
   build:
-    name: macOS ARM64
+    name: macOS ARM64 (${{ inputs.profile }})
     # Windows is built natively; Linux is built in local Ubuntu WSL.
     runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Validate release identity before expensive compilation
+      - name: Validate package identity before expensive compilation
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          PROFILE: ${{ inputs.profile }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -41,11 +50,17 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           version_tag=$(python3 -c 'from scripts.distribution import release_tag; from pathlib import Path; print(release_tag(Path.cwd()))')
           test "$version_tag" = "$RELEASE_TAG"
-          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
-          if grep -Fxq "$RELEASE_TAG" <<< "$tags" || grep -Fxq "${RELEASE_TAG#v}" <<< "$tags"; then
-            echo "Release $RELEASE_TAG already exists; refusing compilation."
-            exit 1
-          fi
+          case "$PROFILE" in
+            debug) ;; # Debug packages can use an already released version.
+            release)
+              tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+              if grep -Fxq "$RELEASE_TAG" <<< "$tags" || grep -Fxq "${RELEASE_TAG#v}" <<< "$tags"; then
+                echo "Release $RELEASE_TAG already exists; refusing compilation."
+                exit 1
+              fi
+              ;;
+            *) echo "Unsupported build profile: $PROFILE"; exit 1 ;;
+          esac
       - name: Validate EOS credentials before compilation
         env:
           VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
@@ -75,23 +90,30 @@ jobs:
             ~/.cargo/registry/src
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
-            target/package/release/.fingerprint
-            target/package/release/deps
-            target/package/release/build
-            target/package/aarch64-apple-darwin/release/.fingerprint
-            target/package/aarch64-apple-darwin/release/deps
-            target/package/aarch64-apple-darwin/release/build
-          key: macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+            target/package/${{ inputs.profile }}/.fingerprint
+            target/package/${{ inputs.profile }}/deps
+            target/package/${{ inputs.profile }}/build
+            target/package/aarch64-apple-darwin/${{ inputs.profile }}/.fingerprint
+            target/package/aarch64-apple-darwin/${{ inputs.profile }}/deps
+            target/package/aarch64-apple-darwin/${{ inputs.profile }}/build
+          key: macos-arm64-${{ inputs.profile }}-v1-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
           restore-keys: |
-            macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-
+            macos-arm64-${{ inputs.profile }}-v1-${{ steps.toolchain.outputs.fingerprint }}-
       - name: Build and package
         env:
+          PROFILE: ${{ inputs.profile }}
           VI_EOS_PRODUCT_ID: ${{ secrets.VI_EOS_PRODUCT_ID }}
           VI_EOS_SANDBOX_ID: ${{ secrets.VI_EOS_SANDBOX_ID }}
           VI_EOS_DEPLOYMENT_ID: ${{ secrets.VI_EOS_DEPLOYMENT_ID }}
           VI_EOS_CLIENT_ID: ${{ secrets.VI_EOS_CLIENT_ID }}
           VI_EOS_CLIENT_SECRET: ${{ secrets.VI_EOS_CLIENT_SECRET }}
-        run: python3 scripts/package.py --require-eos-credentials
+        shell: bash
+        run: |
+          case "$PROFILE" in
+            debug) python3 scripts/package.py --debug --require-eos-credentials ;;
+            release) python3 scripts/package.py --require-eos-credentials ;;
+            *) exit 1 ;;
+          esac
       - name: Check cache size
         id: cache-size
         continue-on-error: true
@@ -124,17 +146,17 @@ jobs:
             ~/.cargo/registry/src
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
-            target/package/release/.fingerprint
-            target/package/release/deps
-            target/package/release/build
-            target/package/aarch64-apple-darwin/release/.fingerprint
-            target/package/aarch64-apple-darwin/release/deps
-            target/package/aarch64-apple-darwin/release/build
-          key: macos-arm64-release-v1-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+            target/package/${{ inputs.profile }}/.fingerprint
+            target/package/${{ inputs.profile }}/deps
+            target/package/${{ inputs.profile }}/build
+            target/package/aarch64-apple-darwin/${{ inputs.profile }}/.fingerprint
+            target/package/aarch64-apple-darwin/${{ inputs.profile }}/deps
+            target/package/aarch64-apple-darwin/${{ inputs.profile }}/build
+          key: macos-arm64-${{ inputs.profile }}-v1-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
       - uses: actions/upload-artifact@v4
         with:
-          name: voxel-industry-macos-arm64
-          path: dist/release-v*/voxel-industry-macos-arm64*
+          name: voxel-industry-macos-arm64-${{ inputs.profile }}
+          path: dist/${{ inputs.profile }}-${{ inputs.release_tag }}/voxel-industry-macos-arm64*
           if-no-files-found: error
           retention-days: 1
           # The tar.gz is already compressed; do not spend runner time recompressing it.
