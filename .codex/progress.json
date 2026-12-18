@@ -485,7 +485,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Build f5ae6e1 ran on RTX 5070/610.88: Normal -> Serial transition verified in logs; fs_world remained stuck or crashed. Cold restart reset history after cache clearing. Exact device/driver compatibility candidate and independent recovery directory implemented; new runtime verification pending.",
+      "blocker": "Build 6714a17 on RTX 5080/610.88 reproduced the identical fs_world native crash (nvgpucomp64.dll+0x2d564b1) seen on RTX 5070; fs_world_fast compiled successfully. The immediate compatibility candidate now covers NVIDIA Windows Vulkan driver 610.88 independently of device ID. Runtime verification pending.",
       "criteria": [
         {
           "id": "R1",
@@ -510,7 +510,7 @@
           "status": "pending",
           "evidence": [
             "Base fast pipeline is known to compile in supplied RTX logs; compatibility path implemented but visual/runtime parity not verified.",
-            "Exact NVIDIA vendor 10de, device 2f04, driver 610.88 now skips fs_world immediately and reuses the already compiled base fs_world_fast pipeline. Other driver/adapter combinations keep their usual full-world behavior. Runtime and visual verification pending."
+            "Both RTX 5070 (2f04) and RTX 5080 (2c02) on NVIDIA 610.88 reproduced the same fault at nvgpucomp64.dll+0x2d564b1. Driver-wide precaution skips fs_world immediately and reuses the already compiled base fs_world_fast pipeline on Windows Vulkan NVIDIA 610.88; other drivers/vendors retain the ordinary path. Runtime and visual verification pending."
           ]
         },
         {

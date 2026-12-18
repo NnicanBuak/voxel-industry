@@ -233,12 +233,12 @@ impl Drop for RecoveryAttempt {
     fn drop(&mut self) { self.journal.finish(self.token); }
 }
 
-// Reproduced on RTX 5070 / 610.88: the same nvgpucomp64.dll instruction faulted
-// compiling fs_world in cold, warm and serialized attempts. Avoid this entry point
-// from the very first launch on that exact driver; the fast entry point already
-// compiles successfully. Keep every other adapter/driver on the ordinary path.
-fn known_full_world_compiler_failure(vendor: u32, device: u32, driver_info: &str) -> bool {
-    vendor == 0x10de && device == 0x2f04 && driver_info.trim() == "610.88"
+// RTX 5070 and RTX 5080 with Windows Vulkan driver 610.88 both faulted at
+// nvgpucomp64.dll+0x2d564b1 while compiling fs_world; fs_world_fast succeeded.
+// Scope this precaution to the shared driver version, not a single device ID.
+// Other NVIDIA driver versions and vendors keep the ordinary full-world path.
+fn known_full_world_compiler_failure(vendor: u32, driver_info: &str) -> bool {
+    vendor == 0x10de && driver_info.trim() == "610.88"
 }
 
 struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool, known_fast_world: bool }
@@ -250,11 +250,11 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
     if !cfg!(target_os = "windows") || cfg!(test) || info.backend != wgpu::Backend::Vulkan || CACHE_PROFILE.get().is_some() {
         return normal;
     }
-    let known_fast_world = known_full_world_compiler_failure(info.vendor, info.device, &info.driver_info);
+    let known_fast_world = known_full_world_compiler_failure(info.vendor, &info.driver_info);
     normal.known_fast_world = known_fast_world;
     if known_fast_world {
         FAST_WORLD_RECOVERY.store(true, Ordering::Release);
-        log::warn!("shader recovery: known RTX 5070 / 610.88 Vulkan compiler fault; skipping fs_world from startup");
+        log::warn!("shader recovery: known NVIDIA 610.88 Vulkan compiler fault on {}; skipping fs_world from startup", info.name);
     }
     let Some(path) = path else { return normal };
     // A changed adapter/driver/source contract gets a clean strategy. The primary cache is
@@ -611,7 +611,7 @@ impl ShaderCache {
             cache_diagnostics.push(format!("Восстановление после прерванной компиляции: {}", recovery.mode.description()));
         }
         if recovery.known_fast_world {
-            cache_diagnostics.push("RTX 5070, драйвер 610.88: режим совместимости fs_world_fast вместо падающего fs_world".into());
+            cache_diagnostics.push("NVIDIA, драйвер 610.88: режим совместимости fs_world_fast вместо падающего fs_world".into());
         }
         let saved = Mutex::new(if metadata_current {
             SavedCache { digest: loaded_digest, pipeline_count: Some(crate::cache_pipelines_completed()) }
@@ -977,12 +977,15 @@ impl Drop for CompileStage<'_> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn known_bad_driver_workaround_is_exactly_scoped() {
+    fn known_bad_driver_workaround_is_vendor_and_version_scoped() {
         use super::known_full_world_compiler_failure as affected;
-        assert!(affected(0x10de, 0x2f04, "610.88"));
-        assert!(!affected(0x10de, 0x2f04, "610.89"));
-        assert!(!affected(0x10de, 0x2f03, "610.88"));
-        assert!(!affected(0x1002, 0x2f04, "610.88"));
+        // The adapter's device ID is deliberately not part of this rule.
+        assert!(affected(0x10de, "610.88"));
+        assert!(affected(0x10de, " 610.88 "));
+        assert!(!affected(0x10de, "610.89"));
+        assert!(!affected(0x10de, "610.880"));
+        assert!(!affected(0x1002, "610.88"));
+        assert!(!affected(0x8086, "610.88"));
     }
 
     #[test]
