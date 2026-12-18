@@ -314,6 +314,13 @@ pub struct ObjectInstance {
     pub rotation: [f32; 4],
 }
 
+impl ObjectInstance {
+    /// Material flag for a rock or plasma facet in a meteor's far-visible wake.
+    pub const METEOR: u32 = 1 << 11;
+    /// Two bits above the meteor flag select a plasma color (zero for ordinary rock).
+    pub const METEOR_PLASMA_SHIFT: u32 = 12;
+}
+
 /// Per-frame scene inputs besides the camera.
 #[derive(Clone, Copy, Debug)]
 pub struct SceneParams {
@@ -607,6 +614,11 @@ fn visible_objects(
         let center = Vec3::from_array(object.center) - position;
         let half = Vec3::from_array(object.half_extents);
         let radius = half.length();
+        let draw_radius = if object.material & ObjectInstance::METEOR != 0 && draw_radius > 0.0 {
+            draw_radius.max(420.0 * vi_core::units::VOXELS_PER_METRE)
+        } else {
+            draw_radius
+        };
         if !within_object_radius(center, radius, draw_radius) { continue; }
         if planes
             .iter()
@@ -6155,6 +6167,24 @@ mod tests {
         assert_eq!(visible.len(), 2, "keep bounds intersecting the draw radius");
         let (visible, _) = visible_objects(&objects, Vec3::ZERO, projection, 5.0);
         assert!(visible.is_empty(), "radius changes must cull without moving the camera");
+    }
+
+    #[test]
+    fn distant_meteor_wake_is_visible_beyond_ordinary_object_range() {
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(90f32.to_radians(), 1.0, NEAR);
+        let metre = vi_core::units::VOXELS_PER_METRE;
+        let near = box_at(Vec3::NEG_Z * 240.0 * metre, Vec3::splat(metre));
+        let far = box_at(Vec3::NEG_Z * 450.0 * metre, Vec3::splat(metre));
+        let flag = ObjectInstance::METEOR | (2 << ObjectInstance::METEOR_PLASMA_SHIFT);
+        let objects = [
+            near,
+            ObjectInstance { material: near.material | flag, ..near },
+            ObjectInstance { material: far.material | flag, ..far },
+        ];
+        let (visible, _) = visible_objects(&objects, Vec3::ZERO, projection, 64.0 * metre);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].center, near.center);
+        assert_eq!(visible[0].material & flag, flag);
     }
 
     #[test]

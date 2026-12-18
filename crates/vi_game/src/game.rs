@@ -494,6 +494,35 @@ mod input_tests {
     }
 
     #[test]
+    fn airborne_audio_crosses_empty_space_and_tracks_voxel_and_model_walls() {
+        use crate::acoustics::path;
+        use vi_machines::{MachineKind, Placement};
+        let mut config = load_config(96);
+        config.margin_voxels = 500;
+        let mut game = Game::new(config, load_materials()).unwrap();
+        game.player.feet = game.world.center() + Vec3::Y * 180.;
+        game.player.grounded = false;
+        let eye = game.player.eye(&game.world);
+        let mid = eye + Vec3::X * (5. * VPM);
+        let source = eye + Vec3::X * (10. * VPM);
+        let open = path(&game, source);
+        assert!(!open.blocked && open.gain > 0.);
+        let stone = game.materials.require("basalt").unwrap();
+        for material in [stone, vi_core::AIR] {
+            for y in -2..=2 {
+                game.world.set_quiet(mid.floor().as_ivec3() + glam::IVec3::Y * y, material);
+            }
+            let current = path(&game, source);
+            assert_eq!(current.blocked, material == stone);
+            assert!(current.gain > 0. && current.gain <= open.gain);
+        }
+        let placement = Placement::new(MachineKind::Compressor, mid - Vec3::Y, glam::Quat::from_rotation_y(0.35));
+        game.machines.place(&mut game.world, placement).unwrap();
+        let model = path(&game, source);
+        assert!(model.blocked && model.gain < open.gain);
+    }
+
+    #[test]
     fn operator_controls_both_excavators_without_moving_player_or_holding_primary() {
         use vi_machines::{MachineKind, Placement};
         for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
@@ -1173,6 +1202,25 @@ impl Game {
     pub fn drain_chat(&mut self) -> Vec<(String, String)> {
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         if let Some(session) = &mut self.network { return session.drain_chat(); }
+        Vec::new()
+    }
+
+    pub(crate) fn voice_session(&self) -> Option<u64> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network { return session.voice_session(); }
+        None
+    }
+
+    pub(crate) fn send_voice(&self, frame: crate::voice::Frame, captured: std::time::Instant) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network { session.send_voice(frame, captured); }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        let _ = (frame, captured);
+    }
+
+    pub(crate) fn drain_voice(&self) -> Vec<(u32, Vec3, crate::voice::Frame)> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &self.network { return session.drain_voice(); }
         Vec::new()
     }
 
@@ -3019,7 +3067,7 @@ impl Game {
                 self.tool_palette.append_reward(&mut objects, parcel.reward, parcel.level.unwrap_or(1), position, rotation);
             }
         }
-        self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
+        self.tool_palette.append_meteors(&mut objects, &self.meteors.active, self.time);
         objects
     }
 

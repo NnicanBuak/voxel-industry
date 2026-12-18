@@ -823,6 +823,13 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             game.queue_reward_toggle(0);
             game.queue_reward_toggle(1);
         }
+        "meteor-sky" => {
+            let landing = ground_point(game, site);
+            let start = landing + (up * 37.0 - east * 30.0) / v;
+            game.meteors.spawn_towards(1, start, landing - start, &game.world);
+            let camera = landing + up * m(1.7) - north * m(95.0);
+            game.camera_override = Some(look_at(camera, start, up));
+        }
         "asteroid" | "meteor" => {
             // Asteroid in flight towards the ground; `--ticks` advances it until impact.
             let c = ground_point(game, site);

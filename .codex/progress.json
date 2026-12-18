@@ -86,6 +86,34 @@
         "requirement": "Verify output parity, frame cost and regression tests before acceptance. Do not defer pipelines required by the active startup configuration or reduce its quality; other configurations may compile on selection.",
         "status": "pending",
         "evidence": []
+      },
+      {
+        "id": "AUDIO",
+        "requirement": "Original layered sounds audible across air with simplified voxel and glTF occlusion and reflections. Keep repeating sounds calm and avoid strong periodic beats or whistles.",
+        "status": "pending",
+        "evidence": [
+          "30 targeted Rust tests passed including airborne clear, voxel wall, wall removal, rotated compressor, treble attenuation and delayed reflection. Decoded 23/19/29 s noise-band loops measured 0.063 RMS. In-game listening remains open."
+        ]
+      },
+      {
+        "id": "VOICE",
+        "requirement": "Verify spatial network speech with the same acoustics and dedicated persistent voice controls.",
+        "status": "pending",
+        "evidence": [
+          "Targeted voice codec, session framing and persistent settings tests passed. Windows EOS lobby v4 channel 19, microphone off by default. Live microphone, two-peer playback and in-game tab inspection remain open."
+        ]
+      },
+      {
+        "id": "METEOR",
+        "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "HAND-TOOLS",
+        "requirement": "Distinct audible hammer and shovel swings even on a miss, with separate contact sounds and one scoop per swing.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
@@ -153,7 +181,7 @@
         },
         {
           "id": "C3",
-          "requirement": "The handheld and deployed light cube use an original monochrome animated emissive pattern. Preserve the final-lifetime warning and existing emitted-light behavior.",
+          "requirement": "Handheld and deployed light cubes show turquoise stepped pixel borders and a pulsing central light with view-dependent translucent resin depth in fast and standard shading. Preserve final-lifetime warning and world light behavior.",
           "status": "pending",
           "evidence": []
         },

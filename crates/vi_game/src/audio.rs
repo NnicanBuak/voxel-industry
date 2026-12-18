@@ -1,28 +1,83 @@
 //! Embedded, gapless default suit ambience; only interactive play opens an audio device.
 use std::io::Cursor;
+use crate::tools::Tool;
+use crate::acoustics::{self, Room, Control};
+
 
 use anyhow::Result;
 use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, OutputStreamBuilder, Sink, Source, SpatialSink};
 
 const BREATHING: &[u8] = include_bytes!("../../../assets/audio/suit_breathing_loop.ogg");
 const MOVEMENT: &[u8] = include_bytes!("../../../assets/audio/suit_movement_loop.ogg");
+const ENTRY: &[u8] = include_bytes!("../../../assets/audio/suit_meteor.ogg");
+const STRIKE: &[u8] = include_bytes!("../../../assets/audio/suit_meteor_hit.ogg");
+
+struct Flyby {
+    sink: SpatialSink,
+    control: Control,
+    gain: f32,
+    strike: SamplesBuffer,
+}
+
+fn approach(distance_m: f32, closing: f32) -> (f32, f32) {
+    let proximity = 1.0 / (1.0 + (distance_m / 39.0).powi(2));
+    let gain = 0.78 * proximity * (1.0 - distance_m / 190.0).clamp(0.0, 1.0);
+    let pitch = 0.76 + 0.26 * proximity + 0.075 * closing.clamp(-1.0, 1.0);
+    (gain, pitch)
+}
+
+impl Flyby {
+    fn new(stream: &OutputStream) -> Result<Self> {
+        let control = Control::default();
+        let sink = SpatialSink::connect_new(stream.mixer(), [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
+        sink.pause();
+        sink.set_volume(0.);
+        sink.append(control.source(decode(ENTRY)?.repeat_infinite()));
+        Ok(Self { sink, control, gain: 0., strike: decode(STRIKE)? })
+    }
+
+    fn update(&mut self, game: &crate::game::Game, room: Room, volume: f32, dt: f32) {
+        let eye = game.player.eye(&game.world);
+        let nearest = game.meteors.active.iter().min_by(|a,b|
+            eye.distance_squared(a.position).total_cmp(&eye.distance_squared(b.position)));
+        let mut target = 0.;
+        if let Some(meteor) = nearest {
+            let delta = eye - meteor.position;
+            let distance = delta.length() * game.world.body().voxel_m();
+            let (gain, pitch) = approach(distance, delta.normalize_or_zero().dot(meteor.direction()));
+            if gain > 0. {
+                let path = acoustics::path(game, meteor.position);
+                self.control.set(path.blocked, room);
+                self.sink.set_emitter_position(path.bearing);
+                self.sink.set_speed(pitch);
+                target = gain * if path.blocked { 0.38 } else { 1. };
+            }
+        }
+        let tau = if target > self.gain { 0.24 } else { 0.085 };
+        self.gain += (target - self.gain) * (1. - (-dt.max(0.) / tau).exp());
+        self.sink.set_volume(volume * self.gain);
+        if self.gain > 0.0001 { self.sink.play(); } else { self.sink.pause(); }
+    }
+}
 
 pub struct SuitAudio {
+    flyby: Flyby,
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
     sound_events: [SpatialSink; 7],
-    echoes: [Sink; 3],
+    clips: [SamplesBuffer; 7],
+    controls: [Control; 7],
     tracker: crate::sound_events::Tracker,
     mix: crate::sound_events::Mix,
     impact_position: Option<glam::Vec3>,
     footsteps: Sink,
     impacts: Sink,
+    swings: Sink,
     step_timer: f32,
     sound_seed: u32,
     room_timer: f32,
-    echo_delay: f32,
-    echo_gain: f32,
+    pub room: Room,
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
     _stream: OutputStream,
 }
@@ -31,21 +86,6 @@ fn decode(bytes: &'static [u8]) -> Result<SamplesBuffer> {
     let source = Decoder::new(Cursor::new(bytes))?;
     let (channels, rate) = (source.channels(), source.sample_rate());
     Ok(SamplesBuffer::new(channels, rate, source.collect::<Vec<f32>>()))
-}
-
-/// Sample a bounded number of points, requiring a local cluster to reject isolated fragments.
-fn acoustic_voxel_hit(world: &vi_world::VoxelWorld, origin: glam::Vec3, dir: glam::Vec3, reach: f32) -> Option<f32> {
-    let step = 0.5_f32.max(reach / 512.0);
-    let mut distance = step;
-    while distance < reach {
-        let cell = (origin + dir * distance).floor().as_ivec3();
-        let occupied = |p| world.in_bounds(p) && world.get(p) != vi_core::AIR && !world.materials().is_machine(world.get(p));
-        if occupied(cell) && [glam::IVec3::X, glam::IVec3::Y, glam::IVec3::Z, glam::IVec3::NEG_X, glam::IVec3::NEG_Y, glam::IVec3::NEG_Z].iter().filter(|&&offset| occupied(cell + offset)).take(2).count() >= 2 {
-            return Some(distance);
-        }
-        distance += step;
-    }
-    None
 }
 
 impl SuitAudio {
@@ -64,6 +104,7 @@ impl SuitAudio {
         let movement_source = decode(MOVEMENT)?;
         let mut stream = OutputStreamBuilder::open_default_stream()?;
         stream.log_on_drop(false);
+        let flyby = Flyby::new(&stream)?;
         let breathing = Sink::connect_new(stream.mixer());
         let movement = Sink::connect_new(stream.mixer());
         breathing.pause();
@@ -72,7 +113,8 @@ impl SuitAudio {
         movement.set_volume(0.0);
         breathing.append(breathing_source.repeat_infinite());
         movement.append(movement_source.repeat_infinite());
-        let sound_events = [
+        let controls: [Control; 7] = Default::default();
+        let clips = [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
@@ -80,28 +122,19 @@ impl SuitAudio {
             include_bytes!("../../../assets/audio/suit_collision.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_jump.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_landing.ogg").as_slice(),
-        ].map(|bytes| {
+        ].map(|bytes| decode(bytes).expect("embedded sound asset"));
+        let sound_events = std::array::from_fn(|i| {
             let sink = SpatialSink::connect_new(stream.mixer(), [0.0, 0.0, -1.0], [-0.1, 0.0, 0.0], [0.1, 0.0, 0.0]);
             sink.set_volume(0.0);
-            sink.append(decode(bytes).expect("embedded vibration asset").repeat_infinite());
-            sink.pause();
-            sink
-        });
-        let echoes = [
-            include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
-            include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
-            include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
-        ].map(|bytes| {
-            let sink = Sink::connect_new(stream.mixer());
-            sink.append(decode(bytes).expect("embedded sound asset").repeat_infinite().delay(std::time::Duration::from_millis(75)));
-            sink.set_volume(0.0);
+            if matches!(i, 0 | 1 | 3) { sink.append(controls[i].source(clips[i].clone().repeat_infinite())); }
             sink.pause();
             sink
         });
         let footsteps = Sink::connect_new(stream.mixer());
         let impacts = Sink::connect_new(stream.mixer());
+        let swings = Sink::connect_new(stream.mixer());
         log::info!("spatial sound ready");
-        Ok(Self { breathing, movement, movement_gain: 0.0, sound_events, echoes, tracker: Default::default(), mix: Default::default(), impact_position: None, footsteps, impacts, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, echo_delay: 0.0, echo_gain: 0.0, _stream: stream })
+        Ok(Self { flyby, breathing, movement, movement_gain: 0.0, sound_events, clips, controls, tracker: Default::default(), mix: Default::default(), impact_position: None, footsteps, impacts, swings, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, room: Room::default(), _stream: stream })
     }
 
     pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::sound_events::SoundEvents {
@@ -113,75 +146,56 @@ impl SuitAudio {
         self.room_timer -= dt.max(0.0);
         if self.room_timer <= 0.0 {
             self.room_timer = 0.4;
-            let eye = game.player.eye(&game.world);
-            let scale = game.world.body().voxel_m();
-            let mut distances = Vec::new();
-            for dir in [glam::Vec3::X, glam::Vec3::NEG_X, glam::Vec3::Y, glam::Vec3::NEG_Y, glam::Vec3::Z, glam::Vec3::NEG_Z] {
-                let reach = 20.0 / scale;
-                let voxel = acoustic_voxel_hit(&game.world, eye, dir, reach);
-                let model = game.machines.raycast_model(eye, dir, reach).map(|h| h.distance);
-                if let Some(distance) = voxel.into_iter().chain(model).min_by(f32::total_cmp) {
-                    distances.push(distance * scale);
-                }
-            }
-            let upward = game.world.up_at(eye);
-            let roof = acoustic_voxel_hit(&game.world, eye, upward, 20.0 / scale).is_some()
-                || game.machines.raycast_model(eye, upward, 20.0 / scale).is_some();
-            if roof && distances.len() >= 3 {
-                let distance = distances.iter().sum::<f32>() / distances.len() as f32;
-                self.echo_delay = (distance * 2.0 / 343.0).clamp(0.025, 0.12);
-                self.echo_gain = (distances.len() as f32 / 6.0 * 0.24).clamp(0.0, 0.24);
-            } else {
-                self.echo_gain = 0.0;
-            }
+            self.room = acoustics::probe(game);
         }
         self.breathing.set_volume(0.05625 * volume);
         self.breathing.play();
+        self.flyby.update(game, self.room, volume, dt);
         let signal = self.tracker.sample(game, primary, secondary, dt);
         let targets = self.mix.update(&signal, dt);
         if signal.positions[2].is_some() { self.impact_position = signal.positions[2]; }
         self.sound_events[1].set_speed(self.mix.tool_rate);
-        self.echoes[1].set_speed(self.mix.tool_rate);
+
         self.step_timer -= dt.max(0.0);
         if moving && game.player.grounded && self.step_timer <= 0.0 {
             self.step_timer = 0.40 + (self.sound_seed % 5) as f32 * 0.012;
-            self.footsteps.append(make_transient(self.sound_seed, false, self.echo_delay, self.echo_gain).amplify(volume * 0.24));
+            self.footsteps.append(make_transient(self.sound_seed, false, self.room.delay, self.room.wet).amplify(volume * 0.24));
+            self.sound_seed = self.sound_seed.wrapping_add(1);
+        }
+        self.swings.set_volume(volume);
+        self.impacts.set_volume(volume);
+        if let Some(tool) = signal.swing {
+            self.swings.append(hand_tool(tool, false, self.sound_seed, self.room));
             self.sound_seed = self.sound_seed.wrapping_add(1);
         }
         if signal.tool_contact > 0.0 {
-            self.impacts.append(make_transient(self.sound_seed, true, self.echo_delay, self.echo_gain).amplify(volume * signal.tool_contact * 0.35));
+            self.impacts.append(hand_tool(game.tools.tool_contact_kind, true, self.sound_seed, self.room)
+                .amplify(signal.tool_contact));
             self.sound_seed = self.sound_seed.wrapping_add(1);
         }
-        let listener = game.player.eye(&game.world);
-        let forward = game.player.view_dir(&game.world);
-        let up = game.player.up(&game.world);
-        let right = forward.cross(up).normalize_or_zero();
+        // Restart finite events at the designed attack, even on rapid retriggers.
+        for (i, strength) in [(2, signal.impact + signal.dynamite), (4, signal.suit_hit), (5, signal.jump), (6, signal.landing)] {
+            if strength <= 0. { continue; }
+            let sink = SpatialSink::connect_new(self.mixer(), [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
+            sink.pause();
+            let clip = if i == 2 && signal.impact > 0. && signal.dynamite == 0. {
+                &self.flyby.strike
+            } else { &self.clips[i] };
+            sink.append(self.controls[i].source(clip.clone()));
+            self.sound_events[i] = sink;
+        }
         for (index, (sink, gain)) in self.sound_events.iter().zip(targets).enumerate() {
-            if gain < 0.0001 { sink.set_volume(0.0); if index < 3 { self.echoes[index].set_volume(0.0); } continue; }
-            let mut transmission = 1.0;
+            if gain < 0.0001 { sink.set_volume(0.0); continue; }
             let position = if index == 2 { self.impact_position } else { signal.positions[index] };
-            if let Some(position) = position {
-                let delta = position - listener;
-                let distance = delta.length();
-                if distance > 0.1 && distance * game.world.body().voxel_m() < 100.0 {
-                    let direction = delta / distance;
-                    let reach = (distance - 1.0 / game.world.body().voxel_m()).max(0.0);
-                    if acoustic_voxel_hit(&game.world, listener, direction, reach).is_some()
-                        || game.machines.raycast_model(listener, direction, reach).is_some() {
-                        transmission = 0.25;
-                    }
-                    let bearing = [direction.dot(right), direction.dot(up), -direction.dot(forward)];
-                    sink.set_emitter_position(bearing);
-                }
-            } else {
-                sink.set_emitter_position([0.0, 0.0, -1.0]);
-            }
-            sink.set_volume(gain * transmission * volume);
-            if index < 3 { self.echoes[index].set_volume(gain * transmission * volume * self.echo_gain); self.echoes[index].play(); }
+            let path = position.map(|pos| acoustics::path(game, pos)).unwrap_or_default();
+            sink.set_emitter_position(path.bearing);
+            self.controls[index].set(path.blocked, self.room);
+            // Drill and blast envelopes already include distance and event energy.
+            sink.set_volume(gain * volume * if path.blocked { 0.38 } else { 1.0 });
             sink.play();
         }
         // Fade between walking and standing without restarting the recording every frame.
-        let target = if moving { 0.30 } else { 0.0 };
+        let target = if moving { 0.17 } else { 0.0 };
         self.movement_gain += (target - self.movement_gain) * (1.0 - (-dt.max(0.0) / 0.08).exp());
         self.movement.set_volume(self.movement_gain * volume.clamp(0.0, 1.0));
         if moving || self.movement_gain > 0.001 {
@@ -192,11 +206,15 @@ impl SuitAudio {
         signal
     }
 
+    pub fn mixer(&self) -> &rodio::mixer::Mixer { self._stream.mixer() }
+
     pub fn pause(&mut self) {
+        self.flyby.sink.pause();
+        self.flyby.gain = 0.;
         self.breathing.pause();
         self.movement.pause();
         for sink in &self.sound_events { sink.pause(); }
-        for sink in &self.echoes { sink.pause(); sink.set_volume(0.0); }
+        self.room_timer = 0.0;
         self.mix = Default::default();
         for sink in &self.sound_events { sink.set_volume(0.0); }
         self.movement_gain = 0.0;
@@ -204,6 +222,63 @@ impl SuitAudio {
         self.step_timer = 0.0;
         self.footsteps.clear();
         self.impacts.clear();
+        self.swings.clear();
+    }
+}
+
+/// Blade rush and hammer downswing play even on misses. Contact adds a separate
+/// granular scrape or a damped metal strike without retriggering the motor loop.
+fn hand_tool(tool: Tool, contact: bool, seed: u32, room: Room) -> SamplesBuffer {
+    let hammer = tool == Tool::Pickaxe;
+    let rate = 24000;
+    let length = match (hammer, contact) {
+        (true, true) => 9600, (true, false) => 7200,
+        (false, true) => 6000, (false, false) => 4560,
+    };
+    let mut samples = vec![0.; length + (room.delay * rate as f32) as usize];
+    let mut rng = seed.wrapping_mul(2654435761);
+    let pitch = 0.965 + (rng % 73) as f32 * 0.001;
+    let (mut air, mut low, mut grain) = (0., 0., 0.);
+    for (i, sample) in samples.iter_mut().take(length).enumerate() {
+        let t = i as f32 / rate as f32;
+        let phase = i as f32 / length as f32;
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = (rng >> 8) as f32 / 8388608. - 1.;
+        air += (noise - air) * if hammer { 0.28 } else { 0.5 };
+        low += (air - low) * 0.075;
+        let ring = |f: f32| (std::f32::consts::TAU * f * pitch * t).sin();
+        *sample = if !contact {
+            let envelope = (std::f32::consts::PI * phase).sin().powi(2);
+            (air * 0.39 + low * 0.42) * envelope
+        } else if hammer {
+            let attack = (t * 650.).min(1.);
+            attack * (air * 1.15 * (-36.*t).exp()
+                + 0.34 * ring(194.) * (-27.*t).exp()
+                + 0.19 * ring(577.) * (-17.*t).exp()
+                + 0.09 * ring(1382.) * (-23.*t).exp())
+        } else {
+            if rng % 107 == 0 { grain = 0.8; }
+            grain *= 0.956;
+            ((air-low)*(0.48+grain) + low*0.9 + ring(345.)*0.09*(-26.*t).exp())
+                * (t*125.).min(1.) * (1.-phase).powi(2)
+        };
+        *sample = sample.clamp(-0.94, 0.94);
+    }
+    acoustics::Filter::default().process(&mut samples, rate, false, room);
+    SamplesBuffer::new(1, rate, samples)
+}
+
+#[test]
+fn hand_tool_swings_and_hits_have_distinct_audible_samples() {
+    for contact in [false, true] {
+        let render = |tool| hand_tool(tool, contact, 123, Room::default()).collect::<Vec<_>>();
+        let hammer = render(Tool::Pickaxe);
+        let shovel = render(Tool::Shovel);
+        assert_ne!(hammer[..1000], shovel[..1000]);
+        for clip in [hammer, shovel] {
+            let rms = (clip.iter().map(|x| x*x).sum::<f32>() / clip.len() as f32).sqrt();
+            assert!(rms > 0.03 && rms < 0.25, "{rms}");
+        }
     }
 }
 
@@ -222,7 +297,8 @@ fn make_transient(seed: u32, digging: bool, delay: f32, reflection: f32) -> Samp
         let attack = (t * 35.0).min(1.0);
         let frequency = if digging { 470.0 + (seed % 7) as f32 * 55.0 } else { 145.0 + (seed % 6) as f32 * 23.0 };
         let tone = (i as f32 * frequency * std::f32::consts::TAU / rate as f32).sin();
-        let body = (filtered * 0.75 + tone * 0.25) * attack * (1.0 - t).powi(3);
+        let resonance = if digging { 0.12 } else { 0.045 };
+        let body = (filtered * 0.75 + tone * resonance) * attack * (1.0 - t).powi(3);
         samples[i] += body;
         let offset = (rate as f32 * delay) as usize;
         samples[i + offset] += body * reflection;
@@ -234,6 +310,19 @@ fn make_transient(seed: u32, digging: bool, delay: f32, reflection: f32) -> Samp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meteor_approach_is_soft_at_range_and_drops_in_pitch_after_passing() {
+        assert_eq!(approach(200., 1.).0, 0.);
+        assert!(approach(90., 1.).0 < approach(12., 1.).0);
+        assert!(approach(12., 1.).1 > approach(12., -1.).1);
+        for bytes in [ENTRY, STRIKE] {
+            let clip = decode(bytes).unwrap();
+            assert_eq!(clip.channels(), 1);
+            let peak = clip.map(f32::abs).fold(0., f32::max);
+            assert!(peak > 0.1 && peak < 1.);
+        }
+    }
 
     #[test]
     fn spatial_assets_are_audible_and_decode() {
@@ -274,35 +363,5 @@ mod tests {
             assert_eq!(&repeated[..128], &repeated[count..]);
             assert!(repeated.iter().all(|s| s.is_finite()));
         }
-    }
-}
-
-
-
-#[cfg(test)]
-mod acoustic_tests {
-    use super::acoustic_voxel_hit;
-    use glam::{IVec3, Vec3};
-    use vi_world::test_util::small_world;
-
-    #[test]
-    fn isolated_voxel_is_ignored_but_clustered_wall_is_hit() {
-        let mut world = small_world(32);
-        let stone = world.materials().require("basalt").unwrap();
-        let base = world.center().as_ivec3() + IVec3::new(0, 40, 0);
-        for x in 0..20 {
-            for y in -1..=1 {
-                for z in -1..=1 {
-                    world.set_quiet(base + IVec3::new(x, y, z), vi_core::AIR);
-                }
-            }
-        }
-        let target = base + IVec3::new(6, 0, 0);
-        world.set_quiet(target, stone);
-        let origin = base.as_vec3() + Vec3::splat(0.5);
-        assert!(acoustic_voxel_hit(&world, origin, Vec3::X, 15.0).is_none());
-        world.set_quiet(target + IVec3::Y, stone);
-        world.set_quiet(target - IVec3::Y, stone);
-        assert!(acoustic_voxel_hit(&world, origin, Vec3::X, 15.0).is_some());
     }
 }

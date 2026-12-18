@@ -35,6 +35,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_core/src/version.rs`
 - `crates/vi_game/Cargo.toml`
 - `crates/vi_game/build.rs`
+- `crates/vi_game/src/acoustics.rs`
 - `crates/vi_game/src/app.rs`
 - `crates/vi_game/src/args.rs`
 - `crates/vi_game/src/audio.rs`
@@ -109,6 +110,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/tools.rs`
 - `crates/vi_game/src/tutorial.rs`
 - `crates/vi_game/src/vfx.rs`
+- `crates/vi_game/src/voice.rs`
 - `crates/vi_game/src/warmup.rs`
 - `crates/vi_game/src/worldgen.rs`
 - `crates/vi_machines/Cargo.toml`

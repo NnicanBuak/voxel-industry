@@ -13,7 +13,7 @@ The files are embedded in native and web executables. Native interactive play
 starts breathing automatically; the browser starts audio after the first click
 to capture the mouse. Movement fades in during walking or airborne movement and
 fades out at rest; noclip is silent. Both tracks pause with the simulation or when
-the window loses focus. Default gains: breathing 0.45, movement 0.65.
+the window loses focus. Native gains: breathing 0.05625, movement 0.17.
 Headless captures and benchmarks do not open an audio device.
 
 Reproduce conversion (PowerShell; run from repository root, replace input paths):
@@ -22,3 +22,19 @@ Reproduce conversion (PowerShell; run from repository root, replace input paths)
 ffmpeg -i "$breathingMp3" -map_metadata -1 -vn -ac 1 -ar 32000 -c:a libvorbis -b:a 32k -af 'afade=t=in:d=0.025,afade=t=out:st=61.87:d=0.025' assets/audio/suit_breathing_loop.ogg
 ffmpeg -i "$movementMp3" -map_metadata -1 -vn -ac 1 -ar 32000 -c:a libvorbis -b:a 32k -af 'afade=t=in:d=0.025,afade=t=out:st=32.98:d=0.025' assets/audio/suit_movement_loop.ogg
 ```
+
+## Spatial effects and voice
+
+Run `python scripts/generate_suit_audio.py` with NumPy and ffmpeg available to synthesize
+the four continuous motor/air loops and five finite action clips at 24 kHz.
+The nearest meteor drives a distance and approach-dependent air layer.
+Its impact switches to a separate rock and metal sample.
+The two supplied recordings above are untouched. Playback uses Rodio.
+Clustered terrain cells and machine collision boxes approximate walls. Ten
+listener rays estimate the room response. Direct rays reduce level and treble
+behind obstacles. Neither source nor listener needs ground contact.
+
+Windows EOS lobbies use namespace v4. Transient speech uses an independent
+unreliable channel (19), 20 ms mono frames and session/sequence validation.
+Audio goes to session peers. Distance and obstruction are playback effects,
+so distance is not a privacy boundary. The microphone defaults to off.

@@ -68,7 +68,16 @@ extern "C" {
     fn vi_eos_receive_visual(
         session: *mut c_void, peer: *mut c_char, data: *mut u8, len: *mut u32,
     ) -> *const c_char;
+    fn vi_eos_send_voice(
+        session: *mut c_void, peer: *const c_char, data: *const u8, len: u32,
+    ) -> *const c_char;
+    fn vi_eos_receive_voice(
+        session: *mut c_void, peer: *mut c_char, data: *mut u8, len: *mut u32,
+    ) -> *const c_char;
 }
+
+#[derive(Clone, Copy)]
+enum Channel { Gameplay, Visual, Voice }
 
 // Restricted game-client credentials are distributable, not server secrets.
 // Cargo tracks option_env! changes; the values are never written to source files.
@@ -258,45 +267,51 @@ impl LobbyClient {
     }
 
     pub fn send(&mut self, peer: &str, data: &[u8]) -> Result<()> {
-        self.send_packet(peer,data,false)
+        self.send_packet(peer,data,Channel::Gameplay)
     }
 
     /// Cosmetic snapshots use a separate unreliable channel and never queue for delayed delivery.
     pub fn send_visual(&mut self, peer: &str, data: &[u8]) -> Result<()> {
-        self.send_packet(peer,data,true)
+        self.send_packet(peer,data,Channel::Visual)
     }
 
-    fn send_packet(&mut self, peer: &str, data: &[u8], visual: bool) -> Result<()> {
+    pub fn send_voice(&mut self, peer: &str, data: &[u8]) -> Result<()> {
+        self.send_packet(peer,data,Channel::Voice)
+    }
+
+    fn send_packet(&mut self, peer: &str, data: &[u8], channel: Channel) -> Result<()> {
         anyhow::ensure!(!data.is_empty() && data.len() <= MAX_PACKET_SIZE, "Invalid EOS packet length");
         let peer = CString::new(peer).context("Invalid EOS player identity")?;
-        status(unsafe {
-            if visual {
-                vi_eos_send_visual(self.0.as_ptr(),peer.as_ptr(),data.as_ptr(),data.len() as u32)
-            } else {
-                vi_eos_send(self.0.as_ptr(),peer.as_ptr(),data.as_ptr(),data.len() as u32)
-            }
-        })
+        let send = match channel {
+            Channel::Gameplay => vi_eos_send,
+            Channel::Visual => vi_eos_send_visual,
+            Channel::Voice => vi_eos_send_voice,
+        };
+        status(unsafe { send(self.0.as_ptr(),peer.as_ptr(),data.as_ptr(),data.len() as u32) })
     }
 
     pub fn receive(&mut self) -> Result<Option<(String, Vec<u8>)>> {
-        self.receive_packet(false)
+        self.receive_packet(Channel::Gameplay)
     }
 
     pub fn receive_visual(&mut self) -> Result<Option<(String, Vec<u8>)>> {
-        self.receive_packet(true)
+        self.receive_packet(Channel::Visual)
     }
 
-    fn receive_packet(&mut self, visual: bool) -> Result<Option<(String, Vec<u8>)>> {
+    pub fn receive_voice(&mut self) -> Result<Option<(String, Vec<u8>)>> {
+        self.receive_packet(Channel::Voice)
+    }
+
+    fn receive_packet(&mut self, channel: Channel) -> Result<Option<(String, Vec<u8>)>> {
         let mut peer = [0; 33];
         let mut data = [0; MAX_PACKET_SIZE];
         let mut len = 0;
-        status(unsafe {
-            if visual {
-                vi_eos_receive_visual(self.0.as_ptr(),peer.as_mut_ptr(),data.as_mut_ptr(),&mut len)
-            } else {
-                vi_eos_receive(self.0.as_ptr(),peer.as_mut_ptr(),data.as_mut_ptr(),&mut len)
-            }
-        })?;
+        let receive = match channel {
+            Channel::Gameplay => vi_eos_receive,
+            Channel::Visual => vi_eos_receive_visual,
+            Channel::Voice => vi_eos_receive_voice,
+        };
+        status(unsafe { receive(self.0.as_ptr(),peer.as_mut_ptr(),data.as_mut_ptr(),&mut len) })?;
         if len == 0 { return Ok(None); }
         let data = data.get(..len as usize).context("EOS packet exceeded its receive buffer")?;
         Ok(Some((parse_id(&peer)?,data.to_vec())))
@@ -376,5 +391,6 @@ fn lobby_bucket(code: &str) -> Result<CString> {
                 .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase()),
         "An EOS lobby code must be six uppercase letters or digits"
     );
-    Ok(CString::new(format!("voxel-industry-v3-{code}"))?)
+    // Older clients never drain the dedicated voice channel.
+    Ok(CString::new(format!("voxel-industry-v4-{code}"))?)
 }

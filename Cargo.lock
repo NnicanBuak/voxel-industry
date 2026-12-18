@@ -5287,6 +5287,7 @@ dependencies = [
  "bevy_egui",
  "bincode",
  "cc",
+ "cpal",
  "egui",
  "egui-wgpu",
  "egui-winit",

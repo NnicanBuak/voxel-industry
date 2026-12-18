@@ -21,6 +21,7 @@ struct ObjectOut {
     @location(4) @interpolate(flat) material: u32,
     @location(5) @interpolate(flat) block: f32,
     @location(6) bary: vec3f,
+    @location(7) wake: f32,
 };
 
 fn object_vertex(face: u32, corner: u32, inst: Instance) -> ObjectOut {
@@ -39,9 +40,17 @@ fn object_vertex(face: u32, corner: u32, inst: Instance) -> ObjectOut {
     var unit = vec3f(sign, uv.x * sign, uv.y);
     if (axis == 1u) { unit = vec3f(uv.y, sign, uv.x * sign); }
     if (axis == 2u) { unit = vec3f(uv.x * sign, uv.y, sign); }
-    let n_local = vec3f(axis_vec(i32(axis))) * sign;
+    var n_local = vec3f(axis_vec(i32(axis))) * sign;
 
-    let local = unit * inst.half;
+    // Meteor plasma boxes put their wide end toward the rock (positive local Z).
+    let plasma = (inst.material >> 12u) & 3u;
+    let wake = unit.z * 0.5 + 0.5;
+    let taper = select(1.0, mix(0.055, 1.0, wake), plasma != 0u);
+    if (plasma != 0u && axis < 2u) {
+        n_local.z = -0.4725 * inst.half[axis] / max(inst.half.z, 0.001);
+        n_local = normalize(n_local);
+    }
+    let local = unit * inst.half * vec3f(vec2f(taper), 1.0);
     let world = inst.center + quat_rotate(inst.rotation, local);
     var out: ObjectOut;
     out.pos = frame.view_proj * vec4f(world - frame.cam_pos.xyz, 1.0);
@@ -49,9 +58,10 @@ fn object_vertex(face: u32, corner: u32, inst: Instance) -> ObjectOut {
     out.normal = quat_rotate(inst.rotation, n_local);
     out.local = local + inst.half;
     out.local_axis = axis;
-    out.material = inst.material & 255u;
+    out.material = (inst.material & 255u) | (plasma << 8u);
     out.block = inst.block;
     out.bary = triangle_bary(corner);
+    out.wake = wake;
     return out;
 }
 
@@ -83,17 +93,30 @@ fn rock_texel(face_uv: vec2f) -> f32 {
     return (0.55 + 0.5 * grain + 0.3 * texel) * (1.0 + fleck * 2.2);
 }
 
+fn meteor_emission(in: ObjectOut) -> vec3f {
+    let kind = in.material >> 8u;
+    let tip = in.wake * in.wake;
+    let cobalt = vec3f(0.025, 0.16, 1.65);
+    let cyan = vec3f(0.05, 2.4, 5.2);
+    let hot = vec3f(2.4, 6.1, 8.0);
+    var color = mix(cobalt * 0.065, cobalt, tip);
+    if (kind == 2u) { color = mix(cobalt * 0.24, cyan, tip); }
+    if (kind == 3u) { color = mix(cyan, hot, tip); }
+    return color * select(0.77, 1.0, in.local_axis != 1u);
+}
+
 @fragment
 fn fs_object_fast(in: ObjectOut) -> @location(0) vec4f {
     if (normals_debug()) { return normal_color(in.normal); }
-    let mat = materials[in.material];
+    if (in.material > 255u) { return vec4f(meteor_emission(in), 1.0); }
+    let mat = materials[in.material & 255u];
     var col = mat.rgb * lighting(in.world, normalize(in.normal), sun_sky_access(in.world), 0.9);
     if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 1.2; }
     return vec4f(col, 1.0);
 }
 
 fn shade_object(in: ObjectOut, pixel: vec2f) -> SurfaceShade {
-    let mat = materials[in.material];
+    let mat = materials[in.material & 255u];
     let n = normalize(in.normal);
     if (normals_debug()) {
         var out: SurfaceShade; out.color = normal_color(n); out.normal = n; out.ao = 1.0;
@@ -109,6 +132,14 @@ fn shade_object(in: ObjectOut, pixel: vec2f) -> SurfaceShade {
     let a = in.local_axis;
     let g = vec2f(in.local[(a + 1u) % 3u], in.local[(a + 2u) % 3u]) / max(in.block, 1.0);
     let aa = max(fwidth(g), vec2f(0.0001));
+    if (in.material > 255u) {
+        var out: SurfaceShade;
+        out.emission = meteor_emission(in);
+        out.color = vec4f(out.emission, 1.0);
+        out.normal = n;
+        out.ao = 1.0;
+        return out;
+    }
     if (in.block > 0.0) {
         // Narrow, antialiased joints; broad painted bevels made flat walls look dented.
         let d = min(fract(g), 1.0 - fract(g));
@@ -175,7 +206,7 @@ fn fs_object_samples(in: ObjectOut) -> SceneSampleOut {
 
 @fragment
 fn fs_object_geometry(in: ObjectOut) -> GBufferOut {
-    return surface_buffer(shade_object(in, in.pos.xy), in.material, 1u, in.local_axis, false, in.pos.z);
+    return surface_buffer(shade_object(in, in.pos.xy), in.material & 255u, 1u, in.local_axis, false, in.pos.z);
 }
 
 @fragment

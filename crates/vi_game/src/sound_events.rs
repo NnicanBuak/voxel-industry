@@ -6,6 +6,7 @@ pub struct SoundEvents {
     pub drill: f32,
     pub tool: f32,
     pub tool_contact: f32,
+    pub swing: Option<Tool>,
     pub impact: f32,
     pub dynamite: f32,
     pub jump: f32,
@@ -17,10 +18,38 @@ pub struct SoundEvents {
 }
 
 #[derive(Default)]
-pub struct Tracker { meteor: u64, blast: u64, suit_hit: u64, jump: u64, landing: u64, tool_contact: u64 }
+pub struct Tracker {
+    meteor: u64, blast: u64, suit_hit: u64, jump: u64, landing: u64, tool_contact: u64,
+    previous: Option<(Tool, f32)>,
+    scoop_cooldown: f32,
+}
 
 impl Tracker {
-    pub fn sample(&mut self, game: &Game, primary: bool, secondary: bool, _dt: f32) -> SoundEvents {
+    fn swing(&mut self, tool: Tool, phase: Option<f32>) -> Option<Tool> {
+        let previous = self.previous;
+        self.previous = phase.map(|p| (tool, p));
+        let phase = phase?;
+        let onset = match tool { Tool::Pickaxe => 0.35, Tool::Shovel => 0.06, _ => return None };
+        let fired = previous.is_some_and(|(old, p)| old == tool && p >= onset && p <= phase);
+        (phase >= onset && !fired).then_some(tool)
+    }
+
+    fn contact(&mut self, count: u64, kind: Tool, dt: f32) -> f32 {
+        self.scoop_cooldown = (self.scoop_cooldown - dt.max(0.)).max(0.);
+        if self.tool_contact == count { return 0.; }
+        self.tool_contact = count;
+        match kind {
+            Tool::Pickaxe => 0.85,
+            // Collection reports up to four successive ticks for one blade movement.
+            Tool::Shovel if self.scoop_cooldown == 0. => {
+                self.scoop_cooldown = 0.22;
+                0.72
+            }
+            _ => 0.,
+        }
+    }
+
+    pub fn sample(&mut self, game: &Game, primary: bool, secondary: bool, dt: f32) -> SoundEvents {
         let jump = if !game.player.noclip && game.player.jump_count != self.jump { 1.0 } else { 0.0 };
         let landing = if !game.player.noclip && game.player.landing_count != self.landing {
             landing_strength(game.player.last_landing_speed_m_s)
@@ -32,10 +61,8 @@ impl Tracker {
             suit_hit_strength(game.tools.suit_hit_energy)
         } else { 0.0 };
         self.suit_hit = game.tools.suit_hit_count;
-        let tool_contact = if !game.player.noclip && game.tools.tool_contact_count != self.tool_contact {
-            match game.tools.tool_contact_kind { Tool::Pickaxe => 0.65, Tool::Shovel => 0.24, _ => 0.0 }
-        } else { 0.0 };
-        self.tool_contact = game.tools.tool_contact_count;
+        let swing = self.swing(game.tools.tool, game.tools.swing_phase(0.0));
+        let tool_contact = self.contact(game.tools.tool_contact_count, game.tools.tool_contact_kind, dt);
         let drill = game.machines.vibration_level(game.player.feet, game.world.body().voxel_m());
         let tool = if primary || secondary {
             match game.tools.tool {
@@ -64,7 +91,7 @@ impl Tracker {
             Tool::Vacuum => 1.15, Tool::Build(_) => 1.3, _ => 1.0,
         };
         let positions = [game.machines.vibration_origins(game.player.feet)[0], game.target.map(|hit| hit.point), impact_position, None, None, None, None];
-        SoundEvents { drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, tool_rate, positions }
+        SoundEvents { swing, drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, tool_rate, positions }
     }
 }
 
@@ -115,13 +142,11 @@ pub struct Mix {
     dynamite_age: f32,
     pub tool_rate: f32,
     contacts: [ContactPulse; 2],
-    tool_pulse: ContactPulse,
 }
 
 impl Mix {
     pub fn update(&mut self, signal: &SoundEvents, dt: f32) -> [f32; 7] {
         let suit_hit_gain = self.suit_hit.update(signal.suit_hit, dt, 0.11) * 0.85;
-        let tool_gain = self.tool_pulse.update(signal.tool_contact, dt, 0.18) * 0.6;
         let jump_gain = self.contacts[0].update(signal.jump, dt, 0.22) * 0.45;
         let landing_gain = self.contacts[1].update(signal.landing, dt, 0.48) * 1.15;
         // The dynamite envelope has a finite one-second lifetime, independent of frame rate.
@@ -147,7 +172,6 @@ impl Mix {
         }
         // Keep a nearby factory plus a tool plus a blast from becoming overpowering.
         let mut output = self.gains;
-        output[1] = output[1].max(tool_gain);
         output[2] = output[2].max(dynamite_gain);
         output[4] = suit_hit_gain;
         output[5] = jump_gain;
@@ -273,14 +297,19 @@ mod contact_tests {
 mod tool_contact_tests {
     use super::*;
     #[test]
-    fn contact_pulse_is_quiet_without_contact_and_soft_for_shovel() {
-        let mut mix = Mix::default();
-        let quiet = SoundEvents { tool_rate: 1.0, ..Default::default() };
-        assert_eq!(mix.update(&quiet, 0.016)[1], 0.0);
-        let scoop = SoundEvents { tool_contact: 0.24, ..quiet };
-        assert!(mix.update(&scoop, 0.016)[1] > 0.0);
-        for _ in 0..15 { mix.update(&quiet, 0.016); }
-        assert_eq!(mix.update(&quiet, 0.016)[1], 0.0);
+    fn hand_tools_swing_once_per_cycle_and_scoop_once_per_contact_group() {
+        let mut tracker = Tracker::default();
+        for tool in [Tool::Shovel, Tool::Pickaxe] {
+            for _ in 0..2 {
+                let swings = (0..14).filter_map(|i| tracker.swing(tool, Some(i as f32 / 14.))).collect::<Vec<_>>();
+                assert_eq!(swings, vec![tool]);
+            }
+        }
+        assert!(tracker.contact(1, Tool::Shovel, 0.03) > 0.);
+        for count in 2..=4 { assert_eq!(tracker.contact(count, Tool::Shovel, 0.033), 0.); }
+        assert!(tracker.contact(5, Tool::Shovel, 0.36) > 0.);
+        assert!(tracker.contact(6, Tool::Pickaxe, 0.03) > 0.);
+        assert_eq!(tracker.contact(6, Tool::Pickaxe, 0.03), 0.);
         assert_eq!(landing_strength(0.5), 0.0, "minor walking corrections are not landings");
     }
 }

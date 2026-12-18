@@ -46,6 +46,7 @@ sha2.workspace = true
 bincode.workspace = true
 
 rodio = { version = "0.21.1", default-features = false, features = ["playback", "vorbis"] }
+cpal = "0.16"
 zstd.workspace = true
 egui-winit = { workspace = true, features = ["default"] }
 

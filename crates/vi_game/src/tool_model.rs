@@ -566,38 +566,68 @@ impl ToolPalette {
         }
     }
 
-    /// Jagged rock blocks for the meteors in flight.
-    pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor]) {
+    /// Jagged rock and a tapered blue plasma wake for each meteor in flight.
+    pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor], time: f32) {
         for meteor in meteors {
+            let first = out.len();
             self.append_rock(out, meteor.position, meteor.radius_m);
-            self.append_meteor_beacon(out, meteor.position, meteor.direction(), meteor.radius_m);
+            for facet in &mut out[first..] {
+                facet.material |= ObjectInstance::METEOR;
+            }
+            Self::append_meteor_wake(out, meteor.position, meteor.direction(), meteor.radius_m, time);
         }
     }
 
-    /// A cool glowing streak behind the rock and a small cross-shaped glint around it, so the
-    /// fall catches the eye like a shooting star. Nothing burns: no flame colours, no debris.
-    fn append_meteor_beacon(&self, out: &mut Vec<ObjectInstance>, position: Vec3, direction: Vec3, radius_m: f32) {
-        // The glint stays readable at range: never thinner than a small block of the sky.
-        let r = radius_m.max(0.5) * vi_core::units::VOXELS_PER_METRE;
-        for half in [Vec3::new(2.4, 0.18, 0.18), Vec3::new(0.18, 2.4, 0.18), Vec3::new(0.18, 0.18, 2.4)] {
+    fn append_meteor_wake(out: &mut Vec<ObjectInstance>, position: Vec3, direction: Vec3, radius_m: f32, time: f32) {
+        let direction = direction.normalize_or(Vec3::Y);
+        let rotation = Quat::from_rotation_arc(Vec3::Z, direction);
+        let metre = vi_core::units::VOXELS_PER_METRE;
+        let radius = radius_m.max(0.9) * metre;
+        let length = (25.0 + 5.0 * radius_m).min(46.0) * metre;
+        let phase = time * 2.7 + position.x * 0.001;
+        let mut plume = |tip: Vec3, end: Vec3, width: f32, height: f32, heat: u32, roll: f32| {
+            let axis = tip - end;
+            let facing = Quat::from_rotation_arc(Vec3::Z, axis.normalize_or(direction));
             out.push(ObjectInstance {
-                center: position.to_array(),
-                half_extents: (half * r).to_array(),
-                material: self.glow,
+                center: ((tip + end) * 0.5).to_array(),
+                half_extents: [width, height, axis.length() * 0.5],
+                material: ObjectInstance::METEOR | (heat << ObjectInstance::METEOR_PLASMA_SHIFT),
                 block: 0.0,
-                rotation: Quat::IDENTITY.to_array(),
+                rotation: (facing * Quat::from_rotation_z(roll)).to_array(),
             });
+        };
+        // A broad cobalt wake, a cyan interior and a compact white-blue head.
+        // The slight offsets keep the filaments distinct in profile.
+        let back = position - direction * radius * 0.44;
+        plume(back, back - direction * length, 1.17 * radius, 0.78 * radius, 1, phase * 0.16);
+        plume(position + direction * radius * 0.1, back - direction * length * 0.66,
+            0.84 * radius, 0.58 * radius, 2, phase * 0.16 + 0.64);
+        plume(position + direction * radius * 0.75, back - direction * length * 0.25,
+            0.69 * radius, 0.47 * radius, 3, phase * 0.16 + 1.36);
+
+        for i in 0..5 {
+            let index = i as f32;
+            let angle = index * std::f32::consts::TAU / 5.0 + phase * 0.15;
+            let radial = rotation * Vec3::new(angle.cos(), angle.sin(), 0.0);
+            let surge = (phase + index * 1.93).sin();
+            let root = back + radial * radius * (0.82 + 0.1 * surge);
+            let end = back - direction * length * (0.48 + 0.07 * index + 0.055 * surge)
+                + radial * radius * (1.5 + 0.27 * surge);
+            plume(root, end, 0.24 * radius, 0.19 * radius, 2, angle);
         }
-        const TAIL_SEGMENTS: u32 = 8;
-        for i in 1..=TAIL_SEGMENTS {
-            let fade = 1.0 - i as f32 / (TAIL_SEGMENTS + 1) as f32;
-            out.push(ObjectInstance {
-                center: (position - direction * (i as f32 * 1.6 * r)).to_array(),
-                half_extents: Vec3::splat(0.45 * r * fade).to_array(),
-                material: self.glow,
-                block: 0.0,
-                rotation: Quat::IDENTITY.to_array(),
-            });
+        // Sparks begin thin, peel off the wake, then shrink to points.
+        for i in 0..9 {
+            let index = i as f32;
+            let age = (time * (0.52 + 0.02 * index) + index * 0.618).fract();
+            let angle = index * 2.39996 + phase * 0.10;
+            let radial = rotation * Vec3::new(angle.cos(), angle.sin(), 0.0);
+            let tip = back - direction * length * (0.13 + 0.88 * age)
+                + radial * radius * (0.7 + 3.4 * age);
+            let size = radius * (0.13 + 0.06 * (index * 1.37).sin())
+                * (1.0 - age) * (age * 21.0).min(1.0);
+            if size > 1e-3 {
+                plume(tip, tip - direction * size * 9.0, size, size, 2, angle);
+            }
         }
     }
 
@@ -651,7 +681,7 @@ impl ToolPalette {
     }
 }
 
-/// Three illuminated bands chase upward. Keep the world light steady between
+/// The shader pulses the core. Keep the world light steady between
 /// warning flashes so the light field does not need rebuilding every frame.
 pub fn beacon_dim(seconds: f32) -> bool {
     seconds <= 15.0 && seconds.rem_euclid(1.0) < 0.25
@@ -757,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn beacon_chases_and_only_flashes_during_the_last_fifteen_seconds() {
+    fn beacon_only_flashes_during_the_last_fifteen_seconds() {
         assert!(!beacon_dim(16.1));
         assert!(beacon_dim(14.1));
         assert!(!beacon_dim(14.6));

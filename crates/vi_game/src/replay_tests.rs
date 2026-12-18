@@ -318,23 +318,34 @@ fn bevy_replays_match_the_reference_ticks() {
     let expected: Vec<_> = reference.lines().take_while(|line| !line.starts_with("## "))
         .filter(|line| line.starts_with("HASH ")).collect();
     assert_eq!(expected.len(), 13);
-    assert_eq!(baseline_hashes(), expected);
+    // Keep the independent v7 reference for scenes without an impact while hashing
+    // live v8 simulations with their actual rule version.
+    assert_eq!(baseline_hashes(Some(7)), expected);
 }
 
 #[test]
 #[ignore = "baseline dump: cargo test -p vi_game print_baseline_hashes -- --ignored --nocapture"]
 fn print_baseline_hashes() {
-    for row in baseline_hashes() { println!("{row}"); }
+    for row in baseline_hashes(None) { println!("{row}"); }
 }
 
-fn baseline_hashes() -> Vec<String> {
+fn baseline_hashes(reference_rules: Option<u32>) -> Vec<String> {
     let mut rows = Vec::new();
     let mut dump = |label: &str, hashes: &[StateHashes], every: usize| {
         for (i, h) in hashes.iter().enumerate() {
             let n = i + 1;
             if n % every == 0 || n == hashes.len() {
+                let total = reference_rules.map_or(h.total, |version| {
+                    let mut total = vi_core::determinism::StateHasher::new();
+                    total.write_u32(version);
+                    total.write_u64(h.tick.0);
+                    for part in [h.voxels, h.granular, h.grains, h.body, h.machines, h.tools, h.meteors] {
+                        total.write_u64(part);
+                    }
+                    total.finish()
+                });
                 rows.push(format!("HASH {label} tick={} voxels={:016x} granular={:016x} grains={:016x} body={:016x} machines={:016x} tools={:016x} meteors={:016x} total={:016x}",
-                    h.tick.0, h.voxels, h.granular, h.grains, h.body, h.machines, h.tools, h.meteors, h.total));
+                    h.tick.0, h.voxels, h.granular, h.grains, h.body, h.machines, h.tools, h.meteors, total));
             }
         }
     };

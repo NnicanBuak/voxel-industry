@@ -14,6 +14,7 @@ static volatile LONG sdk_state = 0;
 
 static const uint8_t gameplay_channel = 17;
 static const uint8_t visual_channel = 18;
+static const uint8_t voice_channel = 19;
 
 typedef struct LobbyClient {
     EOS_HPlatform platform;
@@ -724,7 +725,7 @@ const char *vi_eos_set_name(LobbyClient *client, const char *name) {
     return update_attributes(client, NULL, name, name_key, NULL);
 }
 
-static const char *send_packet(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len, EOS_Bool cosmetic) {
+static const char *send_packet(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len, uint8_t channel) {
     const char *failure = check_lobby(client, TRUE);
     if (failure != NULL) return failure;
     if (client->connection_request == EOS_INVALID_NOTIFICATIONID) return "EOS P2P is unavailable";
@@ -737,22 +738,26 @@ static const char *send_packet(LobbyClient *client, const char *target, const ui
     options.LocalUserId = client->user;
     options.RemoteUserId = peer;
     options.SocketId = &client->socket;
-    options.Channel = cosmetic ? visual_channel : gameplay_channel;
+    options.Channel = channel;
     options.Data = data;
     options.DataLengthBytes = len;
-    // Cosmetic snapshots are replaceable; never queue them behind authoritative reliable input.
-    options.bAllowDelayedDelivery = cosmetic ? EOS_FALSE : EOS_TRUE;
-    options.Reliability = cosmetic ? EOS_PR_UnreliableUnordered : EOS_PR_ReliableOrdered;
+    // Voice and pose packets expire quickly and must stay off the reliable queue.
+    options.bAllowDelayedDelivery = channel == gameplay_channel ? EOS_TRUE : EOS_FALSE;
+    options.Reliability = channel == gameplay_channel ? EOS_PR_ReliableOrdered : EOS_PR_UnreliableUnordered;
     EOS_EResult result = EOS_P2P_SendPacket(client->p2p, &options);
     return result == EOS_Success ? NULL : EOS_EResult_ToString(result);
 }
 
 const char *vi_eos_send(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
-    return send_packet(client, target, data, len, EOS_FALSE);
+    return send_packet(client, target, data, len, gameplay_channel);
 }
 
 const char *vi_eos_send_visual(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
-    return send_packet(client, target, data, len, EOS_TRUE);
+    return send_packet(client, target, data, len, visual_channel);
+}
+
+const char *vi_eos_send_voice(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
+    return send_packet(client, target, data, len, voice_channel);
 }
 
 static const char *receive_packet(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len,
@@ -796,4 +801,8 @@ const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, ui
 
 const char *vi_eos_receive_visual(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
     return receive_packet(client, peer_id, data, len, &visual_channel);
+}
+
+const char *vi_eos_receive_voice(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
+    return receive_packet(client, peer_id, data, len, &voice_channel);
 }

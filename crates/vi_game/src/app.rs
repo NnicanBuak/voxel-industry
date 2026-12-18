@@ -243,6 +243,7 @@ fn run_with(
     let frame_interval = game.graphics.frame_interval();
     let debug_view = if cfg!(debug_assertions) && game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
     let mut app = App {
+        voice: Default::default(),
         audio: crate::audio::SuitAudio::new(),
         vfx: crate::vfx::Vfx::new(VFX_SEED, game.world.body().voxel_m()),
         game,
@@ -542,6 +543,7 @@ struct App {
     menu_job: Option<MenuJob>,
     menu_paused: bool,
     quit_requested: bool,
+    voice: crate::voice::VoiceChat,
     audio: Option<crate::audio::SuitAudio>,
     /// Action effects; the result is not drawn yet (render pass pending).
     vfx: crate::vfx::Vfx,
@@ -3351,6 +3353,15 @@ impl App {
             let signal = audio.update(active, moving, dt, self.game.graphics.sound_volume, &self.game, input.primary, input.secondary);
             self.hud.sound_captions.update(&self.game, &signal, moving, active, dt);
         }
+        let voice = self.game.graphics.voice;
+        let connected = voice.enabled && self.game.is_multiplayer() && self.focused
+            && !self.stand_in && !replaying && self.handover.is_none() && !self.game.paused;
+        let transmit = connected && voice.microphone && !menu_open && !self.graphics_menu_open
+            && !self.console.open && !self.worldgen.open
+            && (!voice.push_to_talk || self.keys.contains(&voice.key.code()));
+        let mixer = self.audio.as_ref().map(|audio| audio.mixer());
+        let room = self.audio.as_ref().map(|audio| audio.room).unwrap_or_default();
+        self.voice.update(&mut self.game, mixer, connected && !voice.muted, transmit, voice.volume, room);
         if !self.game.paused && !replaying {
             self.vfx.update(&self.game, input.primary, input.secondary, dt);
         }
@@ -3539,6 +3550,8 @@ impl App {
         let grabbed = self.grabbed;
         let show_debug = self.profiling == ProfilingMode::F3;
         let frametimes_ms = &self.frametimes_ms;
+        let microphone = (transmit && game.voice_session().is_some()).then(||
+            self.voice.capture_error().unwrap_or("Микрофон включён").to_owned());
         let show_graphics = self.graphics_menu_open;
         let monitors = if show_graphics { monitor_labels(&gfx.window) } else { Vec::new() };
         let current_monitor = if show_graphics { current_monitor_label(&gfx.window) } else { None };
@@ -3625,6 +3638,12 @@ impl App {
             { recording_action = recordings.draw(&ctx, live_recording.as_ref()); }
             #[cfg(any(debug_assertions, test))]
             if let Some(replay) = replay_overlay { replay.draw(&ctx); }
+            }
+            if let Some(message) = &microphone {
+                egui::Area::new(egui::Id::new("voice status"))
+                    .anchor(egui::Align2::CENTER_TOP, [0., 12.])
+                    .interactable(false)
+                    .show(&ctx, |ui| { egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(message); }); });
             }
             crate::main_menu::draw_game_version(&ctx);
             if show_graphics {
@@ -3899,6 +3918,11 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let WindowEvent::KeyboardInput { event: key, is_synthetic, .. } = &event {
+            // Menus can consume the release after a gameplay push-to-talk press.
+            let talk = self.game.graphics.voice.key.code();
+            if key.physical_key == PhysicalKey::Code(talk) && key.state == ElementState::Released {
+                self.keys.set(talk, false, Instant::now());
+            }
             if key.physical_key == PhysicalKey::Code(KeyCode::Enter) {
                 // Release builds have chat during multiplayer, but no debug-only
                 // command console in ordinary single-player games.
@@ -3948,6 +3972,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.voice.suspend();
                 if let Some(audio) = &mut self.audio { audio.pause(); }
                 self.focused = false;
                 self.keys.clear();
@@ -4010,6 +4035,8 @@ impl ApplicationHandler for App {
                 if self.graphics_menu_open {
                     return;
                 }
+                if code == self.game.graphics.voice.key.code() && event.state == ElementState::Pressed
+                    && (is_synthetic || event.repeat) { return; }
                 self.keys.set(code, event.state == ElementState::Pressed, Instant::now());
                 if code == KeyCode::KeyF && event.state == ElementState::Released {
                     self.game.release_remove();

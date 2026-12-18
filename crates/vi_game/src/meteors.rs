@@ -3,8 +3,8 @@
 //! Every class falls as a Poisson process over the whole planet, so impact sites are uniform on
 //! the surface, far from the player as often as near. A meteor flies in a straight line and its
 //! whole swept path is tested against the grid, procedural regions included, so nothing slips
-//! through a cold part of the world. The impact breaks and scatters matter that already exists;
-//! it adds none. The system only advances while the simulation runs, so pausing stops it.
+//! through a cold part of the world. An impact scatters local rock and leaves a remnant of
+//! meteoritic iron. The system only advances while the simulation runs, so pausing stops it.
 
 use glam::{IVec3, Vec3};
 use vi_machines::{explode_energy, progression::MeteorConfig};
@@ -61,12 +61,17 @@ pub struct Strike {
     pub energy_j: f32,
     /// Voxels broken and scattered.
     pub broken: u32,
+    /// Mineable nickel–iron voxels left in the impact crater.
+    pub deposited: u32,
 }
 
 /// HUD line for an impact.
 pub fn strike_message(strike: &Strike) -> String {
     let class = ["small", "medium", "large"][strike.class.min(2) as usize];
-    format!("Meteor impact ({class}, {:.1} kJ): {} voxels shattered", strike.energy_j / 1000.0, strike.broken)
+    format!(
+        "Meteor impact ({class}, {:.1} kJ): {} voxels shattered, {} meteoritic iron voxels left",
+        strike.energy_j / 1000.0, strike.broken, strike.deposited,
+    )
 }
 
 /// Small deterministic generator: the same seed replays the same sky.
@@ -161,9 +166,10 @@ impl MeteorSystem {
                 let (class, energy_j) = (meteor.class, meteor.energy_j());
                 self.active.swap_remove(index);
                 let broken = explode_energy(world, cell, energy_j, IMPACT_MAX_HARDNESS);
+                let deposited = deposit_remnant(world, cell, radius);
                 self.impacts += 1;
                 self.last_impact = Some((cell.as_vec3(), energy_j));
-                strikes.push(Strike { class, energy_j, broken });
+                strikes.push(Strike { class, energy_j, broken, deposited });
                 continue;
             }
             meteor.position += travel;
@@ -259,6 +265,40 @@ impl MeteorSystem {
         }
         (world.center() + dir * world.generator().surface_radius(dir), dir)
     }
+}
+
+/// Embed a compact remnant at the first voxel beneath the impact point that survived the blast.
+/// A cardinal axis makes the scan visit contiguous cells even on steep slopes. Writing only
+/// into air preserves surviving terrain and machinery. The normal write records added mass.
+fn deposit_remnant(world: &mut VoxelWorld, impact: IVec3, radius: f32) -> u32 {
+    let Some(iron) = world.materials().id("meteoritic_iron") else { return 0 };
+    let radial = impact.as_vec3() + Vec3::splat(0.5) - world.center();
+    let abs = radial.abs();
+    let axis = if abs.x > abs.y && abs.x > abs.z { 0 } else if abs.y >= abs.z { 1 } else { 2 };
+    let mut up = IVec3::ZERO;
+    up[axis] = if radial[axis] < 0.0 { -1 } else { 1 };
+    let size = (radius * 0.45).round().clamp(1.0, 7.0) as i32;
+    let depth = (radius * 4.0).ceil().clamp(4.0, 256.0) as i32;
+    let floor = (0..=depth).map(|d| impact - up * d)
+        .find(|&cell| world.in_bounds(cell) && world.get(cell) != vi_core::AIR);
+    let center = floor.map_or(impact, |cell| cell + up);
+    let mut deposited = 0;
+    for z in -size..=size {
+        for y in -size..=size {
+            for x in -size..=size {
+                let offset = IVec3::new(x, y, z);
+                let cell = center + offset;
+                if offset.length_squared() <= size * size
+                    && world.in_bounds(cell)
+                    && world.get(cell) == vi_core::AIR
+                    && world.set(cell, iron)
+                {
+                    deposited += 1;
+                }
+            }
+        }
+    }
+    deposited
 }
 
 /// Whether the straight line from `eye` to `point` clears the planet, taken as a sphere.
@@ -443,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flight_over_cold_terrain_hits_the_ground_and_keeps_the_matter() {
+    fn a_flight_over_cold_terrain_leaves_mineable_meteoritic_iron() {
         for class in 0..3 {
             let mut world = moon_world(1200);
             // No random arrivals: only the forced fall is in the sky.
@@ -454,7 +494,6 @@ mod tests {
             let r = world.generator().surface_radius(up);
             let start = world.center() + up * (r + 40.0 / world.body().voxel_m() * 0.25);
             system.spawn_towards(class, start, -up, &world);
-            let mass_before = world.body().mass_kg();
             let mut strikes = Vec::new();
             for _ in 0..600 {
                 strikes.extend(system.step(&mut world, 1.0 / 30.0));
@@ -464,9 +503,17 @@ mod tests {
             }
             assert_eq!(strikes.len(), 1, "class {class} never landed");
             assert!(strikes[0].broken > 0, "class {class} broke nothing");
+            assert!(strikes[0].deposited > 0, "class {class} left no ore");
             assert!(system.active.is_empty());
-            // Breaking only moves matter: it does not enter or leave the ledger.
-            assert!((world.body().mass_kg() - mass_before).abs() < 1e-3 * mass_before.max(1.0));
+            let iron = world.materials().require("meteoritic_iron").unwrap();
+            let grit = world.materials().require("meteoritic_iron_grit").unwrap();
+            let impact = system.last_impact.unwrap().0.as_ivec3();
+            let radial = (impact.as_vec3() - world.center()).abs();
+            assert!(radial.y >= radial.x && radial.y >= radial.z);
+            let ore = (0..=256).map(|d| impact - IVec3::Y * d + IVec3::Y)
+                .find(|&cell| world.get(cell) == iron).expect("ore near impact");
+            assert!(vi_machines::mining::fracture(&mut world, ore));
+            assert_eq!(world.get(ore), grit);
             assert_eq!(world.debris_stats().lost, 0);
         }
     }

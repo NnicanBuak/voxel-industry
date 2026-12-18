@@ -22,6 +22,8 @@ mod blast;
 mod body_rig;
 mod sound_captions;
 mod audio;
+mod acoustics;
+mod voice;
 mod background;
 #[cfg(any(debug_assertions, test))]
 mod bench_report;

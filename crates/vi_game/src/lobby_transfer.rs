@@ -455,6 +455,7 @@ use vi_core::prediction::MAX_PREDICTED_ROUNDS;
 use glam::Vec3;
 use crate::sim_worker::{SimWorker, StateHashes, TickRequest};
 use crate::peer_pose::{self, PoseTrack, VisualPose};
+use crate::voice::{self, Frame as VoiceFrame};
 #[cfg(any(debug_assertions, test))]
 use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
@@ -682,6 +683,9 @@ type PoseInbox = Arc<Mutex<BTreeMap<String, (u64, VisualPose)>>>;
 type GameplayWire = (Vec<String>, Vec<u8>);
 type Membership = Arc<Mutex<u8>>;
 
+const VOICE_QUEUE: usize = 24;
+type VoiceInbox = (u32, VoiceFrame, Instant);
+
 pub(crate) struct SessionBridge {
     pub roster: Vec<String>,
     local_id: String,
@@ -698,6 +702,9 @@ pub(crate) struct SessionBridge {
     pose_outgoing: PoseOutbox,
     pose_incoming: PoseInbox,
     pose_manifest: u64,
+    voice_outgoing: Receiver<(VoiceFrame, Instant)>,
+    voice_incoming: SyncSender<VoiceInbox>,
+    voice_rates: Mutex<[(Instant, f32); 4]>,
 }
 impl SessionBridge {
     // The EOS roster describes transport reachability, not simulation
@@ -797,6 +804,29 @@ impl SessionBridge {
                 inbox.insert(sender,(sequence,pose));
             }
         }
+        for _ in 0..6 {
+            let Ok((frame, captured)) = self.voice_outgoing.try_recv() else { break };
+            if captured.elapsed() > voice::MAX_AGE { continue; }
+            let packet = frame.encode(self.pose_manifest);
+            for peer in self.roster.iter().filter(|id| *id != &self.local_id && reachable(id)) {
+                let _ = client.send_voice(peer, &packet);
+            }
+        }
+        for _ in 0..VOICE_QUEUE {
+            let Ok(Some((sender, packet))) = client.receive_voice() else { break };
+            if sender == self.local_id || !reachable(&sender) { continue; }
+            let Some(actor) = self.roster.iter().position(|peer| *peer == sender) else { continue };
+            let Some(frame) = VoiceFrame::decode(self.pose_manifest, &packet) else { continue };
+            let now = Instant::now();
+            let mut rates = self.voice_rates.lock().unwrap_or_else(|e| e.into_inner());
+            let (last, tokens) = &mut rates[actor];
+            // 20 ms frames, with extra capacity for worker scheduling and network jitter.
+            *tokens = (*tokens + now.saturating_duration_since(*last).as_secs_f32() * 60.0).min(8.0);
+            *last = now;
+            if *tokens < 1.0 { continue; }
+            *tokens -= 1.0;
+            let _ = self.voice_incoming.try_send((actor as u32, frame, now));
+        }
         Ok(())
     }
 }
@@ -812,6 +842,8 @@ pub(crate) struct GameSession {
     pose_incoming: PoseInbox,
     pose_sequence: u64,
     next_pose_at: Instant,
+    voice_outgoing: SyncSender<(VoiceFrame, Instant)>,
+    voice_incoming: Receiver<VoiceInbox>,
     #[cfg(any(debug_assertions, test))]
     puppet: Option<peer_pose::DebugPuppet>,
     #[cfg(any(debug_assertions, test))]
@@ -870,6 +902,8 @@ impl GameSession {
         let (bridge_tx, incoming) = mpsc::channel();
         let (chat_outgoing, chat_bridge_rx) = mpsc::sync_channel(MAX_CHAT_PENDING);
         let (chat_bridge_tx, chat_incoming) = mpsc::sync_channel(MAX_CHAT_PENDING);
+        let (voice_outgoing, voice_bridge_rx) = mpsc::sync_channel(6);
+        let (voice_bridge_tx, voice_incoming) = mpsc::sync_channel(VOICE_QUEUE);
         #[cfg(any(debug_assertions, test))]
         let (control_outgoing, control_bridge_rx) = mpsc::sync_channel(CONTROL_PENDING);
         #[cfg(any(debug_assertions, test))]
@@ -888,6 +922,8 @@ impl GameSession {
             #[cfg(any(debug_assertions, test))]
             control_incoming: control_bridge_tx,
             pose_outgoing: pose_outgoing.clone(), pose_incoming: pose_incoming.clone(), pose_manifest: manifest.id,
+            voice_outgoing: voice_bridge_rx, voice_incoming: voice_bridge_tx,
+            voice_rates: Mutex::new([(Instant::now(), 8.0); 4]),
         };
         let names = roster.iter().enumerate().map(|(index, id)| {
             let name = snapshot.members.iter().position(|member| member == id)
@@ -898,6 +934,7 @@ impl GameSession {
             local_actor, poses: BTreeMap::new(), names, roster, manifest_id: manifest.id, barrier,
             active_mask, retired_pending: 0, roster_changed: false, closing: false, present, active, grants: BTreeMap::new(),
             visual_poses: BTreeMap::new(), pose_outgoing, pose_incoming, pose_sequence: 0, next_pose_at: Instant::now(),
+            voice_outgoing, voice_incoming,
             #[cfg(any(debug_assertions, test))]
             puppet: None,
             #[cfg(any(debug_assertions, test))]
@@ -922,6 +959,28 @@ impl GameSession {
         Ok((session, bridge))
     }
     pub fn player_count(&self) -> usize { self.active_mask.count_ones() as usize }
+
+    pub(crate) fn voice_session(&self) -> Option<u64> {
+        (!self.closing && self.player_count() > 1).then_some(self.manifest_id)
+    }
+
+    pub(crate) fn send_voice(&self, frame: VoiceFrame, captured: Instant) {
+        if self.voice_session().is_some() {
+            let _ = self.voice_outgoing.try_send((frame, captured));
+        }
+    }
+
+    pub(crate) fn drain_voice(&self) -> Vec<(u32, Vec3, VoiceFrame)> {
+        let mut frames = Vec::new();
+        for _ in 0..VOICE_QUEUE {
+            let Ok((actor, frame, received)) = self.voice_incoming.try_recv() else { break };
+            if self.closing || !self.actor_active(actor) || received.elapsed() > voice::MAX_AGE { continue; }
+            if let Some(pose) = self.poses.get(&actor) {
+                frames.push((actor, pose.feet, frame));
+            }
+        }
+        frames
+    }
     pub fn take_roster_changed(&mut self) -> bool { std::mem::take(&mut self.roster_changed) }
     pub(crate) fn set_closing(&mut self, closing: bool) { self.closing = closing; }
 

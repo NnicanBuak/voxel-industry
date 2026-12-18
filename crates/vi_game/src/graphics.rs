@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use vi_render::{wgpu::PresentMode, GraphicsBackend, LightingQuality, ShadowMode, MIN_RENDER_SCALE};
+use winit::keyboard::KeyCode;
 
 use crate::args::Args;
 use crate::quality::{Preset, Quality, QualityOptions};
@@ -216,6 +217,59 @@ pub struct GraphicsSettings {
     pub player_model_visible: bool,
     /// Master gain for all game sounds, from silence to the original level.
     pub sound_volume: f32,
+    pub voice: VoiceSettings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    pub microphone: bool,
+    pub push_to_talk: bool,
+    pub key: VoiceKey,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            microphone: false,
+            push_to_talk: true,
+            key: VoiceKey::V,
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceKey {
+    #[default]
+    V,
+    T,
+    M,
+}
+
+impl VoiceKey {
+    const ALL: [Self; 3] = [Self::V, Self::T, Self::M];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::V => "V",
+            Self::T => "T",
+            Self::M => "M",
+        }
+    }
+
+    pub fn code(self) -> KeyCode {
+        match self {
+            Self::V => KeyCode::KeyV,
+            Self::T => KeyCode::KeyT,
+            Self::M => KeyCode::KeyM,
+        }
+    }
 }
 
 impl Default for GraphicsSettings {
@@ -277,6 +331,7 @@ impl Default for GraphicsSettings {
             day_night_cycle: true,
             player_model_visible: true,
             sound_volume: 1.0,
+            voice: VoiceSettings::default(),
         }
     }
 }
@@ -325,6 +380,7 @@ impl GraphicsSettings {
         fix(&mut settings.lunar_tint, 0.0..=1.0, 0.85);
         fix(&mut settings.vignette, 0.0..=1.0, vi_render::DEFAULT_VIGNETTE);
         fix(&mut settings.saturation, 0.5..=1.5, vi_render::DEFAULT_SATURATION);
+        fix(&mut settings.voice.volume, 0.0..=1.0, VoiceSettings::default().volume);
         if !settings.mouse_sensitivity.is_finite() || !MOUSE_SENSITIVITY_RANGE.contains(&settings.mouse_sensitivity) {
             bail!("mouse sensitivity must be in {}..{}", MOUSE_SENSITIVITY_RANGE.start(), MOUSE_SENSITIVITY_RANGE.end());
         }
@@ -623,10 +679,11 @@ enum Tab {
     Game,
     Controls,
     Sound,
+    Voice,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Display, Tab::Graphics, Tab::Game, Tab::Controls, Tab::Sound];
+    const ALL: [Tab; 6] = [Tab::Display, Tab::Graphics, Tab::Game, Tab::Controls, Tab::Sound, Tab::Voice];
 
     fn label(self) -> &'static str {
         match self {
@@ -635,6 +692,7 @@ impl Tab {
             Self::Game => "Game",
             Self::Controls => "Controls",
             Self::Sound => "Sound",
+            Self::Voice => "Голосовой чат",
         }
     }
 }
@@ -648,7 +706,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
         ui.label("Changes apply immediately. Resume to save them.");
         let tab_id = egui::Id::new("settings tab");
         let mut tab = ctx.data_mut(|data| data.get_temp::<Tab>(tab_id)).unwrap_or(Tab::Display);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for candidate in Tab::ALL {
                 ui.selectable_value(&mut tab, candidate, candidate.label());
             }
@@ -667,6 +725,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
                     Tab::Game => game_tab(ui, grid, settings),
                     Tab::Controls => controls_tab(ui, grid, settings),
                     Tab::Sound => sound_tab(ui, grid, settings),
+                    Tab::Voice => voice_tab(ui, grid, &mut settings.voice),
                 }
             });
         settings.note_manual_edit(before, quality_before);
@@ -1010,6 +1069,52 @@ fn sound_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetting
         ui.add(egui::Slider::new(&mut settings.sound_volume, 0.0..=1.0)
             .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
             .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
+        ui.end_row();
+    });
+}
+
+fn voice_tab(ui: &mut egui::Ui, grid: egui::Grid, voice: &mut VoiceSettings) {
+    ui.label("Голос передаётся всем участникам игры. Чем дальше игрок, тем тише его слышно.");
+    grid.show(ui, |ui| {
+        ui.label("Голосовой чат");
+        ui.checkbox(&mut voice.enabled, "Включить");
+        ui.end_row();
+
+        ui.label("Микрофон");
+        ui.checkbox(&mut voice.microphone, "Разрешить передачу голоса");
+        ui.end_row();
+
+        ui.label("Передача голоса");
+        egui::ComboBox::from_id_salt("voice transmit mode")
+            .selected_text(if voice.push_to_talk { "По удержанию" } else { "Открытый микрофон" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut voice.push_to_talk, true, "По удержанию");
+                ui.selectable_value(&mut voice.push_to_talk, false, "Открытый микрофон");
+            })
+            .response
+            .on_hover_text("Открытый микрофон передаёт голос непрерывно во время сетевой игры.");
+        ui.end_row();
+
+        ui.label("Клавиша разговора");
+        ui.add_enabled_ui(voice.push_to_talk, |ui| {
+            egui::ComboBox::from_id_salt("voice key")
+                .selected_text(voice.key.label())
+                .show_ui(ui, |ui| {
+                    for key in VoiceKey::ALL {
+                        ui.selectable_value(&mut voice.key, key, key.label());
+                    }
+                });
+        });
+        ui.end_row();
+
+        ui.label("Громкость голосов");
+        ui.add(egui::Slider::new(&mut voice.volume, 0.0..=1.0)
+            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+            .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
+        ui.end_row();
+
+        ui.label("Входящие голоса");
+        ui.checkbox(&mut voice.muted, "Без звука");
         ui.end_row();
     });
 }
@@ -1458,6 +1563,38 @@ mod tests {
             let saved = ron::to_string(&settings).unwrap();
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().sound_volume, volume);
         }
+    }
+
+    #[test]
+    fn voice_preferences_default_to_receive_and_transmit_off() {
+        let old = GraphicsSettings::from_ron("(vsync: false)").unwrap();
+        assert_eq!(old.voice, VoiceSettings::default());
+        assert!(!old.voice.enabled);
+        assert!(!old.voice.microphone);
+        assert!(old.voice.push_to_talk);
+        assert_eq!(old.voice.key.code(), KeyCode::KeyV);
+
+        let partial = GraphicsSettings::from_ron("(voice: (enabled: true, volume: -1.0))").unwrap();
+        assert!(partial.voice.enabled);
+        assert!(!partial.voice.microphone);
+        assert_eq!(partial.voice.volume, 1.0);
+    }
+
+    #[test]
+    fn voice_preferences_round_trip() {
+        let voice = VoiceSettings {
+            enabled: true,
+            microphone: true,
+            push_to_talk: false,
+            key: VoiceKey::M,
+            volume: 0.3,
+            muted: true,
+        };
+        let settings = GraphicsSettings { voice, ..Default::default() };
+        let saved = ron::to_string(&settings).unwrap();
+        let restored = GraphicsSettings::from_ron(&saved).unwrap();
+        assert_eq!(restored.voice, voice);
+        assert_eq!(restored.voice.key.code(), KeyCode::KeyM);
     }
 
     #[test]
