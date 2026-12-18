@@ -1682,6 +1682,32 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game) {
     }
 }
 
+/// Show the persisted, pause-aware debug play clock on the ordinary HUD as
+/// well as the pause menu. Seconds make its running state immediately visible.
+#[cfg(debug_assertions)]
+fn debug_playtime_label(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+#[cfg(debug_assertions)]
+fn draw_debug_playtime(ctx: &egui::Context, elapsed: std::time::Duration) {
+    // The top strip beside the version label is clear of the goal panel,
+    // target inspector, tutorial skip control and bottom tool bar.
+    egui::Area::new("live_playtime".into())
+        .anchor(Align2::RIGHT_TOP, [-76.0, 4.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new().fill(Color32::from_black_alpha(160))
+                .corner_radius(4.0).inner_margin(egui::Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(debug_playtime_label(elapsed)).monospace().size(14.0).color(Color32::WHITE));
+                });
+        });
+}
+
+/// Ordinary in-game HUD.
 pub fn draw(
     ctx: &egui::Context,
     game: &Game,
@@ -1728,6 +1754,10 @@ pub fn draw(
     }
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
+    #[cfg(debug_assertions)]
+    if generating.is_none() {
+        draw_debug_playtime(ctx, game.playtime.elapsed(std::time::Instant::now()));
+    }
 
     // Release: F3 is a static overlay (FPS, camera, rendering, player, planet); the deep
     // profiling window and its F4 toggle exist only in debug builds.
@@ -2312,6 +2342,19 @@ fn tutorial_skip_button(ctx: &egui::Context) -> bool {
                 });
         });
     completed
+}
+
+#[cfg(all(test, debug_assertions))]
+mod live_playtime_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn in_game_clock_shows_seconds_and_accumulated_hours() {
+        assert_eq!(debug_playtime_label(Duration::from_secs(0)), "00:00:00");
+        assert_eq!(debug_playtime_label(Duration::from_secs(3_661)), "01:01:01");
+        assert_eq!(debug_playtime_label(Duration::from_secs(360_001)), "100:00:01");
+    }
 }
 
 #[cfg(test)]

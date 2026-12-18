@@ -142,6 +142,28 @@ mod input_tests {
     use vi_world::test_util::{load_config, load_materials};
 
     #[test]
+    fn meteor_wake_reaches_the_depth_tested_object_pass_and_not_gltf() {
+        let mut game = Game::new(load_config(256), load_materials()).unwrap();
+        let base_models = game.model_instances().len();
+        let up = Vec3::Y;
+        let pos = game.world.center() + up * (game.world.radius() + 40.0);
+        game.meteors.spawn_towards(1, pos, -up, &game.world);
+        assert_eq!(game.meteors.active.len(), 1);
+        let all: Vec<_> = game.object_instances().into_iter()
+            .filter(|o| o.material & ObjectInstance::METEOR != 0).collect();
+        let overlay: Vec<_> = game.overlay_instances().into_iter()
+            .filter(|o| o.material & ObjectInstance::METEOR != 0).collect();
+        assert_eq!(all.len(), overlay.len(), "no meteor part can disappear into a generic model");
+        assert!(overlay.len() > 5);
+        assert!(overlay.iter().all(|o| o.block >= 0.0), "plasma must be depth tested against terrain");
+        assert!(overlay.iter().any(|o| o.material & (3 << ObjectInstance::METEOR_PLASMA_SHIFT) == 0));
+        for heat in 1..=3 {
+            assert!(overlay.iter().any(|o| ((o.material >> ObjectInstance::METEOR_PLASMA_SHIFT) & 3) == heat));
+        }
+        assert_eq!(game.model_instances().len(), base_models, "no duplicate ordinary glTF meteor");
+    }
+
+    #[test]
     fn rail_cargo_packages_show_loaded_material_only() {
         use vi_machines::rail::{RailBuild, RailCartPhase, RailLane};
         let mut game = Game::new(load_config(256), load_materials()).unwrap();
@@ -1523,7 +1545,7 @@ impl Game {
             }
         }
         models.extend(self.drone_model());
-        models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
+        models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| !o.uses_object_pass())));
         if self.operator.is_some() || self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
             return models;
         }
@@ -2905,9 +2927,10 @@ impl Game {
         self.scene.avatar().model.vacuum_mouth(&body, &pose)
     }
 
-    /// Overlay boxes that stay in the object pass; every other box is drawn as a glTF model.
+    /// Special-purpose boxes (markers and meteor rock/plasma) stay in the object pass.
+    /// The rest are drawn as ordinary glTF models.
     pub fn overlay_instances(&self) -> Vec<ObjectInstance> {
-        self.object_instances().into_iter().filter(|o| o.block < 0.0).collect()
+        self.object_instances().into_iter().filter(ObjectInstance::uses_object_pass).collect()
     }
 
     /// Boxes for the object pass: buildings, the player's tool, and thrown dynamite.
