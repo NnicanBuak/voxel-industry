@@ -1,52 +1,55 @@
 {
   "schema": 1,
   "active": {
-    "id": "MONORAIL-SINGLE",
-    "goal": "Simplify rail transport, placement and invalid construction previews.",
-    "status": "verified",
-    "revision": "fbd01cbcf2a6398f750d9efe880d7529646316f5",
-    "snapshot": "d4c700e09924f193b0c701aa61a1d3a0deda205522bba3b6fc2dca31a815f923",
+    "id": "POTATO-SHADER",
+    "goal": "Verify the industrial stress scenario, Potato performance and cold shader preparation on the combined build.",
+    "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "R1",
-        "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
-        "status": "passed",
-        "evidence": [
-          "cargo test --locked -p vi_game -p vi_machines --all-targets passed. rail_tests cover conservation, delivery, opposing traffic, TrackBusy and serialized legacy states. Loaded travelling cart round-trip passed. User accepted the interactive monorail scenario on f8d5de1. Follow-up fixes cover legacy states and HUD."
-        ]
+        "id": "G1",
+        "requirement": "Selectable persistent Potato preset with lower voxel rendering and LOD update cost, preserving world simulation and existing presets.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "R2",
-        "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
-        "status": "passed",
-        "evidence": [
-          "rail_cargo_packages_show_loaded_material_only passed on the integration candidate. User accepted the interactive rail build."
-        ]
+        "id": "G2",
+        "requirement": "Add reproducible modern stress workload with actual buildings, transport and active simulation, verify scale and throughput.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "R3",
-        "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
-        "status": "passed",
-        "evidence": [
-          "Fixed support corner, pivot, auto heading and rail placement tests passed in vi_game. User approved the interactive build."
-        ]
+        "id": "G3",
+        "requirement": "Measure warm full-loop performance on user hardware, target at least 60 FPS under stress. Report resolution, frame distribution, GPU and simulation separately.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "R4",
-        "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
-        "status": "passed",
-        "evidence": [
-          "Invalid drill and invalid route tinted preview tests passed in vi_game. User approved the rail build. No separate pixel comparison."
-        ]
+        "id": "G4",
+        "requirement": "Verify visual usability, tests, index and integration.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "R5",
-        "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
-        "status": "passed",
-        "evidence": [
-          "cargo build --locked -p vi_game --bin voxel-industry passed. cargo test --locked -p vi_game -p vi_machines --all-targets passed 567, ignored 9, including 13 v7 replay totals. python scripts/generate_code_map.py --check and 29 Python tests passed."
-        ]
+        "id": "P1",
+        "requirement": "Establish cold and warm timings by named pipeline and document GPU, driver, cache isolation and confounders.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "P2",
+        "requirement": "Measure full startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware, keeping all supported modes and features.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "P3",
+        "requirement": "Verify output parity, frame cost and regression tests before integration. No deferred compilation or quality reduction.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
