@@ -132,7 +132,7 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
     let error = length(p-r.point_age.xyz);
     let reach = select(1.5, max(1.5,h.t*pixel_angle()*1.5), h.lod >= 16);
     if (h.t < 0.0 || error > reach) { h.hit = false; }
-    let level = select(0, h.lod & 7, h.lod >= 16);
+    let level = hit_lod_level(h.lod);
     let size = 1 << u32(level);
     let lo = vec3f(h.cell & vec3i(-size));
     let hi = lo + f32(size);
@@ -140,7 +140,12 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
         let e = chunk_entry(h.cell >> vec3u(5u));
         var expected = 1;
         if (e == PROCEDURAL_FLAG) {
-            let current = voxel_lod_level(h.cell, 0);
+            let leaf = svo_cell(h.cell);
+            var current = voxel_lod_level(h.cell, 0);
+            if (leaf.size > 32) {
+                let cap = min(i32(firstTrailingBit(u32(leaf.size))), LOD_SUPER_MAX_LEVEL);
+                current = voxel_lod_level_capped(h.cell, 0, cap);
+            }
             if (current > 0) { expected = 16 + current; }
         } else {
             let current = resident_cell_level(e, h.cell);

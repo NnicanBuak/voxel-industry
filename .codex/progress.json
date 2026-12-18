@@ -1032,6 +1032,64 @@
           ]
         }
       ]
+    },
+    {
+      "id": "ORBITAL-LIGHT-RESIDENCY",
+      "goal": "Prevent false shadow striping across the distant procedural Moon while light windows move.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Moving-camera verification on physical Vulkan hardware is pending.",
+      "criteria": [
+        {
+          "id": "PROVENANCE",
+          "requirement": "Use a bounded projected sky receiver only for a proven procedural LOD shell; preserve exact, edited, cave and cast-shadow geometry.",
+          "status": "pending",
+          "evidence": [
+            "Shared sun and ambient receiver on inline, DDA and RT paths; procedural-only leaf traversal, depth and cave bounds; corrected cached procedural level 8 tag handling."
+          ]
+        },
+        {
+          "id": "SHADERS",
+          "requirement": "Validate affected shaders and test pending/settled light windows on orbital exterior and explicit cave cases.",
+          "status": "pending",
+          "evidence": [
+            "Combined vi_game and vi_render test typecheck passed; 30 modules/199 SPIR-V stages validated, five far-shading source/math tests passed. Actual orbit camera replay on hardware not run.",
+            "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SHARED-MULTIPLAYER-WORLD-TICK",
+      "goal": "One common authoritative world step per multiplayer tick, with one input application per active actor.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "RULES",
+          "requirement": "Run shared world physics, machines and moon advancement once per tick, with deterministic multi-player simulation areas, interactions, and aggregate cargo.",
+          "status": "pending",
+          "evidence": [
+            "Reviewed AuthoritativeSim::tick: current wire3 performs one world substep per actor; batching improved execution but did not change world cadence. Do not remove repeat world steps without replacing the single-focus, single-capsule and single-inventory paths."
+          ]
+        },
+        {
+          "id": "CHECK",
+          "requirement": "Version new deterministic rules and verify host/guest parity, all actor world interactions, checkpoints, and one shared TPS on real clients.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "PREDICTION",
+          "requirement": "Render local action consequences without waiting for a network round; reconcile by replaying stable unacknowledged input from a confirmed world snapshot without duplicate effects.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "scope_change": "User also requested immediate local prediction and rollback/resimulation after unconfirmed actions on 2026-12-18; do not treat cosmetic animation smoothing as acceptance."
     }
   ],
   "model_baseline": {

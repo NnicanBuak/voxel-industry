@@ -77,7 +77,7 @@ fn shadow_job(gid: vec3u) -> ShadowJob {
     // The same shading normal as shade_hit, so far smooth terrain does not shadow itself.
     let footprint = hit.t * pixel_angle();
     let ns = unpack_shading_normal(g.shading_normal);
-    let setup = hit_shadow_setup(p, n, ns, footprint, natural);
+    let setup = hit_shadow_setup(p, n, ns, footprint, natural, procedural_shell_sky_receiver(hit, p));
     job.kind = select(1u, 2u, setup.needed);
     job.setup = setup;
     job.t = hit.t;

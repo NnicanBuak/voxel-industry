@@ -160,6 +160,7 @@ var<private> shadow_in: f32 = 1.0;
 struct ShadowSetup {
     needed: bool,
     surface: vec3f,
+    sky_receiver: vec4f,
     start: vec3f,
     // Hit point and the cell face it lies on (axis-aligned unit vector), for the Smooth stencil.
     point: vec3f,
@@ -170,7 +171,7 @@ fn terrain_sun_uses_shading_normal(natural: bool) -> bool {
     return natural && !exact_voxels() && !flat_shading() && normals_enabled();
 }
 
-fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool) -> ShadowSetup {
+fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool, sky_receiver: vec4f) -> ShadowSetup {
     var s: ShadowSetup;
     // Terrain uses the same normal for the solar terminator and the lighting lobe.
     // Gating it by the cube face would light every tread and cut out every riser.
@@ -182,6 +183,7 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     // Use the actual face for the bias; a shading normal must not move the ray into solid matter.
     let lift = n * 0.05;
     s.surface = p + lift;
+    s.sky_receiver = sky_receiver;
     // Voxel shadows: the ray starts at the centre of the hit face, so a face is lit or shadowed
     // as a whole and the shadow edge follows the voxel grid.
     let an = abs(n);
@@ -236,7 +238,9 @@ fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
                 shift = vec3f(0.0);
             }
         }
-        samples[i] = sun_shadow_surface(setup.surface + shift, setup.start + shift, t_base);
+        let surface = setup.surface + shift;
+        let sky_surface = select(surface, setup.sky_receiver.xyz, setup.sky_receiver.w > 0.0);
+        samples[i] = sun_shadow_surface_with_sky(surface, setup.start + shift, t_base, 0.0, sky_surface);
     }
     if (!smooth_shadows) { return samples[0]; }
     return mix(mix(samples[0], samples[2], fu), mix(samples[3], samples[1], fu), fv);
@@ -304,7 +308,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
     // `cell_fine` detail at the size of the cell that was hit.
     let footprint = hit.t * pixel_angle();
-    let lod = select(1.0, exp2(f32(hit.lod & 7)), hit.lod >= 16);
+    let lod = exp2(f32(hit_lod_level(hit.lod)));
     let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, DETAIL_SHADING_FADE, footprint), natural);
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
 
@@ -365,18 +369,20 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
         }
     }
 
+    let sky_receiver = procedural_shell_sky_receiver(hit, p);
+    let sun_sky_surface = select(p + n * 0.05, sky_receiver.xyz, sky_receiver.w > 0.0);
+    let ambient_sky_surface = select(p + ns * 0.05, sky_receiver.xyz, sky_receiver.w > 0.0);
     var shadow = 0.0;
     if (SHADOW_FROM_BUFFER) {
         shadow = shadow_in;
-        if (frame.params.w < 0.0) { shadow *= sun_sky_access(p + n * 0.05); }
+        if (frame.params.w < 0.0) { shadow *= untraced_sun_sky_access(sun_sky_surface, hit.t); }
     } else if (!EVALUATE_SHADOWS) {
         shadow = 1.0;
     } else if (frame.params.w < 0.0) {
         // Off uses only sky access. Skip face snapping and the terrain ray origin.
-        let surface = p + n * 0.05;
-        shadow = sun_shadow_surface(surface, surface, hit.t);
+        shadow = untraced_sun_sky_access(sun_sky_surface, hit.t);
     } else {
-        let setup = hit_shadow_setup(p, n, ns, footprint, natural);
+        let setup = hit_shadow_setup(p, n, ns, footprint, natural, sky_receiver);
         if (setup.needed) {
             shadow = sun_shadow_setup(setup, hit.t);
         }
@@ -386,11 +392,11 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     }
     if (light_channel() != 0u) {
         // Channel view rides on the normals debug path (no TAA, no history); AO is the final term.
-        out.hit = true; out.color = vec4f(light_channel_color(p, ns, shadow, ao_term), 1.0);
+        out.hit = true; out.color = vec4f(light_channel_color_with_sky(p, ns, shadow, ao_term, ambient_sky_surface), 1.0);
         out.depth = depth_of(hit.t, rd); out.normal = ns; out.ao = 1.0;
         return out;
     }
-    var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+    var col = albedo * terrain_lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term, ambient_sky_surface);
     var emission = vec3f(0.0);
 
     // Indicator voxels glow slightly.

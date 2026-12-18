@@ -906,6 +906,14 @@ struct Hit {
     // `t` lies on the smooth voxel surface rather than on a cube face.
 };
 
+// Decode the explicit LOD tags, rather than masking three bits: procedural
+// level 8 is an actual 256-voxel super-cell, not a level-0 voxel.
+fn hit_lod_level(tag: i32) -> i32 {
+    if (tag >= 32) { return tag - 32; }
+    if (tag >= 16) { return tag - 16; }
+    return 0;
+}
+
 // Moves the ray out of the cell [cmin, cmin + size) and returns the exit parameter.
 // The next voxel is derived with integers: the exit axis steps explicitly and the other axes
 // are clamped into the cell. Re-deriving it from floor(position) alone is not robust for rays
@@ -1474,6 +1482,65 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 
 
 
+// Sky sample for a coarse *procedural* shell hit. Its cubic proxy can lie
+// inside the real heightfield by several voxels, especially from orbit. The
+// usual sub-voxel sky probe would wrongly identify its own rock as a roof
+// while light windows move. Move only the sky receiver, never the primary
+// hit, material, depth, normals or actual shadow ray.
+//
+// The skipped interval must be inside the conservative approximation
+// envelope and entirely procedural; an edited/explicit roof or a cave
+// near its mouth must keep the original geometry-based receiver.
+fn procedural_shell_sky_receiver(hit: Hit, p: vec3f) -> vec4f {
+    if (exact_voxels() || hit.lod <= 16 || hit.lod > 16 + LOD_SUPER_MAX_LEVEL
+        || world_size() <= 0 || frame.terrain.z <= 0.0) { return vec4f(0.0); }
+    let size = 1 << u32(hit_lod_level(hit.lod));
+    if (any(hit.cell < vec3i(0)) || any(hit.cell >= vec3i(world_size()))
+        || svo_cell(hit.cell).word != PROCEDURAL_FLAG) { return vec4f(0.0); }
+    let radial = p - frame.world.xyz;
+    let radius = length(radial);
+    if (radius < 1.0) { return vec4f(0.0); }
+    let height = surface_height(radial);
+    let lip = max(frame.helmet.w, 1.0);
+    let depth = height - radius;
+    let clearance = 1.0 + 0.87 * lip;
+    // The height error is bounded by the voxel proxy's diagonal and the
+    // same generator Lipschitz bound as the primary traversal. Do not turn
+    // a deeply buried hit into surface terrain.
+    let bound = 1.733 * f32(size) * lip;
+    if (depth < -clearance || depth > bound) { return vec4f(0.0); }
+    if (depth > 0.0) {
+        // The procedural cave widening may extend beyond the mouth radius.
+        // Leave those columns to the ordinary cover probe.
+        let max_depth = min(frame.world.w * 0.32, 512.0);
+        if (max_depth > 0.0) {
+            let widening = frame.world.w * 0.035 *
+                smoothstep(0.0, max_depth * (0.04 / 0.32), depth);
+            if (surface_cave_distance(radial) * radius / max(height, 1.0) <= widening) {
+                return vec4f(0.0);
+            }
+        }
+    }
+    let up = radial / radius;
+    let travel = max(depth, 0.0) + clearance;
+    let projected = p + up * travel;
+    let rd = safe_dir(up);
+    let inv = 1.0 / rd;
+    var vox = vec3i(floor(p + up * 0.01));
+    var axis = 0;
+    var t = 0.0;
+    // Bounded leaf traversal, not a per-voxel trace. Unknown or resident
+    // geometry is not skipped: preserve exact/edited cave roofs.
+    for (var step = 0; step < 24; step++) {
+        if (any(vox < vec3i(0)) || any(vox >= vec3i(world_size()))) { return vec4f(projected, 1.0); }
+        let leaf = svo_cell(vox);
+        if (leaf.word != PROCEDURAL_FLAG) { return vec4f(0.0); }
+        t = advance(p, rd, inv, leaf.min, leaf.size, &vox, &axis);
+        if (t > travel) { return vec4f(projected, 1.0); }
+    }
+    return vec4f(0.0);
+}
+
 // Shadow traversal shares the exact destructible voxel geometry with primary rays.
 fn shadow_hit(p: vec3f, direction: vec3f, t_base: f32) -> bool {
     // Actual model triangles replace invisible collision hulls only while this map is enabled.
@@ -1496,14 +1563,21 @@ fn sun_shadow_surface_object(surface: vec3f, voxel_start: vec3f, t_base: f32) ->
 }
 
 fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, margin: f32) -> f32 {
-    // Shadows Off removes only the traced occlusion. The sky-access gate stays and follows the same
-    // near -> far blend as the traced path, so both modes agree on open ground and in caves.
-    if (frame.params.w < 0.0) {
-        let fade_off = far_shadow_fade(t_base);
-        if (fade_off <= 0.0) { return sun_sky_access(surface); }
-        if (fade_off >= 1.0) { return far_sun_access(surface); }
-        return mix(sun_sky_access(surface), far_sun_access(surface), fade_off);
-    }
+    return sun_shadow_surface_with_sky(surface, voxel_start, t_base, margin, surface);
+}
+
+// All render paths use the same near/far sky gate when shadows are off;
+// no geometry-model shadow or exact shadow ray reads the projected sample.
+fn untraced_sun_sky_access(sky_surface: vec3f, t_base: f32) -> f32 {
+    let fade = far_shadow_fade(t_base);
+    if (fade <= 0.0) { return sun_sky_access(sky_surface); }
+    if (fade >= 1.0) { return far_sun_access(sky_surface); }
+    return mix(sun_sky_access(sky_surface), far_sun_access(sky_surface), fade);
+}
+
+fn sun_shadow_surface_with_sky(surface: vec3f, voxel_start: vec3f, t_base: f32, margin: f32, sky_surface: vec3f) -> f32 {
+    // Shadows Off drops traced occlusion but keeps the same sky gate.
+    if (frame.params.w < 0.0) { return untraced_sun_sky_access(sky_surface, t_base); }
     // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility_margin(surface, margin);
@@ -1515,11 +1589,11 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
     let fade = far_shadow_fade(t_base);
     // Fully faded: the sky gate still applies, so a far cave mouth stays dark exactly as it does
     // inside the fade band (returning `model` here made the gate vanish at the band's end).
-    if (fade >= 1.0) { return model * far_sun_access(surface); }
+    if (fade >= 1.0) { return model * far_sun_access(sky_surface); }
     let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
     if (fade <= 0.0) { return model * traced; }
-    return model * mix(traced, far_sun_access(surface), fade);
+    return model * mix(traced, far_sun_access(sky_surface), fade);
 }
 
 // 0 inside the detailed zone, 1 from the far distance on; smooth in between (camera distance, voxels).
@@ -2159,8 +2233,7 @@ struct LightChannels {
 // Sky level behind the ambient term. Near the camera the exact light field answers; towards the far
 // distance it blends into the coarse lifted estimate that the far sun gate uses, so open ground reads
 // the same in both and caves stay dark in both. Never a constant 1.0 or 0.0.
-fn ambient_sky_level(p: vec3f, n: vec3f, exact_level: f32) -> f32 {
-    let base = p + n * 0.05;
+fn ambient_sky_level(p: vec3f, base: vec3f, exact_level: f32) -> f32 {
     let fade = far_shadow_fade(length(frame.cam_pos.xyz - p));
     var level = exact_level;
     if (fade > 0.0) { level = mix(exact_level, coarse_sky_level(base), fade); }
@@ -2168,6 +2241,10 @@ fn ambient_sky_level(p: vec3f, n: vec3f, exact_level: f32) -> f32 {
 }
 
 fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
+    return light_channels_with_sky(p, n, ambient_scale, p + n * 0.05);
+}
+
+fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_scale: f32, sky_surface: vec3f) -> LightChannels {
     let sun = frame.sun_dir.xyz;
     let flags = u32(frame.cam_fwd.w + 0.5);
     let up = normalize(p - frame.world.xyz);
@@ -2186,7 +2263,7 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     var block_level = levels3.y;
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
     if ((flags & 1u) != 0u) { block_level = smooth_flash_level(p, block_level); }
-    let sky = ambient_sky_level(p, n, levels3.x);
+    let sky = ambient_sky_level(p, sky_surface, levels3.x);
     c.sky_visibility = light_curve(sky);
     // Shadow-side fill: raised so unlit ground keeps readable relief.
     // The night tint never drops to zero: caves and unlit ground keep AMBIENT_FLOOR of it, the same
@@ -2228,16 +2305,29 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
 }
 
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
-    let c = light_channels(p, n, ambient_scale);
+    return lighting_with_sky(p, n, shadow, ao, ambient_scale, p + n * 0.05);
+}
+
+fn lighting_with_sky(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32, sky_surface: vec3f) -> vec3f {
+    let c = light_channels_with_sky(p, n, ambient_scale, sky_surface);
     let sun_col = SUN_COLOR * frame.sun_dir.w;
     return sun_col * c.sun_diffuse * shadow + c.sky_ambient * ao + c.artificial;
+}
+
+fn terrain_lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
+    return cave_ambient_lift(lighting_with_sky(p, n, shadow, ao, 1.0 - 0.5 * gi_share, sky_surface),
+        length(p - frame.cam_pos.xyz));
 }
 
 // Light-channel debug view (0 = off): 1 sun diffuse, 2 sky visibility, 3 cast shadow, 4 AO,
 // 5 sky ambient radiance (the indirect stand-in; the traced HVIC irradiance has its own view).
 fn light_channel() -> u32 { return (frame.dims.y >> 13u) & 7u; }
 fn light_channel_color(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
-    let c = light_channels(p, n, 1.0);
+    return light_channel_color_with_sky(p, n, shadow, ao, p + n * 0.05);
+}
+
+fn light_channel_color_with_sky(p: vec3f, n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
+    let c = light_channels_with_sky(p, n, 1.0, sky_surface);
     switch (light_channel()) {
         case 1u: { return vec3f(c.sun_diffuse); }
         case 2u: { return vec3f(c.sky_visibility); }

@@ -55,6 +55,19 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                         answers[gid.x] = vec4f(ORE_LIGHT_COLOR * field + emission, emission.b);
                         return;
                     }
+                    if (queries[gid.x].w == -10.0 || queries[gid.x].w == -11.0 || queries[gid.x].w == -12.0) {
+                        var hit: Hit;
+                        hit.hit = true;
+                        hit.t = length(frame.cam_pos.xyz - p);
+                        hit.cell = (vec3i(floor(p)) & vec3i(-16)) + vec3i(8);
+                        hit.lod = select(select(20, 17, queries[gid.x].w == -12.0), 1, queries[gid.x].w == -11.0);
+                        let sample = procedural_shell_sky_receiver(hit, p);
+                        let receiver = select(p, sample.xyz, sample.w > 0.0);
+                        let sun = sun_shadow_surface_with_sky(p, p, hit.t, 0.0, receiver);
+                        let ambient = light_channels_with_sky(p, normalize(p - frame.world.xyz), 1.0, receiver).sky_visibility;
+                        answers[gid.x] = vec4f(sample.w, sun, ambient, coarse_sky_level(p));
+                        return;
+                    }
                     if (queries[gid.x].w == -9.0) {
                         let raw = light_levels(p).x;
                         let sky = surface_sky_level(p, raw);
@@ -681,6 +694,14 @@ fn far_cave_stays_dark_when_light_settles() {
     assert!(settled[0][0] < 0.05, "settled far cave sun {:?}", settled[0]);
     assert!((settled[0][1] - pending[0][1]).abs() < 0.05, "cave drifts on settle: {:?} vs {:?}", settled[0], pending[0]);
     assert!(settled[1][1] > 0.95 && pending[1][1] > 0.95, "open sky must stay open");
+    // A real edited/covered column cannot gain a projected sky receiver,
+    // even if an old cached record were to tag it as a procedural LOD.
+    for shadows in [-1.0, 1.0] {
+        frame.params[3] = shadows;
+        let v = run_probe(&gpu, &renderer, &frame, &[cavity.extend(-10.0).to_array()])[0];
+        assert_eq!(v[0], 0.0, "an edited cave received procedural sky projection: {v:?}");
+        assert!(v[1] < 0.05 && v[2] < 0.1, "projected sky leaked through a real roof: {v:?}");
+    }
 }
 
 /// Night (sun below the horizon): the ambient floor is identical near and far, resident or not, and
@@ -900,4 +921,179 @@ fn sun_gate_on_open_ground_does_not_speckle_while_light_is_pending() {
         // A lit silhouette or surface never drops to black on the neighbouring frame.
         assert!(mean > 0.9 * settled_mean, "pending mean {mean} vs settled {settled_mean}");
     }
+}
+
+/// A far procedural cell may represent a surface even when its raster/shadow
+/// intersection is a few voxels beneath the generator's true shell. When light
+/// windows move outside the moon, the fine field has zero coverage; the probe
+/// must not mistake the cell's own approximation error for a cave ceiling.
+#[test]
+#[ignore = "requires native GPU"]
+fn orbital_procedural_proxy_sky_is_stable_when_windows_move() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let world = vi_world::test_util::small_world(128);
+    let renderer = VoxelRenderer::new_cached(
+        &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world, gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let cam = centre + Vec3::Y * 15000.0;
+    let mut frame = FrameUniforms::zeroed();
+    frame.world = [centre.x, centre.y, centre.z, world.radius()];
+    frame.dims = [renderer.gpu_world.dims(), 0, 0, renderer.gpu_world.root_height()];
+    frame.terrain = renderer.terrain;
+    frame.generator = renderer.generator;
+    frame.helmet[1] = renderer.gpu_world.explicit_radius();
+    frame.helmet[3] = renderer.terrain_lipschitz;
+    frame.cam_pos = [cam.x, cam.y, cam.z, 0.001];
+    frame.cam_fwd = [0.0, -1.0, 0.0, 0.0];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.fog_color = [0.0, 0.0, 0.0, 1.0];
+    frame.params = [0.0, 1.0, 1.0, -1.0];
+    // Exactly reproduce the orbital moving-window case: neither light
+    // window covers the moon. Changing the sign models unsettled residency.
+    frame.light_origin = [4096, 4096, 4096, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [1024, 1024, 1024, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    let mut points = Vec::new();
+    for x in -5..=5 {
+        for z in -5..=5 {
+            let up = (Vec3::Y + Vec3::new(x as f32, 0.0, z as f32) * 0.10).normalize();
+            // The first coarse proxy intersection is not on the analytic
+            // shell. Simulate a four-voxel inward displacement at LOD 4.
+            let p = centre + up * (world.generator().surface_radius(up) - 4.0);
+            points.push(p.extend(-10.0).to_array());
+        }
+    }
+    for shadows in [-1.0, 1.0] {
+        frame.params[3] = shadows;
+        frame.light_origin[3] = frame.light_origin[3].abs();
+        frame.light_far[3] = frame.light_far[3].abs();
+        let settled = run_probe(&gpu, &renderer, &frame, &points);
+        frame.light_origin[3] *= -1;
+        frame.light_far[3] *= -1;
+        let moving = run_probe(&gpu, &renderer, &frame, &points);
+        let mut count = 0;
+        let mut old_black = 0;
+        for (a, b) in settled.iter().zip(&moving) {
+            // Procedural cave mouths or any explicit regions are deliberately
+            // excluded from this correction; verify only proven shell samples.
+            if a[0] < 0.5 { continue; }
+            count += 1;
+            old_black += usize::from(b[3] < 0.05);
+            assert!(b[0] > 0.5 && b[1] > 0.95 && b[2] > 0.95,
+                "shadows={shadows}: orbital open procedural shell blackened during light movement: settled={a:?}, moving={b:?}");
+            assert!((a[1] - b[1]).abs() < 0.05 && (a[2] - b[2]).abs() < 0.05,
+                "shadows={shadows}: orbital sky changed with window residency: settled={a:?}, moving={b:?}");
+        }
+        assert!(count > 20 && old_black > 20, "test must reproduce original self-cover: corrected={count}, old black={old_black}");
+        println!("orbital shell: shadows={shadows}, {count} corrected, {old_black} formerly black");
+    }
+    for q in &mut points { q[3] = -11.0; }
+    let exact = run_probe(&gpu, &renderer, &frame, &points);
+    assert!(exact.iter().all(|v| v[0] == 0.0), "exact hits must not project their receiver");
+    let up = Vec3::Y;
+    // At level one (2 voxels) the uncertainty is smaller than this depth.
+    // Even in a pristine leaf, a genuinely deep point may not be projected.
+    let depth = 1.733 * 2.0 * renderer.terrain_lipschitz.max(1.0) + 4.0;
+    let buried = centre + up * (world.generator().surface_radius(up) - depth);
+    let far_inside = run_probe(&gpu, &renderer, &frame, &[buried.extend(-12.0).to_array()])[0];
+    assert_eq!(far_inside[0], 0.0, "a far-inside procedural point exceeded the conservative projection bound");
+}
+
+/// Lightweight driver execution of the actual projection WGSL with controlled
+/// procedural leaves. No full renderer or ray-tracing pipeline is necessary.
+#[test]
+#[ignore = "requires Vulkan compute"]
+fn procedural_shell_projection_guard_shader() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let common = crate::shader_src::COMMON;
+    let source_block = |start: &str, end: &str| {
+        let (_, tail) = common.split_once(start).expect("projection regression source");
+        format!("{start}{}", tail.split_once(end).expect("projection regression source end").0)
+    };
+    let source = format!(r#"
+        struct Frame {{ world: vec4f, terrain: vec4f, helmet: vec4f }}
+        var<private> frame: Frame;
+        var<private> scenario: u32;
+        const LOD_SUPER_MAX_LEVEL: i32 = 8;
+        const PROCEDURAL_FLAG: u32 = 0x40000000u;
+        struct SvoCell {{ word: u32, min: vec3i, size: i32 }}
+        fn world_size() -> i32 {{ return 1024; }}
+        fn exact_voxels() -> bool {{ return scenario == 2u; }}
+        fn surface_height(d: vec3f) -> f32 {{ return 191.0; }}
+        fn surface_cave_distance(d: vec3f) -> f32 {{ return select(1000.0, -1.0, scenario == 5u); }}
+        fn svo_cell(p: vec3i) -> SvoCell {{
+            // The analytic shell is near y=703, and the projected sample
+            // crosses into the y>=704 region. A resident roof there must
+            // block projection even if the original hit is procedural.
+            let known = (scenario == 3u && p.y >= 704) || scenario == 4u;
+            return SvoCell(select(PROCEDURAL_FLAG, 0x80000001u, known), p & vec3i(-32), 32);
+        }}
+        {}
+        {}
+        {}
+        @group(0) @binding(0) var<storage, read_write> answers: array<vec4f>;
+        @compute @workgroup_size(1)
+        fn probe(@builtin(global_invocation_id) id: vec3u) {{
+            scenario = id.x;
+            frame.world = vec4f(512.0, 512.0, 512.0, 191.0);
+            frame.terrain.z = 16.0;
+            frame.helmet.w = 1.0;
+            var p = vec3f(512.0, 699.0, 512.0);
+            var lod = 20;
+            if (scenario == 1u) {{ lod = 1; }}
+            if (scenario == 6u) {{ p.y = 650.0; lod = 17; }}
+            if (scenario == 7u) {{ p.y = 715.0; }}
+            if (scenario == 8u) {{ lod = 24; }}
+            var hit: Hit;
+            hit.hit = true;
+            hit.lod = lod;
+            hit.cell = vec3i(floor(p));
+            answers[id.x] = procedural_shell_sky_receiver(hit, p);
+        }}"#,
+        source_block("struct Hit {", "// Moves the ray out of the cell"),
+        source_block("fn advance(", "// Shading fades independently"),
+        source_block("fn procedural_shell_sky_receiver(", "// Shadow traversal"),
+    );
+    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("orbital projection guard"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("orbital projection guard"), layout: None, module: &module, entry_point: Some("probe"),
+        compilation_options: Default::default(), cache: None,
+    });
+    let size = 9 * 16;
+    let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: output.as_entire_binding() }],
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(9, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+    gpu.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let answers: Vec<[f32; 4]> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
+    for index in [0, 8] {
+        assert!(answers[index][3] > 0.5 && answers[index][1] > 704.0,
+            "coarse exterior shell should project at case {index}: {:?}", answers[index]);
+    }
+    for index in 1..8 {
+        assert_eq!(answers[index][3], 0.0, "projection must be rejected at case {index}: {:?}", answers[index]);
+    }
+    println!("projection guard on {}: {answers:?}", gpu.adapter.get_info().name);
 }

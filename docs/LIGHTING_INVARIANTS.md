@@ -59,3 +59,23 @@
 - Вход в дальнюю пещеру: нет внезапного осветления в конце полосы fade.
 - Shadows Off vs On на открытой площадке: одинаковая яркость.
 - Debug-виды каналов.
+
+## Orbital procedural LOD sky receiver
+
+A coarse procedural cell is sampled at its centre, but a primary ray hits its
+cube face. That intersection can be several voxels inside the continuous
+heightfield. The ordinary sub-voxel sky probe then mistakes the cell's own
+approximation error for a roof. During light-window movement, a covered point
+outside the fine field has zero fine weight; this can blacken stripes across an
+otherwise open moon until the light windows settle.
+
+`procedural_shell_sky_receiver` projects **only** the sky sample for a tagged
+procedural LOD hit onto the analytic shell, within the LOD-diagonal/Lipschitz
+uncertainty bound. It rejects exact or resident hits, procedural cave-mouth
+influence, and any skipped segment containing a non-procedural leaf. The real
+geometry, material, depth, shading normal, local/ore light, model silhouette,
+and cast-shadow start are unmodified. Inline, cached, RT and split DDA paths
+use the same sky gate in Shadows Off and the fully faded cast-shadow band.
+The orbital regression switches both light windows between settled and pending
+while outside their coverage, checks both shadow modes, rejects exact/deep
+receivers, and checks that an edited covered cavity cannot be projected.

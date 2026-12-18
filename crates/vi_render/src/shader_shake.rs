@@ -25,7 +25,7 @@ pub fn dda_light_source(building_grid_inv: f32, common: &str, world: &str, gbuff
     let mut dda_world = world.replace("\r\n", "\n");
     let start = dda_world.find("    var shadow = 0.0;\n    if (SHADOW_FROM_BUFFER)").expect("world shadow branch");
     let end = start + dda_world[start..].find("    if (!terrain_sun_uses_shading_normal(natural) && frame.params.w >= 0.0)").expect("world shadow end");
-    dda_world.replace_range(start..end, "    var shadow = shadow_in;\n    if (frame.params.w < 0.0) {\n        let surface = p + n * 0.05;\n        shadow = mix(sun_sky_access(surface), far_sun_access(surface), far_shadow_fade(hit.t));\n    }\n");
+    dda_world.replace_range(start..end, "    var shadow = shadow_in;\n    if (frame.params.w < 0.0) {\n        shadow = untraced_sun_sky_access(sun_sky_surface, hit.t);\n    }\n");
     format!("const BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{common}\n{dda_world}\n{}\n{}",
         gbuffer, lighting)
 }

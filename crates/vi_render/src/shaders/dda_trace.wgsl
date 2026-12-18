@@ -43,7 +43,8 @@ fn dda_sun(@builtin(global_invocation_id) gid: vec3u) {
     let p = frame.cam_pos.xyz + rd * hit.t;
     let axis = select(hit.axis, 1, hit.axis < 0);
     let n = vec3f(axis_vec(axis)) * select(1.0, -1.0, rd[axis] > 0.0);
-    let setup = hit_shadow_setup(p, n, dda_normal(g), hit.t * pixel_angle(), materials[hit.mat].w < -0.5);
+    let setup = hit_shadow_setup(p, n, dda_normal(g), hit.t * pixel_angle(), materials[hit.mat].w < -0.5,
+        procedural_shell_sky_receiver(hit, p));
     var shadow = 0.0;
     if (setup.needed) { shadow = sun_shadow_setup(setup, hit.t); }
     dda_hits[i].shadow = shadow;
