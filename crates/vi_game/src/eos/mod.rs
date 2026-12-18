@@ -53,6 +53,12 @@ extern "C" {
         data: *mut u8,
         len: *mut u32,
     ) -> *const c_char;
+    fn vi_eos_send_visual(
+        session: *mut c_void, peer: *const c_char, data: *const u8, len: u32,
+    ) -> *const c_char;
+    fn vi_eos_receive_visual(
+        session: *mut c_void, peer: *mut c_char, data: *mut u8, len: *mut u32,
+    ) -> *const c_char;
 }
 
 // Restricted game-client credentials are distributable, not server secrets.
@@ -189,40 +195,48 @@ impl LobbyClient {
     }
 
     pub fn send(&mut self, peer: &str, data: &[u8]) -> Result<()> {
-        anyhow::ensure!(
-            !data.is_empty() && data.len() <= MAX_PACKET_SIZE,
-            "Invalid EOS packet length"
-        );
+        self.send_packet(peer,data,false)
+    }
+
+    /// Cosmetic snapshots use a separate unreliable channel and never queue for delayed delivery.
+    pub fn send_visual(&mut self, peer: &str, data: &[u8]) -> Result<()> {
+        self.send_packet(peer,data,true)
+    }
+
+    fn send_packet(&mut self, peer: &str, data: &[u8], visual: bool) -> Result<()> {
+        anyhow::ensure!(!data.is_empty() && data.len() <= MAX_PACKET_SIZE, "Invalid EOS packet length");
         let peer = CString::new(peer).context("Invalid EOS player identity")?;
         status(unsafe {
-            vi_eos_send(
-                self.0.as_ptr(),
-                peer.as_ptr(),
-                data.as_ptr(),
-                data.len() as u32,
-            )
+            if visual {
+                vi_eos_send_visual(self.0.as_ptr(),peer.as_ptr(),data.as_ptr(),data.len() as u32)
+            } else {
+                vi_eos_send(self.0.as_ptr(),peer.as_ptr(),data.as_ptr(),data.len() as u32)
+            }
         })
     }
 
     pub fn receive(&mut self) -> Result<Option<(String, Vec<u8>)>> {
+        self.receive_packet(false)
+    }
+
+    pub fn receive_visual(&mut self) -> Result<Option<(String, Vec<u8>)>> {
+        self.receive_packet(true)
+    }
+
+    fn receive_packet(&mut self, visual: bool) -> Result<Option<(String, Vec<u8>)>> {
         let mut peer = [0; 33];
         let mut data = [0; MAX_PACKET_SIZE];
         let mut len = 0;
         status(unsafe {
-            vi_eos_receive(
-                self.0.as_ptr(),
-                peer.as_mut_ptr(),
-                data.as_mut_ptr(),
-                &mut len,
-            )
+            if visual {
+                vi_eos_receive_visual(self.0.as_ptr(),peer.as_mut_ptr(),data.as_mut_ptr(),&mut len)
+            } else {
+                vi_eos_receive(self.0.as_ptr(),peer.as_mut_ptr(),data.as_mut_ptr(),&mut len)
+            }
         })?;
-        if len == 0 {
-            return Ok(None);
-        }
-        let data = data
-            .get(..len as usize)
-            .context("EOS packet exceeded its receive buffer")?;
-        Ok(Some((parse_id(&peer)?, data.to_vec())))
+        if len == 0 { return Ok(None); }
+        let data = data.get(..len as usize).context("EOS packet exceeded its receive buffer")?;
+        Ok(Some((parse_id(&peer)?,data.to_vec())))
     }
 
     pub fn snapshot(&mut self) -> Result<Option<LobbySnapshot>> {

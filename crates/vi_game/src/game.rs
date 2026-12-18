@@ -1036,6 +1036,21 @@ impl Game {
         { false }
     }
 
+    /// Chat is local presentation state, independent of the lockstep simulation.
+    pub fn send_chat(&mut self, text: &str) -> Result<()> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &mut self.network { return session.send_chat(text); }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        let _ = text;
+        anyhow::bail!("Чат доступен только в сетевой игре")
+    }
+
+    pub fn drain_chat(&mut self) -> Vec<(String, String)> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if let Some(session) = &mut self.network { return session.drain_chat(); }
+        Vec::new()
+    }
+
     pub fn end_multiplayer(&mut self) {
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         { self.network = None; }
@@ -1059,6 +1074,23 @@ impl Game {
         self.network = Some(session);
     }
 
+    #[cfg(any(debug_assertions, test))]
+    pub fn toggle_debug_puppet(&mut self) -> Result<bool, &'static str> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        {
+            if self.network.is_none() { return Err("Манекен доступен только в сетевой игре"); }
+            let up = self.player.up(&self.world);
+            let forward = (self.player.heading - up * self.player.heading.dot(up)).normalize_or(up.any_orthonormal_vector());
+            let right = forward.cross(up).normalize_or_zero();
+            // Constant visual offset so a first-person observer can see the puppet;
+            // it does not follow the camera rotation and has no collision.
+            let offset = (forward * 3.0 + right * 1.25) * VPM;
+            return Ok(self.network.as_mut().unwrap().toggle_puppet(offset));
+        }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+        { Err("Манекен доступен только в сетевой игре") }
+    }
+
     #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     pub fn draw_network_names(&self, ui: &egui::Ui, camera: &Camera) {
         let Some(session) = &self.network else { return };
@@ -1066,18 +1098,16 @@ impl Game {
         let right = camera.forward.cross(camera.up).normalize_or_zero();
         let up = right.cross(camera.forward).normalize_or_zero();
         let scale = rect.height() / (2.0 * (camera.fov_y * 0.5).tan());
-        for (&actor, state) in &session.poses {
-            if actor == session.local_actor { continue; }
+        for (name, state) in session.render_peers(std::time::Instant::now()) {
             let point = state.feet + self.world.up_at(state.feet) * (2.1 * VPM);
             let d = point - camera.position;
             let depth = d.dot(camera.forward);
             if depth <= 1.0 || d.length() > 80.0 * VPM { continue; }
             let screen = rect.center() + egui::vec2(d.dot(right), -d.dot(up)) * (scale / depth);
             if !rect.contains(screen) { continue; }
-            let name = &session.names[actor as usize];
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("network_names")));
-            painter.text(screen + egui::vec2(1.0, 1.0), egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(16.0), egui::Color32::BLACK);
-            painter.text(screen, egui::Align2::CENTER_BOTTOM, name, egui::FontId::proportional(16.0), egui::Color32::WHITE);
+            painter.text(screen + egui::vec2(1.0, 1.0), egui::Align2::CENTER_BOTTOM, &name, egui::FontId::proportional(16.0), egui::Color32::BLACK);
+            painter.text(screen, egui::Align2::CENTER_BOTTOM, &name, egui::FontId::proportional(16.0), egui::Color32::WHITE);
         }
     }
 
@@ -1108,15 +1138,37 @@ impl Game {
         models.push(body.clone());
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         if let Some(session) = &self.network {
-            for (&actor, state) in &session.poses {
-                if actor == session.local_actor { continue; }
+            for (_, state) in session.render_peers(std::time::Instant::now()) {
+                // Cosmetic input is never allowed to create models at invalid/extreme positions.
+                let radial = state.feet - self.world.center();
+                if !state.feet.is_finite() || radial.length_squared() < 1e-4
+                    || radial.length_squared() > (self.world.boundary_radius() * 2.0).powi(2) { continue; }
                 let mut remote = Player::new(state.feet, state.heading.normalize(), self.player.config);
                 remote.pitch = state.pitch;
                 remote.grounded = state.grounded;
-                let pose = crate::body_rig::BodyRig::standing(remote.heading, remote.pitch, remote.up(&self.world));
-                let mut instance = self.scene.avatar().model.body_instance(&remote, &self.world, &pose, false);
-                instance.layer = vi_render::ModelLayer::World;
-                models.push(instance);
+                remote.velocity = state.velocity;
+                let pose = state.body.unwrap_or_else(|| crate::body_rig::BodyRig::standing(remote.heading, remote.pitch, remote.up(&self.world)));
+                let avatar = &self.scene.avatar().model;
+                let up = state.body_up.map(|up| up.normalize()).unwrap_or_else(|| remote.body_up(&self.world));
+                let mut body = avatar.body_instance_with_up(&remote, &self.world, &pose, up, false);
+                body.layer = vi_render::ModelLayer::World;
+                if let Some(held) = state.held {
+                    if PlayerModel::has_hand_model(held.tool) {
+                        if let Some(mut instance) = avatar.tool_instance(&body,&pose,held.tool,false) {
+                            instance.layer = vi_render::ModelLayer::World;
+                            if held.tool == Tool::Shovel {
+                                let heap = held.payload.and_then(|(material,fill)| avatar.shovel_heap(&instance,material,fill));
+                                models.extend(self.box_models.instances(heap));
+                            }
+                            models.push(instance);
+                        }
+                    } else {
+                        let mut boxes = Vec::new();
+                        self.tool_palette.append_held(&mut boxes,avatar.body_hand_basis(&body),held);
+                        models.extend(self.box_models.instances(boxes));
+                    }
+                }
+                models.push(body);
             }
         }
         models.extend(self.drone_model());
@@ -1444,6 +1496,24 @@ impl Game {
         self.refresh_target();
         self.update_body_rig(dt);
         self.update_tutorial(dt);
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+        if self.network.is_some() {
+            let mut held = self.held_tool(self.tools.swing_phase(0.0));
+            if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) { held.visual_swing = Some(self.hand_swing); }
+            held.fill = held.fill.clamp(0.0,1.0);
+            held.payload = held.payload.map(|(material,fill)| (material,fill.clamp(0.0,1.0)));
+            let visible = self.operator.is_none() && self.camera_override.is_none() && !self.tools_hidden_in_air();
+            let visual = crate::peer_pose::VisualPose {
+                feet: self.player.feet, heading: self.player.heading, velocity: self.player.velocity,
+                pitch: self.player.pitch, grounded: self.player.grounded,
+                body_up: Some(self.player.body_up(&self.world)),
+                body: Some(self.scene.avatar().rig.pose()), held: visible.then_some(held),
+            };
+            let now = std::time::Instant::now();
+            let session = self.network.as_mut().unwrap();
+            session.publish_visual(visual,now);
+            session.poll_visual(now);
+        }
 
         let sim_dt = 1.0 / SIM_HZ;
         self.sim_acc += dt;

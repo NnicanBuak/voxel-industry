@@ -78,7 +78,7 @@ const HEAD_EASE_RATE: f32 = 14.0;
 const HEAD_EASE_S: f32 = 0.5;
 
 /// Clips of the body model, by their names in the asset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Clip {
     Idle,
     Walk,
@@ -172,7 +172,7 @@ struct Playing {
 }
 
 /// Result handed to the model: facing, head angles and clip state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BodyPose {
     /// Unit torso direction on the ground plane.
     pub torso: Vec3,
@@ -222,7 +222,7 @@ pub struct BodyPose {
 }
 
 /// Which way the flight pose is reflected, see `BodyPose::mirror`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FlyMirror {
     #[default]
     None,

@@ -275,7 +275,6 @@ fn run_with(
         hud: HudState::new(),
         #[cfg(any(debug_assertions, test))]
         recordings: Default::default(),
-        #[cfg(debug_assertions)]
         console: Default::default(),
         #[cfg(any(debug_assertions, test))]
         replay,
@@ -313,11 +312,14 @@ fn run_with(
 
 /// Starts a fresh copy of the game with the same arguments, minus `--backend`: the API
 /// comes from the settings file that was just saved.
-#[cfg(any(debug_assertions, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum ChatEnter { Open, Suppress, Forward }
 
-#[cfg(any(debug_assertions, test))]
+/// Release keeps multiplayer text chat; debug also offers local diagnostics.
+const fn chat_available(multiplayer: bool, debug_build: bool) -> bool {
+    multiplayer || debug_build
+}
+
 fn chat_enter_route(open: bool, can_open: bool, pressed: bool, repeat: bool, synthetic: bool) -> ChatEnter {
     if repeat || synthetic {
         if open { return ChatEnter::Suppress; }
@@ -332,7 +334,7 @@ pub(crate) const fn debug_hotkeys_allowed(debug_build: bool) -> bool {
     debug_build
 }
 
-/// The command console exists only in debug builds.
+/// Gameplay diagnostic hotkeys exist only in debug builds; text chat is independent.
 pub(crate) const fn debug_hotkeys() -> bool {
     debug_hotkeys_allowed(cfg!(debug_assertions))
 }
@@ -463,7 +465,7 @@ struct App {
     /// F6 window for recordings (debug builds only).
     #[cfg(any(debug_assertions, test))]
     recordings: crate::recording::menu::RecordingMenu,
-    #[cfg(debug_assertions)]
+    /// Network text chat in release and debug; slash commands only in debug.
     console: crate::debug_console::Console,
     /// Visible replay in progress: input is off, the recording drives the game.
     #[cfg(any(debug_assertions, test))]
@@ -1924,6 +1926,7 @@ impl LobbyWorker {
                     let member_shaders = snapshot.member_shaders;
                     Ok(Some(LobbyView {
                         code: code.clone(),
+                        selected_save_path: if snapshot.local_id == snapshot.owner_id { transfer.selected.clone() } else { None },
                         local_id: snapshot.local_id,
                         owner_id: snapshot.owner_id,
                         save_name: snapshot.save_name,
@@ -2236,12 +2239,7 @@ impl App {
         { false }
     }
 
-    fn console_open(&self) -> bool {
-        #[cfg(debug_assertions)]
-        { self.console.open }
-        #[cfg(not(debug_assertions))]
-        { false }
-    }
+    fn console_open(&self) -> bool { self.console.open }
 
     fn set_grab(&mut self, grab: bool) {
         let grab = grab && !self.replaying() && !self.graphics_menu_open && !self.worldgen.open && !self.recordings_open() && !self.console_open()
@@ -2718,6 +2716,9 @@ impl App {
                     gfx.renderer = Some(renderer);
                 }
                 // Dropping a game joins its simulation worker; keep that wait off the frame.
+                if game.is_multiplayer() || self.game.is_multiplayer() {
+                    self.console.reset_session();
+                }
                 let old = std::mem::replace(&mut self.game, game);
                 std::thread::spawn(move || drop(old));
                 self.stand_in = false;
@@ -2760,6 +2761,7 @@ impl App {
 
     fn end_multiplayer(&mut self, reason: String) {
         self.game.end_multiplayer();
+        self.console.reset_session();
         #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
         { self.lobby_worker = None; }
         self.stand_in = true;
@@ -3094,9 +3096,7 @@ impl App {
         let live_recording = self.game.recorder.as_ref().map(|r| crate::recording::menu::Live {
             name: r.name.clone(), mode: r.mode, elapsed_s: r.elapsed_s(), ticks: r.ticks(), bytes: r.bytes(),
         });
-        #[cfg(debug_assertions)]
         let console = &mut self.console;
-        #[cfg(debug_assertions)]
         let mut console_action = None;
         let tutorial_input_allowed = self.focused && !console_open && !self.graphics_menu_open && !recordings_open && !self.game.menu_open();
         let game = &mut self.game;
@@ -3167,6 +3167,8 @@ impl App {
             let ctx = ui.ctx().clone();
             if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
                 hud::reset_tutorial_skip_hold(&ctx);
+                // Keep bounded chat receive draining while the pause/menu UI is open.
+                console.receive(game);
                 #[cfg(debug_assertions)]
                 { menu.playtime = game.playtime.elapsed(Instant::now()); }
                 menu_action = menu.draw(ui);
@@ -3190,8 +3192,7 @@ impl App {
             }
             #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
             game.draw_network_names(ui, &camera);
-            #[cfg(debug_assertions)]
-            { console_action = console.draw(&ctx, game); }
+            console_action = console.draw(&ctx, game);
             worldgen.draw(&ctx);
             #[cfg(any(debug_assertions, test))]
             { recording_action = recordings.draw(&ctx, live_recording.as_ref()); }
@@ -3336,7 +3337,6 @@ impl App {
             self.recordings.open = true;
             self.recordings.refresh();
         }
-        #[cfg(debug_assertions)]
         if console_open && !self.console.open && console_action.is_none() {
             self.set_grab(self.focused && !self.game.menu_open());
         }
@@ -3471,11 +3471,13 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        #[cfg(debug_assertions)]
         if let WindowEvent::KeyboardInput { event: key, is_synthetic, .. } = &event {
             if key.physical_key == PhysicalKey::Code(KeyCode::Enter) {
-                let can_open = self.focused && self.grabbed && !self.replaying()
-                    && !self.game.menu_open() && !self.graphics_menu_open && !self.recordings.open
+                // Release builds have chat during multiplayer, but no debug-only
+                // command console in ordinary single-player games.
+                let can_open = chat_available(self.game.is_multiplayer(), cfg!(debug_assertions))
+                    && self.focused && self.grabbed && !self.replaying()
+                    && !self.game.menu_open() && !self.graphics_menu_open && !self.recordings_open()
                     && !self.worldgen.open && !self.main_menu.as_ref().is_some_and(|menu| menu.active);
                 match chat_enter_route(self.console.open, can_open, key.state == ElementState::Pressed, key.repeat, *is_synthetic) {
                     ChatEnter::Open => {
@@ -3549,17 +3551,16 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                #[cfg(debug_assertions)]
+                if event.state == ElementState::Pressed && !event.repeat && !is_synthetic
+                    && self.console.open && code == KeyCode::Escape
                 {
-                    if event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
-                        if self.console.open && code == KeyCode::Escape {
-                            self.console.cancel();
-                            self.set_grab(self.focused && !self.game.menu_open());
-                            return;
-                        }
-                    }
-                    if self.console.open { return; }
+                    self.console.cancel();
+                    self.set_grab(self.focused && !self.game.menu_open());
+                    return;
                 }
+                // While typing, no gameplay hotkeys (including debug hotkeys)
+                // may consume chat text. Egui already received the input event.
+                if self.console.open { return; }
                 if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
                     self.on_key_pressed(code);
                     #[cfg(debug_assertions)]
@@ -3813,6 +3814,14 @@ mod input_tests {
 #[cfg(test)]
 mod chat_input_tests {
     use super::*;
+    #[test]
+    fn release_chat_is_available_only_in_multiplayer() {
+        assert!(chat_available(true, false));
+        assert!(!chat_available(false, false));
+        assert!(chat_available(false, true));
+        assert!(chat_available(true, true));
+    }
+
     #[test]
     fn opening_enter_is_suppressed_and_subsequent_submit_is_forwarded_once() {
         assert_eq!(chat_enter_route(false, true, true, false, false), ChatEnter::Open);

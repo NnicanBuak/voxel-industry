@@ -70,6 +70,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/main_menu.rs`
 - `crates/vi_game/src/meteors.rs`
 - `crates/vi_game/src/moon_step.rs`
+- `crates/vi_game/src/peer_pose.rs`
 - `crates/vi_game/src/perf_rows.rs`
 - `crates/vi_game/src/perf_view.rs`
 - `crates/vi_game/src/player_model.rs`

@@ -25,7 +25,8 @@
         "evidence": [
           "Live frame reports previously compared the time since the preceding swapchain acquisition with CPU work measured on the following frame. Align window interval to its preceding frame; GPU measurements remain asynchronous. Actual user recording and matching hardware required to identify real stutter causes.",
           "Cave geometry probes and six neighbor reads per eligible mined voxel are plausible contributors but not measured; no changes to cave/KREEP lighting without a matched replay. F6 report now aligns previous work to the subsequent interval, separates asynchronous simulation/GPU context from attributable CPU timing, reports unattributed time without calling it GPU time. Need user F6 render recording on actual surface path, fixed resolution/preset, adapter and driver.",
-          "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet."
+          "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet.",
+          "Actual vi_game presentation_tests passed. Need F6 recording of actual surface stutters; no real user GPU benchmark performed."
         ]
       },
       {
@@ -632,10 +633,11 @@
         {
           "id": "C2",
           "requirement": "Relevant tutorial skip tests pass.",
-          "status": "pending",
+          "status": "passed",
           "evidence": [
             "Added focused tests for Enter, Backspace hold/release, visible prompt, unavailable/hidden control. Native UI interaction not yet verified.",
-            "All five exact tutorial_skip_tests passed in a standalone harness using egui 0.36.2 and a minimal tutorial Step enum. Whole vi_game test source typechecked. No live UI or gameplay assertion claimed."
+            "All five exact tutorial_skip_tests passed in a standalone harness using egui 0.36.2 and a minimal tutorial Step enum. Whole vi_game test source typechecked. No live UI or gameplay assertion claimed.",
+            "Actual vi_game binary test suite: five tutorial_skip_tests passed. Full live gameplay input still pending."
           ]
         }
       ],
@@ -761,6 +763,60 @@
           "status": "pending",
           "evidence": [
             "YAML parsed with BaseLoader and guard shell tested against simulated valid, duplicated and mismatched versions/SHA. No remote run due budget."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MULTIPLAYER-PREDICTION-CHAT-LOBBY",
+      "goal": "Complete the unfinished multiplayer prediction/debug puppet, release player chat and lobby world picker from the user's latest Codex session.",
+      "scope_change": "User supplied the 'Fix multiplayer prediction and visuals' session screenshot on 2026-12-18 and requested completion of its unfinished work.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Native Windows EOS SDK C build and real two-client RTT/animation/chat test pending. No real network or GPU on cloud. Both clients require same protocol build.",
+      "criteria": [
+        {
+          "id": "POSE",
+          "requirement": "Show remote player movement and body animation with bounded interpolation/prediction of network snapshots; keep cosmetics out of deterministic authoritative simulation and reject incompatible network wire format.",
+          "status": "pending",
+          "evidence": [
+            "A 20 Hz render-only visual stream carries full rig pose, held tool and dash lean. Latest-only mailboxes and separate unreliable EOS channel 18 leave reliable gameplay/chat channel 17 independent. Local receive-time interpolation and bounded 100 ms / 2.5 m prediction, stale sequence rejection, teleport discontinuity, validation. GameInput wire version +wire2 rejects older clients with same Cargo version.",
+            "Actual pose tests verified signed animation/tool state round-trip and interpolated animation time, stale sequence, bounded displacement/time, teleports; not native rendering. Animation and visual movement over real network unverified."
+          ]
+        },
+        {
+          "id": "PUPPET",
+          "requirement": "Debug-only multiplayer puppet mirrors local motion and animation through the same visual snapshot path at simulated 90ms RTT, including solo lobby; no fake lockstep actor, no singleplayer use.",
+          "status": "pending",
+          "evidence": [
+            "Debug /puppet toggles a local visual test client only while a real multiplayer GameSession exists (including solo lobby); packets traverse the same encode/decode/PoseTrack path, simulated 45 ms one-way/90 ms RTT, constant offset/no collision; no lockstep actor, no replicated commands.",
+            "Actual unit test confirmed absent before 45 ms, delivered at 45 ms, prediction uses same track and bounded extrapolation; visual-only offset. Real debug lobby startup pending."
+          ]
+        },
+        {
+          "id": "CHAT",
+          "requirement": "Text chat is usable in Windows multiplayer release builds. Authenticated roster nickname precedes each message; bounded validated payload and queues, independent of lockstep. Debug-only commands cannot be invoked in release.",
+          "status": "pending",
+          "evidence": [
+            "Enter route is available in multiplayer release and debug, local slash parser debug only, authenticated EOS identity maps to a sanitized roster nickname, 256-char single-line UTF-8 session-scoped packets, independent bounded channels and rate limiter. Six targeted exact pure Rust tests passed in standalone harness; actual EOS delivery pending."
+          ]
+        },
+        {
+          "id": "WORLDS",
+          "requirement": "Lobby owner selects optional saved world from the same world rows and metadata as singleplayer Main Menu; retain default new standard world, ready/start behavior and client restrictions.",
+          "status": "pending",
+          "evidence": [
+            "Owner sees persistent async catalog, same shared save-card widget and metadata as singleplayer, default standard new world, exact selected local path and disabled invalid saves, refresh and owner restriction. Five UI tests passed in egui 0.36.2 harness with unrelated APIs stubbed."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Compile affected debug and release paths, run protocol/prediction/UI unit tests, verify actual EOS two-player and solo-lobby puppet at 90ms with user hardware.",
+          "status": "pending",
+          "evidence": [
+            "Combined Rust game test sources with Windows MSVC multiplayer gates enabled in a temporary Linux copy typechecked (`cargo check --locked -p vi_game --tests --bin voxel-industry`, no native EOS linkage). Source index/nav validated for new peer_pose.rs. Native C SDK build and actual two-player test still pending.",
+            "Temporary Linux copy with Windows EOS Rust cfg branches enabled passed both debug test-source check and cargo check --release -p vi_game --bin voxel-industry, actual EOS SDK not linked. Actual Linux vi_game binary unit tests passed 17: four peer_pose, five lobby_transfer (including actual GameSession independent chat queue/sender and session validation), three chat input, five menu tests. Linux test-only lobby/eos modules enabled for future CI without linking native SDK; final check passed with only six existing-style warnings."
           ]
         }
       ]

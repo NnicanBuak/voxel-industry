@@ -9,6 +9,7 @@
 #include "eos_p2p.h"
 
 static const uint8_t gameplay_channel = 17;
+static const uint8_t visual_channel = 18;
 
 typedef struct LobbyClient {
     EOS_HPlatform platform;
@@ -633,7 +634,7 @@ const char *vi_eos_set_name(LobbyClient *client, const char *name) {
     return update_attributes(client, NULL, name, name_key);
 }
 
-const char *vi_eos_send(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
+static const char *send_packet(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len, EOS_Bool cosmetic) {
     const char *failure = check_lobby(client, TRUE);
     if (failure != NULL) return failure;
     if (client->connection_request == EOS_INVALID_NOTIFICATIONID) return "EOS P2P is unavailable";
@@ -646,16 +647,26 @@ const char *vi_eos_send(LobbyClient *client, const char *target, const uint8_t *
     options.LocalUserId = client->user;
     options.RemoteUserId = peer;
     options.SocketId = &client->socket;
-    options.Channel = gameplay_channel;
+    options.Channel = cosmetic ? visual_channel : gameplay_channel;
     options.Data = data;
     options.DataLengthBytes = len;
-    options.bAllowDelayedDelivery = EOS_TRUE;
-    options.Reliability = EOS_PR_ReliableOrdered;
+    // Cosmetic snapshots are replaceable; never queue them behind authoritative reliable input.
+    options.bAllowDelayedDelivery = cosmetic ? EOS_FALSE : EOS_TRUE;
+    options.Reliability = cosmetic ? EOS_PR_UnreliableUnordered : EOS_PR_ReliableOrdered;
     EOS_EResult result = EOS_P2P_SendPacket(client->p2p, &options);
     return result == EOS_Success ? NULL : EOS_EResult_ToString(result);
 }
 
-const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
+const char *vi_eos_send(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
+    return send_packet(client, target, data, len, EOS_FALSE);
+}
+
+const char *vi_eos_send_visual(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
+    return send_packet(client, target, data, len, EOS_TRUE);
+}
+
+static const char *receive_packet(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len,
+                                  const uint8_t *requested_channel) {
     *len = 0;
     if (client->timed_out) return "EOS session must be restarted after a timeout";
     EOS_Platform_Tick(client->platform);
@@ -665,7 +676,7 @@ const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, ui
     options.ApiVersion = EOS_P2P_RECEIVEPACKET_API_LATEST;
     options.LocalUserId = client->user;
     options.MaxDataSizeBytes = EOS_P2P_MAX_PACKET_SIZE;
-    options.RequestedChannel = &gameplay_channel;
+    options.RequestedChannel = requested_channel;
     // Discard packets for other sockets and departed peers with bounded work per call.
     for (int i = 0; i < 8; ++i) {
         EOS_ProductUserId peer = NULL;
@@ -677,7 +688,7 @@ const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, ui
                                                  &channel, data, &size);
         if (result == EOS_NotFound) return NULL;
         if (result != EOS_Success) return EOS_EResult_ToString(result);
-        if (channel != gameplay_channel || strcmp(socket.SocketName, client->socket.SocketName) != 0 ||
+        if (channel != *requested_channel || strcmp(socket.SocketName, client->socket.SocketName) != 0 ||
             !is_lobby_peer(client, peer)) {
             continue;
         }
@@ -687,4 +698,12 @@ const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, ui
         return NULL;
     }
     return NULL;
+}
+
+const char *vi_eos_receive(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
+    return receive_packet(client, peer_id, data, len, &gameplay_channel);
+}
+
+const char *vi_eos_receive_visual(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
+    return receive_packet(client, peer_id, data, len, &visual_channel);
 }

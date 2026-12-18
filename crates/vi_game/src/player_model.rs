@@ -290,8 +290,14 @@ impl PlayerModel {
     /// Body standing on the player's feet and facing the rig's torso direction, playing the
     /// rig's clip. Crouching is the crouch clips' job; the body is never squashed.
     pub fn body_instance(&self, player: &Player, world: &VoxelWorld, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
+        self.body_instance_with_up(player,world,pose,player.body_up(world),shadow_only)
+    }
+
+    /// The remote visual stream supplies the already evaluated lean axis, without
+    /// writing any of the player's private physics state.
+    pub(crate) fn body_instance_with_up(&self, player: &Player, world: &VoxelWorld, pose: &BodyPose, body_up: Vec3, shadow_only: bool) -> ModelInstance {
         let (frame, _) = self.body_frame(player, world);
-        let transform = Self::body_transform(&frame, player.body_up(world), pose.torso);
+        let transform = Self::body_transform(&frame, body_up, pose.torso);
         let tweak = self.body_tweak(pose);
         let looping = !pose.clip.is_one_shot();
         ModelInstance {

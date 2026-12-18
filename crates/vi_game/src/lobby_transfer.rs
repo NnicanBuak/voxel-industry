@@ -129,6 +129,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_frame_is_session_bound_single_line_and_bounded_utf8() {
+        let packet = encode_chat(7, "  Привет, Луна!  ").unwrap();
+        assert_eq!(decode_chat(7, &packet), Some("Привет, Луна!"));
+        assert!(decode_chat(8, &packet).is_none());
+        assert!(decode_chat(7, &packet[..CHAT_HEADER]).is_none());
+        assert!(encode_chat(7, "").is_none());
+        assert!(encode_chat(7, "a\nb").is_none());
+        assert!(encode_chat(7, "a\u{202e}b").is_none());
+        assert!(encode_chat(7, &"🚀".repeat(MAX_CHAT_CHARS + 1)).is_none());
+        let maximal = encode_chat(7, &"🚀".repeat(MAX_CHAT_CHARS)).unwrap();
+        assert!(maximal.len() <= MAX_PACKET);
+        let mut malformed = CHAT_PREFIX.to_vec();
+        malformed.extend_from_slice(&7u64.to_le_bytes());
+        malformed.push(0xff);
+        assert!(decode_chat(7, &malformed).is_none());
+    }
+
+    #[test]
+    fn chat_uses_eos_sender_identity_and_has_its_own_queue() {
+        let manifest = Manifest::from_bytes(7, b"world", [0; 32]).unwrap();
+        let snapshot = crate::eos::LobbySnapshot {
+            local_id: "a".into(), owner_id: "a".into(), members: vec!["a".into(), "b".into()],
+            member_names: vec!["Local".into(), "Remote\nPlayer".into()], member_shaders: [2; 4],
+            save_name: None, save_revision: None, ready_ids: Vec::new(),
+        };
+        let (mut session, bridge) = GameSession::new(manifest, &snapshot).unwrap();
+        session.send_chat("hello").unwrap();
+        let wire = bridge.chat_outgoing.try_recv().unwrap();
+        assert_eq!(decode_chat(manifest.id, &wire), Some("hello"));
+        assert!(matches!(bridge.outgoing.try_recv(), Err(TryRecvError::Empty)));
+        bridge.chat_incoming.try_send(("unknown".into(), encode_chat(7, "ignored").unwrap())).unwrap();
+        bridge.chat_incoming.try_send(("b".into(), encode_chat(8, "wrong world").unwrap())).unwrap();
+        bridge.chat_incoming.try_send(("b".into(), encode_chat(7, "Local: forged name").unwrap())).unwrap();
+        assert_eq!(session.drain_chat(), vec![("Local".into(), "hello".into()),
+            ("RemotePlayer".into(), "Local: forged name".into())]);
+        assert!(session.drain_chat().is_empty());
+        for _ in 0..MAX_CHAT_PENDING {
+            bridge.chat_incoming.try_send(("b".into(), encode_chat(7, "spam").unwrap())).unwrap();
+        }
+        assert!(matches!(bridge.chat_incoming.try_send(("b".into(), encode_chat(7, "spam").unwrap())),
+            Err(TrySendError::Full(_))));
+        assert!(session.drain_chat().len() <= CHAT_RATE_BURST as usize);
+    }
+
+    #[test]
+    fn chat_rate_limit_refills_without_affecting_simulation() {
+        let now = Instant::now();
+        let mut rate = ChatRate::new(now);
+        for _ in 0..CHAT_RATE_BURST as usize { assert!(rate.allow(now)); }
+        assert!(!rate.allow(now));
+        assert!(rate.allow(now + Duration::from_millis(250)));
+    }
+
+    #[test]
     fn start_frame_identifies_the_exact_prepared_world() {
         let manifest = Manifest::from_bytes(33, b"world", [5;32]).unwrap();
         assert!(matches!(decode(&manifest.start()), Some(Frame::Start(value)) if value == manifest));
@@ -163,19 +217,82 @@ mod tests {
 // Game transport uses the same authenticated EOS socket, but a separate bounded frame format.
 // The lobby worker owns EOS; the game owns deterministic input collection and simulation.
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use anyhow::{anyhow, ensure, Context, Result};
 use vi_core::determinism::{TickId, SIMULATION_RULES_VERSION};
 use vi_core::lockstep::{Input, Lockstep};
 use glam::Vec3;
 use crate::sim_worker::{SimWorker, StateHashes, TickRequest};
+use crate::peer_pose::{self, PoseTrack, VisualPose};
 #[cfg(any(debug_assertions, test))]
 use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
 const GAME_PREFIX: &[u8; 3] = b"VG2";
+// Text is session-scoped, but never part of deterministic simulation input.
+const CHAT_PREFIX: &[u8; 3] = b"VC1";
+const CHAT_HEADER: usize = 3 + 8;
+const MAX_CHAT_CHARS: usize = 256;
+const MAX_CHAT_BYTES: usize = 1024;
+const MAX_CHAT_PENDING: usize = 64;
+const CHAT_RATE_PER_SECOND: f32 = 4.0;
+const CHAT_RATE_BURST: f32 = 16.0;
+
+fn chat_character(ch: char) -> bool {
+    // No multiline/terminal controls or bidi formatting that can visually
+    // impersonate another sender. Natural RTL text itself remains allowed.
+    !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+}
+
+fn valid_chat_text(text: &str) -> bool {
+    !text.is_empty() && text == text.trim() && text.len() <= MAX_CHAT_BYTES
+        && text.chars().count() <= MAX_CHAT_CHARS && text.chars().all(chat_character)
+}
+
+fn encode_chat(manifest_id: u64, text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if !valid_chat_text(text) { return None; }
+    let mut packet = CHAT_PREFIX.to_vec();
+    packet.extend_from_slice(&manifest_id.to_le_bytes());
+    packet.extend_from_slice(text.as_bytes());
+    Some(packet)
+}
+
+fn decode_chat(manifest_id: u64, packet: &[u8]) -> Option<&str> {
+    if !packet.starts_with(CHAT_PREFIX) || packet.len() <= CHAT_HEADER
+        || packet.len() > CHAT_HEADER + MAX_CHAT_BYTES { return None; }
+    if u64::from_le_bytes(packet[3..CHAT_HEADER].try_into().ok()?) != manifest_id { return None; }
+    let text = std::str::from_utf8(&packet[CHAT_HEADER..]).ok()?;
+    valid_chat_text(text).then_some(text)
+}
+
+fn chat_nickname(name: &str, index: usize) -> String {
+    let cleaned: String = name.chars().filter(|ch| chat_character(*ch)).take(64).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() { format!("Игрок {}", index + 1) } else { cleaned.to_owned() }
+}
+
+struct ChatRate {
+    tokens: f32,
+    updated: Instant,
+}
+impl ChatRate {
+    fn new(now: Instant) -> Self { Self { tokens: CHAT_RATE_BURST, updated: now } }
+    fn allow(&mut self, now: Instant) -> bool {
+        self.tokens = (self.tokens + now.saturating_duration_since(self.updated).as_secs_f32()
+            * CHAT_RATE_PER_SECOND).min(CHAT_RATE_BURST);
+        self.updated = now;
+        if self.tokens < 1.0 { return false; }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire2");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -205,11 +322,20 @@ struct GameInput {
     pose: PeerPose,
 }
 
+// Latest-only, bounded cosmetic mailboxes. The game packet channel stays independent.
+type PoseOutbox = Arc<Mutex<Option<Vec<u8>>>>;
+type PoseInbox = Arc<Mutex<BTreeMap<String, (u64, VisualPose)>>>;
+
 pub(crate) struct SessionBridge {
     pub roster: Vec<String>,
     local_id: String,
     outgoing: Receiver<Vec<u8>>,
     incoming: Sender<(String, Vec<u8>)>,
+    chat_outgoing: Receiver<Vec<u8>>,
+    chat_incoming: SyncSender<(String, Vec<u8>)>,
+    pose_outgoing: PoseOutbox,
+    pose_incoming: PoseInbox,
+    pose_manifest: u64,
 }
 impl SessionBridge {
     pub fn pump(&self, client: &mut crate::eos::LobbyClient) -> Result<()> {
@@ -224,10 +350,49 @@ impl SessionBridge {
                 Err(TryRecvError::Disconnected) => return Err(anyhow!("Game session ended")),
             }
         }
+        // Give gameplay packets priority. Text has its own bounded queue and
+        // does not block the simulation transport when the UI is slow.
+        for _ in 0..8 {
+            match self.chat_outgoing.try_recv() {
+                Ok(packet) => {
+                    for peer in self.roster.iter().filter(|id| *id != &self.local_id) {
+                        if let Err(error) = client.send(peer, &packet) {
+                            log::warn!("Could not send game chat: {error:#}");
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        // Send at most the latest cosmetic snapshot after authoritative packets.
+        let visual = self.pose_outgoing.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(packet) = visual {
+            for peer in self.roster.iter().filter(|id| *id != &self.local_id) {
+                if let Err(error) = client.send_visual(peer, &packet) { log::debug!("Visual pose send failed: {error:#}"); }
+            }
+        }
         for _ in 0..96 {
             let Some((sender, packet)) = client.receive()? else { break };
-            if packet.starts_with(GAME_PREFIX) && self.roster.contains(&sender) && sender != self.local_id {
+            if !self.roster.contains(&sender) || sender == self.local_id { continue; }
+            if packet.starts_with(GAME_PREFIX) {
                 self.incoming.send((sender, packet)).context("Game session ended")?;
+            } else if packet.starts_with(CHAT_PREFIX) && packet.len() <= CHAT_HEADER + MAX_CHAT_BYTES {
+                // A flooded or departed chat receiver must not block gameplay.
+                let _ = self.chat_incoming.try_send((sender, packet));
+            }
+        }
+        // Drain the separate unreliable visual channel only after reliable packets.
+        for _ in 0..16 {
+            let (sender,packet) = match client.receive_visual() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(error) => { log::debug!("Visual pose receive failed: {error:#}"); break; }
+            };
+            if sender == self.local_id || !self.roster.contains(&sender) { continue; }
+            let Some((sequence,pose)) = peer_pose::decode(self.pose_manifest,&packet) else { continue };
+            let mut inbox = self.pose_incoming.lock().unwrap_or_else(|e| e.into_inner());
+            if inbox.get(&sender).is_none_or(|(old,_)| sequence > *old) {
+                inbox.insert(sender,(sequence,pose));
             }
         }
         Ok(())
@@ -239,11 +404,22 @@ pub(crate) struct GameSession {
     pub local_actor: u32,
     pub poses: BTreeMap<u32, PeerPose>,
     pub names: Vec<String>,
+    visual_poses: BTreeMap<u32, PoseTrack>,
+    pose_outgoing: PoseOutbox,
+    pose_incoming: PoseInbox,
+    pose_sequence: u64,
+    next_pose_at: Instant,
+    #[cfg(any(debug_assertions, test))]
+    puppet: Option<peer_pose::DebugPuppet>,
     roster: Vec<String>,
     manifest_id: u64,
     barrier: Lockstep<Vec<u8>>,
     outgoing: Sender<Vec<u8>>,
     incoming: Receiver<(String, Vec<u8>)>,
+    chat_outgoing: SyncSender<Vec<u8>>,
+    chat_incoming: Receiver<(String, Vec<u8>)>,
+    chat_rates: BTreeMap<u32, ChatRate>,
+    local_chat: VecDeque<(String, String)>,
     partial: BTreeMap<(u64, u32), PendingPacket>,
     queue: VecDeque<(u32, TickRequest)>,
     hash_reply: Option<Receiver<StateHashes>>,
@@ -263,20 +439,122 @@ impl GameSession {
         let barrier = Lockstep::new(0..roster.len() as u32, TickId::ZERO).context("A game requires one to four players")?;
         let (outgoing, bridge_rx) = mpsc::channel();
         let (bridge_tx, incoming) = mpsc::channel();
-        let bridge = SessionBridge { roster: roster.clone(), local_id: snapshot.local_id.clone(), outgoing: bridge_rx, incoming: bridge_tx };
+        let (chat_outgoing, chat_bridge_rx) = mpsc::sync_channel(MAX_CHAT_PENDING);
+        let (chat_bridge_tx, chat_incoming) = mpsc::sync_channel(MAX_CHAT_PENDING);
+        let pose_outgoing = PoseOutbox::default();
+        let pose_incoming = PoseInbox::default();
+        let bridge = SessionBridge {
+            roster: roster.clone(), local_id: snapshot.local_id.clone(), outgoing: bridge_rx, incoming: bridge_tx,
+            chat_outgoing: chat_bridge_rx, chat_incoming: chat_bridge_tx,
+            pose_outgoing: pose_outgoing.clone(), pose_incoming: pose_incoming.clone(), pose_manifest: manifest.id,
+        };
         let names = roster.iter().enumerate().map(|(index, id)| {
-            snapshot.members.iter().position(|member| member == id)
-                .and_then(|i| snapshot.member_names.get(i)).filter(|name| !name.is_empty()).cloned()
-                .unwrap_or_else(|| format!("Игрок {}", index + 1))
+            let name = snapshot.members.iter().position(|member| member == id)
+                .and_then(|i| snapshot.member_names.get(i)).map(String::as_str).unwrap_or_default();
+            chat_nickname(name, index)
         }).collect();
         let session = Self {
             local_actor, poses: BTreeMap::new(), names, roster, manifest_id: manifest.id, barrier,
-            outgoing, incoming, partial: BTreeMap::new(), queue: VecDeque::new(),
+            visual_poses: BTreeMap::new(), pose_outgoing, pose_incoming, pose_sequence: 0, next_pose_at: Instant::now(),
+            #[cfg(any(debug_assertions, test))]
+            puppet: None,
+            outgoing, incoming, chat_outgoing, chat_incoming, chat_rates: BTreeMap::new(), local_chat: VecDeque::new(),
+            partial: BTreeMap::new(), queue: VecDeque::new(),
             hash_reply: None, hash: None, sent: false, round_done: false, wait_since: Instant::now(),
         };
         Ok((session, bridge))
     }
     pub fn player_count(&self) -> usize { self.roster.len() }
+
+    pub fn send_chat(&mut self, text: &str) -> Result<()> {
+        let packet = encode_chat(self.manifest_id, text)
+            .context("Сообщение должно содержать 1–256 символов без управляющих символов")?;
+        let now = Instant::now();
+        ensure!(self.chat_rates.entry(self.local_actor).or_insert_with(|| ChatRate::new(now)).allow(now),
+            "Слишком много сообщений; попробуйте чуть позже");
+        match self.chat_outgoing.try_send(packet) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err(anyhow!("Очередь сообщений заполнена; попробуйте чуть позже")),
+            Err(TrySendError::Disconnected(_)) => return Err(anyhow!("Сетевая сессия завершена")),
+        }
+        let name = self.names[self.local_actor as usize].clone();
+        if self.local_chat.len() == MAX_CHAT_PENDING { self.local_chat.pop_front(); }
+        self.local_chat.push_back((name, text.trim().to_owned()));
+        Ok(())
+    }
+
+    /// The peer identity supplied by EOS, never a field from the packet, selects
+    /// the nickname. Invalid chat packets are ignored rather than ending a match.
+    pub fn drain_chat(&mut self) -> Vec<(String, String)> {
+        let mut lines: Vec<_> = self.local_chat.drain(..).collect();
+        for _ in 0..MAX_CHAT_PENDING {
+            let Ok((peer, packet)) = self.chat_incoming.try_recv() else { break };
+            let Some(actor) = self.roster.iter().position(|id| id == &peer).map(|i| i as u32) else { continue };
+            if actor == self.local_actor { continue; }
+            let Some(text) = decode_chat(self.manifest_id, &packet) else { continue };
+            let now = Instant::now();
+            if !self.chat_rates.entry(actor).or_insert_with(|| ChatRate::new(now)).allow(now) { continue; }
+            lines.push((self.names[actor as usize].clone(), text.to_owned()));
+        }
+        lines
+    }
+
+    /// The frame loop publishes at 20 Hz even while a deterministic round is blocked.
+    /// A stalled bridge retains only the newest cosmetic snapshot instead of a backlog.
+    pub fn publish_visual(&mut self, pose: VisualPose, now: Instant) {
+        if now < self.next_pose_at { return; }
+        self.next_pose_at = now + peer_pose::POSE_INTERVAL;
+        let sequence = self.pose_sequence;
+        self.pose_sequence = self.pose_sequence.saturating_add(1);
+        let Some(packet) = peer_pose::encode(self.manifest_id, sequence, pose) else { return };
+        #[cfg(any(debug_assertions, test))]
+        if let Some(puppet) = &mut self.puppet { puppet.enqueue(now, packet.clone()); }
+        if self.roster.len() > 1 {
+            *self.pose_outgoing.lock().unwrap_or_else(|e| e.into_inner()) = Some(packet);
+        }
+    }
+
+    pub fn poll_visual(&mut self, now: Instant) {
+        let packets = std::mem::take(&mut *self.pose_incoming.lock().unwrap_or_else(|e| e.into_inner()));
+        for (sender, (sequence,pose)) in packets {
+            let Some(actor) = self.roster.iter().position(|id| id == &sender).map(|i| i as u32) else { continue };
+            if actor == self.local_actor { continue; }
+            self.visual_poses.entry(actor).or_default().push(sequence,pose,now);
+        }
+        #[cfg(any(debug_assertions, test))]
+        if let Some(puppet) = &mut self.puppet { puppet.pump(now,self.manifest_id); }
+    }
+
+    /// The same smoothed visual snapshots drive world models and HUD names.
+    pub fn render_peers(&self, now: Instant) -> Vec<(String, VisualPose)> {
+        let mut peers = Vec::new();
+        for (index,name) in self.names.iter().enumerate() {
+            let actor = index as u32;
+            if actor == self.local_actor { continue; }
+            if let Some(state) = self.visual_poses.get(&actor).and_then(|track| track.sample(now)) {
+                peers.push((name.clone(),state.pose));
+            } else if let Some(state) = self.poses.get(&actor) {
+                // Initial pose until the independent visual stream first arrives.
+                peers.push((name.clone(),VisualPose {
+                    feet: state.feet, heading: state.heading, velocity: Vec3::ZERO,
+                    pitch: state.pitch, grounded: state.grounded, body_up: None, body: None, held: None,
+                }));
+            }
+        }
+        #[cfg(any(debug_assertions, test))]
+        if let Some(sample) = self.puppet.as_ref().and_then(|p| p.sample(now)) {
+            peers.push((format!("Манекен · RTT 90 мс · прогноз {} мс",sample.predicted_ms),sample.pose));
+        }
+        peers
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn toggle_puppet(&mut self, offset: Vec3) -> bool {
+        if self.puppet.take().is_some() { return false; }
+        self.puppet = Some(peer_pose::DebugPuppet::new(offset));
+        self.next_pose_at = Instant::now();
+        true
+    }
 
     fn receive(&mut self, peer: String, data: Vec<u8>) -> Result<()> {
         if data.len() < INPUT_HEADER || !data.starts_with(GAME_PREFIX) { return Ok(()); }
@@ -339,7 +617,7 @@ impl GameSession {
                 for (actor, input) in batch {
                     ensure!(input.commands.len() == 1, "Invalid network command batch");
                     let input: GameInput = serde_json::from_slice(&input.commands[0]).context("Invalid network command")?;
-                    ensure!(input.version == env!("CARGO_PKG_VERSION"), "Different game versions");
+                    ensure!(input.version == GAME_WIRE_VERSION, "Different game protocol versions (+wire2 required)");
                     ensure!(input.pose.valid(), "Invalid player pose");
                     let mut request = input.command.to_request();
                     ensure!(request.eye.is_finite() && request.focus.is_finite() && request.look.is_finite(), "Invalid player input");
@@ -349,6 +627,10 @@ impl GameSession {
                     request.ship_fraction = None;
                     request.send_rocket = false;
                     request.grant_progression = false;
+                    // Debug world commands are local test aids, not multiplayer input.
+                    #[cfg(any(debug_assertions, test))]
+                    ensure!(!request.inventory_actions.iter().any(|action| matches!(action, crate::tools::InventoryAction::Debug(_))),
+                        "Debug command is not valid multiplayer input");
                     self.poses.insert(actor, input.pose);
                     self.queue.push_back((actor, request));
                 }
@@ -368,7 +650,7 @@ impl GameSession {
         ensure!(self.can_submit(), "A network round is already pending");
         let round = self.barrier.next_tick();
         let hash = self.hash.unwrap();
-        let bytes = serde_json::to_vec(&GameInput { version: env!("CARGO_PKG_VERSION").into(), command: TickCommand::from_request(request), pose })?;
+        let bytes = serde_json::to_vec(&GameInput { version: GAME_WIRE_VERSION.into(), command: TickCommand::from_request(request), pose })?;
         ensure!((1..=MAX_INPUT).contains(&bytes.len()), "Game input exceeds the protocol limit");
         for (index, chunk) in bytes.chunks(GAME_CHUNK).enumerate() {
             let mut packet = GAME_PREFIX.to_vec();

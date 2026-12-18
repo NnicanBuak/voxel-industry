@@ -30,6 +30,8 @@ pub struct LobbyView {
     pub local_id: String,
     pub owner_id: String,
     pub save_name: Option<String>,
+    /// Confirmed local save path, available to the owner only; names need not be unique.
+    pub selected_save_path: Option<PathBuf>,
     pub save_verified: bool,
     pub members: Vec<LobbyMember>,
 }
@@ -222,6 +224,53 @@ fn playtime_formats_elapsed_hours_and_whole_minutes() {
     assert_eq!(playtime_label(Duration::from_secs(360_000)), "100:00");
 }
 
+/// Shared save card for the single-player browser and the owner’s lobby selector.
+/// Keep metadata, compatibility notices and dimensions identical in both menus.
+fn draw_save_card(ui: &mut egui::Ui, entry: &SaveEntry, selected: bool, enabled: bool) -> bool {
+    let detail = entry.config.as_ref().map(|config| format!(
+        "Seed {} · радиус {:.1} м", config.seed,
+        config.radius_voxels as f32 * vi_core::units::WORLD_VOXEL_SIZE_M,
+    )).unwrap_or_default();
+    let time = entry.header.as_ref().map(|header| {
+        #[cfg(debug_assertions)]
+        let time = playtime_label(std::time::Duration::from_millis(header.playtime_ms.unwrap_or_default()));
+        #[cfg(not(debug_assertions))]
+        let time = format!("{:.0} мин", header.time_s / 60.0);
+        let id = header.save_id.as_str();
+        format!(" · {time} · {}", id.get(..8).unwrap_or(id))
+    }).unwrap_or_default();
+    let label = format!(
+        "{}\n{detail}{time} · версия {} · генерация {}{}",
+        entry.name,
+        vi_core::version::version_label(entry.game_version()),
+        vi_core::version::version_label(entry.generation_version().as_deref()),
+        if entry.legacy { " · прежний формат" } else { "" },
+    );
+    let block = entry.version_block();
+    let mut text = egui::RichText::new(label);
+    if block.is_some() {
+        text = text.color(egui::Color32::GRAY);
+    }
+    let clicked = ui.add_enabled_ui(enabled, |ui| {
+        ui.add_sized(
+            [ui.available_width().min(760.0), 62.0],
+            egui::Button::new(text).selected(selected),
+        ).clicked()
+    }).inner;
+    if let Some(reason) = &block {
+        ui.colored_label(egui::Color32::GRAY, format!("Недоступно: {reason}"));
+    }
+    if let Some(error) = &entry.error {
+        ui.colored_label(egui::Color32::LIGHT_RED, error);
+    }
+    ui.add_space(6.0);
+    clicked
+}
+
+fn lobby_save_compatible(entry: &SaveEntry) -> bool {
+    entry.error.is_none() && entry.version_block().is_none()
+}
+
 pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
@@ -243,7 +292,8 @@ pub struct MainMenu {
     join_code: Option<String>,
     nickname: String,
     lobby: Option<LobbyView>,
-    selecting_lobby_save: bool,
+    lobby_entries: Vec<SaveEntry>,
+    lobby_catalog_requested: bool,
     lobby_save_catalog: Option<std::sync::mpsc::Receiver<anyhow::Result<Vec<SaveEntry>>>>,
 }
 impl MainMenu {
@@ -277,7 +327,8 @@ impl MainMenu {
             join_code: None,
             nickname,
             lobby: None,
-            selecting_lobby_save: false,
+            lobby_entries: Vec::new(),
+            lobby_catalog_requested: false,
             lobby_save_catalog: None,
         }
     }
@@ -308,10 +359,6 @@ impl MainMenu {
             return None;
         }
         if self.screen == Screen::Multiplayer && self.lobby.is_some() {
-            if self.selecting_lobby_save {
-                self.selecting_lobby_save = false;
-                return None;
-            }
             return Some(Action::LeaveLobby);
         }
         if self.screen != Screen::Main {
@@ -341,14 +388,64 @@ impl MainMenu {
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
     pub fn update_lobby(&mut self, lobby: Option<LobbyView>) {
-        if lobby.as_ref().is_none_or(|view| view.local_id != view.owner_id) {
-            self.selecting_lobby_save = false;
+        let same_owner_lobby = self.lobby.as_ref().zip(lobby.as_ref()).is_some_and(|(previous, next)| {
+            previous.code == next.code && previous.local_id == next.local_id
+                && previous.owner_id == next.owner_id && next.local_id == next.owner_id
+        });
+        if !same_owner_lobby {
+            self.lobby_entries.clear();
+            self.lobby_catalog_requested = false;
             self.lobby_save_catalog = None;
         }
         self.lobby = lobby;
     }
 
+    fn request_lobby_catalog(&mut self, ctx: &egui::Context) {
+        if self.lobby_save_catalog.is_some() {
+            return;
+        }
+        self.lobby_catalog_requested = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = self.root.clone();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new().name("lobby-save-catalog".into()).spawn(move || {
+            let _ = tx.send(save::list_saves(&root));
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.lobby_save_catalog = Some(rx),
+            Err(error) => self.error = Some(format!("Не удалось открыть список сохранений: {error}")),
+        }
+    }
+
+    fn poll_lobby_catalog(&mut self, ctx: &egui::Context) {
+        if !self.lobby.as_ref().is_some_and(|lobby| lobby.local_id == lobby.owner_id) {
+            return;
+        }
+        if !self.lobby_catalog_requested {
+            self.request_lobby_catalog(ctx);
+        }
+        if let Some(catalog) = &self.lobby_save_catalog {
+            use std::sync::mpsc::TryRecvError;
+            match catalog.try_recv() {
+                Ok(Ok(entries)) => {
+                    self.lobby_entries = entries;
+                    self.lobby_save_catalog = None;
+                }
+                Ok(Err(error)) => {
+                    self.error = Some(format!("Не удалось прочитать сохранения: {error:#}"));
+                    self.lobby_save_catalog = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("Чтение списка сохранений прервано.".into());
+                    self.lobby_save_catalog = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn draw_multiplayer(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        self.poll_lobby_catalog(ui.ctx());
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 10.0);
             let wide_button = |ui: &mut egui::Ui, label: &str| {
@@ -412,6 +509,55 @@ impl MainMenu {
             let is_owner = lobby.local_id == lobby.owner_id;
             let has_save = lobby.save_name.is_some();
             ui.label(lobby.save_name.as_deref().unwrap_or("Новый стандартный мир"));
+            // The owner always sees the same save cards as in the single-player browser.
+            // Keep the new standard world selected by default; choosing a save is optional.
+            let mut refresh_catalog = false;
+            if is_owner {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Сохранения (необязательно)");
+                    refresh_catalog = ui.add_enabled(
+                        self.lobby_save_catalog.is_none() && !self.lobby_selection_pending,
+                        egui::Button::new("Обновить список"),
+                    ).clicked();
+                });
+                let can_select = !self.lobby_selection_pending;
+                if ui.add_enabled(
+                    can_select,
+                    egui::Button::new("Создать новый стандартный мир")
+                        .selected(!has_save)
+                        .min_size(egui::vec2(ui.available_width(), 38.0)),
+                ).clicked() && has_save {
+                    return Some(Action::SelectLobbyNewWorld);
+                }
+
+                if self.lobby_save_catalog.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Читаем список сохранений…");
+                    });
+                } else if self.lobby_entries.is_empty() {
+                    ui.label("Сохранений пока нет. Можно создать новую Луну.");
+                } else {
+                    let chosen = egui::ScrollArea::vertical()
+                        .id_salt("lobby-world-list")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for entry in &self.lobby_entries {
+                                let selected = lobby.selected_save_path.as_ref() == Some(&entry.path);
+                                if draw_save_card(ui, entry, selected, can_select && lobby_save_compatible(entry))
+                                    && !selected {
+                                    return Some(entry.clone());
+                                }
+                            }
+                            None
+                        }).inner;
+                    if let Some(entry) = chosen {
+                        return Some(Action::SelectLobbySave(entry));
+                    }
+                }
+            }
+
             let ready_count = lobby.members.iter().filter(|member| member.ready).count();
             let member_count = lobby.members.len();
             if self.lobby_selection_pending {
@@ -442,7 +588,7 @@ impl MainMenu {
             }
             if is_owner && !shaders_ready { ui.label("Ожидаем готовности шейдеров всех игроков."); }
 
-            // Render the roster before refreshing the catalog so the lobby borrow ends here.
+            // Keep the roster and readiness controls available below the bounded save list.
             ui.add_space(8.0);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -479,89 +625,8 @@ impl MainMenu {
                     return action;
                 }
             }
-            if is_owner {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.heading("Сохранения (необязательно)");
-                if ui.add_enabled(
-                    !self.lobby_selection_pending,
-                    egui::Button::new("Создать новый стандартный мир")
-                        .min_size(egui::vec2(ui.available_width(), 38.0)),
-                ).clicked() {
-                    self.selecting_lobby_save = false;
-                    return Some(Action::SelectLobbyNewWorld);
-                }
-                if ui.add_enabled(
-                    !self.lobby_selection_pending,
-                    egui::Button::new(if self.selecting_lobby_save {
-                        "Скрыть список сохранений"
-                    } else {
-                        "Выбрать существующее сохранение"
-                    }).min_size(egui::vec2(ui.available_width(), 38.0)),
-                ).clicked() {
-                    if self.selecting_lobby_save {
-                        self.selecting_lobby_save = false;
-                    } else {
-                        self.selecting_lobby_save = true;
-                        if self.lobby_save_catalog.is_none() {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let root = self.root.clone();
-                            let ctx = ui.ctx().clone();
-                            self.error = None;
-                            match std::thread::Builder::new().name("lobby-save-catalog".into()).spawn(move || {
-                                let _ = tx.send(save::list_saves(&root));
-                                ctx.request_repaint();
-                            }) {
-                                Ok(_) => self.lobby_save_catalog = Some(rx),
-                                Err(error) => {
-                                    self.selecting_lobby_save = false;
-                                    self.error = Some(format!("Не удалось открыть список сохранений: {error}"));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(catalog) = &self.lobby_save_catalog {
-                    use std::sync::mpsc::TryRecvError;
-                    match catalog.try_recv() {
-                        Ok(Ok(entries)) => {
-                            self.entries = entries;
-                            self.selected = None;
-                            self.lobby_save_catalog = None;
-                        }
-                        Ok(Err(error)) => {
-                            self.error = Some(format!("Не удалось прочитать сохранения: {error:#}"));
-                            self.selecting_lobby_save = false;
-                            self.lobby_save_catalog = None;
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            self.error = Some("Чтение списка сохранений прервано.".into());
-                            self.selecting_lobby_save = false;
-                            self.lobby_save_catalog = None;
-                        }
-                        Err(TryRecvError::Empty) => {}
-                    }
-                }
-                if self.selecting_lobby_save && self.lobby_save_catalog.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Читаем список сохранений…");
-                    });
-                }
-                if self.selecting_lobby_save && self.lobby_save_catalog.is_none() {
-                    let mut available = self.entries.iter()
-                        .filter(|entry| entry.error.is_none() && entry.version_block().is_none())
-                        .peekable();
-                    if available.peek().is_none() {
-                        ui.label("Нет совместимых сохранений.");
-                    }
-                    for entry in available {
-                        if wide_button(ui, &entry.name) {
-                            self.selecting_lobby_save = false;
-                            return Some(Action::SelectLobbySave(entry.clone()));
-                        }
-                    }
-                }
+            if refresh_catalog {
+                self.request_lobby_catalog(ui.ctx());
             }
             ui.add_space(12.0);
             wide_button(ui, "Покинуть лобби").then_some(Action::LeaveLobby)
@@ -686,64 +751,9 @@ impl MainMenu {
                                     .max_height((viewport.height() - 400.0).clamp(40.0, 640.0))
                                     .show(ui, |ui| {
                                         for (i, entry) in self.entries.iter().enumerate() {
-                                            let detail = entry
-                                                .config
-                                                .as_ref()
-                                                .map(|c| {
-                                                    format!(
-                                                        "Seed {} · радиус {:.1} м",
-                                                        c.seed,
-                                                        c.radius_voxels as f32
-                                                            * vi_core::units::WORLD_VOXEL_SIZE_M
-                                                    )
-                                                })
-                                                .unwrap_or_default();
-                                            let time = entry
-                                                .header
-                                                .as_ref()
-                                                .map(|h| {
-                                                    #[cfg(debug_assertions)]
-                                                    let time = playtime_label(std::time::Duration::from_millis(
-                                                        h.playtime_ms.unwrap_or_default(),
-                                                    ));
-                                                    #[cfg(not(debug_assertions))]
-                                                    let time = format!("{:.0} мин", h.time_s / 60.0);
-                                                    format!(" · {time} · {}", &h.save_id.as_str()[..8])
-                                                })
-                                                .unwrap_or_default();
-                                            let label = format!(
-                                                "{}\n{detail}{time} · версия {} · генерация {}{}",
-                                                entry.name,
-                                                vi_core::version::version_label(entry.game_version()),
-                                                vi_core::version::version_label(entry.generation_version().as_deref()),
-                                                if entry.legacy {
-                                                    " · прежний формат"
-                                                } else {
-                                                    ""
-                                                }
-                                            );
-                                            let block = entry.version_block();
-                                            let mut text = egui::RichText::new(label);
-                                            if block.is_some() {
-                                                text = text.color(egui::Color32::GRAY);
-                                            }
-                                            if ui
-                                                .add_sized(
-                                                    [ui.available_width().min(760.0), 62.0],
-                                                    egui::Button::new(text)
-                                                        .selected(self.selected == Some(i)),
-                                                )
-                                                .clicked()
-                                            {
+                                            if draw_save_card(ui, entry, self.selected == Some(i), true) {
                                                 self.selected = Some(i);
                                             }
-                                            if let Some(reason) = &block {
-                                                ui.colored_label(egui::Color32::GRAY, format!("Недоступно: {reason}"));
-                                            }
-                                            if let Some(error) = &entry.error {
-                                                ui.colored_label(egui::Color32::LIGHT_RED, error);
-                                            }
-                                            ui.add_space(6.0);
                                         }
                                     });
                                 ui.add_space(10.0);
@@ -1035,11 +1045,13 @@ mod tests {
     fn lobby_without_save_offers_default_world_and_ready() {
         let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
         menu.screen = Screen::Multiplayer;
+        menu.lobby_catalog_requested = true; // avoid asynchronous filesystem work in this UI test
         menu.lobby = Some(LobbyView {
             code: "ABC123".into(),
             local_id: "owner".into(),
             owner_id: "owner".into(),
             save_name: None,
+            selected_save_path: None,
             save_verified: false,
             members: vec![LobbyMember { id: "owner".into(), name: "Игрок 1".into(), ready: false, shaders: LobbyShaders::Unknown }],
         });
@@ -1058,8 +1070,8 @@ mod tests {
         assert!(texts.contains(&"Новый стандартный мир"), "{texts:?}");
         assert!(texts.contains(&"Создать новый стандартный мир"), "{texts:?}");
         assert!(texts.contains(&"Готов"), "{texts:?}");
-        assert!(texts.contains(&"Выбрать существующее сохранение"), "{texts:?}");
-        assert!(!texts.contains(&"Нет совместимых сохранений."));
+        assert!(texts.contains(&"Сохранения (необязательно)"), "{texts:?}");
+        assert!(texts.contains(&"Сохранений пока нет. Можно создать новую Луну."), "{texts:?}");
     }
 
     #[test]
@@ -1068,7 +1080,7 @@ mod tests {
         menu.screen = Screen::Multiplayer;
         menu.lobby = Some(LobbyView {
             code: "ABC123".into(), local_id: "guest".into(), owner_id: "owner".into(),
-            save_name: Some("Луна".into()), save_verified: false,
+            save_name: Some("Луна".into()), selected_save_path: None, save_verified: false,
             members: vec![
                 LobbyMember { id: "owner".into(), name: "Хозяин".into(), ready: true, shaders: LobbyShaders::Ready },
                 LobbyMember { id: "guest".into(), name: "Гость".into(), ready: false, shaders: LobbyShaders::Preparing },
@@ -1087,9 +1099,69 @@ mod tests {
         }).collect();
         assert!(texts.contains(&"Когда все будут готовы, загрузим выбранное сохранение."));
         assert!(!texts.contains(&"Исключить"));
+        assert!(!texts.contains(&"Сохранения (необязательно)"));
+        assert!(!texts.contains(&"Обновить список"));
         assert!(texts.contains(&"Ожидаем запуска создателем"));
         assert!(texts.contains(&"Компиляция шейдеров…"));
         assert!(texts.contains(&"Готов"));
+    }
+
+    #[test]
+    fn lobby_owner_draws_the_same_save_card_as_single_player() {
+        let config = WorldConfig::default();
+        let mut menu = MainMenu::new(std::env::temp_dir(), config.clone());
+        let header = serde_json::from_str(r#"{
+            "version":6,"seed":1,"radius_voxels":64,"voxel_m":0.1,"ticks":0,"time_s":7320.0,
+            "save_id":"00000000000000000000000000000000","name":"Луна",
+            "created_unix":0,"updated_unix":0,"playtime_ms":7320000
+        }"#).unwrap();
+        let entry = SaveEntry {
+            path: "moon.sav".into(), name: "Луна".into(), config: Some(config),
+            header: Some(header), error: None, legacy: false,
+        };
+        let invalid = SaveEntry {
+            path: "broken.sav".into(), name: "Повреждённый мир".into(), config: None,
+            header: None, error: Some("Ошибка чтения файла".into()), legacy: false,
+        };
+        assert!(!lobby_save_compatible(&invalid));
+        menu.entries = vec![entry.clone(), invalid.clone()];
+        menu.screen = Screen::Saves;
+
+        let draw_text = |menu: &mut MainMenu| {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+            let mut draw = || ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| { menu.draw(ui); },
+            );
+            draw().textures_delta.clear();
+            draw().shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()), _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let single = draw_text(&mut menu);
+        let card = single.iter().find(|text| text.starts_with("Луна\n")).expect("single-player card").clone();
+        assert!(card.contains("Seed ") && card.contains("радиус") && card.contains("версия") && card.contains("генерация"));
+        assert!(card.contains("00000000"));
+        #[cfg(debug_assertions)]
+        assert!(card.contains("02:02"));
+        #[cfg(not(debug_assertions))]
+        assert!(card.contains("122 мин"));
+
+        menu.screen = Screen::Multiplayer;
+        menu.lobby_catalog_requested = true;
+        menu.lobby_entries = vec![entry.clone(), invalid];
+        menu.lobby = Some(LobbyView {
+            code: "ABC123".into(), local_id: "owner".into(), owner_id: "owner".into(),
+            save_name: Some(entry.name.clone()), selected_save_path: Some(entry.path.clone()),
+            save_verified: false,
+            members: vec![LobbyMember { id: "owner".into(), name: "Хозяин".into(), ready: false, shaders: LobbyShaders::Ready }],
+        });
+        let multiplayer = draw_text(&mut menu);
+        assert!(multiplayer.contains(&card), "{multiplayer:?}");
+        assert!(multiplayer.iter().any(|text| text.contains("Повреждённый мир")), "{multiplayer:?}");
+        assert!(multiplayer.iter().any(|text| text == "Ошибка чтения файла"), "{multiplayer:?}");
+        assert!(multiplayer.iter().any(|text| text == "Создать новый стандартный мир"));
     }
 
     #[test]

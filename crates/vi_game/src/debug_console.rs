@@ -1,15 +1,22 @@
-//! Command entry for gameplay diagnostics in debug builds.
+//! Multiplayer text chat in every build; local diagnostic slash commands in debug builds only.
 use std::collections::VecDeque;
 
+#[cfg(any(debug_assertions, test))]
 use glam::Vec3;
+#[cfg(any(debug_assertions, test))]
 use serde::{Deserialize, Serialize};
+#[cfg(any(debug_assertions, test))]
 use vi_machines::research::ResearchProject;
+#[cfg(any(debug_assertions, test))]
 use vi_machines::{BUILDING_ORDER, MachineKind, MachineSystem, Placement, Reward};
+#[cfg(any(debug_assertions, test))]
 use vi_world::VoxelWorld;
 
 use crate::game::Game;
+#[cfg(any(debug_assertions, test))]
 use crate::tools::InventoryAction;
 
+#[cfg(any(debug_assertions, test))]
 const UPGRADES: [(&str, Reward); 8] = [
     ("shovel", Reward::Shovel),
     ("pickaxe", Reward::Pickaxe),
@@ -20,6 +27,7 @@ const UPGRADES: [(&str, Reward); 8] = [
     ("jetpack", Reward::Jetpack),
     ("light_cube", Reward::LightCube),
 ];
+#[cfg(any(debug_assertions, test))]
 const BUILDINGS: [(&str, MachineKind); 9] = [
     ("platform", MachineKind::Platform),
     ("drill", MachineKind::Drill),
@@ -31,6 +39,7 @@ const BUILDINGS: [(&str, MachineKind); 9] = [
     ("crusher", MachineKind::Crusher),
     ("collector", MachineKind::Collector),
 ];
+#[cfg(any(debug_assertions, test))]
 const DRONE: [(&str, ResearchProject); 4] = [
     ("drone", ResearchProject::Drone),
     ("drone_suction", ResearchProject::DroneSuction),
@@ -38,6 +47,7 @@ const DRONE: [(&str, ResearchProject); 4] = [
     ("drone_drill", ResearchProject::DroneDrill),
 ];
 
+#[cfg(any(debug_assertions, test))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum WorldCommand {
     Upgrade(Option<Reward>),
@@ -46,6 +56,7 @@ pub(crate) enum WorldCommand {
     SpawnLight(Vec3),
 }
 
+#[cfg(any(debug_assertions, test))]
 impl WorldCommand {
     pub(crate) fn apply(self, machines: &mut MachineSystem, world: &mut VoxelWorld) -> String {
         if let Self::Spawn(kind, origin) = self {
@@ -113,6 +124,7 @@ impl WorldCommand {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 fn spawn_rotation(up: Vec3) -> glam::Quat {
     let forward = if up.dot(Vec3::Z).abs() > 0.99 { Vec3::X } else { Vec3::Z };
     vi_machines::basis_rotation(up, forward)
@@ -130,7 +142,26 @@ pub(crate) struct Console {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LocalCommand {
+    #[cfg(any(debug_assertions, test))]
     Recordings,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChatInput<'a> {
+    Empty,
+    Text(&'a str),
+    Command(&'a str),
+    CommandsUnavailable,
+}
+
+/// Only an explicit slash starts a command; text that happens to say "help"
+/// is an ordinary chat message. Received network text never goes through this.
+fn classify_input(input: &str, debug_build: bool) -> ChatInput<'_> {
+    let input = input.trim();
+    if input.is_empty() { ChatInput::Empty }
+    else if input.starts_with('/') {
+        if debug_build { ChatInput::Command(input) } else { ChatInput::CommandsUnavailable }
+    } else { ChatInput::Text(input) }
 }
 
 impl Console {
@@ -141,9 +172,29 @@ impl Console {
         self.history_index = None;
     }
 
-    pub fn draw(&mut self, ctx: &egui::Context, game: &mut Game) -> Option<LocalCommand> {
+    /// New multiplayer sessions must not mix unrelated chat histories.
+    pub fn reset_session(&mut self) {
+        self.cancel();
+        self.history.clear();
+        self.output.clear();
+    }
+
+    pub fn receive(&mut self, game: &mut Game) {
+        for (nickname, message) in game.drain_chat() {
+            // Plain text, with the authenticated nickname already resolved by
+            // the game session. Never interpret received slash commands.
+            self.say(format!("{nickname}: {message}"));
+        }
+        #[cfg(any(debug_assertions, test))]
         for message in game.tools.debug_results.drain(..) {
             self.say(message);
+        }
+    }
+
+    pub fn draw(&mut self, ctx: &egui::Context, game: &mut Game) -> Option<LocalCommand> {
+        self.receive(game);
+        if !self.open && self.output.back().is_none_or(|(_, time)| time.elapsed().as_secs_f32() >= 10.0) {
+            return None;
         }
         let mut next = None;
         let width = (ctx.content_rect().width() - 24.0).max(100.0);
@@ -171,7 +222,7 @@ impl Console {
             }
             return None;
         }
-        egui::Area::new(egui::Id::new("debug_chat_input"))
+        egui::Area::new(egui::Id::new("chat_input"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
             .order(egui::Order::Foreground).movable(false)
             .show(ctx, |ui| {
@@ -207,7 +258,7 @@ impl Console {
                     .desired_width(f32::INFINITY)
                     .background_color(egui::Color32::from_black_alpha(190))
                     .char_limit(256)
-                    .hint_text("/help"),
+                    .hint_text(if cfg!(debug_assertions) { "Сообщение или /help" } else { "Сообщение" }),
             );
             field.request_focus();
             if enter {
@@ -219,11 +270,7 @@ impl Console {
                     self.history.pop_front();
                 }
                 self.history.push_back(input.clone());
-                self.say(format!("> {input}"));
-                match self.run(&input, game) {
-                    Ok(action) => next = action,
-                    Err(message) => self.say(message),
-                }
+                next = self.submit_input(&input, game);
             }
         });
         next
@@ -236,9 +283,42 @@ impl Console {
         self.output.push_back((message.into(), std::time::Instant::now()));
     }
 
-    fn run(&mut self, input: &str, game: &mut Game) -> Result<Option<LocalCommand>, &'static str> {
+    fn submit_input(&mut self, input: &str, game: &mut Game) -> Option<LocalCommand> {
+        match classify_input(input, cfg!(debug_assertions)) {
+            ChatInput::Empty => {}
+            ChatInput::Text(text) => {
+                if let Err(error) = game.send_chat(text) { self.say(error.to_string()); }
+                else { self.receive(game); }
+            }
+            ChatInput::CommandsUnavailable => self.say("Команды доступны только в debug-сборке"),
+            ChatInput::Command(command) => {
+                #[cfg(debug_assertions)]
+                {
+                    self.say(format!("> {command}"));
+                    match self.run_command(command, game) {
+                        Ok(action) => return action,
+                        Err(message) => self.say(message),
+                    }
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    let _ = command;
+                    self.say("Команды доступны только в debug-сборке");
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn run_command(&mut self, input: &str, game: &mut Game) -> Result<Option<LocalCommand>, &'static str> {
         let input = input.trim().trim_start_matches('/').to_ascii_lowercase();
         let args: Vec<_> = input.split_whitespace().collect();
+        // Mutating debug simulation commands are single-player test aids. Sending
+        // their debug-only InventoryAction variant would be invalid for release peers.
+        if game.is_multiplayer() && !matches!(args.first().copied(), Some("help" | "list" | "pos" | "puppet")) {
+            return Err("Эта команда недоступна в сетевой игре");
+        }
         let command = match args.as_slice() {
             ["help"] => {
                 for line in [
@@ -246,6 +326,7 @@ impl Console {
                     "/spawn <building|light_cube> <x> <y> <z>  ·  /pos  ·  /list",
                     "Координаты с ~ задаются относительно игрока",
                     "/fly  ·  /grant all  ·  /launch  ·  /ship  ·  /recordings",
+                    "/puppet — сетевой манекен, RTT 90 мс (debug)",
                 ] {
                     self.say(line);
                 }
@@ -285,6 +366,11 @@ impl Console {
                 game.debug_ship_mass(0.05);
                 return Ok(None);
             }
+            ["puppet"] => {
+                let active = game.toggle_debug_puppet()?;
+                self.say(if active { "Манекен включён: RTT 90 мс (45 мс в одну сторону), только визуальная реплика" } else { "Манекен выключен" });
+                return Ok(None);
+            }
             ["recordings"] => return Ok(Some(LocalCommand::Recordings)),
             ["upgrade", "all"] => WorldCommand::Upgrade(None),
             ["upgrade", id] => WorldCommand::Upgrade(Some(
@@ -311,6 +397,7 @@ impl Console {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 fn lookup<T: Copy>(items: &[(&str, T)], name: &str) -> Option<T> {
     items
         .iter()
@@ -318,6 +405,7 @@ fn lookup<T: Copy>(items: &[(&str, T)], name: &str) -> Option<T> {
         .map(|(_, item)| *item)
 }
 
+#[cfg(any(debug_assertions, test))]
 fn names<T>(items: &[(&str, T)]) -> String {
     items
         .iter()
@@ -326,6 +414,7 @@ fn names<T>(items: &[(&str, T)]) -> String {
         .join(", ")
 }
 
+#[cfg(any(debug_assertions, test))]
 fn coordinates_at(values: [&str; 3], base: Vec3) -> Result<Vec3, &'static str> {
     let parse = |value: &str, origin: f32| -> Result<f32, &'static str> {
         let (relative, number) = match value.strip_prefix('~') {
@@ -356,6 +445,18 @@ fn coordinates([x, y, z]: [&str; 3]) -> Result<Vec3, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_is_chat_and_slash_commands_require_debug_build() {
+        for debug in [false, true] {
+            assert_eq!(classify_input("  Hello   world!  ", debug), ChatInput::Text("Hello   world!"));
+            assert_eq!(classify_input("help", debug), ChatInput::Text("help"));
+            assert_eq!(classify_input("  ", debug), ChatInput::Empty);
+        }
+        assert_eq!(classify_input("/help", false), ChatInput::CommandsUnavailable);
+        assert_eq!(classify_input("/UPGRADE all", false), ChatInput::CommandsUnavailable);
+        assert_eq!(classify_input(" /help ", true), ChatInput::Command("/help"));
+    }
 
     #[test]
     fn placement_rotation_is_finite_at_poles() {

@@ -1,8 +1,12 @@
 //! Voxel Industry: destructible voxel moon with granular simulation and mining machines.
 
 mod app;
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")), allow(dead_code))]
 mod lobby_transfer;
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")), allow(dead_code))]
+mod peer_pose;
 #[cfg(all(not(any(debug_assertions, test)), target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
 #[path = "recording/format.rs"]
 mod network_tick;
@@ -23,10 +27,10 @@ mod background;
 mod bench_report;
 mod build;
 mod build_pose;
-#[cfg(any(debug_assertions, test))]
 mod debug_console;
 mod diagnostics;
-#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")))]
+#[cfg_attr(not(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")), allow(dead_code))]
 mod eos;
 mod drone;
 mod exposure;

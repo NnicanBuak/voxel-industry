@@ -266,7 +266,7 @@ pub struct ToolPalette {
 }
 
 /// What the right hand holds this frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HeldTool {
     pub tool: Tool,
     /// Backpack fill, 0..1, shown on the vacuum's window.
@@ -286,7 +286,7 @@ pub struct HeldTool {
 }
 
 /// Where the working hand goes during a swing, relative to its resting place.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SwingPose {
     /// Wrist offset along the body's up axis, metres.
     pub lift: f32,
