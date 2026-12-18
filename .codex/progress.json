@@ -229,31 +229,42 @@
           "id": "R1",
           "requirement": "Single connector per port, underside bidirectional cart travel into connectors without loops. Retain cargo, delivery, collisions and deterministic saves.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Historical PR #11 candidate 3a9d691: cargo test --locked -p vi_game -p vi_machines --all-targets passed. rail_tests cover conservation, delivery, opposing traffic, TrackBusy and serialized legacy states. Loaded travelling cart round-trip passed. User accepted the interactive monorail scenario on f8d5de1. Follow-up fixes cover legacy states and HUD."
+          ]
         },
         {
           "id": "R2",
           "requirement": "Show compact material-specific packages on loaded carts and none on empty carts.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Historical PR #11 candidate 3a9d691: rail_cargo_packages_show_loaded_material_only passed on the integration candidate. User accepted the interactive rail build."
+          ]
         },
         {
           "id": "R3",
           "requirement": "Aim and rotate at the current cursor target, keep the first endpoint fixed, snap predictable straight and 90 degree sections.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Historical PR #11 candidate 3a9d691: Fixed support corner, pivot, auto heading and rail placement tests passed in vi_game. User approved the interactive build."
+          ]
         },
         {
           "id": "R4",
           "requirement": "Tint invalid rail and building geometry orange/red. Remove invalid guide arrows, lines and enclosing boxes.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Historical PR #11 candidate 3a9d691: Invalid drill and invalid route tinted preview tests passed in vi_game. User approved the rail build. No separate pixel comparison."
+          ]
         },
         {
           "id": "R5",
           "requirement": "Verify integrated debug build, affected tests, replay compatibility and index. Record visual verification limits.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Historical PR #11 candidate 3a9d691: cargo build --locked -p vi_game --bin voxel-industry passed. cargo test --locked -p vi_game -p vi_machines --all-targets passed 568, ignored 9, including 13 v7 replay totals. python scripts/generate_code_map.py --check and 29 Python tests passed.",
+            "At dbc0ca2, 12/19 PR blobs match current main and all six diverged source files three-way merge cleanly to the exact current main bytes. Only the progress ledger conflicted. Preserve current ongoing tasks, source tree, and v7 replay baseline; no source changes needed to integrate PR ancestry. Fresh rail tests and independent corner review underway."
+          ]
         }
       ]
     },
