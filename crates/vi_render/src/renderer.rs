@@ -6545,6 +6545,12 @@ mod tests {
         let target = texture.create_view(&Default::default());
         let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, texture.format(), &world, gpu.pipeline_cache.clone());
         renderer.progressive = 1;
+        renderer.render_mode = crate::rt::RenderMode::Standard;
+        renderer.render_scale = 1.0;
+        renderer.exact_voxels = false;
+        renderer.flat_shading = false;
+        renderer.gi = false;
+        renderer.taa = false;
         renderer.dust = false;
         renderer.normals.set_settings(crate::voxel_normals::NormalSettings { strength: 1.0, filter_radius: 1, interpolation: true });
         renderer.set_profiling(true);
@@ -6573,27 +6579,43 @@ mod tests {
             renderer.sync(&gpu.device, &gpu.queue, &mut world);
             let (mut gpu_ms, mut frame_ms): (Vec<_>, Vec<_>) =
                 (0..80).map(|_| draw(&mut renderer, &camera)).skip(16).unzip();
-            assert_eq!(renderer.opaque_particles(), 576);
+            assert_eq!(renderer.opaque_particles(), 576, "matched submitted particle count");
+            assert!(gpu_ms.iter().chain(&frame_ms).all(|t| t.is_finite() && *t > 0.0),
+                "benchmark needs valid nonzero native GPU timestamps");
             gpu_ms.sort_by(f32::total_cmp);
             frame_ms.sort_by(f32::total_cmp);
-            println!("576 visible grains, 960x540, source_normal={has_normal}, GPU particle p50 {:.3} ms p95 {:.3} ms, GPU frame p50 {:.3} ms p95 {:.3} ms",
-                gpu_ms[32], gpu_ms[60], frame_ms[32], frame_ms[60]);
+            println!("576 submitted grains, frozen world, 960x540, source_normal={has_normal}, GPU particle p50 {:.3} ms p95 {:.3} ms, GPU frame p50 {:.3} ms p95 {:.3} ms",
+                (gpu_ms[31] + gpu_ms[32]) * 0.5, gpu_ms[60], (frame_ms[31] + frame_ms[32]) * 0.5, frame_ms[60]);
         }
 
         renderer.normals_debug = true;
         renderer.wait_for_active_pipelines(&gpu.device);
         let mut sample = particle(Vec3::new(-1.0, -0.5, 6.0), Vec3::X);
-        for height in [0.0, 5.0] {
+        // Full source normals are constant across camera moves. Test both signed directions,
+        // zero/partial strength and the independent flat shading diagnostic.
+        let srgb = |x: f32| ((if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }) * 255.0).round() as u8;
+        for (height, source, strength, flat, expected) in [
+            (0.0, Vec3::X, 1.0, false, Vec3::X),
+            (5.0, Vec3::NEG_X, 1.0, false, Vec3::NEG_X),
+            (5.0, Vec3::X, 0.0, false, Vec3::NEG_Z),
+            (5.0, Vec3::X, 0.5, false, (Vec3::X + Vec3::NEG_Z).normalize()),
+            (5.0, Vec3::X, 1.0, true, Vec3::NEG_Z),
+        ] {
             sample.from.y = eye.y - 0.5 + height;
             sample.to.y = sample.from.y;
+            sample.source_normal = source;
             camera.position = eye + Vec3::Y * height;
+            renderer.flat_shading = flat;
+            renderer.normals.set_settings(crate::voxel_normals::NormalSettings { strength, filter_radius: 1, interpolation: true });
             world.set_flights(vec![sample]);
             renderer.sync(&gpu.device, &gpu.queue, &mut world);
             draw(&mut renderer, &camera);
             let rgba = crate::read_texture_rgba8(&gpu, &texture).unwrap();
             let center = ((size.1 / 2 * size.0 + size.0 / 2) * 4) as usize;
-            let [r, g, b, _] = rgba[center..center + 4].try_into().unwrap();
-            assert!(r > 250 && (180..=195).contains(&g) && (180..=195).contains(&b), "launch normal at height {height}: {r}, {g}, {b}");
+            let actual: [u8; 3] = rgba[center..center + 3].try_into().unwrap();
+            let expected = (expected * 0.5 + Vec3::splat(0.5)).to_array().map(srgb);
+            assert!(actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 6),
+                "launch normal at height {height}, source {source}, strength {strength}, flat {flat}: {actual:?} != {expected:?}");
         }
     }
     #[test]

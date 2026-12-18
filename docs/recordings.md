@@ -180,3 +180,7 @@ foreach ($p in "walk","turns","orbit","flyover") {
 ```powershell
 cargo test -q -p vi_game recording
 ```
+
+### Window frame attribution
+
+Live F6 and window replay reports align the interval between consecutive swapchain acquisitions with the CPU work of the preceding rendered frame, excluding unpaired boundary intervals. `frame.unattributed_ms` is the remaining interval after measured CPU stages; it includes waiting and uninstrumented work and must not be interpreted as measured GPU time. GPU timestamps and finished worker ticks are asynchronous; their correlations are diagnostic hints, not components of a particular frame interval. Offscreen replay reports keep their direct per-frame timings. For a surface stutter, record a stationary segment followed by walking through the affected area without changing graphics settings; keep the recording, GPU/driver, resolution, and preset for a matched replay.

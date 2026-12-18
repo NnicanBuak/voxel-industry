@@ -13,25 +13,36 @@
         "id": "PARTICLE-NORMAL",
         "requirement": "Preserve source normals on flying fragments, verify orientation and compare matched particle workload timings.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "55e7708 carries source normals from intact voxel surfaces and fragment-local rotation into packed GPU flight records. Review corrected flat shading and interpolation of normal strength; fast normal visualization no longer pulls in the full AO/shadow traversal. Benchmark explicitly pins Standard mode, 960x540 native scale, frozen identical 576-submitted-particle workload, validates native GPU timestamps, tests signed source normals and normal strength. Linux exact-text cargo check vi_game and vi_render --tests succeeded with placeholder binary assets; 30 modules/199 SPIR-V stages validated at build time. Native GPU test not run; preserve pending criterion for real matched workload and visual results.",
+          "Actual vi_world crate fracture::tests passed all four (source normal preserved across ticks, adjacent grains sampled intact, mass conservation, bonds). Debug/flat normal render and GPU timings still need hardware."
+        ]
       },
       {
         "id": "SURFACE-STUTTER",
         "requirement": "Identify contributors to ordinary surface play frame spikes with reproducible frame-time evidence.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Live frame reports previously compared the time since the preceding swapchain acquisition with CPU work measured on the following frame. Align window interval to its preceding frame; GPU measurements remain asynchronous. Actual user recording and matching hardware required to identify real stutter causes.",
+          "Cave geometry probes and six neighbor reads per eligible mined voxel are plausible contributors but not measured; no changes to cave/KREEP lighting without a matched replay. F6 report now aligns previous work to the subsequent interval, separates asynchronous simulation/GPU context from attributable CPU timing, reports unattributed time without calling it GPU time. Need user F6 render recording on actual surface path, fixed resolution/preset, adapter and driver.",
+          "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet."
+        ]
       },
       {
         "id": "CAVE",
         "requirement": "Prevent false sky flashes in covered caves during loading and movement while preserving outdoor light. Verify transient and settled lighting.",
         "status": "passed",
-        "evidence": ["Vulkan light_gpu_tests, serial: far cave/open visibility 0/1 pending and settled. sky_visibility_of_open_ground_ignores_light_settle_state also passed with simulated window shift, unknown fine samples and fully bright coarse samples for primary and indirect sky. Original camera path not replayed."]
+        "evidence": [
+          "Vulkan light_gpu_tests, serial: far cave/open visibility 0/1 pending and settled. sky_visibility_of_open_ground_ignores_light_settle_state also passed with simulated window shift, unknown fine samples and fully bright coarse samples for primary and indirect sky. Original camera path not replayed."
+        ]
       },
       {
         "id": "KREEP",
         "requirement": "Keep dense KREEP ore caves dim with visible ore glow and no washout. Verify dense ore lighting.",
         "status": "passed",
-        "evidence": ["Vulkan dense_ore_keeps_headroom_for_surface_lighting: maximum glow field plus emission RGB (0.144, 0.072, 0.194), blue self-emission 0.091 before postprocessing."]
+        "evidence": [
+          "Vulkan dense_ore_keeps_headroom_for_surface_lighting: maximum glow field plus emission RGB (0.144, 0.072, 0.194), blue self-emission 0.091 before postprocessing."
+        ]
       },
       {
         "id": "G1",
@@ -606,7 +617,7 @@
     {
       "id": "TUTORIAL-BACKSPACE",
       "goal": "Use Backspace to skip the tutorial.",
-      "status": "in_progress",
+      "status": "implemented",
       "revision": null,
       "snapshot": null,
       "criteria": [
@@ -614,16 +625,145 @@
           "id": "C1",
           "requirement": "Holding Backspace skips the tutorial and the prompt identifies Backspace; Enter does not skip.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "HUD checks Backspace key-down for 2 seconds and labels Backspace; resets incomplete holds when unavailable and guards menu/text input/focus. Enter remains debug-console input. Linux typecheck passed."
+          ]
         },
         {
           "id": "C2",
           "requirement": "Relevant tutorial skip tests pass.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Added focused tests for Enter, Backspace hold/release, visible prompt, unavailable/hidden control. Native UI interaction not yet verified.",
+            "All five exact tutorial_skip_tests passed in a standalone harness using egui 0.36.2 and a minimal tutorial Step enum. Whole vi_game test source typechecked. No live UI or gameplay assertion claimed."
+          ]
         }
       ],
-      "blocker": null
+      "blocker": "Exact HUD hold-control tests passed in an isolated egui harness; live game input routing, actual packaged runtime and full native test binary acceptance remain pending."
+    },
+    {
+      "id": "CI-RESOURCE-BUDGET",
+      "goal": "Keep automated CI independent of local acceptance approvals and avoid unnecessary macOS package builds.",
+      "scope_change": "User explicitly requested no approvals in GitHub CI (2026-12-16) and repair CI (2026-12-18). On 2026-12-18 user further restricted macOS builds to explicit build-all.py --release; tags must no longer trigger CI; the local orchestrator publishes a single three-platform release.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "GitHub notified the owner that 2,000 monthly included Actions minutes were exhausted on 2026-12-18; reset scheduled 2027-01-01. Remote runner acceptance pending. Existing artifact deletion needs authenticated GitHub Actions DELETE access.",
+      "criteria": [
+        {
+          "id": "LOCAL-GATE",
+          "requirement": "Keep acceptance and merge approval local; GitHub workflow runs automated tests without requiring an accepted task ledger.",
+          "status": "pending",
+          "evidence": [
+            "Removed --pr-base completion gate invocation; retained gate unit tests, source-map and packaging tests, and workspace integration tests. Workflow YAML parsed with BaseLoader and local contract assertions passed."
+          ]
+        },
+        {
+          "id": "COST",
+          "requirement": "Do not run heavy macOS package workflow on ordinary pushes or tags; explicit build-all.py --release dispatch only, preserve version-tagged publication through local orchestrator and one-day artifact retention.",
+          "status": "pending",
+          "evidence": [
+            "Release workflow dispatch and v* tag push only; 7-day artifact retention; Code map/integration concurrency cancel superseded PR or branch checks. Local YAML assertions passed.",
+            "User shortened retention to one day on 2026-12-18; existing archives are not retroactively affected. Avoid recompressing already compressed tar.gz, publish existing release assets from Ubuntu instead of macOS. Existing Actions artifact inventory: 75 older archives, 1,644,536,107 bytes; deletion explicitly authorized but API connector lacks delete-artifact and cloud gh CLI is unauthenticated.",
+            "2026-12-18 run 50267995095 spent 226 seconds on Build and package, rustc release compile 220 seconds, compiling Bevy/wgpu/Naga dependencies afresh. Added separate bounded optional restore/save cache of compiled release dependencies, toolchain/SDK and manifest keyed, prefix reuse; save before artifact upload, no dist archive or credentials, skip saves above conservative 4 GiB. Measure warm cache hit before claiming savings.",
+            "Restored ledger entry accidentally lost by 55e7708. Workflow remains workflow_dispatch only; 75 existing Actions archives remained at 2026-12-18T15:10Z."
+          ]
+        },
+        {
+          "id": "REMOTE",
+          "requirement": "Confirm GitHub executes the updated checks and explicitly dispatched package after runner access is restored.",
+          "status": "pending",
+          "evidence": [
+            "Latest release and Code map jobs ended before assignment (runner_id 0, empty steps and no job log). Actual remote CI has not run."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "GPU-COMPILE-SPLASH",
+      "goal": "Show visible, responsive startup shader preparation and ensure automatic preset calibration observes ready rendering stages.",
+      "scope_change": "User requested a window reporting compilation before game launch, and asked how automatic preset measurement works under selective precompilation.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Native Windows full build, splash visibility, cancellation and GPU crash recovery still require runtime verification. Non-Windows title-bar fallback not visually verified.",
+      "criteria": [
+        {
+          "id": "VISIBLE",
+          "requirement": "Show one responsive CPU-only window before isolated shader compilation with real progress, named stage and active shader, elapsed time and retry phase.",
+          "status": "pending",
+          "evidence": [
+            "Dedicated Winit subprocess with readiness handshake and JSON progress snapshots; Windows CPU GDI body, native title on other OS. Windows-target standalone cargo check compiled exact splash APIs with vi_render status data stub; native visual behavior pending."
+          ]
+        },
+        {
+          "id": "CANCEL",
+          "requirement": "Closing the window aborts startup and reaps compiler; parent termination ends helpers; successful startup transitions to the game without leaving a splash.",
+          "status": "pending",
+          "evidence": [
+            "Piped stdin parent watch, bounded cleanup, cancellation checks, main handover and teardown implemented. Runtime not yet verified."
+          ]
+        },
+        {
+          "id": "CALIBRATION",
+          "requirement": "Auto quality measures only ready selected pipelines, discards interrupted/fallback samples and retains verified previous trials; old renderer adapter measurements are invalidated once.",
+          "status": "pending",
+          "evidence": [
+            "Calibration now waits renderer.rt_pending() and renderer.preparing(), resets only active round, updates adapter key and adaptive/UI readiness. Added focused regression test; test binary typechecked, not executed."
+          ]
+        },
+        {
+          "id": "COMPILE",
+          "requirement": "Verify compilation and real Windows/Linux/macOS startup, retry/cancel and calibration behavior.",
+          "status": "pending",
+          "evidence": [
+            "Exact candidate text sources validated against Git blob hashes; Linux cargo check --locked -p vi_game --tests --bin voxel-industry completed with warnings only, temporary binary asset placeholders for typecheck. Windows target standalone splash check passed; no actual native packaged runtime."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "RELEASE-ORCHESTRATION",
+      "goal": "Separate local distributions from explicit all-platform publication, with duplicate version rejection before any build.",
+      "scope_change": "User explicitly requested ordinary build-all to build Windows/Linux locally, and --release to build all platforms and publish one version-tagged release; reject versions already present in GitHub Releases before CI.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "GitHub Actions monthly allowance exhausted until 2027-01-01. Real Windows/WSL+macOS packaging and publishing were not triggered.",
+      "criteria": [
+        {
+          "id": "LOCAL",
+          "requirement": "Default build-all uses only local native Windows + WSL Linux, or native host elsewhere; cannot dispatch macOS without --release.",
+          "status": "pending",
+          "evidence": [
+            "24 packaging unit tests passed, including default Windows command and explicit non-release macOS rejection; --local remains compatible."
+          ]
+        },
+        {
+          "id": "DUPLICATE",
+          "requirement": "Reject Cargo version already in releases (draft or published, vX.Y.Z or bare X.Y.Z), unclean/mismatched revisions or conflicting tags before builds and before paying for CI.",
+          "status": "pending",
+          "evidence": [
+            "Authentication/API failures propagate; all-page release list checked before WSL setup; local archives verified and version/revision/release existence rechecked immediately before dispatch. Workflow preflight independently rejects wrong SHA/version or existing release. Mock tests and shell guard checks passed."
+          ]
+        },
+        {
+          "id": "PUBLISH",
+          "requirement": "Build all three platform artifacts for the same commit, verify checksums, publish exactly one release under Cargo tag with all three archives and their SHA-256 files; never overwrite existing release.",
+          "status": "pending",
+          "evidence": [
+            "Unique request ID ties workflow run to exact SHA; explicit caller publishes using gh release create --verify-tag only after all assets verify. Tag creation targets SHA, no automatic tag workflow. Unit tests cover complete/invalid assets and mismatch. Actual publishing not attempted."
+          ]
+        },
+        {
+          "id": "CI",
+          "requirement": "macOS workflow dispatch only; keep optional bounded compiled Rust cache and one-day artifact retention. No release-only CI approval gates.",
+          "status": "pending",
+          "evidence": [
+            "YAML parsed with BaseLoader and guard shell tested against simulated valid, duplicated and mismatched versions/SHA. No remote run due budget."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

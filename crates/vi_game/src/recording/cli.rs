@@ -78,7 +78,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
     println!("\nВоспроизведено {} тиков за {:.1} с.\n", result.ticks, result.wall_s);
     let ticks = report::analyze_ticks(&result.tick_timings);
     println!("{}", ticks.text());
-    let recorded = report::analyze("как записано у игрока", &recording.frames);
+    let recorded = report::analyze_presented("как записано у игрока", &recording.frames);
     println!("{}", recorded.text());
     println!("{}", report::events_summary(&recording.events));
     let mut replayed = None;

@@ -150,24 +150,30 @@ fn particle_surface(in: ParticleOut) -> ParticleSurface {
 }
 
 fn particle_shading_normal(in: ParticleOut, geometric: vec3f, natural: bool) -> vec3f {
-    if (in.radius != 0.0 || !normals_enabled() || exact_voxels()) { return geometric; }
-    if (dot(in.source_normal, in.source_normal) > 0.0) { return normalize(in.source_normal); }
+    if (in.radius != 0.0 || flat_shading() || !normals_enabled() || exact_voxels()) { return geometric; }
+    if (dot(in.source_normal, in.source_normal) > 0.0) {
+        let source = normalize(in.source_normal);
+        let blended = mix(geometric, source, normal_strength());
+        // Opposite normals at exactly half strength can cancel; retain a valid direction.
+        if (dot(blended, blended) <= 1e-8) { return geometric; }
+        return normalize(blended);
+    }
     if (natural) { return local_surface_normal(in.center, geometric); }
     return geometric;
 }
 
 @fragment
 fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
-    if (normals_debug()) {
-        let surface = particle_surface(in);
-        var out: ParticleColor; out.color = shade_particle(in,surface,in.pos.xy).color;
-        return out;
-    }
     let surface = particle_surface(in);
     let mat = materials[in.material];
     var out: ParticleColor;
-    let ao = 0.85;
     let ns = particle_shading_normal(in, surface.normal, mat.w < -0.5);
+    // Keep the preview independent of the full particle AO/shadow traversal, even in diagnostics.
+    if (normals_debug()) {
+        out.color = normal_color(ns);
+        return out;
+    }
+    let ao = 0.85;
     let visible = select(0.0,1.0,dot(surface.normal,frame.sun_dir.xyz)>0.0);
     out.color = vec4f(mat.rgb * lighting(surface.world, ns, visible, ao), 1.0);
     return out;
@@ -177,6 +183,11 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     let mat = materials[in.material];
     let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
     let natural = mat.w < -0.5;
+    let ns = particle_shading_normal(in, surface.normal, natural);
+    if (normals_debug()) {
+        var out: SurfaceShade; out.color = normal_color(ns); out.normal = ns; out.ao = 1.0;
+        return out;
+    }
     let dist = length(surface.world - frame.cam_pos.xyz);
     let footprint = dist * pixel_angle();
     // Same albedo and shading rules as the ground the grain left, so moving sand does not
@@ -191,12 +202,6 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     // Smooth mode has no ambient occlusion, like the smoothed ground the grains land on.
     var ao = 1.0;
     if (true) { ao = 0.85 * wide_ao(in.center, up, footprint); }
-    let ns = particle_shading_normal(in, surface.normal, natural);
-
-    if (normals_debug()) {
-        var out: SurfaceShade; out.color = normal_color(ns); out.normal = ns; out.ao = 1.0;
-        return out;
-    }
     var shadow = 0.0;
     if (!EVALUATE_SHADOWS) {
         shadow = sun_sky_access(surface.world);

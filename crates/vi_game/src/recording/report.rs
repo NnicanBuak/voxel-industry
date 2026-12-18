@@ -101,6 +101,8 @@ pub struct Group {
 pub struct Report {
     pub label: String,
     pub frames: usize,
+    /// Intervals from one window frame acquisition to the next, aligned to preceding CPU work.
+    pub presented_intervals: bool,
     pub duration_s: f64,
     pub frame_ms: Pct,
     pub slow_threshold_ms: f32,
@@ -196,6 +198,39 @@ fn groups<'a>(frames: &'a [FrameRecord], key: impl Fn(&'a FrameRecord) -> String
 
 /// Analyzes `frames` in recorded order.
 pub fn analyze(label: &str, frames: &[FrameRecord]) -> Report {
+    analyze_impl(label, frames, false)
+}
+
+/// The interactive frame clock is sampled just after swapchain acquisition. Row N contains
+/// CPU work for N, but its frame_ms is the interval ending at N, including the preceding
+/// frame. Align each observed interval to the work that preceded it. The first interval
+/// may start before recording, and the final row has no observed following interval.
+pub fn analyze_presented(label: &str, frames: &[FrameRecord]) -> Report {
+    let aligned: Vec<_> = frames.windows(2).filter_map(|pair| {
+        let (previous, next) = (&pair[0], &pair[1]);
+        if previous.i.checked_add(1) != Some(next.i) || !next.frame_ms.is_finite() || next.frame_ms <= 0.0 {
+            return None;
+        }
+        let mut frame = previous.clone();
+        frame.frame_ms = next.frame_ms;
+        if super::stage_stats::CRITICAL_PATH_KEYS.iter().all(|key| frame.m.get(*key).is_some_and(|v| v.is_finite())) {
+            if let Some(cpu) = super::stage_stats::critical_path_ms(&frame.m) {
+                // Not a GPU or present timer: also includes uninstrumented CPU and scheduling.
+                frame.m.insert("frame.unattributed_ms".into(), (frame.frame_ms - cpu).max(0.0));
+            }
+        }
+        Some(frame)
+    }).collect();
+    let mut report = analyze_impl(label, &aligned, true);
+    report.duration_s = frames.last().map_or(0.0, |f| f.t_s);
+    report
+}
+
+fn analyze_impl(label: &str, frames: &[FrameRecord], presented_intervals: bool) -> Report {
+    // GPU timestamps and finished worker ticks are asynchronous; their latest observed values
+    // are useful context but not components of this exact window interval.
+    let attributable = |key: &str| is_timing(key)
+        && (!presented_intervals || (!key.starts_with("gpu.") && !key.starts_with("sim.")));
     let n = frames.len();
     let times = series(frames, "frame_ms");
     let frame_ms = pct(times.iter().copied());
@@ -212,7 +247,7 @@ pub fn analyze(label: &str, frames: &[FrameRecord]) -> Report {
     order.sort_by(|&a, &b| times[b].total_cmp(&times[a]));
     let slow_frames = order.iter().take(TOP_FRAMES).map(|&i| {
         let f = &frames[i];
-        let mut top: Vec<Part> = all.iter().filter(|(k, _)| is_timing(k)).filter_map(|(k, v)| {
+        let mut top: Vec<Part> = all.iter().filter(|(k, _)| attributable(k)).filter_map(|(k, v)| {
             let ms = v[i];
             ms.is_finite().then(|| Part { key: (*k).to_owned(), ms, median_ms: medians[k] })
         }).collect();
@@ -259,7 +294,7 @@ pub fn analyze(label: &str, frames: &[FrameRecord]) -> Report {
     let extra = mean(slow.iter().map(|&i| times[i])) - mean(normal.iter().map(|&i| times[i]));
     let mut causes: Vec<Cause> = Vec::new();
     if !slow.is_empty() && !normal.is_empty() && extra > 0.0 {
-        causes = all.iter().filter(|(k, _)| is_timing(k)).map(|(k, v)| {
+        causes = all.iter().filter(|(k, _)| attributable(k)).map(|(k, v)| {
             let (s, nm) = (mean(slow.iter().map(|&i| v[i])), mean(normal.iter().map(|&i| v[i])));
             Cause { key: (*k).to_owned(), slow_mean: s, normal_mean: nm, share: (s - nm) / extra }
         }).filter(|c| c.share > 0.02).collect();
@@ -313,7 +348,7 @@ pub fn analyze(label: &str, frames: &[FrameRecord]) -> Report {
     }
 
     Report {
-        label: label.into(), frames: n, duration_s: frames.last().map_or(0.0, |f| f.t_s), frame_ms, slow_threshold_ms,
+        label: label.into(), frames: n, presented_intervals, duration_s: frames.last().map_or(0.0, |f| f.t_s), frame_ms, slow_threshold_ms,
         slow_frames, episodes, causes, growing_timings, growing_counters, correlations,
         by_tool: groups(frames, |f| format!("{:?}", f.tool)),
         by_action: groups(frames, |f| buttons(f).to_owned()),
@@ -328,6 +363,9 @@ impl Report {
         if self.frames == 0 {
             s.push_str("Кадров нет.\n");
             return s;
+        }
+        if self.presented_intervals {
+            let _ = writeln!(s, "Интервалы между захватами кадров сопоставлены с предыдущей работой CPU; первый и последний неполные интервалы исключены. frame.unattributed_ms — ожидание или незамеренная работа, не доказательство задержки GPU. GPU и симуляция асинхронны; корреляции не доказывают причину.");
         }
         let p = self.frame_ms;
         let _ = writeln!(s, "{} кадров, {:.1} с; кадр p50 {:.1} · p95 {:.1} · p99 {:.1} · max {:.1} мс; медленный = от {:.1} мс\n",
@@ -447,4 +485,38 @@ pub fn events_summary(events: &[super::format::EventRecord]) -> String {
         let _ = writeln!(s, "Сообщения игры: {}", messages.join(" | "));
     }
     s
+}
+
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use crate::tools::Tool;
+    use glam::Vec3;
+
+    fn frame(i: u64, interval: f32, cpu: f32) -> FrameRecord {
+        FrameRecord {
+            i, t_s: i as f64 / 60.0, tick: 0, frame_ms: interval,
+            pos: Vec3::ZERO, fwd: Vec3::Z, up: Vec3::Y, fov_y: 1.0,
+            yaw_deg: 0.0, pitch_deg: 0.0, feet: Vec3::ZERO, alt_m: 0.0,
+            noclip: false, grounded: true, tool: Tool::Empty, lmb: false, rmb: false,
+            m: [("cpu.gpu_upload_prep_ms".into(), cpu), ("gpu.world_ms".into(), 5.0)].into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn presentation_spike_is_attributed_to_preceding_cpu_frame() {
+        let frames: Vec<_> = (0..20).map(|i| frame(i, if i == 9 { 90.0 } else { 10.0 }, if i == 8 { 80.0 } else { 1.0 })).collect();
+        let r = analyze_presented("window", &frames);
+        assert!(r.presented_intervals);
+        assert_eq!(r.frames, 19);
+        assert_eq!(r.slow_frames[0].i, 8);
+        assert_eq!(r.slow_frames[0].frame_ms, 90.0);
+        assert_eq!(r.slow_frames[0].top[0].key, "cpu.gpu_upload_prep_ms");
+        assert_eq!(r.causes[0].key, "cpu.gpu_upload_prep_ms");
+        assert!(!r.slow_frames[0].top.iter().any(|t| t.key.starts_with("gpu.")));
+        assert_eq!(analyze("offscreen", &frames).slow_frames[0].i, 9);
+        assert_eq!(analyze_presented("empty", &[]).frames, 0);
+        assert_eq!(analyze_presented("one", &frames[..1]).frames, 0);
+    }
 }

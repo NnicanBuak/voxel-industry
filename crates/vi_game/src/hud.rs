@@ -2065,6 +2065,9 @@ pub fn draw(
     tutorial_overlay(ctx, game);
     if tutorial_skip_available(generating, game.tutorial.step) {
         actions.skip_tutorial = tutorial_skip_button(ctx);
+    } else {
+        // Time while the control is unavailable must not complete a later hold.
+        reset_tutorial_skip_hold(ctx);
     }
     actions
 }
@@ -2078,6 +2081,10 @@ fn tutorial_skip_available(loading: Option<&str>, step: crate::tutorial::Step) -
     step != crate::tutorial::Step::Complete && loading.is_none_or(|text| text == PREPARING_RENDERER)
 }
 
+pub(crate) fn reset_tutorial_skip_hold(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<f64>(egui::Id::new("tutorial_skip_hold_started")));
+}
+
 /// Top-left hold-to-confirm control that ends the tutorial.
 fn tutorial_skip_button(ctx: &egui::Context) -> bool {
     const HOLD_SECONDS: f64 = 2.0;
@@ -2089,7 +2096,7 @@ fn tutorial_skip_button(ctx: &egui::Context) -> bool {
         ctx.data_mut(|data| data.insert_temp(id, started));
         Some(started)
     } else {
-        ctx.data_mut(|data| data.remove::<f64>(id));
+        reset_tutorial_skip_hold(ctx);
         None
     };
     let progress = started.map_or(0.0, |start| ((now - start) / HOLD_SECONDS).clamp(0.0, 1.0) as f32);
@@ -2198,7 +2205,7 @@ mod perf_panel_tests {
 
 #[cfg(test)]
 mod tutorial_skip_tests {
-    use super::{tutorial_skip_available, tutorial_skip_button, PREPARING_RENDERER};
+    use super::{reset_tutorial_skip_hold, tutorial_skip_available, tutorial_skip_button, PREPARING_RENDERER};
     use crate::tutorial::Step;
 
     #[test]
@@ -2209,23 +2216,69 @@ mod tutorial_skip_tests {
         assert!(!tutorial_skip_available(None, Step::Complete));
     }
 
-    fn frame(ctx: &egui::Context, time: f64, backspace: bool) -> bool {
-        let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
-        raw.events.push(egui::Event::Key {
-            key: egui::Key::Backspace, physical_key: Some(egui::Key::Backspace),
-            pressed: backspace, repeat: false, modifiers: egui::Modifiers::NONE,
-        });
+    fn prompt_is_backspace(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text() == "Hold Backspace to skip tutorial",
+            egui::Shape::Vec(shapes) => shapes.iter().any(prompt_is_backspace),
+            _ => false,
+        }
+    }
+
+    fn frame(ctx: &egui::Context, time: f64, event: Option<(egui::Key, bool)>, available: bool) -> (bool, bool) {
+        let mut raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        // One press and one release, as delivered by the window event loop;
+        // intervening frames retain the key state without manufactured repeats.
+        if let Some((key, pressed)) = event {
+            raw.events.push(egui::Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            });
+        }
         let mut done = false;
-        let mut out = ctx.run_ui(raw, |ui| { done = tutorial_skip_button(ui.ctx()); });
+        let mut out = ctx.run_ui(raw, |ui| {
+            if available { done = tutorial_skip_button(ui.ctx()); }
+            else { reset_tutorial_skip_hold(ui.ctx()); }
+        });
         out.textures_delta.clear();
-        done
+        (done, out.shapes.iter().any(|item| prompt_is_backspace(&item.shape)))
     }
 
     #[test]
     fn holding_backspace_completes_skip() {
         let ctx = egui::Context::default();
-        assert!(!frame(&ctx, 0.0, true));
-        assert!(!frame(&ctx, 0.5, true));
-        assert!(frame(&ctx, 2.5, true));
+        assert!(!frame(&ctx, 0.0, Some((egui::Key::Backspace, true)), true).0);
+        assert!(!frame(&ctx, 0.5, None, true).0);
+        assert!(frame(&ctx, 2.5, None, true).0);
+    }
+
+    #[test]
+    fn enter_does_not_skip_and_the_rendered_prompt_identifies_backspace() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, 0.0, Some((egui::Key::Enter, true)), true).0);
+        let (done, prompt) = frame(&ctx, 3.0, None, true);
+        assert!(!done, "holding Enter must never skip the tutorial");
+        assert!(prompt, "the rendered prompt must identify Backspace");
+    }
+
+    #[test]
+    fn releasing_backspace_restarts_the_hold() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, 0.0, Some((egui::Key::Backspace, true)), true).0);
+        assert!(!frame(&ctx, 1.0, Some((egui::Key::Backspace, false)), true).0);
+        assert!(!frame(&ctx, 3.0, Some((egui::Key::Backspace, true)), true).0);
+        assert!(!frame(&ctx, 4.5, None, true).0);
+        assert!(frame(&ctx, 5.1, None, true).0);
+    }
+
+    #[test]
+    fn hiding_the_control_discards_the_incomplete_hold() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, 0.0, Some((egui::Key::Backspace, true)), true).0);
+        assert!(!frame(&ctx, 1.0, None, false).0);
+        assert!(!frame(&ctx, 3.0, None, true).0);
+        assert!(frame(&ctx, 5.1, None, true).0);
     }
 }

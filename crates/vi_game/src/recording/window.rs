@@ -212,14 +212,14 @@ impl ReplayDriver {
             self.frames.len(), recording.frames.len()));
         out.push_str(&report::analyze_ticks(&self.tick_timings).text());
         out.push('\n');
-        out.push_str(&report::analyze("как записано у игрока", &recording.frames).text());
+        out.push_str(&report::analyze_presented("как записано у игрока", &recording.frames).text());
         out.push('\n');
         out.push_str(&report::events_summary(&recording.events));
         out.push('\n');
         out.push_str(&summary_text(&self.frames, self.started.elapsed().as_secs_f64()));
         out.push('\n');
         if !self.frames.is_empty() {
-            out.push_str(&report::analyze("повторный рендер в окне", &self.frames).text());
+            out.push_str(&report::analyze_presented("повторный рендер в окне", &self.frames).text());
             out.push('\n');
         }
         out

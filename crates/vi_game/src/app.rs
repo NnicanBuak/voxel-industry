@@ -2813,6 +2813,7 @@ impl App {
         self.poll_lobby();
         self.sync_quality();
         let console_open = self.console_open();
+        let recordings_open = self.recordings_open();
         let Some(gfx) = &mut self.gfx else { return };
         match gfx.frame_ready() {
             Ok(true) => {}
@@ -3097,6 +3098,7 @@ impl App {
         let console = &mut self.console;
         #[cfg(debug_assertions)]
         let mut console_action = None;
+        let tutorial_input_allowed = self.focused && !console_open && !self.graphics_menu_open && !recordings_open && !self.game.menu_open();
         let game = &mut self.game;
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
@@ -3164,6 +3166,7 @@ impl App {
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
+                hud::reset_tutorial_skip_hold(&ctx);
                 #[cfg(debug_assertions)]
                 { menu.playtime = game.playtime.elapsed(Instant::now()); }
                 menu_action = menu.draw(ui);
@@ -3181,6 +3184,10 @@ impl App {
                 show_debug,
                 frametimes_ms,
             );
+            if !tutorial_input_allowed || ctx.egui_wants_keyboard_input() {
+                hud::reset_tutorial_skip_hold(&ctx);
+                actions.skip_tutorial = false;
+            }
             #[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
             game.draw_network_names(ui, &camera);
             #[cfg(debug_assertions)]
