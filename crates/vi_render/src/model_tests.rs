@@ -8,8 +8,8 @@ use std::sync::Arc;
 #[test]
 #[ignore = "requires a native GPU; glTF textures, PBR, animation and world depth"]
 fn gltf_pbr_gpu_regression() {
-    let gpu =
-        pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let backend = if cfg!(target_os = "macos") { GraphicsBackend::Metal } else { GraphicsBackend::Vulkan };
+    let gpu = pollster::block_on(crate::Gpu::new(backend.instance(), None)).unwrap();
     let mut world = vi_world::test_util::small_world(32);
     let mut renderer = VoxelRenderer::new(
         &gpu.device,

@@ -83,47 +83,63 @@ fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: v
     let nm = select(vec3f(0.0,0.0,1.0),normal_texel.xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
     let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
     var emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
+    let is_front = front == (v.handedness > 0.0);
+    let side = select(-1.0, 1.0, is_front);
+    // Evaluate derivatives unconditionally, before discard; orient a valid
+    // triangle normal with respect to the visible side of the model.
+    let dp1 = dpdx(v.world); let dp2 = dpdy(v.world);
+    let face = cross(dp1,dp2);
+    let toward_camera = model_unit_or(frame.cam_pos.xyz - v.world, vec3f(0.0,1.0,0.0));
+    let safe_face = model_unit_or(face, toward_camera);
+    let visible_face = safe_face * select(-1.0,1.0,dot(safe_face,toward_camera)>=0.0);
+    let vertex_normal = model_unit_or(v.normal * side, visible_face);
+    var n = vertex_normal;
+    var geometric_normal = vertex_normal;
+    if (dot(face,face) > 1e-16 && model_valid_direction(face)) {
+        geometric_normal = safe_face * select(-1.0,1.0,dot(safe_face,vertex_normal)>=0.0);
+    }
     if (material.switches.w == 1u) {
         let p = v.local_position * 2.0;
         let offset = (node.model * vec4f(p, 0.0)).xyz / max(length(node.model[0].xyz), 1e-6);
-        let resin = beacon_resin(v.local_position, offset, normalize(v.world - frame.cam_pos.xyz),
-            normalize(v.normal), base.g, frame.resolution.z);
+        let resin = beacon_resin(v.local_position, offset, -toward_camera,
+            model_unit_or(v.normal, vertex_normal * side), base.g, frame.resolution.z);
         emission = resin.rgb;
         base = vec4f(emission * 0.08, resin.a);
-    }
-    let is_front = front == (v.handedness > 0.0);
-    let vertex_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);
-    var n = vertex_normal;
-    // The true triangle normal, not a smoothed vertex normal, controls secondary-ray bias.
-    let dp1 = dpdx(v.world); let dp2 = dpdy(v.world);
-    let face = cross(dp1,dp2);
-    var geometric_normal = vertex_normal;
-    if (dot(face,face) > 1e-16) {
-        geometric_normal = normalize(face) * select(-1.0,1.0,dot(face,vertex_normal)>=0.0);
     }
     // Derivative tangent frame also works for meshes exported without TANGENT attributes.
     let duv1 = dpdx(model_uv(v, material.uv.z)); let duv2 = dpdy(model_uv(v, material.uv.z));
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
     // No normal texture means the geometric normal exactly (not a quantized dummy texel).
     let has_normal_map = material.switches.z != 0u && (material.switches.x & 4u) != 0u;
-    if (has_normal_map && abs(v.tangent.w) > 0.5) {
-        let t = normalize(v.tangent.xyz - n * dot(n,v.tangent.xyz));
-        let b = cross(n,t) * v.tangent.w;
-        n = normalize(mat3x3f(t,b,n) * vec3f(nm.xy * material.factors.z * material.controls.z, nm.z));
-    } else if (has_normal_map && abs(det) > 1e-10) {
-        let raw_t = (dp1 * duv2.y - dp2 * duv1.y) / det;
-        let raw_b = (-dp1 * duv2.x + dp2 * duv1.x) / det;
-        let t = normalize(raw_t - n * dot(n, raw_t));
-        let b = normalize(cross(n, t)) * select(-1.0, 1.0, dot(cross(n,t), raw_b) >= 0.0);
-        n = normalize(mat3x3f(t,b,n) * vec3f(nm.xy * material.factors.z * material.controls.z, nm.z));
+    if (has_normal_map) {
+        let authored_t = v.tangent.xyz - n * dot(n,v.tangent.xyz);
+        var t = vec3f(0.0);
+        var handedness = 1.0;
+        if (abs(v.tangent.w) > 0.5 && model_valid_direction(authored_t)) {
+            t = model_unit_or(authored_t, vec3f(0.0));
+            handedness = sign(v.tangent.w);
+        } else if (abs(det) > 1e-10) {
+            // Normalisation makes the determinant's magnitude irrelevant;
+            // multiplying by its sign avoids amplifying nearly degenerate UVs.
+            let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * sign(det);
+            let raw_b = (-dp1 * duv2.x + dp2 * duv1.x) * sign(det);
+            t = model_unit_or(raw_t - n * dot(n, raw_t), vec3f(0.0));
+            handedness = select(-1.0, 1.0, dot(cross(n,t), raw_b) >= 0.0);
+        }
+        // A collapsed tangent frame or zero normal texel must not poison PBR
+        // lighting, shadow-ray origin, or the reflection direction.
+        if (model_valid_direction(t)) {
+            let b = model_unit_or(cross(n,t), vec3f(0.0)) * handedness;
+            if (model_valid_direction(b)) {
+                n = model_unit_or(mat3x3f(t,b,n) * vec3f(nm.xy * material.factors.z * material.controls.z, nm.z), n);
+            }
+        }
     }
     if (!is_front && material.flags.w < 0.5) { discard; }
     if (material.flags.y == 1.0 && base.a < material.flags.z) { discard; }
     var alpha = 1.0;
     if (material.flags.y == 2.0) { alpha = base.a; }
     if (normals_debug()) {
-        var face = normalize(cross(dp1,dp2));
-        face *= select(-1.0,1.0,dot(face,geometric_normal)>=0.0);
         return vec4f(normal_color(n).rgb,alpha);
     }
     let metallic = select(clamp(material.factors.x * mr.b,0.0,1.0),material.controls.x,material.controls.x >= 0.0);
@@ -133,7 +149,7 @@ fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: v
         return vec4f(mix(shaded.rgb, vec3f(1.0, 0.08, 0.02), 0.7), shaded.a);
     }
     if (node.build.w > 0.5) {
-        let fx = build_shade(shaded.rgb, v.world, geometric_normal, normalize(frame.cam_pos.xyz - v.world), node.build, node.build_plane, frame.resolution.z);
+        let fx = build_shade(shaded.rgb, v.world, geometric_normal, toward_camera, node.build, node.build_plane, frame.resolution.z);
         if (build_discard(v.position.xy, fx.a)) { discard; }
         return vec4f(fx.rgb, shaded.a);
     }

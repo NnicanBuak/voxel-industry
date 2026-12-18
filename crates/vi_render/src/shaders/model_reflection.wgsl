@@ -31,15 +31,16 @@ fn model_reflection_triangle(ro: vec3f, rd: vec3f, tri: ModelReflectionRecord, l
     let edge2 = tri.c.xyz - tri.a.xyz;
     let p = cross(rd, edge2);
     let det = dot(edge1, p);
-    if (abs(det) < 1e-9) { return limit; }
+    // A non-finite or collapsed triangle cannot produce a valid hit.
+    if (!(abs(det) >= 1e-9 && abs(det) < 3.0e38)) { return limit; }
     let v = ro - tri.a.xyz;
     let u = dot(v,p) / det;
-    if (u < 0.0 || u > 1.0) { return limit; }
+    if (!(u >= 0.0 && u <= 1.0)) { return limit; }
     let q = cross(v,edge1);
     let w = dot(rd,q) / det;
-    if (w < 0.0 || u+w > 1.0) { return limit; }
+    if (!(w >= 0.0 && u+w <= 1.0)) { return limit; }
     let t = dot(edge2,q) / det;
-    if (t <= 0.001 || t >= limit) { return limit; }
+    if (!(t > 0.001 && t < limit)) { return limit; }
     // Construction holograms above the solid scan plane do not occlude.
     if (floor(dot(ro+rd*t,tri.plane.xyz)-tri.plane.w) >= tri.c.w) { return limit; }
     return t;
@@ -76,7 +77,8 @@ fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
     let rec = model_reflection_bvh[best_index];
     if (rec.emission.w > 0.5) { return rec.base.rgb; }
     let pos = ro+rd*best;
-    var n = normalize(cross(rec.b.xyz-rec.a.xyz,rec.c.xyz-rec.a.xyz));
+    var n = model_unit_or(cross(rec.b.xyz-rec.a.xyz,rec.c.xyz-rec.a.xyz),
+        model_unit_or(-rd, vec3f(0.0,1.0,0.0)));
     n *= select(-1.0,1.0,dot(n,-rd)>=0.0);
     let surface = pos+n*0.05;
     let shadow = sun_shadow_surface_object(surface,pos+n*0.35,t_base+best);

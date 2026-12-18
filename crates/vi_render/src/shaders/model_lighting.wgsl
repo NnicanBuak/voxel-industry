@@ -8,21 +8,43 @@ struct ModelMaterial {
     lighting: vec4f,
     switches: vec4u,
 };
+// WGSL normalize(0) is indeterminate. In particular, MSL fast math may propagate
+// the result through every lighting channel. Keep the original direction when
+// defined; use the caller's geometric fallback only for degenerate inputs.
+fn model_valid_direction(v: vec3f) -> bool {
+    let av = abs(v);
+    let scale = max(av.x, max(av.y, av.z));
+    // A positive finite scale also excludes collapsed frames. The component
+    // comparison is written positively so NaNs cannot pass the test.
+    return scale > 1e-30 && all(av < vec3f(3.0e38));
+}
+fn model_unit_or(v: vec3f, fallback: vec3f) -> vec3f {
+    if (model_valid_direction(v)) {
+        let av = abs(v);
+        let scale = max(av.x, max(av.y, av.z));
+        // Scaling before length avoids overflow/underflow in normalize().
+        return normalize(v / scale);
+    }
+    return fallback;
+}
 // Reflections below this share of the surface colour are not worth a ray.
 const REFLECTION_MIN_SHARE: f32 = 0.06;
 fn model_direct_brdf(base: vec3f, n: vec3f, view: vec3f, light: vec3f,
     metallic: f32, roughness: f32) -> vec3f {
-    let nl = max(dot(n, light), 0.0);
+    let nl = clamp(dot(n, light), 0.0, 1.0);
     if (nl <= 0.0) { return vec3f(0.0); }
-    let half_dir = normalize(view + light + n * 1e-7);
-    let nv = max(dot(n,view), 0.0001);
-    let nh = max(dot(n,half_dir), 0.0);
-    let vh = max(dot(view,half_dir), 0.0);
+    let half_dir = model_unit_or(view + light + n * 1e-7, n);
+    let nv = clamp(dot(n,view), 0.0001, 1.0);
+    let nh = clamp(dot(n,half_dir), 0.0, 1.0);
+    let vh = clamp(dot(view,half_dir), 0.0, 1.0);
     let f0 = mix(vec3f(0.04), base, metallic);
     let fresnel = f0 + (vec3f(1.0)-f0) * pow(1.0-vh,5.0);
     let a = roughness * roughness;
     let a2 = a*a;
-    let denom = nh*nh*(a2-1.0)+1.0;
+    // Equivalent GGX denominator without subtracting nearly equal numbers
+    // at a normal-aligned smooth highlight; all terms are non-negative.
+    let nh2 = nh*nh;
+    let denom = (1.0-nh2) + nh2*a2;
     let distribution = a2 / max(3.14159265*denom*denom, 1e-7);
     // Height-correlated Smith GGX visibility.
     let gv = nl * sqrt(nv*nv*(1.0-a2)+a2);
@@ -44,10 +66,10 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
         default: {}
     }
     if (settings.emission.w > 0.5) { return vec4f(base.rgb*settings.lighting.y, alpha); }
-    let view = normalize(frame.cam_pos.xyz - world);
-    let light = normalize(frame.sun_dir.xyz);
-    let nv = max(dot(n,view), 0.0001);
-    let nl = max(dot(n,light), 0.0);
+    let view = model_unit_or(frame.cam_pos.xyz - world, geometric_normal);
+    let light = model_unit_or(frame.sun_dir.xyz, vec3f(0.0));
+    let nv = clamp(dot(n,view), 0.0001, 1.0);
+    let nl = clamp(dot(n,light), 0.0, 1.0);
     let f0 = mix(vec3f(0.04), base.rgb, metallic);
     var shadow = sun_sky_access(world);
     if (nl > 0.0 && frame.params.w >= 0.0) {

@@ -94,6 +94,85 @@ mod tests {
         }
     }
 
+    /// Compile the exact embedded IR used by Metal, not a toy WGSL shader.
+    /// This is a Naga MSL text-emission check, not an Apple driver/pipeline test.
+    /// Explicit non-aliasing stage resource mappings let the MSL writer reject
+    /// missing bindings instead of emitting placeholder/invalid binding syntax.
+    #[test]
+    fn embedded_model_shaders_emit_msl() {
+        use naga::{AddressSpace, TypeInner, StorageAccess};
+        use naga::back::msl::{self, BindTarget, BindSamplerTarget, EntryPointResources};
+        use naga::proc::index::{BoundsCheckPolicies, BoundsCheckPolicy};
+        for label in ["glTF PBR", "glTF PBR fallback", "model shadow"] {
+            let (_, _, bytes, _, _) = ARTIFACTS.iter().find(|entry| entry.1 == label)
+                .unwrap_or_else(|| panic!("missing runtime artifact {label}"));
+            let module: naga::Module = bincode::deserialize(bytes).unwrap();
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(),
+                msl::supported_capabilities()).validate(&module)
+                .unwrap_or_else(|e| panic!("{label}: {e:#?}"));
+            let mut options = msl::Options {
+                lang_version: (2, 4),
+                fake_missing_bindings: false,
+                bounds_check_policies: BoundsCheckPolicies {
+                    index: BoundsCheckPolicy::Restrict,
+                    buffer: BoundsCheckPolicy::Restrict,
+                    image_load: BoundsCheckPolicy::Restrict,
+                    binding_array: BoundsCheckPolicy::Unchecked,
+                },
+                ..Default::default()
+            };
+            for (index, entry) in module.entry_points.iter().enumerate() {
+                let mut resources = EntryPointResources { sizes_buffer: Some(30), ..Default::default() };
+                let (mut buffer, mut texture, mut sampler) = (0, 0, 0);
+                for (handle, global) in module.global_variables.iter() {
+                    let Some(binding) = global.binding else { continue; };
+                    if info.get_entry_point(index)[handle].is_empty() { continue; }
+                    let mut target = BindTarget::default();
+                    match global.space {
+                        AddressSpace::Uniform | AddressSpace::Storage { .. } => {
+                            target.buffer = Some(buffer);
+                            target.mutable = matches!(global.space, AddressSpace::Storage { access }
+                                if access.contains(StorageAccess::STORE));
+                            buffer += 1;
+                        }
+                        AddressSpace::Handle => match module.types[global.ty].inner {
+                            TypeInner::Image { .. } => { target.texture = Some(texture); texture += 1; }
+                            TypeInner::Sampler { .. } => {
+                                target.sampler = Some(BindSamplerTarget::Resource(sampler)); sampler += 1;
+                            }
+                            ref other => panic!("{label}: unsupported resource {other:?}"),
+                        },
+                        other => panic!("{label}: unexpected bound address space {other:?}"),
+                    }
+                    resources.resources.insert(binding, target);
+                }
+                assert!(buffer <= 30 && sampler <= 16 && texture <= 31, "{label}: stage resource slots exceeded");
+                options.per_entry_point_map.insert(entry.name.clone(), resources);
+            }
+            for entry in &module.entry_points {
+                // wgpu-hal specializes the chosen stage before emitting MSL.
+                let (specialized, stage_info) = naga::back::pipeline_constants::process_overrides(
+                    &module, &info, Some((entry.stage, &entry.name)), &Default::default())
+                    .unwrap_or_else(|e| panic!("{label}/{}: {e:#?}", entry.name));
+                let (source, translation) = msl::write_string(&specialized, &stage_info, &options,
+                    &msl::PipelineOptions {
+                        entry_point: Some((entry.stage, entry.name.clone())),
+                        vertex_pulling_transform: false, ..Default::default()
+                    }).unwrap_or_else(|e| panic!("{label}/{}: MSL write: {e:#?}", entry.name));
+                assert!(!source.is_empty(), "{label}/{}", entry.name);
+                let stage_index = specialized.entry_points.iter().position(|ep|
+                    ep.name == entry.name && ep.stage == entry.stage).expect("specialized entry");
+                assert!(translation.entry_point_names[stage_index].is_ok(),
+                    "{label}/{}: {:?}", entry.name, translation.entry_point_names[stage_index]);
+                if let Some(dir) = std::env::var_os("VI_MSL_CAPTURE_DIR") {
+                    let dir = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(format!("{}_{}.metal", label.replace(' ', "_"), entry.name)), source).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn embedded_shader_artifacts_are_ordered_and_decode() {
         assert!(!ARTIFACTS.is_empty());

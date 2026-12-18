@@ -1466,6 +1466,41 @@
           ]
         }
       ]
+    },
+    {
+      "id": "MODEL-METAL-PORTABILITY",
+      "goal": "Correct concrete glTF sampling and shader portability defects; validate actual model WGSL to MSL without weakening lighting.",
+      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Naga→Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Concrete shader and mip-filter hazards removed. Metal MSL writer verified but Apple compiler/driver and actual near-vs-far screenshot not available. User reports artifacts only at close range; current source culls glTF at object radius (old impostor fields removed) and fades detailed cast-shadow tracing with camera distance. Root cause of screenshot remains unproven; need Mac lighting/reflection parity and performance. Active POTATO-SHADER criteria preserved.",
+      "criteria": [
+        {
+          "id": "MIPS",
+          "requirement": "Honor authored glTF minification and mip filters, generate complete initialized mip chains with proper linear/sRGB filtering and preserve non-mip and base data.",
+          "status": "passed",
+          "evidence": [
+            "glTF minification now maps all six modes exactly; absent minFilter defaults trilinear; explicit non-mip sampling clamps to LOD0. GPU texture mip count and each initialized upload use correct dimensions; area-weighted odd dimensions, sRGB RGB in linear light and linear data/alpha. CPU reflection and base pixels remain unchanged; reuse adequate cached mip chains. Four pure Rust mip tests passed and actual renderer tests confirm filter mappings."
+          ]
+        },
+        {
+          "id": "MSL",
+          "requirement": "Identify and harden concrete shader portability issue; validate model shader variant translation to MSL with pinned Naga, preserve model lighting/geometry functionality.",
+          "status": "passed",
+          "evidence": [
+            "Model raster geometric-normal and tangent degeneracy safely fall back; determinant sign replaces unsafe division for derivative tangents. Clamp BRDF dot products, stable equivalent GGX denominator, preserve half-vector epsilon. Bounded actual depth-map coordinates, invalid projection/ray-triangle rejection and guarded reflected geometry normal. No changes to shadow bias, sky/ambient invariants, material colors, roughness or reflection weight. Exact embedded Naga 30.0.1 IR actual PBR, fallback PBR and shadow stages specialized and translated to MSL 2.4 with explicit per-stage resources and Restrict bounds; 10 emitted stage files (8 model/shadow pipeline stages and 2 retained fullscreen stages), no writer failures; 30 WGSL modules and 199 portable SPIR-V stages validated in build. This is not Apple driver compilation."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Compile combined renderer and exercise targeted filter/shader regressions; real Metal image and performance verification remain mandatory.",
+          "status": "pending",
+          "evidence": [
+            "Final actual cargo test --locked -p vi_render --lib --config profile.test.package.*.opt-level=0 -- --skip voxel_buffers::tests::region_block_equals_reference_on_every_region_with_edits_and_holes: 201 passed, 62 ignored, one unrelated exhaustive region test skipped after >60 seconds at unoptimized settings; no failures. Earlier focused model suite 34 passed, six native-GPU ignored. 66 Python tests passed, code index regenerated/check passed, git diff --check clean. Native glTF regression now selects Metal on macOS, Vulkan elsewhere. Real Mac close/far screenshot and GPU performance not tested."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

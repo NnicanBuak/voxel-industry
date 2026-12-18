@@ -85,10 +85,15 @@ const SUBVOXEL: f32 = 0.5;
 fn model_shadow_tap(p: vec3f, margin: f32) -> f32 {
     let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
     let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return 1.0; }
-    let size = scene_shadow_projection.params.y;
+    // Reject invalid projections before converting to an integer address.
+    // Positive comparisons also reject non-finite projections (NaN).
+    if (!(all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) && clip.z > 0.0 && clip.z < 1.0)) { return 1.0; }
+    let size = textureDimensions(scene_shadow_depth);
+    // Use the real texture dimensions and explicitly bound the last texel
+    // (float rounding at the border must never produce an out-of-range load).
+    let texel = clamp(vec2i(uv * vec2f(size)), vec2i(0), vec2i(size) - vec2i(1));
     let limit = clip.z - scene_shadow_projection.params.z - margin;
-    return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, vec2i(uv * size), 0));
+    return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, texel, 0));
 }
 
 // Share of the sun that passes the model triangles at `p`.

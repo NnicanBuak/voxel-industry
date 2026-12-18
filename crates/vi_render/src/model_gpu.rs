@@ -64,6 +64,7 @@ struct CachedTexture {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    mip_levels: u32,
 }
 
 impl CachedTexture {
@@ -74,6 +75,21 @@ impl CachedTexture {
         let offset = ((y.min(self.height-1) * self.width + x.min(self.width-1))*4) as usize;
         let srgb = |v: u8| { let c=v as f32/255.0; if c<=0.04045 { c/12.92 } else { ((c+0.055)/1.055).powf(2.4) } };
         Vec3::new(srgb(self.pixels[offset]),srgb(self.pixels[offset+1]),srgb(self.pixels[offset+2]))
+    }
+}
+
+/// glTF specifies six independent minification/mipmap combinations. Absent
+/// filters are implementation-defined; trilinear is our antialiasing default.
+fn minification(filter: Option<gltf::texture::MinFilter>) -> (wgpu::FilterMode, wgpu::MipmapFilterMode, bool) {
+    use gltf::texture::MinFilter as F;
+    use wgpu::{FilterMode as Min, MipmapFilterMode as Mip};
+    match filter {
+        Some(F::Nearest) => (Min::Nearest, Mip::Nearest, false),
+        Some(F::Linear) => (Min::Linear, Mip::Nearest, false),
+        Some(F::NearestMipmapNearest) => (Min::Nearest, Mip::Nearest, true),
+        Some(F::LinearMipmapNearest) => (Min::Linear, Mip::Nearest, true),
+        Some(F::NearestMipmapLinear) => (Min::Nearest, Mip::Linear, true),
+        Some(F::LinearMipmapLinear) | None => (Min::Linear, Mip::Linear, true),
     }
 }
 
@@ -892,35 +908,29 @@ impl ModelRenderer {
                 )
             };
             ensure!(
-                width <= device.limits().max_texture_dimension_2d
+                width > 0 && height > 0
+                    && width <= device.limits().max_texture_dimension_2d
                     && height <= device.limits().max_texture_dimension_2d,
-                "glTF texture exceeds GPU size limit"
+                "glTF texture has invalid dimensions or exceeds GPU size limit"
             );
+            ensure!(pixels.len() == width as usize * height as usize * 4,
+                "glTF texture data length does not match dimensions");
             let format = if i == 0 || i == 4 {
                 wgpu::TextureFormat::Rgba8UnormSrgb
             } else {
                 wgpu::TextureFormat::Rgba8Unorm
             };
-            views.push(self.texture(device, queue, width, height, format, pixels));
+            let sampler = texture.as_ref().map(|t| t.sampler());
+            let (min_filter, mipmap_filter, mipmapped) = minification(sampler.as_ref().and_then(|s| s.min_filter()));
+            views.push(self.texture(device, queue, width, height, format, pixels, mipmapped));
             let wrap = |m| match m {
                 gltf::texture::WrappingMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
                 gltf::texture::WrappingMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
                 gltf::texture::WrappingMode::Repeat => wgpu::AddressMode::Repeat,
             };
-            let sampler = texture.as_ref().map(|t| t.sampler());
             let nearest = sampler
                 .as_ref()
                 .is_some_and(|s| s.mag_filter() == Some(gltf::texture::MagFilter::Nearest));
-            let min_nearest = sampler.as_ref().is_some_and(|s| {
-                matches!(
-                    s.min_filter(),
-                    Some(
-                        gltf::texture::MinFilter::Nearest
-                            | gltf::texture::MinFilter::NearestMipmapNearest
-                            | gltf::texture::MinFilter::NearestMipmapLinear
-                    )
-                )
-            });
             samplers.push(
                 device.create_sampler(&wgpu::SamplerDescriptor {
                     address_mode_u: sampler
@@ -934,11 +944,9 @@ impl ModelRenderer {
                     } else {
                         wgpu::FilterMode::Linear
                     },
-                    min_filter: if min_nearest {
-                        wgpu::FilterMode::Nearest
-                    } else {
-                        wgpu::FilterMode::Linear
-                    },
+                    min_filter,
+                    mipmap_filter,
+                    lod_max_clamp: if mipmapped { 32.0 } else { 0.0 },
                     ..Default::default()
                 }),
             );
@@ -979,14 +987,16 @@ impl ModelRenderer {
         height: u32,
         format: wgpu::TextureFormat,
         pixels: Vec<u8>,
+        mipmapped: bool,
     ) -> Arc<CachedTexture> {
+        let mip_levels = crate::model_mip::level_count(width, height, mipmapped);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         pixels.hash(&mut hasher);
         let key = (width, height, format, hasher.finish());
         let entries = self.textures.entry(key).or_default();
         for cached in entries.iter().filter_map(Weak::upgrade) {
             // Hash collisions must never cause a different image to be displayed.
-            if cached.pixels == pixels {
+            if cached.pixels == pixels && cached.mip_levels >= mip_levels {
                 return cached;
             }
         }
@@ -994,33 +1004,46 @@ impl ModelRenderer {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glTF texture"),
             size,
-            mip_level_count: 1,
+            mip_level_count: mip_levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
+        let upload_level = |level, width, height, data: &[u8]| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+        };
+        upload_level(0, width, height, &pixels);
+        if mip_levels > 1 {
+            let srgb = format == wgpu::TextureFormat::Rgba8UnormSrgb;
+            let (mut w, mut h, mut lower) = crate::model_mip::next_level(&pixels, width, height, srgb);
+            upload_level(1, w, h, &lower);
+            for level in 2..mip_levels {
+                (w, h, lower) = crate::model_mip::next_level(&lower, w, h, srgb);
+                upload_level(level, w, h, &lower);
+            }
+        }
         let cached = Arc::new(CachedTexture {
             view: texture.create_view(&Default::default()),
             pixels,
             width,
             height,
+            mip_levels,
         });
         entries.push(Arc::downgrade(&cached));
         cached
@@ -1246,6 +1269,19 @@ fn vertex_bounds(vertices: &[Vertex]) -> (Vec3, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gltf_sampler_preserves_all_minification_modes() {
+        use gltf::texture::MinFilter as F;
+        use wgpu::{FilterMode as Min, MipmapFilterMode as Mip};
+        assert_eq!(minification(Some(F::Nearest)), (Min::Nearest, Mip::Nearest, false));
+        assert_eq!(minification(Some(F::Linear)), (Min::Linear, Mip::Nearest, false));
+        assert_eq!(minification(Some(F::NearestMipmapNearest)), (Min::Nearest, Mip::Nearest, true));
+        assert_eq!(minification(Some(F::LinearMipmapNearest)), (Min::Linear, Mip::Nearest, true));
+        assert_eq!(minification(Some(F::NearestMipmapLinear)), (Min::Nearest, Mip::Linear, true));
+        assert_eq!(minification(Some(F::LinearMipmapLinear)), (Min::Linear, Mip::Linear, true));
+        assert_eq!(minification(None), (Min::Linear, Mip::Linear, true));
+    }
 
     fn fixture() -> ModelInstance {
         ModelInstance {
