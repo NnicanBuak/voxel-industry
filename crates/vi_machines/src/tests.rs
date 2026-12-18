@@ -472,6 +472,7 @@ fn rotated_drill_mines_both_heads_into_one_buffer_and_leaves_the_center_intact()
     assert_eq!(output.len(), 2);
     assert_eq!(output.get(&sand), Some(&1));
     assert_eq!(output.get(&rubble), Some(&1));
+    assert_eq!(machines.campaign().production.drilled, 2, "each head earns one unit, including a chip caught by the auger");
     assert_eq!(machines.inventory_take(drill, sand, 1), 1);
     assert_eq!(machines.inventory_take(drill, rubble, 1), 1);
 }
@@ -921,6 +922,10 @@ fn compressor_conserves_mass_and_restores_its_partial_inventory() {
     let inv = machines.inventory_at(cell).unwrap();
     assert_eq!(inv.input.get(&loose), Some(&1));
     assert_eq!(inv.output.get(&dense), Some(&2));
+    assert_eq!(machines.campaign().production.compressed, 2);
+    assert_eq!(machines.campaign().production.delivered, 0, "hand loading does not count as rail delivery");
+    for _ in 0..6 { machines.tick(&mut world); }
+    assert_eq!(machines.campaign().production.compressed, 2, "insufficient input cannot earn output credit");
     assert!((machines.cargo(&materials).iter().map(|c| c.mass_kg).sum::<f64>() - mass_before).abs() < 1e-5);
     assert!(!machines.remove_at(&mut world, cell));
     let serialized = ron::to_string(&machines.save_state()).unwrap();
@@ -1393,6 +1398,8 @@ fn a_placed_drill_idles_for_its_build_time_then_works() {
     let id = machines.place_paid(&mut world, Placement::new(MachineKind::Drill, at, Quat::IDENTITY)).unwrap();
     let expected = build_ticks_for(MachineKind::Drill, MachineKind::Drill.default_length_m());
     assert!(machines.is_building(id));
+    assert!(machines.has_machine(MachineKind::Drill));
+    assert!(!machines.has_machine(MachineKind::Compressor));
     assert_eq!(machines.model_colliders().count(), 1, "the body stands at once");
     let before = world.get((at + Vec3::Y * vox(1.0)).floor().as_ivec3());
     let _ = before;
@@ -1405,6 +1412,7 @@ fn a_placed_drill_idles_for_its_build_time_then_works() {
         assert_eq!(machines.vibration_level(at, voxel_m()), if machines.is_building(id) { 0.0 } else { machines.vibration_level(at, voxel_m()) });
     }
     assert_eq!(idle, expected);
+    assert_eq!(machines.campaign().production.drilled, 0);
     // Nothing was dug while building: the state equals the fresh one apart from timers.
     let (a, b) = (state_before, machines.state_text(id).unwrap());
     assert_eq!(a, b, "a drill under construction must not change its state");

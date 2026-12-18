@@ -549,6 +549,16 @@ impl AuthoritativeSim {
     /// Hash of the authoritative state between ticks. Reads only; render data (GPU buffers,
     /// flights, which regions are resident) is not part of it.
     pub fn state_hashes(&self) -> StateHashes {
+        self.state_hashes_for(SIMULATION_RULES_VERSION, true)
+    }
+
+    /// Keep the approved v7 physics baseline comparable after adding production counters.
+    #[cfg(test)]
+    pub(crate) fn state_hashes_v7_reference(&self) -> StateHashes {
+        self.state_hashes_for(7, false)
+    }
+
+    fn state_hashes_for(&self, rules_version: u32, hash_production: bool) -> StateHashes {
         let serialized = |bytes: Vec<u8>| { let mut h = StateHasher::new(); h.write_bytes(&bytes); h.finish() };
         let mut voxels = StateHasher::new();
         self.world.visit_edits(|index, cells| {
@@ -580,13 +590,19 @@ impl AuthoritativeSim {
         if !rails.is_empty() {
             machines.write_bytes(&bincode::serialize(&rails).expect("serializing rail state for replay"));
         }
-        crate::save::hash_campaign(self.machines.campaign(), &mut machines);
+        let campaign = self.machines.campaign();
+        crate::save::hash_campaign(campaign, &mut machines);
+        if hash_production {
+            machines.write_u64(campaign.production.drilled);
+            machines.write_u64(campaign.production.delivered);
+            machines.write_u64(campaign.production.compressed);
+        }
         let mut tools = StateHasher::new();
         self.tools.hash_state(&mut tools);
         let meteors = serialized(bincode::serialize(&self.meteors).unwrap_or_default());
         let parts = [voxels.finish(), granular.finish(), grains.finish(), body, machines.finish(), tools.finish(), meteors];
         let mut total = StateHasher::new();
-        total.write_u32(SIMULATION_RULES_VERSION);
+        total.write_u32(rules_version);
         total.write_u64(self.tick.0);
         parts.iter().for_each(|&p| total.write_u64(p));
         StateHashes {

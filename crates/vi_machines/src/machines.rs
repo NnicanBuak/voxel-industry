@@ -1903,6 +1903,11 @@ impl MachineSystem {
         self.campaign.unlocked(kind)
     }
 
+    /// Includes machines still under construction.
+    pub fn has_machine(&self, kind: MachineKind) -> bool {
+        self.machines.iter().any(|machine| machine.placement.kind == kind)
+    }
+
     pub fn campaign(&self) -> &CampaignProgress { &self.campaign }
 
     /// Selects or deselects a reward card in the current rocket offer set.
@@ -2749,7 +2754,8 @@ impl MachineSystem {
             State::Compressor { input, .. } => (input, 500u32, true),
             _ => return,
         };
-        let mut room = capacity.saturating_sub(items.values().sum());
+        let room_before = capacity.saturating_sub(items.values().sum());
+        let mut room = room_before;
         for (&mat, count) in cargo.iter_mut() {
             if compressed_only && materials.compressed(mat).is_none() { continue; }
             let n = room.min(*count); *count -= n; room -= n;
@@ -2757,6 +2763,10 @@ impl MachineSystem {
             if room == 0 { break; }
         }
         cargo.retain(|_, n| *n > 0);
+        if compressed_only {
+            let accepted = room_before - room;
+            self.campaign.production.delivered = self.campaign.production.delivered.saturating_add(u64::from(accepted));
+        }
     }
 
     fn tick_rails(&mut self, materials: &MaterialRegistry) {
@@ -3346,7 +3356,7 @@ impl MachineSystem {
         let tick = self.tick;
         self.refresh_platform_supports(world, tick);
         let upgraded_rates = self.rates.clone();
-        let factor = |kind| (1u32 << self.campaign.building_level(kind).max(1).saturating_sub(1)) as f32;
+        let factor = |campaign: &CampaignProgress, kind| (1u32 << campaign.building_level(kind).max(1).saturating_sub(1)) as f32;
 
         let rates = &upgraded_rates;
         // Construction timers run for every building, passive ones included; a building that is
@@ -3395,7 +3405,7 @@ impl MachineSystem {
             match (&mut machine.state, machine.function.as_ref()) {
                 (State::Rig(_), _) => {
                     let connected = self.rails.contains_machine(machine.id);
-                    machine.advance_rig(world, &mut self.occupied, rates.voxel_m, connected, factor(machine.placement.kind) as u32);
+                    machine.advance_rig(world, &mut self.occupied, rates.voxel_m, connected, factor(&self.campaign, machine.placement.kind) as u32);
                 }
                 (
                     State::Drill { work, buffer, depth, front, layer, status, lift, lift_held, clock, turning },
@@ -3429,7 +3439,7 @@ impl MachineSystem {
                     if room == 0 {
                         *status = DrillStatus::Backed;
                     } else {
-                        let gain = rates.drill_work_per_tick * factor(machine.placement.kind) * drill_efficiency(world, machine.placement.origin);
+                        let gain = rates.drill_work_per_tick * factor(&self.campaign, machine.placement.kind) * drill_efficiency(world, machine.placement.origin);
                         let (mut dug, mut casing) = (Vec::new(), Vec::new());
                         // Catch last tick's chips inside this shaft only. New chips get a
                         // physical flight step before they can enter the auger on a later tick.
@@ -3446,9 +3456,10 @@ impl MachineSystem {
                             let from = (-x.to_local(pos).y / rates.voxel_m).max(0.0) as usize;
                             dug.push((material, from));
                         }
-                        drill_dig(
+                        let extracted = drill_dig(
                             world, &self.occupied, machine.id, rates, gain, bore, bore_m, room, work, &mut dug, &mut casing, depth, front, layer, status,
                         );
+                        self.campaign.production.drilled = self.campaign.production.drilled.saturating_add(extracted);
                         for (material, from) in dug {
                             let arrival = *clock + lift_ticks(rates, from, lift_height);
                             match lift.back_mut() {
@@ -3464,7 +3475,7 @@ impl MachineSystem {
                 }
 
                 (State::Compressor { input, output, progress }, _) => {
-                    *progress = progress.saturating_add(factor(MachineKind::Compressor) as u32);
+                    *progress = progress.saturating_add(factor(&self.campaign, MachineKind::Compressor) as u32);
                     while *progress >= 3 {
                         *progress -= 3;
                         let next = input.iter().find_map(|(&source, &n)| {
@@ -3475,6 +3486,7 @@ impl MachineSystem {
                             let n = input.get_mut(&source).unwrap(); *n -= 3;
                             if *n == 0 { input.remove(&source); }
                             *output.entry(product).or_default() += 1;
+                            self.campaign.production.compressed = self.campaign.production.compressed.saturating_add(1);
                         } else {
                             // An idle or blocked compressor cannot bank extra future work.
                             *progress %= 3;
@@ -3621,11 +3633,12 @@ fn drill_dig(
     front: &mut usize,
     layer: &mut Vec<(IVec3, bool)>,
     status: &mut DrillStatus,
-) {
+) -> u64 {
     *status = DrillStatus::Bottom;
     *work += work_gain;
     let limit = room.min(rates.suction_per_tick);
     let mut thrown = 0;
+    let mut extracted = 0;
     let mut layers = 0;
     let mut blocked = None;
     'layers: while *front < bore.layers && layers < DRILL_LAYERS_PER_TICK {
@@ -3662,8 +3675,10 @@ fn drill_dig(
             let has_room = dug.len() + thrown < limit;
             match material.state {
                 MaterialState::Granular if has_room => {
-                    world.set(c, AIR);
-                    dug.push((m, *front));
+                    if world.set(c, AIR) {
+                        dug.push((m, *front));
+                        extracted += 1;
+                    }
                 }
                 MaterialState::Solid if material.hardness > DRILL_MAX_HARDNESS => {
                     blocked = Some(DrillStatus::TooHard);
@@ -3677,7 +3692,9 @@ fn drill_dig(
                     *work -= material.hardness;
                     let source_normal = bore.transform.rotation * Vec3::Y;
                     let velocity = source_normal * DRILL_CHIP_SPEED_M_S;
-                    fracture_with_normal(world, c, velocity, source_normal);
+                    if fracture_with_normal(world, c, velocity, source_normal) && world.get(c) == AIR {
+                        extracted += 1;
+                    }
                     thrown += 1;
                     // Don't stamp casing over chips or advance past their pickup layer.
                     left = true;
@@ -3703,6 +3720,7 @@ fn drill_dig(
     } else if let Some(reason) = blocked {
         *status = reason;
     }
+    extracted
 }
 
 /// Hash set to a Vec in x, y, z order, so stored lists do not depend on hash iteration order.
@@ -3779,6 +3797,41 @@ mod drill_save_size_tests {
         let storage = machines.machines.iter().find(|m| m.id == ids[2]).unwrap();
         assert!(matches!(&storage.state, State::Storage(items) if items.get(&dense) == Some(&3)), "storage={:?} cargo={:?}", machines.inventory_at((storage.placement.origin + Vec3::Y).floor().as_ivec3()), machines.rails.carts);
         assert!(machines.rails.carts.iter().all(|c| c.lane != RailLane::Lower || c.phase != RailCartPhase::Travelling || c.cargo.is_empty()));
+        assert_eq!(machines.campaign().production.delivered, 9);
+        assert_eq!(machines.campaign().production.compressed, 3);
+    }
+
+    #[test]
+    fn production_counts_only_successful_work_with_full_buffers() {
+        let mut world = small_world(128);
+        let materials = world.materials().clone();
+        let raw = materials.require("regolith").unwrap();
+        let dense = materials.compressed(raw).unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let origin = world.center() + Vec3::Y * (world.generator().radius() + 30.0);
+        let placement = Placement::new(MachineKind::Compressor, origin, Quat::IDENTITY);
+        let layout = machines.layout(&placement);
+        let id = machines.install_layout(&mut world, placement, false, layout, None);
+        let State::Compressor { input, output, .. } = &mut machines.machines[0].state else {
+            panic!("compressor state");
+        };
+        input.insert(raw, 499);
+        output.insert(dense, 500);
+        let mut cargo = BTreeMap::from([(raw, 5)]);
+
+        machines.rail_unload(id, &mut cargo, &materials);
+        machines.rail_unload(id, &mut cargo, &materials);
+        for _ in 0..6 { machines.tick(&mut world); }
+        assert_eq!(cargo[&raw], 4);
+        assert_eq!(machines.campaign().production.delivered, 1);
+        assert_eq!(machines.campaign().production.compressed, 0);
+
+        assert_eq!(machines.inventory_take(id, dense, 1), 1);
+        for _ in 0..6 { machines.tick(&mut world); }
+        assert_eq!(machines.campaign().production.compressed, 1);
+        machines.rail_unload(id, &mut cargo, &materials);
+        assert_eq!(cargo[&raw], 1);
+        assert_eq!(machines.campaign().production.delivered, 4);
     }
 
     #[test]

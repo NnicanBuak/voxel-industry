@@ -19,7 +19,7 @@ pub use machines::{
 pub use mining::{blast_energy_j, explode, explode_energy, fracture, pick, BoreSpec, MineOutcome, Miner};
 pub use vi_physics::fracture::{ImpactEvent, StrikeOutcome};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, snap_right_angles, RotateAxis};
-pub use progression::{CampaignProgress, CardInfo, JetLevel, ProgressionConfig, Reward, RewardParcel, BUILDING_ORDER};
+pub use progression::{CampaignProgress, CardInfo, JetLevel, ProductionProgress, ProgressionConfig, Reward, RewardParcel, BUILDING_ORDER};
 
 #[cfg(test)]
 mod tests;

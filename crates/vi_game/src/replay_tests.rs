@@ -122,12 +122,19 @@ fn lockstep_replay_keeps_two_simulators_in_sync() {
 }
 
 fn run_inline(threads: usize, ticks: u64, budget: Option<SimBudget>) -> Vec<StateHashes> {
+    run_inline_hashing(threads, ticks, budget, AuthoritativeSim::state_hashes)
+}
+
+fn run_inline_hashing(
+    threads: usize, ticks: u64, budget: Option<SimBudget>,
+    hash: fn(&AuthoritativeSim) -> StateHashes,
+) -> Vec<StateHashes> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     pool.install(|| {
         let (mut state, focus) = scenario();
         (1..=ticks).map(|tick| {
             state.tick(&command(tick, focus, budget), 0.0);
-            state.state_hashes()
+            hash(&state)
         }).collect()
     })
 }
@@ -309,6 +316,28 @@ fn a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count() {
     assert!(distinct.len() > 20, "the cart must move and change machine state");
 }
 
+#[test]
+fn production_progress_changes_machine_and_total_hashes() {
+    use vi_machines::progression::ProductionProgress;
+
+    let (mut state, _) = scenario();
+    let before = state.state_hashes();
+    let legacy = state.state_hashes_v7_reference();
+    for progress in [
+        ProductionProgress { drilled: 1, ..Default::default() },
+        ProductionProgress { delivered: 1, ..Default::default() },
+        ProductionProgress { compressed: 1, ..Default::default() },
+    ] {
+        let mut campaign = state.machines.campaign().clone();
+        campaign.production = progress;
+        state.machines.set_campaign(campaign);
+        let after = state.state_hashes();
+        assert_ne!(before.machines, after.machines);
+        assert_ne!(before.total, after.total);
+        assert_eq!(legacy, state.state_hashes_v7_reference());
+    }
+}
+
 /// Pin the simulation across engine migrations, even if a change is repeatable.
 #[test]
 fn bevy_replays_match_the_reference_ticks() {
@@ -340,13 +369,14 @@ fn baseline_hashes() -> Vec<String> {
     };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     pool.install(|| {
-        dump("scenario_90", &run_inline(4, 90, None), 30);
-        dump("scenario_budget7_60", &run_inline(4, 60, Some(SimBudget { max_bricks: 7 })), 20);
+        let hash = AuthoritativeSim::state_hashes_v7_reference;
+        dump("scenario_90", &run_inline_hashing(4, 90, None, hash), 30);
+        dump("scenario_budget7_60", &run_inline_hashing(4, 60, Some(SimBudget { max_bricks: 7 }), hash), 20);
         let (mut state, focus) = scenario();
-        let throw: Vec<_> = (1..=45u64).map(|t| { state.tick(&command_with_clicks(t, focus, None, |t| t == 2), 0.0); state.state_hashes() }).collect();
+        let throw: Vec<_> = (1..=45u64).map(|t| { state.tick(&command_with_clicks(t, focus, None, |t| t == 2), 0.0); hash(&state) }).collect();
         dump("throw_45", &throw, 15);
         let (mut state, focus) = rail_scenario();
-        let rail: Vec<_> = (1..=200u64).map(|t| { state.tick(&command(t, focus, None), 0.0); state.state_hashes() }).collect();
+        let rail: Vec<_> = (1..=200u64).map(|t| { state.tick(&command(t, focus, None), 0.0); hash(&state) }).collect();
         dump("rail_200", &rail, 50);
     });
     rows

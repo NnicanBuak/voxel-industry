@@ -157,6 +157,17 @@ impl Reward {
     }
 }
 
+/// Lifetime production credited by successful machine operations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductionProgress {
+    /// Terrain units detached by a stationary drill head.
+    pub drilled: u64,
+    /// Finished compressor output units. Each consumes three input units.
+    pub compressed: u64,
+    /// Input units accepted by compressors from rail carts.
+    pub delivered: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CampaignProgress {
     pub shovel: u8,
@@ -172,6 +183,7 @@ pub struct CampaignProgress {
     pub building_levels: std::collections::HashMap<MachineKind, u8>,
     pub research: crate::research::ResearchProgress,
     pub credit_progress: CreditProgress,
+    pub production: ProductionProgress,
     pub offers: Vec<Reward>,
     /// Indices of the selected cards in `offers` for the current quota.
     pub selected_offers: Vec<usize>,
@@ -183,6 +195,7 @@ impl Default for CampaignProgress {
     fn default() -> Self {
         Self {
             parcels: Vec::new(),
+            production: ProductionProgress::default(),
             shovel: 1, pickaxe: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0, light_cube: 1,
             building_levels: Default::default(), research: Default::default(), credit_progress: Default::default(), buildings: HashSet::new(), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
         }

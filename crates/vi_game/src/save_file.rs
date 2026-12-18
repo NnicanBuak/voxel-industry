@@ -189,6 +189,8 @@ struct PlayerState {
     #[serde(default)]
     credit_progress: vi_machines::progression::CreditProgress,
     #[serde(default)]
+    production: ProductionProgress,
+    #[serde(default)]
     drone: crate::drone::Drone,
     #[serde(default = "initial_light_level")]
     light_cube: u8,
@@ -245,6 +247,7 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
         building_levels: Vec<(MachineKind, u8)>,
         research: &'a vi_machines::research::ResearchProgress,
         credit_progress: &'a vi_machines::progression::CreditProgress,
+        production: &'a ProductionProgress,
         drone: &'a crate::drone::Drone,
         light_cube: u8,
         light_cubes: &'a [crate::tools::LightCube],
@@ -284,6 +287,7 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
                 building_levels: levels,
                 research: &state.campaign.research,
                 credit_progress: &state.campaign.credit_progress,
+                production: &state.campaign.production,
                 drone: &state.tools.drone,
                 light_cube: state.campaign.light_cube,
                 light_cubes: &state.tools.light_cubes,
@@ -341,6 +345,7 @@ fn decode_document(doc: crate::save_container::Document) -> Result<(SaveHeader, 
     player.campaign.building_levels = player.building_levels.into_iter().collect();
     player.campaign.research = player.research;
     player.campaign.credit_progress = player.credit_progress;
+    player.campaign.production = player.production;
     player.tools.drone = player.drone;
     player.campaign.light_cube = player.light_cube;
     player.tools.light_cubes = player.light_cubes;
@@ -835,6 +840,23 @@ mod tests {
         assert_eq!(header.playtime_ms, None);
         assert_eq!(header.game_version, None);
         assert_eq!(header.generation_version, None);
+    }
+
+    #[test]
+    fn save_without_production_progress_loads_with_zero_counters() {
+        let root = std::env::temp_dir().join(format!("vi-old-production-{}", SaveId::new().unwrap().as_str()));
+        let mut game = Game::new(load_config(64), load_materials()).unwrap();
+        let path = save(&mut game, &root);
+        let doc = crate::save_container::decode(&std::fs::read(path).unwrap()).unwrap();
+        let mut sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
+        let mut player: serde_json::Value = serde_json::from_slice(&sections[4]).unwrap();
+        assert!(player.as_object_mut().unwrap().remove("production").is_some());
+        sections[4] = serde_json::to_vec(&player).unwrap();
+        let bytes = crate::save_container::encode(doc.version, &doc.header, &sections).unwrap();
+
+        let (_, state) = decode(&bytes).unwrap();
+        assert_eq!(state.campaign.production, ProductionProgress::default());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

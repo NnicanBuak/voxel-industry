@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use vi_core::config::WorldConfig;
 use vi_core::MaterialId;
 use vi_machines::rail::RailSave;
+use vi_machines::progression::ProductionProgress;
 use vi_machines::{CampaignProgress, MachineKind, MachineSystem, MachinesSave, Reward, RewardParcel};
 use vi_moon::BodyState;
 use vi_world::VoxelWorld;
@@ -221,6 +222,8 @@ struct CampaignSave {
     research: vi_machines::research::ResearchProgress,
     #[serde(skip)]
     credit_progress: vi_machines::progression::CreditProgress,
+    #[serde(skip)]
+    production: ProductionProgress,
     #[serde(skip, default = "initial_light_level")]
     light_cube: u8,
 }
@@ -267,6 +270,7 @@ impl From<&CampaignProgress> for CampaignSave {
             building_levels: c.building_levels.clone(),
             research: c.research.clone(),
             credit_progress: c.credit_progress.clone(),
+            production: c.production.clone(),
             light_cube: c.light_cube,
         }
     }
@@ -290,6 +294,7 @@ impl From<CampaignSave> for CampaignProgress {
             building_levels: c.building_levels.clone(),
             research: c.research,
             credit_progress: c.credit_progress,
+            production: c.production,
             light_cube: c.light_cube,
             ..CampaignProgress::default()
         }
@@ -1136,6 +1141,7 @@ mod tests {
         campaign.research.spent.insert(sand, 9);
         campaign.light_cube = 3;
         campaign.record_credits(450.0);
+        campaign.production = ProductionProgress { drilled: 125, delivered: 80, compressed: 3 };
         game.machines.set_campaign(campaign);
         game.player.feet = surface + (surface - center).normalize() * 4.0;
         game.player.pitch = 0.3;
@@ -1157,6 +1163,7 @@ mod tests {
         assert_eq!(loaded.machines.campaign().research.drone, 1);
         assert_eq!(loaded.machines.campaign().research.storage, 3);
         assert_eq!(loaded.machines.campaign().research.spent.get(&sand), Some(&9));
+        assert_eq!(loaded.machines.campaign().production, ProductionProgress { drilled: 125, delivered: 80, compressed: 3 });
         assert_eq!(loaded.machines.campaign().credit_progress.pending, 2);
         assert_eq!(loaded.machines.campaign().credit_progress.next_milestone, 800.0);
         assert_eq!(loaded.tools.backpack.get(&sand), Some(&1234));
