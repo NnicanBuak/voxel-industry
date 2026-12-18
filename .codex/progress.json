@@ -613,6 +613,49 @@
           ]
         }
       ]
+    },
+    {
+      "id": "GPU-COMPILE-SPLASH",
+      "goal": "Show visible, responsive startup shader preparation and ensure automatic preset calibration observes ready rendering stages.",
+      "scope_change": "User requested a window reporting compilation before game launch, and asked how automatic preset measurement works under selective precompilation.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Native Windows full build, splash visibility, cancellation and GPU crash recovery still require runtime verification. Non-Windows title-bar fallback not visually verified.",
+      "criteria": [
+        {
+          "id": "VISIBLE",
+          "requirement": "Show one responsive CPU-only window before isolated shader compilation with real progress, named stage and active shader, elapsed time and retry phase.",
+          "status": "pending",
+          "evidence": [
+            "Dedicated Winit subprocess with readiness handshake and JSON progress snapshots; Windows CPU GDI body, native title on other OS. Windows-target standalone cargo check compiled exact splash APIs with vi_render status data stub; native visual behavior pending."
+          ]
+        },
+        {
+          "id": "CANCEL",
+          "requirement": "Closing the window aborts startup and reaps compiler; parent termination ends helpers; successful startup transitions to the game without leaving a splash.",
+          "status": "pending",
+          "evidence": [
+            "Piped stdin parent watch, bounded cleanup, cancellation checks, main handover and teardown implemented. Runtime not yet verified."
+          ]
+        },
+        {
+          "id": "CALIBRATION",
+          "requirement": "Auto quality measures only ready selected pipelines, discards interrupted/fallback samples and retains verified previous trials; old renderer adapter measurements are invalidated once.",
+          "status": "pending",
+          "evidence": [
+            "Calibration now waits renderer.rt_pending() and renderer.preparing(), resets only active round, updates adapter key and adaptive/UI readiness. Added focused regression test; test binary typechecked, not executed."
+          ]
+        },
+        {
+          "id": "COMPILE",
+          "requirement": "Verify compilation and real Windows/Linux/macOS startup, retry/cancel and calibration behavior.",
+          "status": "pending",
+          "evidence": [
+            "Exact candidate text sources validated against Git blob hashes; Linux cargo check --locked -p vi_game --tests --bin voxel-industry completed with warnings only, temporary binary asset placeholders for typecheck. Windows target standalone splash check passed; no actual native packaged runtime."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {

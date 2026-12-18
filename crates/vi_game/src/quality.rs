@@ -251,7 +251,7 @@ pub fn choose_preset(measured_ms: f32, applied: &QualityOptions, render_px: f32,
 /// FNV-1a over name, API and driver, so the saved value stays valid across builds (zero is never
 /// returned and means "not measured").
 pub fn adapter_key(info: &wgpu::AdapterInfo) -> u64 {
-    let text = format!("{}|{:?}|{}", info.name, info.backend, format!("{}|lod-presets-v2", info.driver));
+    let text = format!("{}|{:?}|{}", info.name, info.backend, format!("{}|lod-presets-v3-split-pipelines", info.driver));
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
     hash.max(1)
 }
@@ -299,10 +299,21 @@ pub struct Calibration {
 
 /// Rounds after which the measurement stops, however the trials went.
 const MAX_ROUNDS: u32 = 4;
-/// Warm-up of the follow-up rounds: pipelines are already built, only buffers are resized.
+/// Warm-up of follow-up rounds after the requested lazy pipelines have become ready.
 const FOLLOW_UP_WARMUP_FRAMES: u32 = 60;
 
 impl Calibration {
+    /// Discard this round's mixed/fallback samples while lazy render resources
+    /// are incomplete. Keep already verified trials, but start a new warmup
+    /// and timeout clock before measuring the selected pipeline configuration.
+    pub fn defer_until_ready(&mut self, measured: u32) {
+        self.started = None;
+        self.sampling_started = None;
+        self.frames = 0;
+        self.last_measured = measured;
+        self.samples.clear();
+    }
+
     fn warmup_frames(&self) -> u32 {
         if self.rounds == 0 { CALIBRATION_WARMUP_FRAMES } else { FOLLOW_UP_WARMUP_FRAMES }
     }
@@ -424,6 +435,24 @@ pub struct Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_pipeline_compilation_restarts_only_the_current_calibration_round() {
+        let now = Instant::now();
+        let mut calibration = Calibration {
+            started: Some(now), sampling_started: Some(now), frames: 300,
+            last_measured: 31, samples: vec![3.0, 4.0, 5.0],
+            too_slow: Some(Preset::Ultra), fits: Some(Preset::Medium), rounds: 2,
+        };
+        calibration.defer_until_ready(45);
+        assert!(calibration.started.is_none() && calibration.sampling_started.is_none());
+        assert_eq!(calibration.frames, 0);
+        assert_eq!(calibration.last_measured, 45);
+        assert!(calibration.samples.is_empty());
+        assert_eq!(calibration.rounds, 2);
+        assert_eq!(calibration.fits, Some(Preset::Medium));
+        assert_eq!(calibration.too_slow, Some(Preset::Ultra));
+    }
 
     #[test]
     fn slow_frames_finish_a_trial_without_waiting_for_240_frames() {

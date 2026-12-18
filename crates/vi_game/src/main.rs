@@ -78,8 +78,19 @@ use crate::game::Game;
 use crate::graphics::GraphicsSettings;
 
 fn main() -> Result<()> {
+    // The CPU-only startup window is its own tiny event loop, not a game
+    // process. Do not initialize the renderer or rotate game diagnostics.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--shader-startup-window") {
+        let mut args = std::env::args_os().skip(2);
+        let scratch = PathBuf::from(args.next().context("shader startup status path missing")?);
+        let monitor: u32 = args.next().context("shader startup monitor missing")?
+            .into_string().map_err(|_| anyhow::anyhow!("invalid shader startup monitor"))?.parse()?;
+        anyhow::ensure!(args.next().is_none(), "unexpected shader startup window arguments");
+        return app::shader_startup_window(scratch, monitor);
+    }
     diagnostics::init();
     let result = run();
+    app::close_startup_splash();
     match &result {
         Ok(()) => log::info!("normal shutdown"),
         Err(error) => log::error!("fatal error: {error:#}\n{}", std::backtrace::Backtrace::force_capture()),
@@ -160,8 +171,8 @@ fn run() -> Result<()> {
 
     // Probe and warm only ordinary interactive launches, before any main-process
     // GPU pipeline creation. Scripted captures and replay remain reproducible.
-    if saves.is_some() {
-        app::shader_preflight_startup(&mut graphics)?;
+    if saves.is_some() && !app::shader_preflight_startup(&mut graphics)? {
+        return Ok(());
     }
 
     if args.opens_before_world() {

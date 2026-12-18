@@ -296,7 +296,8 @@ fn run_with(
     };
     event_loop.run_app(&mut app)?;
     // Closing saves already; a restart for the graphics API or a fatal error still has to.
-    app.save_on_exit();
+    // Cancellation from the startup window is before gameplay and must not autosave.
+    if !(app.quit_requested && app.gfx.is_none()) { app.save_on_exit(); }
     let restart = app.restart;
     let error = app.error.take();
     // Release the window, GPU and background threads before the new process claims them.
@@ -621,13 +622,423 @@ fn startup_surface_format(gpu: &Gpu, surface: &wgpu::Surface<'_>) -> Result<wgpu
         .context("no sRGB surface format")
 }
 
+const SHADER_STARTUP_WINDOW: &str = "--shader-startup-window";
+const STARTUP_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(560.0, 204.0);
+const STARTUP_WINDOW_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ShaderCompilerStatus {
+    stage: String,
+    pipeline: Option<String>,
+    done: u32,
+    total: u32,
+}
+
+impl ShaderCompilerStatus {
+    fn phase(stage: impl Into<String>) -> Self {
+        Self { stage: stage.into(), ..Self::default() }
+    }
+
+    fn from_progress(progress: &vi_render::PrecompileProgress) -> Self {
+        let details = progress.details();
+        let (done, total) = progress.counts();
+        Self {
+            stage: shader_stage_label(&details.stage).to_owned(),
+            pipeline: details.pipelines.iter().rev()
+                .find(|p| p.elapsed_ms.is_none()).map(|p| p.name.clone()),
+            done, total,
+        }
+    }
+
+    fn steps_label(&self) -> String {
+        if self.total > 0 {
+            format!("Этапы: {}/{}", self.done.min(self.total), self.total)
+        } else {
+            "Подготовка…".to_owned()
+        }
+    }
+}
+
+fn shader_stage_label(stage: &str) -> &str {
+    match stage {
+        "Base shader modules and layouts" => "Модули и схемы шейдеров",
+        "World, sky and objects" => "Мир, небо и объекты",
+        "Composition and history" => "Композиция и история",
+        "Terrain clipmaps" => "Данные ландшафта",
+        "Voxel normal cache" => "Кэш нормалей вокселей",
+        "World and smoke variants" => "Мир и дым",
+        "Wireframe" => "Каркасная геометрия",
+        "Scene shadows" => "Тени сцены",
+        "TAA and bloom" => "Сглаживание и свечение",
+        "Vortex" => "Вихревые эффекты",
+        "glTF models" => "Модели glTF",
+        "Cached geometry" => "Кэш геометрии",
+        "Cached GI / HVIC" => "Непрямое освещение",
+        "Hardware RT" => "Аппаратная трассировка",
+        "Hardware RT GI" => "Непрямое освещение RT",
+        "RT self-test" => "Проверка аппаратной трассировки",
+        "Saving driver cache" => "Сохранение кэша драйвера",
+        "" => "Подготовка шейдеров",
+        other => other,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ShaderStartupStatus {
+    phase: String,
+    compiler: ShaderCompilerStatus,
+    elapsed_seconds: u64,
+    failed: bool,
+}
+
+impl ShaderStartupStatus {
+    fn title(&self) -> String {
+        format!("Voxel Industry | {} | {} | {} с | {}",
+            self.compiler.steps_label(), self.phase, self.elapsed_seconds, self.compiler.stage)
+    }
+}
+
+/// Each status file has one writer. Publish a complete snapshot atomically; a
+/// transient sharing violation leaves the previous complete snapshot visible.
+fn write_startup_status(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, serde_json::to_vec(value)?)?;
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn read_startup_status<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn publish_compiler_status(path: &std::path::Path, status: &ShaderCompilerStatus) {
+    // Status delivery is useful but not part of proof that a compile succeeded.
+    let _ = write_startup_status(path, status);
+}
+
+fn startup_scratch(prefix: &str) -> Result<PathBuf> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("shader startup nonce: {error}"))?;
+    let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let scratch = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&scratch)?;
+    Ok(scratch)
+}
+
+fn startup_child_command() -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    // Keep an owned pipe open for the entire subprocess lifetime. EOF signals
+    // unexpected parent termination, as well as graceful splash shutdown.
+    command.stdin(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
+
+struct StartupSplash {
+    child: std::process::Child,
+    scratch: PathBuf,
+    started: Instant,
+    last: Option<ShaderStartupStatus>,
+}
+
+impl StartupSplash {
+    fn start(monitor: u32) -> Result<Option<Self>> {
+        let scratch = startup_scratch("vi-shader-startup-window")?;
+        let initial = ShaderStartupStatus {
+            phase: "Запуск".into(),
+            compiler: ShaderCompilerStatus::phase("Подготовка изолированной компиляции"),
+            elapsed_seconds: 0,
+            failed: false,
+        };
+        let started = Instant::now();
+        let child = (|| {
+            write_startup_status(&scratch.join("status.json"), &initial)?;
+            let mut command = startup_child_command()?;
+            command.arg(SHADER_STARTUP_WINDOW).arg(&scratch).arg(monitor.to_string());
+            command.spawn().context("starting shader status window")
+        })();
+        let child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&scratch);
+                return Err(error);
+            }
+        };
+        let mut splash = Self { child, scratch, started, last: Some(initial) };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if !splash.alive()? { return Ok(None); }
+            if splash.scratch.join("ready").is_file() {
+                log::info!("shader startup window is ready");
+                return Ok(Some(splash));
+            }
+            anyhow::ensure!(Instant::now() < deadline, "shader startup window did not appear");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn alive(&mut self) -> Result<bool> {
+        match self.child.try_wait().context("polling shader status window")? {
+            None => Ok(true),
+            Some(status) if status.success() => Ok(false),
+            Some(status) => anyhow::bail!("shader status window exited with {status}"),
+        }
+    }
+
+    fn update(&mut self, phase: &str, compiler: ShaderCompilerStatus, failed: bool) {
+        let status = ShaderStartupStatus {
+            phase: phase.into(), compiler,
+            elapsed_seconds: self.started.elapsed().as_secs(), failed,
+        };
+        if self.last.as_ref() != Some(&status)
+            && write_startup_status(&self.scratch.join("status.json"), &status).is_ok()
+        {
+            self.last = Some(status);
+        }
+    }
+
+    fn show_failure(&mut self, message: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && self.alive().unwrap_or(false) {
+            self.update("Не удалось подготовить графику", ShaderCompilerStatus {
+                stage: "Проверьте журнал игры и версию драйвера".into(),
+                pipeline: Some(message.chars().take(240).collect()),
+                ..Default::default()
+            }, true);
+            std::thread::sleep(STARTUP_WINDOW_POLL);
+        }
+    }
+}
+
+impl Drop for StartupSplash {
+    fn drop(&mut self) {
+        // Closing the pipe wakes the independent window even if the main UI
+        // is not yet running. Bound the join, then terminate only our child.
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.scratch);
+    }
+}
+
+static ACTIVE_STARTUP_SPLASH: std::sync::Mutex<Option<StartupSplash>> = std::sync::Mutex::new(None);
+
+pub(crate) fn close_startup_splash() {
+    // Drop outside the mutex: shutting a subprocess down may briefly block.
+    let splash = ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(splash);
+}
+
+fn startup_splash_alive() -> Result<bool> {
+    let mut active = ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner());
+    active.as_mut().map_or(Ok(true), StartupSplash::alive)
+}
+
+fn startup_splash_present() -> bool {
+    ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn update_active_startup_splash(phase: &str, stage: &str) {
+    if let Some(splash) = ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        splash.update(phase, ShaderCompilerStatus::phase(stage), false);
+    }
+}
+
+struct ShaderStartupWindow {
+    scratch: PathBuf,
+    monitor: u32,
+    parent_closed: Arc<AtomicBool>,
+    started: Instant,
+    window: Option<Window>,
+    status: Option<ShaderStartupStatus>,
+    error: Option<anyhow::Error>,
+}
+
+impl ShaderStartupWindow {
+    fn refresh(&mut self) {
+        let status = read_startup_status::<ShaderStartupStatus>(&self.scratch.join("status.json"))
+            .or_else(|| self.status.clone()).map(|mut status| {
+                // Parent updates may stop while it creates process-local GPU
+                // handles. The CPU window keeps its elapsed clock live anyway.
+                status.elapsed_seconds = status.elapsed_seconds.max(self.started.elapsed().as_secs());
+                status
+            });
+        if let Some(status) = status.filter(|status| Some(status) != self.status.as_ref()) {
+            if let Some(window) = &self.window {
+                window.set_title(&status.title());
+                window.request_redraw();
+            }
+            self.status = Some(status);
+        }
+    }
+
+    fn redraw(&self) {
+        if let (Some(window), Some(status)) = (&self.window, &self.status) {
+            // The Windows window uses only GDI CPU drawing. Other desktops
+            // retain the same live progress in the native title bar.
+            #[cfg(windows)]
+            paint_shader_startup_window(window, status);
+            #[cfg(not(windows))]
+            let _ = (window, status);
+        }
+    }
+}
+
+impl ApplicationHandler for ShaderStartupWindow {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() { return; }
+        let title = self.status.as_ref().map_or_else(|| "Voxel Industry | Подготовка шейдеров".to_owned(),
+            ShaderStartupStatus::title);
+        let mut attributes = Window::default_attributes().with_title(title)
+            .with_inner_size(STARTUP_WINDOW_SIZE).with_resizable(false).with_visible(true);
+        if let Some(monitor) = monitor_by_index(event_loop.available_monitors(), self.monitor) {
+            attributes = attributes.with_position(centered_on(&monitor, STARTUP_WINDOW_SIZE.to_physical(monitor.scale_factor())));
+        }
+        let result = event_loop.create_window(attributes).map_err(anyhow::Error::from)
+            .and_then(|window| {
+                self.window = Some(window);
+                self.redraw();
+                if let Some(window) = &self.window { window.request_redraw(); }
+                std::fs::write(self.scratch.join("ready"), b"ready").context("signalling visible shader startup window")
+            });
+        if let Err(error) = result {
+            self.error = Some(error);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|window| window.id() != id) { return; }
+        match event {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && event.physical_key == PhysicalKey::Code(KeyCode::Escape) =>
+                event_loop.exit(),
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.parent_closed.load(Ordering::Acquire) {
+            event_loop.exit();
+            return;
+        }
+        self.refresh();
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + STARTUP_WINDOW_POLL));
+    }
+}
+
+/// A separate, CPU-only event loop remains responsive even while a driver call
+/// in the compiler process or subsequently in the game blocks.
+pub(crate) fn shader_startup_window(scratch: PathBuf, monitor: u32) -> Result<()> {
+    let parent_closed = Arc::new(AtomicBool::new(false));
+    let signal = parent_closed.clone();
+    std::thread::Builder::new().name("shader-startup-parent-watch".into()).spawn(move || {
+        use std::io::Read;
+        let _ = std::io::stdin().lock().read(&mut [0u8; 1]);
+        signal.store(true, Ordering::Release);
+    })?;
+    let status = read_startup_status(&scratch.join("status.json"));
+    let event_loop = EventLoop::new()?;
+    let mut handler = ShaderStartupWindow {
+        scratch, monitor, parent_closed, started: Instant::now(), window: None, status, error: None,
+    };
+    event_loop.run_app(&mut handler)?;
+    match handler.error { Some(error) => Err(error), None => Ok(()) }
+}
+
+#[cfg(windows)]
+fn paint_shader_startup_window(window: &Window, status: &ShaderStartupStatus) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let hwnd = handle.hwnd.get() as HWND;
+    let size = window.inner_size();
+    let (width, height) = (size.width.min(i32::MAX as u32) as i32, size.height.min(i32::MAX as u32) as i32);
+    if width <= 0 || height <= 0 { return; }
+    let dpi = window.scale_factor();
+    let scale = |px: i32| (f64::from(px) * dpi).round() as i32;
+    let color = |r: u32, g: u32, b: u32| r | (g << 8) | (b << 16);
+    let margin = scale(22);
+    // SAFETY: hwnd belongs to this live Winit window on its event thread.
+    // Every acquired DC/temporary brush is released before returning.
+    unsafe {
+        let dc = GetDC(hwnd);
+        if dc.is_null() { return; }
+        let fill = |rect: RECT, tint: u32| {
+            let brush = CreateSolidBrush(tint);
+            if !brush.is_null() {
+                FillRect(dc, &rect, brush);
+                DeleteObject(brush);
+            }
+        };
+        fill(RECT { left: 0, top: 0, right: width, bottom: height }, color(25, 30, 43));
+        SetBkMode(dc, TRANSPARENT as i32);
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let old_font = if font.is_null() { std::ptr::null_mut() } else { SelectObject(dc, font) };
+        let draw = |text: &str, y: i32, h: i32, tint: u32, wrap: bool| {
+            let mut rect = RECT { left: margin, top: scale(y), right: width - margin, bottom: scale(y + h) };
+            let mut text: Vec<u16> = text.encode_utf16().collect();
+            SetTextColor(dc, tint);
+            DrawTextW(dc, text.as_mut_ptr(), text.len() as i32, &mut rect,
+                DT_NOPREFIX | if wrap { DT_WORDBREAK } else { DT_SINGLELINE | DT_END_ELLIPSIS });
+        };
+        draw("VOXEL INDUSTRY  /  ПОДГОТОВКА ГРАФИКИ", 18, 19, color(242, 245, 249), false);
+        draw(&status.phase, 43, 19, if status.failed { color(255, 139, 128) } else { color(229, 171, 83) }, false);
+        draw(&status.compiler.stage, 67, 21, color(229, 234, 241), false);
+        let pipeline = status.compiler.pipeline.as_deref().unwrap_or("Шейдеры компилируются в отдельном процессе");
+        draw(pipeline, 88, 34, color(172, 187, 204), true);
+        let left = margin;
+        let right = (width - margin).max(left);
+        let bar_top = scale(127);
+        let bar_bottom = scale(136);
+        fill(RECT { left, top: bar_top, right, bottom: bar_bottom }, color(57, 68, 87));
+        if status.compiler.total > 0 {
+            let done = status.compiler.done.min(status.compiler.total);
+            let end = left + ((i64::from(right - left) * i64::from(done)) / i64::from(status.compiler.total)) as i32;
+            fill(RECT { left, top: bar_top, right: end, bottom: bar_bottom }, color(229, 171, 83));
+        } else if !status.failed {
+            // No fabricated percentage during GPU discovery/initialization.
+            let span = right - left;
+            let block = (span / 5).max(1);
+            let start = left + ((status.elapsed_seconds % 5) as i32 * (span - block).max(0) / 4);
+            fill(RECT { left: start, top: bar_top, right: (start + block).min(right), bottom: bar_bottom }, color(229, 171, 83));
+        }
+        draw(&format!("{}  ·  Прошло {} с", status.compiler.steps_label(), status.elapsed_seconds), 146, 19,
+            color(229, 234, 241), false);
+        draw(if status.failed { "Закройте окно, чтобы завершить." } else { "Закрытие окна отменяет запуск игры." },
+            174, 19, color(172, 187, 204), false);
+        if !old_font.is_null() { SelectObject(dc, old_font); }
+        ReleaseDC(hwnd, dc);
+    }
+}
+
 struct ShaderPreflightApp {
     settings: GraphicsSettings,
+    progress_path: PathBuf,
     result: Option<Result<ShaderPreflightReceipt>>,
 }
 
 impl ShaderPreflightApp {
     fn run(&self, event_loop: &ActiveEventLoop) -> Result<ShaderPreflightReceipt> {
+        publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::phase("Выбор видеокарты и графического API"));
         // Use the ordinary presentation adapter/format, not a headless adapter that
         // may choose a different GPU on systems with integrated and discrete graphics.
         let mut attributes = Window::default_attributes()
@@ -643,14 +1054,18 @@ impl ShaderPreflightApp {
         let format = startup_surface_format(&gpu, &surface)?;
         let receipt = ShaderPreflightReceipt::of(&gpu, format, &self.settings);
         log::info!("shader preflight child: {:?}", receipt);
+        publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::phase("Компиляция шейдера загрузочного экрана"));
         let _preview = StartupPreview::new_cached(&gpu.device, format, gpu.pipeline_cache.as_deref());
+        publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::phase("Компиляция шейдеров интерфейса"));
         let _egui = egui_wgpu::Renderer::new(&gpu.device, format,
             egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
         let progress = precompile_startup(&gpu, format, &self.settings)
             .context("could not start shader preflight compiler")?;
         while !progress.is_finished() {
-            std::thread::sleep(Duration::from_millis(50));
+            publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::from_progress(&progress));
+            std::thread::sleep(STARTUP_WINDOW_POLL);
         }
+        publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::from_progress(&progress));
         let details = progress.details();
         anyhow::ensure!(details.error.is_none(), "shader preflight compiler failed: {:?}", details.error);
         anyhow::ensure!(!details.warnings.iter().any(|w| w.starts_with("RT self-test failed")),
@@ -675,10 +1090,21 @@ impl ApplicationHandler for ShaderPreflightApp {
 
 /// Internal executable invocation: no saves, audio, simulation or visible window.
 pub(crate) fn shader_preflight_child(path: &std::path::Path, request: &str) -> Result<()> {
+    // A hard-killed parent must not leave the compiler running. The parent
+    // owns the writer of this private stdin pipe until the attempt is reaped.
+    std::thread::Builder::new().name("shader-compiler-parent-watch".into()).spawn(|| {
+        use std::io::Read;
+        let _ = std::io::stdin().lock().read(&mut [0u8; 1]);
+        std::process::exit(2);
+    })?;
     let request: ShaderPreflightRequest = serde_json::from_str(request)?;
     vi_render::set_shader_recovery_scope(&request.scope());
     let event_loop = EventLoop::new()?;
-    let mut handler = ShaderPreflightApp { settings: request.settings(), result: None };
+    let mut handler = ShaderPreflightApp {
+        settings: request.settings(),
+        progress_path: path.with_file_name("progress.json"),
+        result: None,
+    };
     event_loop.run_app(&mut handler)?;
     let receipt = handler.result.context("shader preflight child did not run")??;
     // Success requires both a zero exit status and a complete receipt for this attempt.
@@ -693,6 +1119,7 @@ enum ShaderPreflightOutcome {
     Ready(ShaderPreflightReceipt),
     Interrupted(String),
     Failed(String),
+    Cancelled,
 }
 
 /// Native exceptions/signal exits justify trying the next journal strategy;
@@ -705,16 +1132,17 @@ fn preflight_interrupted(status: std::process::ExitStatus) -> bool {
     }
 }
 
-fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool) -> Result<ShaderPreflightOutcome> {
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("shader preflight nonce: {error}"))?;
-    let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let scratch = std::env::temp_dir().join(format!("vi-shader-preflight-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&scratch)?;
+fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool, splash: &mut StartupSplash, phase: &str)
+    -> Result<ShaderPreflightOutcome>
+{
+    if !splash.alive()? { return Ok(ShaderPreflightOutcome::Cancelled); }
+    splash.update(phase, ShaderCompilerStatus::phase("Запуск изолированного компилятора"), false);
+    let scratch = startup_scratch("vi-shader-preflight")?;
     let receipt_path = scratch.join("receipt.json");
+    let progress_path = scratch.join("progress.json");
     // Unique attempt directory, with no inherited path or stale receipt.
     let result = (|| {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let mut command = startup_child_command()?;
         command.arg(SHADER_PREFLIGHT_CHILD).arg(&receipt_path).arg(serde_json::to_string(request)?);
         if !reset { command.env_remove("VI_SHADER_RECOVERY_RESET"); }
         let mut child = command.spawn().context("starting shader preflight subprocess")?;
@@ -723,10 +1151,29 @@ fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool) -> Re
             .and_then(|value| value.parse::<u64>().ok()).unwrap_or(600).clamp(10, 3600);
         let deadline = Instant::now() + Duration::from_secs(timeout);
         log::info!("shader preflight: started child PID={pid}, timeout={timeout}s");
+        let mut latest = ShaderCompilerStatus::phase("Инициализация изолированного процесса");
         let status = loop {
+            // Window close is a cancellation, not a shader failure. An
+            // unavailable UI is also a reason not to continue invisibly.
+            match splash.alive() {
+                Ok(true) => {}
+                outcome => {
+                    let _ = child.kill();
+                    child.wait().context("reaping cancelled shader compiler")?;
+                    return match outcome {
+                        Ok(false) => Ok(ShaderPreflightOutcome::Cancelled),
+                        Err(error) => Err(error),
+                        Ok(true) => unreachable!(),
+                    };
+                }
+            }
+            if let Some(status) = read_startup_status::<ShaderCompilerStatus>(&progress_path) {
+                latest = status;
+            }
+            splash.update(phase, latest.clone(), false);
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(STARTUP_WINDOW_POLL),
                 Ok(None) => {
                     let _ = child.kill();
                     child.wait().context("reaping timed-out shader preflight child")?;
@@ -751,8 +1198,7 @@ fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool) -> Re
         anyhow::ensure!(receipt.scope == request.scope(), "shader preflight receipt selection mismatch");
         Ok(ShaderPreflightOutcome::Ready(receipt))
     })();
-    let _ = std::fs::remove_file(&receipt_path);
-    let _ = std::fs::remove_dir(&scratch);
+    let _ = std::fs::remove_dir_all(&scratch);
     result
 }
 
@@ -775,11 +1221,12 @@ fn shader_preflight_safe_settings(mut graphics: GraphicsSettings) -> GraphicsSet
 /// Native startup compiler runs first in the sacrificial process. Native errors
 /// cannot unwind the main game and no known interrupted configuration is used
 /// unless a subsequent isolated preflight has completed successfully.
-pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Result<()> {
+pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Result<bool> {
     if std::env::var("VI_SHADER_PREFLIGHT").as_deref() == Ok("0") {
         log::warn!("shader preflight disabled by VI_SHADER_PREFLIGHT=0");
-        return Ok(());
+        return Ok(true);
     }
+    let Some(mut splash) = StartupSplash::start(settings.monitor)? else { return Ok(false); };
     let initial = ShaderPreflightRequest::new(*settings);
     let safe = ShaderPreflightRequest::new(shader_preflight_safe_settings(*settings));
     let mut requests = vec![initial];
@@ -787,7 +1234,19 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
     let mut last_error = "no shader preflight attempted".to_owned();
     for (candidate, request) in requests.iter().enumerate() {
         for attempt in 0..SHADER_PREFLIGHT_ATTEMPTS {
-            match shader_preflight_attempt(request, candidate == 0 && attempt == 0)? {
+            let phase = if candidate == 0 {
+                format!("Компиляция шейдеров — попытка {}/{}", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS)
+            } else {
+                format!("Режим совместимости — попытка {}/{}", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS)
+            };
+            let outcome = match shader_preflight_attempt(request, candidate == 0 && attempt == 0, &mut splash, &phase) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    splash.show_failure(&error.to_string());
+                    return Err(error);
+                }
+            };
+            match outcome {
                 ShaderPreflightOutcome::Ready(receipt) => {
                     if candidate != 0 {
                         log::warn!("shader preflight: using verified software compatibility settings this launch after {last_error}");
@@ -799,26 +1258,57 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
                     vi_render::set_shader_recovery_scope(&request.scope());
                     vi_render::mark_shader_preflight_complete();
                     let _ = SHADER_PREFLIGHT_RECEIPT.set(receipt);
-                    return Ok(());
+                    if !splash.alive()? { return Ok(false); }
+                    splash.update("Проверка завершена", ShaderCompilerStatus::phase("Подготовка игрового окна"), false);
+                    *ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(splash);
+                    return Ok(true);
                 }
                 ShaderPreflightOutcome::Interrupted(message) => {
                     last_error = message;
                     log::warn!("{last_error}; isolated retry {}/{}", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS);
+                    splash.update("Восстановление после сбоя драйвера", ShaderCompilerStatus::phase("Подготовка следующей попытки"), false);
                 }
                 ShaderPreflightOutcome::Failed(message) => {
                     last_error = message;
                     log::error!("{last_error}");
                     break;
                 }
+                ShaderPreflightOutcome::Cancelled => {
+                    log::info!("shader startup cancelled by user");
+                    return Ok(false);
+                }
             }
         }
     }
+    splash.show_failure(&last_error);
     anyhow::bail!("Shader preflight could not prepare a safe startup configuration. {last_error}. Update the GPU driver or inspect diagnostic logs; the main renderer was not started.")
 }
 
 #[cfg(test)]
 mod shader_preflight_tests {
     use super::*;
+
+    #[test]
+    fn startup_window_title_reports_real_stages_and_attempt() {
+        let status = ShaderStartupStatus {
+            phase: "Режим совместимости — попытка 2/5".into(),
+            compiler: ShaderCompilerStatus {
+                stage: shader_stage_label("Hardware RT").into(),
+                pipeline: Some("primary ray pass".into()),
+                done: 4, total: 14,
+            },
+            elapsed_seconds: 31,
+            failed: false,
+        };
+        let title = status.title();
+        assert!(title.contains("4/14") && title.contains("2/5") && title.contains("31 с"));
+        assert!(title.contains("Аппаратная трассировка"));
+        let decoded: ShaderStartupStatus = serde_json::from_slice(&serde_json::to_vec(&status).unwrap()).unwrap();
+        assert_eq!(decoded, status);
+        let unknown = ShaderCompilerStatus::phase("Выбор видеокарты");
+        assert_eq!(unknown.steps_label(), "Подготовка…");
+        assert_eq!(unknown.total, 0);
+    }
 
     #[test]
     fn wire_request_preserves_transient_shader_selection() {
@@ -908,9 +1398,13 @@ mod shader_preflight_tests {
 impl Gfx {
     fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool) -> Result<Self> {
         let monitor = monitor_by_index(event_loop.available_monitors(), game.graphics.monitor);
+        // On Windows retain the responsive status window until the real
+        // renderer and its UI exist, rather than covering it with a blank window.
+        let hide_until_ready = cfg!(windows) && startup_splash_present();
         let mut attributes = Window::default_attributes()
             .with_title("Voxel Industry")
             .with_inner_size(LogicalSize::new(1600.0, 900.0))
+            .with_visible(!hide_until_ready)
             .with_fullscreen(game.graphics.fullscreen.then(|| Fullscreen::Borderless(monitor.clone())));
         if let Some(monitor) = monitor.as_ref().filter(|_| !game.graphics.fullscreen) {
             attributes = attributes.with_position(centered_on(monitor, LogicalSize::new(1600.0, 900.0).to_physical(monitor.scale_factor())));
@@ -938,6 +1432,7 @@ impl Gfx {
                 "GPU or shader selection changed since preflight: expected {expected:?}; selected {current:?}");
             log::info!("shader preflight receipt matched; creating process-local GPU handles");
         }
+        anyhow::ensure!(startup_splash_alive()?, "shader startup cancelled");
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -980,6 +1475,8 @@ impl Gfx {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
+        anyhow::ensure!(startup_splash_alive()?, "shader startup cancelled");
+        if hide_until_ready { window.set_visible(true); }
         Ok(Self {
             window,
             surface,
@@ -2504,7 +3001,7 @@ impl App {
             self.game.graphics.scale_in_use = if adaptive {
                 let gpu = renderer.gpu_timings();
                 let active = self.focused && !self.menu_paused && !self.stand_in && self.handover.is_none()
-                    && self.debug_view == DebugView::Normal && !renderer.rt_pending();
+                    && self.debug_view == DebugView::Normal && !renderer.rt_pending() && !renderer.preparing();
                 self.adaptive.update(ceiling, gpu.measured, gpu.latest.filter(|_| active).map(|p| p.budget_ms()))
             } else {
                 self.adaptive = Default::default();
@@ -2528,9 +3025,14 @@ impl App {
                 frame_cpu.render_encode_ms = elapsed_ms(lap);
             }
             if !self.stand_in && self.handover.is_none() {
-                // The ray tracing path starts a few seconds after the window: measuring the software
-                // fallback meanwhile would pick a preset for the wrong renderer.
-                if let Some(calibration) = self.calibration.as_mut().filter(|_| !renderer.rt_pending()) {
+                // Lazy pipelines can still leave RT, GI, dust or other effects
+                // temporarily absent. Do not select a preset from those cheaper
+                // fallback frames, and restart this round's warmup if interrupted.
+                let preparing = renderer.rt_pending() || renderer.preparing();
+                if let Some(calibration) = self.calibration.as_mut().filter(|_| preparing) {
+                    calibration.defer_until_ready(renderer.gpu_timings().measured);
+                }
+                if let Some(calibration) = self.calibration.as_mut().filter(|_| !preparing) {
                     let timings = renderer.gpu_timings();
                     let done = if self.game.graphics.quality == crate::quality::Quality::Auto {
                         calibration.step(&mut self.game.graphics, size.1, timings.supported, timings.measured, timings.latest.map(|times| times.budget_ms()))
@@ -2639,6 +3141,8 @@ impl App {
                 "Ожидание загрузки мира".to_owned()
             } else if gfx.renderer.as_ref().is_some_and(|renderer| renderer.rt_pending()) {
                 "Ожидание готовности аппаратной трассировки".to_owned()
+            } else if gfx.renderer.as_ref().is_some_and(|renderer| renderer.preparing()) {
+                "Ожидание подготовки шейдеров".to_owned()
             } else {
                 calibration.progress()
             }
@@ -2883,7 +3387,39 @@ impl ApplicationHandler for App {
         if self.gfx.is_some() {
             return;
         }
-        match Gfx::new(event_loop, &self.game, !self.stand_in) {
+        match startup_splash_alive() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.quit_requested = true;
+                event_loop.exit();
+                return;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
+        }
+        update_active_startup_splash("Запуск игры", "Создание графического устройства и игрового окна");
+        let result = Gfx::new(event_loop, &self.game, !self.stand_in);
+        let splash_result = startup_splash_alive();
+        // Keep the splash until the actual game window and its UI exist, not
+        // merely until the isolated compiler reports a successful cache warmup.
+        close_startup_splash();
+        match splash_result {
+            Ok(true) => {}
+            Ok(false) => {
+                self.quit_requested = true;
+                event_loop.exit();
+                return;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
+        }
+        match result {
             Ok(gfx) => {
                 // A window opened behind other windows must not lock the pointer: the grab
                 // follows focus (Focused(true)) or the first click.
