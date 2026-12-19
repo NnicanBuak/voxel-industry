@@ -169,7 +169,7 @@ fn carried_research_material(game: &Game, id: MaterialId) -> u32 {
 
 fn research_objective(game: &Game, pinned: ResearchPin) -> Option<ResearchObjective> {
     research_objective_for(
-        game.machines.campaign(),
+        game.player_campaign(),
         &game.materials,
         pinned,
         game.research_menu_open,
@@ -199,7 +199,7 @@ fn research_objective_for(
     let action = if level == 0 { "Изучить" } else { "Улучшить" };
     let title = format!("{action} «{label}» · ур. {next}");
     let (detail, resource, progress) = if count == 0 {
-        let detail = if at_table { "Нажмите «Изучить» в строке дрона" } else { "Откройте стол исследований [E]" };
+        let detail = if at_table { "Нажмите «Изучить» в карточке дрона" } else { "Откройте стол исследований [E]" };
         (detail, "Бесплатно".to_owned(), 1.0)
     } else {
         let sample_needed = !campaign.research.analyzed.iter().any(|known| known == material);
@@ -208,13 +208,13 @@ fn research_objective_for(
         let name = research_resource_name(material, materials, id);
         let sample = if sample_needed { " · 1 ед. на анализ" } else { "" };
         let detail = if sample_needed && have > 0 {
-            if at_table { "Нажмите «Анализ 1 ед.» в строке проекта" } else { "Проанализируйте образец на столе исследований [E]" }
+            if at_table { "Нажмите «Анализ 1 ед.» в карточке проекта" } else { "Проанализируйте образец на столе исследований [E]" }
         } else if have < required {
             "Соберите материал на лопату или в рюкзак"
         } else if at_table && level > 0 {
-            "Нажмите «Улучшить» в строке проекта"
+            "Нажмите «Улучшить» в карточке проекта"
         } else if at_table {
-            "Нажмите «Изучить» в строке проекта"
+            "Нажмите «Изучить» в карточке проекта"
         } else {
             "Откройте стол исследований [E]"
         };
@@ -232,7 +232,7 @@ fn research_node(
     actions: &mut HudActions,
 ) {
     use ResearchProject as R;
-    let campaign = game.machines.campaign();
+    let campaign = game.player_campaign();
     let level = campaign.research_level(project);
     let next = (level + 1).min(4);
     let max = if project == R::Drone { 1 } else { 4 };
@@ -269,41 +269,175 @@ fn research_node(
             (research, None, caption, "Достаточно изучить первый уровень.".to_owned(), Color32::GRAY)
         }
     };
-    let tip = format!("{effect}\n{detail}");
-    ui.horizontal_wrapped(|ui| {
-        ui.add_sized([144.0, 24.0], egui::Label::new(RichText::new(format!("{label} {level}/{max}")).strong()))
-            .on_hover_text(&tip);
-        let response = ui.add_enabled(action.is_some(), egui::Button::new(button).min_size(egui::vec2(104.0, 24.0)))
-            .on_disabled_hover_text(&tip)
-            .on_hover_text(&tip);
-        if response.clicked() {
-            actions.inventory_actions.extend(action);
+    ui.label(RichText::new(format!("Уровень {level} из {max}")).small().color(MINT));
+    ui.label(RichText::new(label).size(23.0).strong());
+    let (preview, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 128.0), egui::Sense::hover());
+    ui.painter().rect_filled(preview, 8.0, Color32::from_rgb(17, 26, 34));
+    research_preview(ui, preview.shrink(12.0), project);
+    ui.label(effect);
+    ui.separator();
+    if !caption.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if let Ok((material, count)) = campaign.research_cost(project) {
+                if count > 0 {
+                    if let Some(id) = materials.id(material) {
+                        swatch(ui, materials.get(id).color);
+                    }
+                }
+            }
+            ui.colored_label(color, caption);
+        });
+    }
+    ui.label(RichText::new(detail).small().weak());
+    if ui.add_enabled(action.is_some(), egui::Button::new(button).min_size(egui::vec2(122.0, 30.0))).clicked() {
+        actions.inventory_actions.extend(action);
+    }
+    if campaign.research_cost(project).is_ok() {
+        let tracked = *pinned == Some((project, level));
+        if ui.selectable_label(tracked, if tracked { "Снять цель" } else { "Отслеживать" }).clicked() {
+            *pinned = (!tracked).then_some((project, level));
         }
-        if campaign.research_cost(project).is_ok() {
-            let selected = *pinned == Some((project, level));
-            if ui.selectable_label(selected, if selected { "Открепить" } else { "В цель" })
-                .on_hover_text("Отслеживать этот уровень до завершения исследования").clicked()
-            {
-                *pinned = (!selected).then_some((project, level));
+    }
+}
+
+fn research_preview(ui: &mut egui::Ui, rect: egui::Rect, project: ResearchProject) {
+    use ResearchProject as R;
+    let tool = match project {
+        R::Building(kind) => Tool::Build(kind),
+        R::Drone => Tool::Empty,
+        R::DroneSuction => Tool::Vacuum,
+        R::DroneStorage => Tool::Build(MachineKind::Container),
+        R::DroneDrill => Tool::HandDrill,
+    };
+    catalog_preview(ui, rect, tool);
+}
+
+fn research_graph(
+    ui: &mut egui::Ui,
+    game: &Game,
+    drone: bool,
+    selected: &mut ResearchProject,
+    pinned: ResearchPin,
+) {
+    use ResearchProject as R;
+    let side = ((ui.available_width() - 44.0) / 3.0).clamp(62.0, 146.0);
+    let node_size = egui::vec2(side, 112.0);
+    let spacing = egui::vec2(14.0, 24.0);
+    let pitch = node_size + spacing;
+    let (canvas, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), pitch.y * 3.0 + 8.0), egui::Sense::hover(),
+    );
+    let origin = egui::pos2(canvas.center().x - pitch.x, canvas.top() + node_size.y * 0.5 + 16.0);
+    let mut nodes = Vec::new();
+    if drone {
+        for (project, column, row, parent) in [
+            (R::Drone, 1, 0, None),
+            (R::DroneSuction, 0, 1, Some(0)),
+            (R::DroneStorage, 2, 1, Some(0)),
+            (R::DroneDrill, 0, 2, Some(1)),
+        ] {
+            nodes.push((project, column, row, parent));
+        }
+    } else {
+        for (i, kind) in vi_machines::BUILDING_ORDER.into_iter().enumerate() {
+            let row = i / 3;
+            let col = i % 3;
+            let column = if row % 2 == 0 { col } else { 2 - col };
+            nodes.push((R::Building(kind), column, row, i.checked_sub(1)));
+        }
+    }
+    let rect_for = |column, row| egui::Rect::from_center_size(
+        origin + egui::vec2(pitch.x * column as f32, pitch.y * row as f32), node_size,
+    );
+    ui.painter().rect_filled(canvas, 8.0, Color32::from_rgb(18, 27, 35));
+    let campaign = game.player_campaign();
+    for &(project, column, row, parent) in &nodes {
+        if let Some(parent) = parent {
+            let (_, source_column, source_row, _) = nodes[parent];
+            let from = rect_for(source_column, source_row);
+            let to = rect_for(column, row);
+            let color = if campaign.research_available(project) { MINT } else { Color32::from_rgb(63, 84, 99) };
+            let stroke = egui::Stroke::new(1.5, color);
+            if source_row == row {
+                ui.painter().line_segment([from.center(), to.center()], stroke);
+            } else {
+                let elbow_y = (from.bottom() + to.top()) * 0.5;
+                ui.painter().add(egui::Shape::line(vec![from.center_bottom(), egui::pos2(from.center().x, elbow_y),
+                    egui::pos2(to.center().x, elbow_y), to.center_top()], stroke));
             }
         }
-        if !caption.is_empty() {
-            ui.colored_label(color, caption).on_hover_text(&tip);
+    }
+    for (index, &(project, column, row, _)) in nodes.iter().enumerate() {
+        let rect = rect_for(column, row);
+        let hit = ui.interact(rect, ui.id().with(("research_node", index)), egui::Sense::click());
+        if hit.clicked() {
+            *selected = project;
         }
-    });
+        let level = campaign.research_level(project);
+        let (label, _) = research_project_info(project, (level + 1).min(4));
+        let available = campaign.research_available(project);
+        let active = *selected == project;
+        let fill = if active { Color32::from_rgb(28, 62, 65) } else { Color32::from_rgb(32, 45, 55) };
+        let outline = if active { MINT } else if hit.hovered() { Color32::WHITE } else { Color32::from_rgb(64, 86, 100) };
+        ui.painter().rect_filled(rect, 7.0, fill);
+        ui.painter().rect_stroke(rect, 7.0, egui::Stroke::new(1.0, outline), egui::StrokeKind::Inside);
+        research_preview(ui, egui::Rect::from_min_max(rect.min + egui::vec2(6.0, 6.0),
+            egui::pos2(rect.right() - 6.0, rect.top() + 55.0)), project);
+        let status = if pinned == Some((project, level)) { "Цель".to_owned() }
+            else if !available { "Закрыто".to_owned() }
+            else if level == 0 { "Доступно".to_owned() } else { format!("Ур. {level}") };
+        let color = if available { Color32::WHITE } else { Color32::from_rgb(165, 181, 190) };
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), egui::FontId::proportional(12.0), color, rect.width() - 8.0);
+        job.halign = egui::Align::Center;
+        job.wrap.max_rows = 2;
+        let galley = ui.painter().layout_job(job);
+        let text_pos = egui::pos2(rect.center().x, rect.top() + 57.0);
+        ui.painter().with_clip_rect(rect).galley(text_pos, galley, color);
+        ui.painter().text(rect.center_bottom() - egui::vec2(0.0, 8.0), Align2::CENTER_BOTTOM, status,
+            egui::FontId::proportional(10.0), if available { MINT } else { color });
+        hit.on_hover_text(label);
+    }
 }
 
 fn research_tree(ui: &mut egui::Ui, game: &Game, materials: &MaterialRegistry, pinned: &mut ResearchPin, actions: &mut HudActions) {
     use ResearchProject as R;
-    ui.strong("Постройки");
-    for kind in vi_machines::BUILDING_ORDER {
-        research_node(ui, game, materials, R::Building(kind), pinned, actions);
+    let id = ui.id().with("research_selection");
+    let mut selected = ui.ctx().data_mut(|data| data.get_temp::<ResearchProject>(id))
+        .or_else(|| pinned.map(|(project, _)| project))
+        .unwrap_or(R::Building(vi_machines::BUILDING_ORDER[0]));
+    let select_branch = |ui: &mut egui::Ui, selected: &mut ResearchProject| {
+        let buildings = matches!(*selected, R::Building(_));
+        if ui.selectable_label(buildings, "Постройки").clicked() && !buildings {
+            *selected = R::Building(vi_machines::BUILDING_ORDER[0]);
+        }
+        if ui.selectable_label(!buildings, "Дрон МУЛ").clicked() && buildings {
+            *selected = R::Drone;
+        }
+    };
+    let width = ui.available_width();
+    if width >= 725.0 {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(122.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(122.0);
+                select_branch(ui, &mut selected);
+            });
+            let details_width = (width * 0.28).clamp(220.0, 300.0);
+            let graph_width = width - 122.0 - details_width - ui.spacing().item_spacing.x * 2.0;
+            ui.allocate_ui_with_layout(egui::vec2(graph_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(graph_width);
+                research_graph(ui, game, !matches!(selected, R::Building(_)), &mut selected, *pinned);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(details_width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(details_width);
+                research_node(ui, game, materials, selected, pinned, actions);
+            });
+        });
+    } else {
+        ui.horizontal(|ui| select_branch(ui, &mut selected));
+        research_graph(ui, game, !matches!(selected, R::Building(_)), &mut selected, *pinned);
+        research_node(ui, game, materials, selected, pinned, actions);
     }
-    ui.separator();
-    ui.strong("Дрон");
-    for project in [R::Drone, R::DroneSuction, R::DroneStorage, R::DroneDrill] {
-        research_node(ui, game, materials, project, pinned, actions);
-    }
+    ui.ctx().data_mut(|data| data.insert_temp(id, selected));
 }
 
 impl HudState {
@@ -635,6 +769,14 @@ fn hand_toolbar(ui: &mut egui::Ui, game: &Game, actions: &mut HudActions) {
         if let Some(progress) = game.removal_progress() {
             ui.add(egui::ProgressBar::new(progress).text("Демонтаж").fill(AMBER));
         } else if let Tool::Rail(kind) = game.tools.tool {
+            if matches!(kind, RailTool::Track | RailTool::Corner) {
+                if let Some(vi_machines::rail::RailEndpoint::Port { kind, .. }) = crate::rail_build::endpoint(
+                    &game.world, &game.machines, game.target.as_ref(), game.player.eye(&game.world), game.player.view_dir(&game.world),
+                ) {
+                    let label = if kind == vi_machines::PortKind::Input { "Вход" } else { "Выход" };
+                    hud_frame().show(ui, |ui| { ui.colored_label(MINT, label); });
+                }
+            }
             let needs_start = matches!(kind, RailTool::Track | RailTool::Corner) && game.tools.rail_start.is_none();
             if !needs_start {
                 if let Err(blocked) = crate::rail_build::preview_blocked(&game.tools, &game.world, &game.machines,
@@ -701,55 +843,171 @@ fn machine_description(kind: MachineKind) -> &'static str {
     }
 }
 
+/// Orthographic model views shared by the construction and research catalogs.
+fn catalog_preview(ui: &mut egui::Ui, rect: egui::Rect, tool: Tool) {
+    use crate::tools::RailTool;
+    use MachineKind::*;
+    let tile = match tool {
+        Tool::Build(Platform) => 0,
+        Tool::Build(Container) => 1,
+        Tool::Build(Drill) => 2,
+        Tool::Build(Compressor) => 3,
+        Tool::Build(Excavator | MiniExcavator) => 4,
+        Tool::Build(TunnelDrill) => 5,
+        Tool::Build(Crusher) => 6,
+        Tool::Build(Collector) => 7,
+        Tool::Rail(RailTool::Track) => 8,
+        Tool::Rail(RailTool::Support) => 9,
+        Tool::Rail(RailTool::Corner) => 10,
+        Tool::Rail(RailTool::Cart) => 11,
+        Tool::Empty => 12,
+        Tool::Vacuum => 13,
+        Tool::HandDrill => 14,
+        Tool::Rail(RailTool::Turnaround) => 15,
+        _ => return,
+    };
+    let id = egui::Id::new("catalog_models");
+    let texture = ui.ctx().data(|data| data.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let atlas = image::load_from_memory(include_bytes!("../../../assets/catalog.png")).expect("catalog atlas").into_rgba8();
+        let pixels = egui::ColorImage::from_rgba_unmultiplied([atlas.width() as usize, atlas.height() as usize], &atlas);
+        let texture = ui.ctx().load_texture("catalog", pixels, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|data| data.insert_temp(id, texture.clone()));
+        texture
+    });
+    let uv = egui::Rect::from_min_size(egui::pos2((tile % 4) as f32 * 0.25, (tile / 4) as f32 * 0.25), egui::Vec2::splat(0.25));
+    let side = rect.width().min(rect.height());
+    let scale = if tool == Tool::Build(MiniExcavator) { 0.76 } else { 1.0 };
+    ui.painter().image(texture.id(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side * scale)), uv, Color32::WHITE);
+}
+
+fn catalog_name(tool: Tool) -> &'static str {
+    match tool { Tool::Build(kind) => building_name(kind), _ => tool.label() }
+}
+
+fn catalog_status(game: &Game, tool: Tool) -> (String, bool) {
+    match tool {
+        Tool::Build(kind) if !game.player_campaign().unlocked(kind) => ("Закрыто".to_owned(), false),
+        Tool::Build(kind) => game.machines.progression().building_price(kind)
+            .map_or_else(|| ("Недоступно".to_owned(), false), |price| (format!("{} кр.", compact_number(price)), true)),
+        _ => (String::new(), true),
+    }
+}
+
+fn catalog_details(ui: &mut egui::Ui, game: &Game, tool: Tool, actions: &mut HudActions, preview_height: f32) {
+    use crate::tools::RailTool;
+    ui.label(RichText::new(catalog_name(tool)).size(23.0).strong());
+    if preview_height > 0.0 {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), preview_height), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 7.0, Color32::from_rgb(11, 19, 27));
+        catalog_preview(ui, rect.shrink(8.0), tool);
+    }
+    let (price, unlocked) = catalog_status(game, tool);
+    let description = match tool {
+        Tool::Build(kind) => machine_description(kind),
+        Tool::Rail(RailTool::Track) => "Соединяет выход с входом. Участки до 20 м, повороты до 90°.",
+        Tool::Rail(RailTool::Support) => "Фиксирует высоту пути и даёт две точки подключения.",
+        Tool::Rail(RailTool::Corner) => "Поворачивает путь на 90° влево или вправо.",
+        Tool::Rail(RailTool::Cart) => "Везёт груз по верху рельса и возвращается пустой снизу.",
+        _ => "",
+    };
+    ui.add_space(6.0);
+    ui.label(description);
+    if let Tool::Build(kind) = tool {
+        let bounds = kind.size_m(kind.default_length_m());
+        ui.separator();
+        ui.label(format!("Основание    {:.1} × {:.1} м", bounds.x, bounds.z));
+        ui.label(format!("Высота          {:.1} м", bounds.y));
+        if !unlocked { ui.colored_label(AMBER, "Откройте на столе исследований"); }
+        else if game.machines.progression().building_price(kind).is_some_and(|cost| cost > game.machines.credits) {
+            ui.colored_label(Color32::LIGHT_RED, "Не хватает кредитов");
+        }
+    }
+    ui.add_space(8.0);
+    let label = if price.is_empty() { "Выбрать".to_owned() } else { format!("Выбрать   ·   {price}") };
+    let button = egui::Button::new(RichText::new(label).strong().color(Color32::BLACK)).fill(AMBER)
+        .min_size(egui::vec2(ui.available_width(), 36.0));
+    if ui.add_enabled(unlocked, button).clicked() { actions.select_tool = Some(tool); }
+}
+
 fn construction_menu(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
     let mut open = true;
-    let available = ctx.content_rect().size();
+    let size = ctx.content_rect().size();
+    let width = (size.x - 64.0).clamp(260.0, 1120.0);
+    let height = (size.y - 155.0).clamp(140.0, 620.0);
+    let category = |tool| match tool {
+        Tool::Rail(_) => 2,
+        Tool::Build(MachineKind::Platform | MachineKind::Container | MachineKind::Compressor) => 1,
+        _ => 0,
+    };
+    let id = egui::Id::new("construction_catalog");
+    let mut selected = ctx.data(|d| d.get_temp::<Tool>(id)).unwrap_or_else(|| match game.tools.tool {
+        tool @ (Tool::Rail(_) | Tool::Build(_)) => tool,
+        _ => Tool::Build(MachineKind::Drill),
+    });
+    let tools: Vec<_> = vi_machines::BUILDING_ORDER.into_iter().map(Tool::Build)
+        .chain(game.tools.build_tools().filter(|tool| matches!(tool, Tool::Rail(_)))).collect();
     egui::Window::new("Строительство").frame(panel_frame()).open(&mut open)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).resizable(false).collapsible(false)
         .show(ctx, |ui| {
-            ui.set_width((available.x - 56.0).clamp(260.0, 600.0));
-            ui.colored_label(AMBER, format!("{} кр.", compact_number(game.machines.credits)));
-            ui.separator();
-            egui::ScrollArea::vertical().max_height((available.y - 150.0).max(100.0)).show(ui, |ui| {
-                ui.heading("Постройки");
-                for kind in vi_machines::BUILDING_ORDER {
-                    let tool = Tool::Build(kind);
-                    let unlocked = game.machines.building_unlocked(kind);
-                    let price = game.machines.progression().building_price(kind);
-                    let status = if !unlocked {
-                        "Требуется исследование".to_owned()
-                    } else if let Some(price) = price {
-                        format!("{} кр.", compact_number(price))
-                    } else {
-                        "Недоступно".to_owned()
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        let button = egui::Button::new(building_name(kind)).selected(game.tools.tool == tool)
-                            .min_size(egui::vec2(165.0, 26.0));
-                        if ui.add_enabled(unlocked && price.is_some(), button)
-                            .on_disabled_hover_text(machine_description(kind))
-                            .on_hover_text(machine_description(kind))
-                            .clicked() {
-                            actions.select_tool = Some(tool);
-                        }
-                        if unlocked && price.is_some_and(|cost| cost > game.machines.credits) {
-                            ui.colored_label(Color32::LIGHT_RED, status).on_hover_text("Не хватает кредитов.");
-                        } else {
-                            ui.label(status);
+            ui.set_width(width);
+            ui.horizontal_wrapped(|ui| {
+                for (index, label) in ["Добыча", "Постройки", "Рельсы"].into_iter().enumerate() {
+                    let active = category(selected) == index;
+                    let button = egui::Button::new(RichText::new(label).strong().color(if active { Color32::BLACK } else { Color32::WHITE }))
+                        .fill(if active { AMBER } else { Color32::from_rgb(39, 54, 68) }).min_size(egui::vec2(80.0, 32.0));
+                    if ui.add(button).clicked() && !active {
+                        if let Some(&first) = tools.iter().find(|&&tool| category(tool) == index) { selected = first; }
+                    }
+                }
+                ui.colored_label(MINT, format!("{} кр.", compact_number(game.machines.credits)));
+            });
+            ui.add_space(8.0);
+            let wide = width >= 610.0;
+            let grid_width = if wide { width * 0.65 } else { width };
+            let columns = (grid_width / 145.0).floor().clamp(2.0, 3.0) as usize;
+            let gap = 8.0;
+            let card_width = (grid_width - gap * (columns - 1) as f32 - 12.0) / columns as f32;
+            let tab = category(selected);
+            let cards: Vec<_> = tools.iter().copied().filter(|&tool| category(tool) == tab).collect();
+            let layout = if wide { egui::Layout::left_to_right(egui::Align::Min) } else { egui::Layout::top_down(egui::Align::Min) };
+            ui.with_layout(layout, |ui| {
+                let grid_height = if wide { height } else { height * 0.54 };
+                let card_height = ((grid_height - gap) / 2.0).clamp(105.0, 205.0);
+                ui.allocate_ui_with_layout(egui::vec2(grid_width, grid_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::splat(gap);
+                    egui::ScrollArea::vertical().id_salt(("catalog", tab)).max_height(grid_height).show(ui, |ui| {
+                        for row in cards.chunks(columns) {
+                            ui.horizontal(|ui| {
+                                for &tool in row {
+                                    let (rect, hit) = ui.allocate_exact_size(egui::vec2(card_width, card_height), egui::Sense::click());
+                                    let (price, available) = catalog_status(game, tool);
+                                    if hit.clicked() { selected = tool; }
+                                    if hit.double_clicked() && available { actions.select_tool = Some(tool); }
+                                    let active = selected == tool;
+                                    let p = ui.painter_at(rect);
+                                    p.rect_filled(rect, 7.0, if hit.hovered() { Color32::from_rgb(41, 58, 72) } else { Color32::from_rgb(25, 38, 50) });
+                                    if active { p.rect_stroke(rect, 7.0, egui::Stroke::new(1.5, AMBER), egui::StrokeKind::Inside); }
+                                    p.text(rect.right_top() + egui::vec2(-10.0, 8.0), Align2::RIGHT_TOP, price, egui::FontId::proportional(12.0), if available { MINT } else { Color32::LIGHT_GRAY });
+                                    let preview = egui::Rect::from_min_max(rect.min + egui::vec2(7.0, 22.0), rect.max - egui::vec2(7.0, 33.0));
+                                    catalog_preview(ui, preview, tool);
+                                    let font = (card_width / (catalog_name(tool).chars().count() as f32 * 0.61)).clamp(10.0, 15.0);
+                                    p.text(rect.center_bottom() - egui::vec2(0.0, 16.0), Align2::CENTER_CENTER, catalog_name(tool), egui::FontId::proportional(font), if active { AMBER } else { Color32::WHITE });
+                                }
+                            });
                         }
                     });
-                }
-                ui.separator();
-                ui.heading("Рельсы и транспорт");
-                ui.horizontal_wrapped(|ui| {
-                    for tool in game.tools.build_tools().filter(|tool| matches!(tool, Tool::Rail(_))) {
-                        if ui.selectable_label(game.tools.tool == tool, tool.label()).clicked() {
-                            actions.select_tool = Some(tool);
-                        }
-                    }
+                });
+                let detail_height = if wide { height } else { height - grid_height - gap };
+                let detail_width = if wide { width - grid_width - 12.0 } else { width };
+                ui.allocate_ui_with_layout(egui::vec2(detail_width, detail_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().id_salt("build_detail").max_height(detail_height).show(ui, |ui| {
+                        ui.set_width((detail_width - 14.0).max(100.0));
+                        catalog_details(ui, game, selected, actions, if wide { (height * 0.43).min(230.0) } else { 0.0 });
+                    });
                 });
             });
         });
+    ctx.data_mut(|d| d.insert_temp(id, selected));
     actions.close_build_menu = !open || actions.select_tool.is_some();
 }
 
@@ -861,7 +1119,7 @@ fn goal_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
 fn player_objective(ui: &mut egui::Ui, game: &Game, rocket: Option<&RocketStatus>, pinned: ResearchPin) {
     production::draw(ui, game, pinned);
     ui.add_space(12.);
-    let campaign = game.machines.campaign();
+    let campaign = game.player_campaign();
     let equipment_maxed = [
         campaign.pickaxe, campaign.shovel, campaign.vacuum, campaign.backpack,
         campaign.drill, campaign.dynamite, campaign.jetpack, campaign.light_cube,
@@ -894,7 +1152,7 @@ fn cargo_ship_name(game: &Game) -> &'static str {
 }
 
 fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, actions: &mut HudActions) {
-    let campaign = game.machines.campaign();
+    let campaign = game.player_campaign();
     ui.heading(cargo_ship_name(game));
     ui.colored_label(AMBER, format!("{} кр.", compact_number(game.machines.credits)));
     let credit = &campaign.credit_progress;
@@ -1915,7 +2173,7 @@ pub fn draw(
     }
 
     if let Some((project, level)) = hud.pinned {
-        let campaign = game.machines.campaign();
+        let campaign = game.player_campaign();
         if campaign.research_level(project) != level || campaign.research_cost(project).is_err() {
             hud.pinned = None;
         }
@@ -1981,11 +2239,11 @@ pub fn draw(
     if game.research_menu_open {
         egui::Window::new("Стол исследований").frame(panel_frame()).collapsible(false).resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 70.0).clamp(245.0, 525.0));
+                ui.set_width((ctx.content_rect().width() - 70.0).clamp(250.0, 1150.0));
                 egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 165.0).max(100.0))
                     .show(ui, |ui| {
                         research_tree(ui, game, &materials, &mut hud.pinned, &mut actions);
-                        let analyzed = &game.machines.campaign().research.analyzed;
+                        let analyzed = &game.player_campaign().research.analyzed;
                         let mut candidates: Vec<_> = game.tools.backpack.iter().chain(game.tools.shovel_load.iter())
                             .filter(|&(&id, &count)| count > 0 && id != vi_core::AIR && !materials.is_machine(id)
                                 && !analyzed.contains(&materials.get(id).name))
@@ -2012,7 +2270,7 @@ pub fn draw(
 
     if game.drone_menu_open {
         let drone = &game.tools.drone;
-        let capacity = crate::drone::Drone::capacity(game.machines.campaign().research.storage);
+        let capacity = crate::drone::Drone::capacity(game.player_campaign().research.storage);
         let total: u64 = drone.inventory.values().map(|&count| count as u64).sum();
         egui::Window::new("МУЛ — инвентарь").collapsible(false).resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -2184,7 +2442,7 @@ pub fn draw(
                         ui.label(RichText::new(text).strong().color(Color32::WHITE));
                         let affordable = cost <= game.machines.credits;
                         let colour = if affordable { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED };
-                        let note = if !game.machines.building_unlocked(kind) {
+                        let note = if !game.player_campaign().unlocked(kind) {
                             " (locked)"
                         } else if !affordable {
                             " (not enough credits)"
@@ -2425,6 +2683,38 @@ fn rail_wait_label(wait: Option<vi_machines::rail::RailWait>) -> &'static str {
         Some(RailWait::NoCargo) => "Ожидает груз",
         Some(RailWait::ReceiverFull) => "Ожидает: приёмник не принимает груз",
         None => "В движении",
+    }
+}
+
+#[test]
+fn catalog_and_research_paint_visible_model_previews() {
+    use vi_world::test_util::{load_config, load_materials};
+    let game = Game::new(load_config(256), load_materials()).unwrap();
+    let ctx = egui::Context::default();
+    let mut actions = HudActions::default();
+    let mut pinned = None;
+    for width in [960.0, 1280.0] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 620.0));
+        for research in [false, true] {
+            for pass in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    if research {
+                        research_tree(ui, &game, game.world.materials(), &mut pinned, &mut actions);
+                    } else {
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::new("construction_catalog"), Tool::Rail(crate::tools::RailTool::Track)));
+                        construction_menu(&ctx, &game, &mut actions);
+                    }
+                });
+                output.textures_delta.clear();
+                if pass < 2 { continue; }
+                let atlas = ctx.data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("catalog_models"))).unwrap();
+                let previews = output.shapes.iter().filter(|item| {
+                    matches!(&item.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == atlas.id()
+                        && screen.contains_rect(mesh.calc_bounds()) && item.clip_rect.intersects(mesh.calc_bounds()))
+                }).count();
+                assert!(previews >= if research { 10 } else { 5 }, "width={width}, research={research}, previews={previews}");
+            }
+        }
     }
 }
 

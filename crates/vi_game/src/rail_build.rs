@@ -55,7 +55,7 @@ fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Opt
 }
 
 /// Select only points in front of the first opaque surface, including the surface itself.
-fn endpoint(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
+pub(crate) fn endpoint(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
     let look = look.normalize_or_zero();
     let voxel_m = world.body().voxel_m();
     let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
@@ -85,8 +85,7 @@ fn endpoint(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, 
     if let Some((_, candidate)) = best { return Some(candidate); }
     let hit = hit?;
     let up = world.up_at(hit.point);
-    let outward = (look - up * look.dot(up)).normalize_or_zero();
-    if outward == Vec3::ZERO { return None; }
+    let outward = (look - up * look.dot(up)).try_normalize().unwrap_or_else(|| up.any_orthonormal_vector());
     Some(RailEndpoint::Ground { anchor: RailAnchor { position: hit.point + up * (AXIS_M / voxel_m), outward, up } })
 }
 
@@ -100,11 +99,11 @@ pub fn section_hit(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&Ra
         let mut distance = 0.0;
         for (i, pose) in samples.iter().enumerate() {
             if i > 0 { distance += samples[i - 1].position.distance(pose.position) * voxel_m; }
-            for (lane, sign) in [(RailLane::Lower, -1.0)] {
-                let point = pose.position + pose.rotation * Vec3::Y * (sign * 0.06 * RAIL_SCALE / voxel_m);
-                if let Some(t) = ray_point(eye, look, point, limit, 0.14 * RAIL_SCALE / voxel_m) {
-                    let error = (eye + look * t).distance_squared(point);
-                    if best.as_ref().is_none_or(|(old, ..)| error < *old) { best = Some((error, section.id, distance, lane)); }
+            let point = pose.position - pose.rotation * Vec3::Y * (0.06 * RAIL_SCALE / voxel_m);
+            if let Some(t) = ray_point(eye, look, point, limit, 0.14 * RAIL_SCALE / voxel_m) {
+                let error = (eye + look * t).distance_squared(point);
+                if best.as_ref().is_none_or(|(old, ..)| error < *old) {
+                    best = Some((error, section.id, distance, RailLane::Lower));
                 }
             }
         }
@@ -150,7 +149,8 @@ pub fn removal_hit(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&Ra
     for cart in machines.rails().carts() {
         if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
         if let Some(pose) = machines.rail_cart_pose(cart) {
-            if let Some(t) = ray_point(eye, look, pose.position, limit, 0.4 / voxel_m) {
+            let center = pose.position + pose.rotation * Vec3::Y * (0.06 * RAIL_SCALE / voxel_m);
+            if let Some(t) = ray_point(eye, look, center, limit, 0.4 / voxel_m) {
                 if best.as_ref().is_none_or(|(old, _)| t < *old) { best = Some((t, RailRemoval::Cart(cart.id))); }
             }
         }
@@ -260,7 +260,7 @@ pub fn fault_label(fault: vi_machines::rail_geometry::RailFault) -> String {
     use vi_machines::rail_geometry::RailFault::*;
     match fault {
         Curvature { radius_m, required_m } => format!("Слишком крутой поворот: радиус {} м, нужно {} м", number(radius_m, 2, -1), number(required_m, 2, 1)),
-        Slope { degrees, max_degrees } => format!("Слишком крутой уклон: {}°, максимум {}°", number(degrees, 1, 1), number(max_degrees, 1, 0)),
+        Turn { degrees } => format!("Слишком резкий поворот: {}°, максимум 90°", number(degrees, 1, 1)),
         Length { length_m, max_m } => format!("Слишком длинный рельс: длина {} м, максимум {} м", number(length_m, 1, 1), number(max_m, 1, 0)),
         Shape => "Выходы соединений не стыкуются: выровняйте направления".into(),
     }
@@ -378,18 +378,17 @@ mod tests {
     fn fault_labels_show_have_and_need_numbers() {
         use vi_machines::rail_geometry::RailFault::*;
         assert!(fault_label(Curvature { radius_m: 0.2, required_m: 0.34 }).contains("радиус 0,2 м, нужно 0,34 м"));
-        assert!(fault_label(Slope { degrees: 27.0, max_degrees: 20.0 }).contains("27°, максимум 20°"));
+        assert!(fault_label(Turn { degrees: 100.0 }).contains("100°, максимум 90°"));
         assert!(fault_label(Length { length_m: 23.0, max_m: 20.0 }).contains("длина 23 м, максимум 20 м"));
         // Rounding never makes a refused value look equal to its limit.
-        assert!(fault_label(Slope { degrees: 20.04, max_degrees: 20.0 }).contains("20,1°, максимум 20°"));
+        assert!(fault_label(Turn { degrees: 90.04 }).contains("90,1°, максимум 90°"));
         assert!(fault_label(Curvature { radius_m: 0.2269, required_m: 0.226_932_1 }).contains("нужно 0,23 м"));
     }
 
     #[test]
-    fn refused_preview_keeps_ghost_route_and_reason_while_valid_target_keeps_plan() {
+    fn track_preview_accepts_steep_routes_and_reports_terrain_collisions() {
         use glam::IVec3;
         use vi_core::AIR;
-        use vi_machines::rail_geometry::RailFault;
         use vi_world::test_util::small_world;
 
         let mut world = small_world(256);
@@ -422,13 +421,16 @@ mod tests {
         let plan = preview_blocked(&tools, &world, &machines, Some(&ok), eye, look);
         assert!(plan.as_ref().is_ok_and(|p| p.path.is_some()), "valid target keeps the plan: {:?}", plan.err());
 
-        let blocked = preview_blocked(&tools, &world, &machines, Some(&steep), eye_s, look_s).expect_err("too steep");
-        assert_eq!(blocked.error, vi_machines::rail::RailBuildError::InvalidGeometry);
-        let failure = blocked.failure.as_ref().expect("ghost route");
-        assert!(failure.diagnosis.path.as_ref().is_some_and(|p| p.len_m() > 0.0));
-        let violation = failure.diagnosis.violation.expect("reason");
-        assert!(matches!(violation.fault, RailFault::Slope { degrees, .. } if degrees > 20.0));
-        assert!(blocked_label(&blocked).contains("максимум 20°"));
+        let plan = preview_blocked(&tools, &world, &machines, Some(&steep), eye_s, look_s);
+        assert!(plan.as_ref().is_ok_and(|p| p.path.is_some()), "steep route: {:?}", plan.err());
+
+        let cell = (point(20, 20, 0) + Vec3::Y * (AXIS_M / world.body().voxel_m())).floor().as_ivec3();
+        world.set(cell, rock);
+        let blocked = preview_blocked(&tools, &world, &machines, Some(&steep), eye_s, look_s).expect_err("terrain collision");
+        assert_eq!(blocked.error, vi_machines::rail::RailBuildError::Collision);
+        let failure = blocked.failure.expect("ghost route");
+        assert!(failure.diagnosis.path.is_some());
+        assert!(failure.blocked_at.is_some());
     }
 
     #[test]

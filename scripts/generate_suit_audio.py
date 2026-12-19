@@ -56,9 +56,6 @@ def action(name, seconds, seed):
         elif name == "landing":
             x = body*1.6 + 0.21*tone(105*t + 0.5*(1-math.exp(-45*t)))
             x += hiss*(0.6*math.exp(-34*t)+0.4*math.exp(-45*abs(t-0.058)))
-        elif name == "collision":
-            x = velvet*1.1 + sum(a*tone(f*t)*math.exp(-d*t) for a,f,d in
-                [(0.19,247,11), (0.09,494,16), (0.04,741,21)])
         else:
             x = (body*2 + 0.19*tone(62*t + 1.6*(1-math.exp(-33*t))))*math.exp(-2.2*t)
             x += hiss*(0.88*math.exp(-15*t) + 0.35*math.exp(-2*t))
@@ -137,14 +134,13 @@ def render(name, seconds, seed):
 
 if __name__ == "__main__":
     clips = [
-        ("drill", 23), ("tool", 19), ("impact", 2.4), ("jetpack", 29),
-        ("collision", 0.45), ("jump", 0.26), ("landing", 0.55),
-        ("meteor", 21), ("meteor_hit", 1.8)
+        ("drill", 23, 0), ("tool", 19, 1), ("impact", 2.4, 2), ("jetpack", 29, 3),
+        ("jump", 0.26, 5), ("landing", 0.55, 6), ("meteor", 21, 7), ("meteor_hit", 1.8, 8),
     ]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", nargs="+", choices=[name for name, _ in clips],
+    parser.add_argument("--only", nargs="+", choices=[name for name, _, _ in clips],
                         help="regenerate selected clips without touching the others")
     chosen = parser.parse_args().only
-    for seed, (name, duration) in enumerate(clips):
+    for name, duration, seed in clips:
         if chosen is None or name in chosen:
             render(name, duration, seed)

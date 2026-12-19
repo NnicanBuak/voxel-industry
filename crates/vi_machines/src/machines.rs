@@ -198,7 +198,7 @@ impl MachineKind {
                 let size = Vec3::new(17.0, 39.0, 19.0) * self.excavator_scale();
                 (size / voxel).ceil() * voxel
             }
-            Self::TunnelDrill => Vec3::new(20.6, 19.8, 89.2),
+            Self::TunnelDrill => Vec3::new(2.6, 2.5, 11.2),
             Self::Crusher => Vec3::new(5.3, 3.0, 6.0),
             Self::Collector => Vec3::new(6.6, 6.0, 6.5),
         }
@@ -225,6 +225,8 @@ impl MachineKind {
     }
 
     /// Scale of the excavator's shared authored GLB and tooling dimensions.
+    pub const TUNNEL_DRILL_SCALE: f32 = 2.5 / 19.8;
+
     pub fn excavator_scale(self) -> f32 {
         match self {
             Self::Excavator => 0.5,
@@ -1126,7 +1128,7 @@ impl MachineSystem {
             let (lo, hi) = Self::column(p);
             let transform = Xform::new(p, self.rates.voxel_m);
             let bounds = transform.obb(lo, hi);
-            if matches!(p.kind, MachineKind::Container | MachineKind::Compressor | MachineKind::Excavator) {
+            if matches!(p.kind, MachineKind::Container | MachineKind::Compressor | MachineKind::Excavator | MachineKind::TunnelDrill) {
                     // These bodies are smaller than some previous saves' volumes.
                     let mut keys = Vec::with_capacity(machine.bricks.len());
                     let inverse = bounds.rotation.inverse();
@@ -1860,12 +1862,12 @@ impl MachineSystem {
     /// Places one player building and charges its configured price only after placement succeeds.
     /// The building then spends its build time idle; see [`Self::is_building`].
     pub fn place_paid(&mut self, world: &mut VoxelWorld, placement: Placement) -> Result<u32, PlaceError> {
-        self.place_paid_delayed(world, placement, 0)
+        self.place_paid_delayed(world, placement, 0, false)
     }
 
     /// [`Self::place_paid`] with `delay_ticks` of extra waiting before the build timer runs out.
-    fn place_paid_delayed(&mut self, world: &mut VoxelWorld, placement: Placement, delay_ticks: u32) -> Result<u32, PlaceError> {
-        if !self.campaign.unlocked(placement.kind) { return Err(PlaceError::Locked); }
+    fn place_paid_delayed(&mut self, world: &mut VoxelWorld, placement: Placement, delay_ticks: u32, personal_unlock: bool) -> Result<u32, PlaceError> {
+        if !personal_unlock && !self.campaign.unlocked(placement.kind) { return Err(PlaceError::Locked); }
         let price = self.placement_price(&placement);
         if self.credits + f64::EPSILON < price { return Err(PlaceError::InsufficientCredits); }
         self.check_player_placement(world, &placement)?;
@@ -2098,12 +2100,17 @@ impl MachineSystem {
 
     /// [`Self::place_line_paid`] at the row's own height, without lifting it over terrain.
     pub fn place_line_exact(&mut self, world: &mut VoxelWorld, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
+        self.place_line_exact_with_access(world, spec, false)
+    }
+
+    /// Places a row using an actor's personal unlock or the shared campaign unlock.
+    pub fn place_line_exact_with_access(&mut self, world: &mut VoxelWorld, spec: &LineSpec, personal_unlock: bool) -> (Vec<u32>, Option<PlaceError>) {
         let mut built = Vec::new();
         let mut refused = None;
         for placement in self.line_placements(spec) {
             // Each next building of the row starts after the previous one: a build wave.
             let delay = built.len() as u32 * BUILD_LINE_STAGGER_TICKS;
-            match self.place_paid_delayed(world, placement, delay) {
+            match self.place_paid_delayed(world, placement, delay, personal_unlock) {
                 Ok(id) => built.push(id),
                 Err(error) => {
                     refused.get_or_insert(error);
@@ -2381,9 +2388,10 @@ impl MachineSystem {
     pub fn restore_rails(&mut self, save: crate::rail::RailSave) -> Result<(), crate::rail::RailBuildError> {
         use crate::rail::{RailBuildError, RailEndpoint};
         let rails = crate::rail::RailSystem::restore(save, self.rates.voxel_m)?;
+        let ports = self.rail_ports_for(&rails);
         for endpoint in rails.sections().iter().flat_map(|s| [s.from, s.to]).chain(rails.turnarounds().iter().copied()) {
             if let RailEndpoint::Port { machine, kind } = endpoint {
-                if !self.rail_ports().iter().any(|p| p.machine == machine && p.kind == kind) { return Err(RailBuildError::InvalidEndpoint); }
+                if !ports.iter().any(|p| p.machine == machine && p.kind == kind) { return Err(RailBuildError::InvalidEndpoint); }
             }
         }
         self.rails = rails;
@@ -2392,27 +2400,41 @@ impl MachineSystem {
 
     /// Connection points are on the front or back face, in world voxel coordinates.
     pub fn rail_ports(&self) -> Vec<crate::rail::RailPort> {
+        self.rail_ports_for(&self.rails)
+    }
+
+    fn rail_ports_for(&self, rails: &crate::rail::RailSystem) -> Vec<crate::rail::RailPort> {
         use crate::rail::{RailEndpoint, RailPort};
         use crate::rail_geometry::RailAnchor;
+        const CONTAINER_PORT_OFFSET_M: f32 = 0.8;
         let mut out = Vec::new();
         for m in &self.machines {
+            let legacy_output = RailEndpoint::Port { machine: m.id, kind: PortKind::Output };
             let kinds: &[PortKind] = match m.placement.kind {
                 MachineKind::Drill | MachineKind::Excavator | MachineKind::MiniExcavator | MachineKind::TunnelDrill
                     | MachineKind::Crusher | MachineKind::Collector => &[PortKind::Output],
-                MachineKind::Container | MachineKind::Compressor => &[PortKind::Input, PortKind::Output],
+                MachineKind::Container => &[PortKind::Input, PortKind::Output],
+                MachineKind::Compressor if rails.connected_anchor(legacy_output).is_some()
+                    || rails.turnarounds().contains(&legacy_output) => &[PortKind::Input, PortKind::Output],
+                MachineKind::Compressor => &[PortKind::Input],
                 _ => &[],
             };
             let size = if m.placement.kind == MachineKind::Drill { drill_size(m.drill_scale) } else { m.placement.kind.size_m(m.placement.length_m) };
             for &kind in kinds {
-                let sign = if kind == PortKind::Output { 1.0 } else { -1.0 };
+                let side = if kind == PortKind::Output { 1.0 } else { -1.0 };
+                let (x, face) = if m.placement.kind == MachineKind::Container {
+                    (side * CONTAINER_PORT_OFFSET_M, 1.0)
+                } else {
+                    (0.0, side)
+                };
                 let rotation = m.placement.rotation;
                 let anchor = RailAnchor {
-                    position: m.placement.origin + rotation * Vec3::new(0.0, crate::rail_geometry::PORT_AXIS_M, sign * (size.z * 0.5 + crate::rail_geometry::PORT_REACH_M)) / self.rates.voxel_m,
-                    outward: rotation * Vec3::Z * sign,
+                    position: m.placement.origin + rotation * Vec3::new(x, crate::rail_geometry::PORT_AXIS_M, face * (size.z * 0.5 + crate::rail_geometry::PORT_REACH_M)) / self.rates.voxel_m,
+                    outward: rotation * Vec3::Z * face,
                     up: rotation * Vec3::Y,
                 };
                 let endpoint = RailEndpoint::Port { machine: m.id, kind };
-                let saved_anchor = self.rails.connected_anchor(endpoint);
+                let saved_anchor = rails.connected_anchor(endpoint);
                 let connected = saved_anchor.is_some();
                 let anchor = saved_anchor.unwrap_or(anchor);
                 out.push(RailPort { machine: m.id, kind, anchor, connected });
@@ -2436,28 +2458,28 @@ impl MachineSystem {
         }
     }
 
-    /// First cell the cart envelope of `path` touches, as a cell centre in world voxels.
-    pub fn rail_blocked_at(&self, world: &VoxelWorld, path: &crate::rail_geometry::RailPath, _both_sides: bool) -> Option<Vec3> {
+    /// First terrain cell touched by the rail envelope, in world voxels.
+    fn rail_blocked_at(&self, world: &VoxelWorld, path: &crate::rail_geometry::RailPath) -> Option<Vec3> {
         let steps = (path.len_m() / (self.rates.voxel_m * 0.5)).ceil().max(1.0) as usize;
-        let offsets = |min: f32, max: f32| {
-            let count = ((max - min) * RAIL_SCALE / self.rates.voxel_m).ceil() as usize;
-            (0..=count).map(|i| (min + (max - min) * i as f32 / count as f32) * RAIL_SCALE / self.rates.voxel_m)
-                .collect::<Vec<_>>()
-        };
-        let x_offsets = offsets(-0.065, 0.065);
-        let y_offsets = offsets(-0.145, 0.021);
-        let z_offsets = offsets(-0.221, 0.221);
+        let width = 0.039 * RAIL_SCALE / self.rates.voxel_m;
+        let thickness = 0.021 * RAIL_SCALE / self.rates.voxel_m;
         for step in 0..=steps {
             let pose = path.sample(path.len_m() * step as f32 / steps as f32);
-            {
-                let rotation = pose.rotation;
-                for &x in &x_offsets { for &y in &y_offsets { for &z in &z_offsets {
-                    let cell = (pose.position + rotation * Vec3::new(x, y, z)).floor().as_ivec3();
-                    if !world.in_bounds(cell) || world.get(cell) != AIR || self.occupied.contains_key(&cell) { return Some(cell.as_vec3() + Vec3::splat(0.5)); }
-                } } }
+            for x in [-width, 0.0, width] {
+                for y in [-thickness, 0.0, thickness] {
+                    let cell = (pose.position + pose.rotation * Vec3::new(x, y, 0.0)).floor().as_ivec3();
+                    if !world.in_bounds(cell) || self.rail_terrain_at(world, cell) {
+                        return Some(cell.as_vec3() + Vec3::splat(0.5));
+                    }
+                }
             }
         }
         None
+    }
+
+    fn rail_terrain_at(&self, world: &VoxelWorld, cell: IVec3) -> bool {
+        let material = world.get(cell);
+        material != AIR && !(material == self.palette.hull && self.occupied.contains_key(&cell))
     }
 
     /// End anchors of a section as the builder routes them (ground ends aim at each other).
@@ -2479,7 +2501,7 @@ impl MachineSystem {
         let (a, b) = self.rail_section_anchors(from, to, mode).ok()?;
         let diagnosis = crate::rail_geometry::RailPath::diagnose(a, b, mode, self.rates.voxel_m);
         let blocked_at = match (&diagnosis.path, &diagnosis.violation) {
-            (Some(path), None) => self.rail_blocked_at(world, path, true),
+            (Some(path), None) => self.rail_blocked_at(world, path),
             _ => None,
         };
         Some(crate::rail::RailFailure { anchors: (a, b), diagnosis, blocked_at })
@@ -2493,13 +2515,14 @@ impl MachineSystem {
             let steps = (30.0 / self.rates.voxel_m).ceil() as usize;
             for i in 1..=steps {
                 let p = anchor.position - up * i as f32;
-                if world.get(p.floor().as_ivec3()) != AIR {
+                let cell = p.floor().as_ivec3();
+                if self.rail_terrain_at(world, cell) {
                     return Some(RailSupport { id: 0, anchor, ground: p + up, section: None });
                 }
             }
             None
         };
-        let clear_path = |path: &crate::rail_geometry::RailPath, both_sides: bool| -> bool { self.rail_blocked_at(world, path, both_sides).is_none() };
+        let clear_path = |path: &crate::rail_geometry::RailPath| self.rail_blocked_at(world, path).is_none();
         let mut plan = RailPlan { command, path: None, auto_supports: Vec::new(), revision: self.rails.revision, anchors: None };
         match command {
             RailBuild::Section { from, to, mode } => {
@@ -2518,37 +2541,17 @@ impl MachineSystem {
                 }
                 let (a, b) = self.rail_section_anchors(from, to, mode)?;
                 let path = crate::rail_geometry::RailPath::between(a, b, mode, self.rates.voxel_m).ok_or(E::InvalidGeometry)?;
-                // Check the cart envelope on both sides of every sample, including the ends.
-                if !clear_path(&path, true) { return Err(E::Collision); }
-                for existing in &self.rails.sections {
-                    let joins = [(from, a), (to, b)].into_iter().filter_map(|(endpoint, anchor)| {
-                        let joins = match endpoint {
-                            RailEndpoint::Free { section, .. } => section == existing.id,
-                            RailEndpoint::Support { id, end } => [existing.from, existing.to].contains(&RailEndpoint::Support { id, end: 1 - end }),
-                            _ => false,
-                        };
-                        joins.then_some(anchor.position)
-                    }).collect::<Vec<_>>();
-                    let clearance = 0.25 * RAIL_SCALE / self.rates.voxel_m;
-                    for pose in path.samples() {
-                        for other in existing.path.samples() {
-                            if pose.position.distance_squared(other.position) < clearance * clearance && !joins.iter().any(|p|
-                                pose.position.distance(*p) * self.rates.voxel_m < 0.40 * RAIL_SCALE && other.position.distance(*p) * self.rates.voxel_m < 0.40 * RAIL_SCALE) {
-                                return Err(E::Collision);
-                            }
-                        }
-                    }
-                }
+                if !clear_path(&path) { return Err(E::Collision); }
                 for pose in path.support_poses(2.0) {
-                    let anchor = RailAnchor { position: pose.position, outward: pose.rotation * Vec3::Z, up: pose.rotation * Vec3::Y };
+                    let anchor = RailAnchor { position: pose.position, outward: pose.rotation * Vec3::Z, up: world.up_at(pose.position) };
                     if !self.rails.supports.iter().any(|s| s.anchor.position.distance(anchor.position) * self.rates.voxel_m < 0.25 * RAIL_SCALE) {
-                        plan.auto_supports.push(support(anchor).ok_or(E::Collision)?);
+                        plan.auto_supports.extend(support(anchor));
                     }
                 }
                 for (endpoint, anchor) in [(from, a), (to, b)] {
                     if matches!(endpoint, RailEndpoint::Ground { .. }) &&
                         !self.rails.supports.iter().chain(plan.auto_supports.iter()).any(|s| s.anchor.position.distance(anchor.position) * self.rates.voxel_m < 0.25 * RAIL_SCALE) {
-                        plan.auto_supports.push(support(anchor).ok_or(E::Collision)?);
+                        plan.auto_supports.extend(support(anchor));
                     }
                 }
                 plan.anchors = Some((a, b));
@@ -2562,7 +2565,7 @@ impl MachineSystem {
                 if !matches!(port, RailEndpoint::Port { .. }) || self.rails.turnarounds.contains(&port) { return Err(E::InvalidEndpoint); }
                 let anchor = self.rail_endpoint_anchor(port).ok_or(E::InvalidEndpoint)?;
                 let path = crate::rail_geometry::RailPath::turnaround(anchor, self.rates.voxel_m);
-                if !clear_path(&path, false) { return Err(E::Collision); }
+                if !clear_path(&path) { return Err(E::Collision); }
                 plan.path = Some(path);
             }
             RailBuild::Cart { section, distance_m, lane } => {
@@ -2660,7 +2663,9 @@ impl MachineSystem {
         let reversed = route.iter().find(|(id, _)| *id == cart.section)?.1;
         let mut pose = section.path.sample(cart.distance_m);
         if reversed { pose.rotation *= Quat::from_rotation_y(std::f32::consts::PI); }
-        pose.rotation *= Quat::from_rotation_x(std::f32::consts::PI);
+        if cart.lane == crate::rail::RailLane::Lower {
+            pose.rotation *= Quat::from_rotation_x(std::f32::consts::PI);
+        }
         Some(pose)
     }
 
@@ -3748,6 +3753,54 @@ mod drill_save_size_tests {
     }
 
     #[test]
+    fn rails_cross_machine_hulls_and_each_other_but_stop_at_terrain() {
+        use crate::rail::{RailBuild, RailBuildError, RailEndpoint};
+        use crate::rail_geometry::{RailAnchor, RailMode};
+
+        let mut world = vi_world::test_util::small_world(256);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().radius() + 50.0)).floor();
+        let middle = base + Vec3::splat(0.5);
+        let cell = middle.floor().as_ivec3();
+        let hull = machines.palette.hull;
+        world.set(cell, hull);
+        Arc::make_mut(&mut machines.occupied).insert(cell, 1);
+        let section = |axis: Vec3| RailBuild::Section {
+            from: RailEndpoint::Ground { anchor: RailAnchor { position: middle - axis * 10.0, outward: axis, up: Vec3::Y } },
+            to: RailEndpoint::Ground { anchor: RailAnchor { position: middle + axis * 10.0, outward: -axis, up: Vec3::Y } },
+            mode: RailMode::Auto,
+        };
+        let plan = machines.rail_plan(&world, section(Vec3::X)).unwrap();
+        machines.rail_commit(&world, plan).unwrap();
+        let plan = machines.rail_plan(&world, section(Vec3::Z)).unwrap();
+        machines.rail_commit(&world, plan).unwrap();
+        assert_eq!(machines.rails().sections().len(), 2);
+
+        let rock = world.materials().require("anorthosite").unwrap();
+        world.set(cell, rock);
+        let diagonal = section(Vec3::new(1.0, 0.0, 1.0).normalize());
+        assert!(matches!(machines.rail_plan(&world, diagonal), Err(RailBuildError::Collision)));
+    }
+
+    #[test]
+    fn tunnel_drill_restore_releases_legacy_hull_cells() {
+        let mut world = vi_world::test_util::small_world(256);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = (world.center() + Vec3::Y * (world.generator().radius() + 50.0)).floor();
+        let placement = Placement::new(MachineKind::TunnelDrill, origin, Quat::IDENTITY);
+        let mut old_layout = machines.layout(&placement);
+        let old_cell = origin.as_ivec3() + IVec3::Y * 40;
+        old_layout.hull.push(old_cell);
+        machines.install_layout(&mut world, placement, false, old_layout, None);
+        assert!(machines.occupied.contains_key(&old_cell));
+
+        machines.restore_authored_hulls(&mut world);
+        assert!(!machines.occupied.contains_key(&old_cell));
+        assert!(machines.occupied.contains_key(&(origin.as_ivec3() + IVec3::Y)));
+        assert_eq!(MachineKind::TunnelDrill.size_m(0.0).y, 2.5);
+    }
+
+    #[test]
     fn rail_transports_drill_output_through_compressor_without_taking_its_input() {
         use crate::rail::{RailBuild, RailCartPhase, RailEndpoint, RailLane};
         use crate::rail_geometry::RailMode;
@@ -3761,23 +3814,40 @@ mod drill_save_size_tests {
         let origin = world.center() + Vec3::Y * (world.generator().radius() + 30.0);
         let mut ids = Vec::new();
         for (kind, z) in [(MachineKind::Drill, -80.0 * RAIL_SCALE), (MachineKind::Compressor, 0.0), (MachineKind::Container, 80.0 * RAIL_SCALE)] {
-            let placement = Placement::new(kind, origin + Vec3::Z * z, Quat::IDENTITY);
+            let rotation = if kind == MachineKind::Container {
+                Quat::from_rotation_y(std::f32::consts::PI)
+            } else {
+                Quat::IDENTITY
+            };
+            let placement = Placement::new(kind, origin + Vec3::Z * z, rotation);
             let layout = machines.layout(&placement);
             ids.push(machines.install_layout(&mut world, placement, false, layout, None));
         }
         let output = |machine| RailEndpoint::Port { machine, kind: PortKind::Output };
         let input = |machine| RailEndpoint::Port { machine, kind: PortKind::Input };
-        for (a, b) in [(output(ids[0]), input(ids[1])), (output(ids[1]), input(ids[2]))] {
-            for port in [a, b] {
+        let compressor_outlet = output(ids[1]);
+        assert!(machines.rail_endpoint_anchor(compressor_outlet).is_none());
+        let sink_ports: Vec<_> = machines.rail_ports().into_iter().filter(|port| port.machine == ids[2]).collect();
+        assert_eq!(sink_ports.len(), 2);
+        assert!(sink_ports.iter().all(|port| port.anchor.outward.abs_diff_eq(-Vec3::Z, 1e-5)));
+        let gap = sink_ports[0].anchor.position - sink_ports[1].anchor.position;
+        assert!(gap.z.abs() < 1e-3 && gap.x.abs() > 1.0);
+
+        // An existing outlet remains usable when loading a layout from before single-sided compressors.
+        machines.rails.turnarounds.push(compressor_outlet);
+        machines.restore_rails(machines.rails_save()).unwrap();
+        for (a, b, mode) in [(output(ids[0]), input(ids[1]), RailMode::Straight), (compressor_outlet, input(ids[2]), RailMode::Auto)] {
+            for port in [a, b].into_iter().filter(|port| *port != compressor_outlet) {
                 let p = machines.rail_plan(&world, RailBuild::Turnaround { port }).unwrap();
                 machines.rail_commit(&world, p).unwrap();
             }
-            let p = machines.rail_plan(&world, RailBuild::Section { from: a, to: b, mode: RailMode::Straight }).unwrap();
+            let p = machines.rail_plan(&world, RailBuild::Section { from: a, to: b, mode }).unwrap();
             machines.rail_commit(&world, p).unwrap();
             let section = machines.rails.sections.last().unwrap().id;
             let p = machines.rail_plan(&world, RailBuild::Cart { section, distance_m: 0.0, lane: RailLane::Upper }).unwrap();
             machines.rail_commit(&world, p).unwrap();
         }
+        machines.restore_rails(machines.rails_save()).unwrap();
         if let State::Drill { buffer, .. } = &mut machines.machines.iter_mut().find(|m| m.id == ids[0]).unwrap().state {
             buffer.extend(std::iter::repeat_n(raw, 9));
         } else { panic!("drill state"); }
@@ -3797,6 +3867,17 @@ mod drill_save_size_tests {
         let storage = machines.machines.iter().find(|m| m.id == ids[2]).unwrap();
         assert!(matches!(&storage.state, State::Storage(items) if items.get(&dense) == Some(&3)), "storage={:?} cargo={:?}", machines.inventory_at((storage.placement.origin + Vec3::Y).floor().as_ivec3()), machines.rails.carts);
         assert!(machines.rails.carts.iter().all(|c| c.lane != RailLane::Lower || c.phase != RailCartPhase::Travelling || c.cargo.is_empty()));
+        let cart = machines.rails.carts.first().unwrap();
+        let mut upper = cart.clone();
+        upper.lane = RailLane::Upper;
+        let mut lower = upper.clone();
+        lower.lane = RailLane::Lower;
+        let upper_pose = machines.rail_cart_pose(&upper).unwrap();
+        let lower_pose = machines.rail_cart_pose(&lower).unwrap();
+        assert_eq!(upper_pose.position, lower_pose.position);
+        assert!((upper_pose.rotation * Vec3::Y).dot(Vec3::Y) > 0.99);
+        assert!((lower_pose.rotation * Vec3::Y).dot(Vec3::Y) < -0.99);
+        assert!((upper_pose.rotation * Vec3::Z).dot(lower_pose.rotation * Vec3::Z) < -0.99);
         assert_eq!(machines.campaign().production.delivered, 9);
         assert_eq!(machines.campaign().production.compressed, 3);
     }

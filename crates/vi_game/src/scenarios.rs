@@ -69,12 +69,13 @@ fn build_monorail_at(
         MachineKind::Container, origin - forward * (half_spacing_m * vpm), rotation,
     )).map_err(|error| anyhow::anyhow!("monorail source: {error:?}"))?;
     let sink = game.machines.place(&mut game.world, Placement::new(
-        receiver, origin + forward * (receiver_spacing_m * vpm), rotation,
+        receiver, origin + forward * (receiver_spacing_m * vpm),
+        if receiver == MachineKind::Container { rotation * Quat::from_rotation_y(std::f32::consts::PI) } else { rotation },
     )).map_err(|error| anyhow::anyhow!("monorail sink: {error:?}"))?;
     place_monorail(game, RailBuild::Section {
         from: RailEndpoint::Port { machine: source, kind: PortKind::Output },
         to: RailEndpoint::Port { machine: sink, kind: PortKind::Input },
-        mode: RailMode::Straight,
+        mode: RailMode::Auto,
     })?;
     let section = game.machines.rails().sections().last().expect("just built a rail section").id;
     Ok((source, sink, section))

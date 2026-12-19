@@ -4,9 +4,15 @@ Authoritative state (world, granules, machines, tools, meteors, player physics, 
 
 ### Production progress
 
+Single-player and replay rules version 13 and network rules version 16 place both container ports on one face and give new compressors an input only. Saved connected outlets retain their anchors.
+
+Single-player and replay rules version 12 and network rules version 15 allow steep and intersecting rail sections, permit tighter quarter turns, and reduce the tunnel drill’s placement and excavation volume.
+
 Starting with single-player and replay rules version 9 and network rules version 11, the rules include lifetime drill extraction, rail deliveries to compressors and compressor output in the campaign's machine-state hash. The existing network packet layout is unchanged. The v7 reference test still compares established physics and machine state through a test-only hash projection that omits the new counters. Older saves initialize all three counters to zero when the optional player-section field is absent.
 
 ### Bounded local prediction and reconciliation
+
+Network rules version 15 adds the actor-scoped debug grant. The canonical batch resolves grants against active actor IDs before tool execution. Each recipient's equipment, drone research and construction access are derived from the shared campaign plus a hashed, session-local grant flag. World progression and credits remain shared. Release peers decode and execute the same command so debug and release builds stay in sync.
 
 The network protocol (+wire6) separates a proposal's immutable sequence from the latest **confirmed** checkpoint it reports. A client may submit up to eight consecutive world rounds before receiving their grants (about 267 ms at 30 Hz). The host validates each report against the exact tick in its retained confirmed hash history, then broadcasts one stable canonical batch with the previous world hash. A guest buffers out-of-order future complete grants within the window, consumes them in sequence, and verifies the exact prior hash. Only the authenticated host can commit a batch or retire an actor. A solo host can execute a canonical tick directly, without unnecessary speculative simulation. Gameplay input uses bounded lossless little-endian binary data (bincode varints, optional Zstandard when worthwhile); reliable fragments remain at most 1170 bytes. The lobby bucket includes the wire and rules versions; older clients must update together. Packet throughput and worker prediction/canonical/reconciliation/hash timings are logged separately. The host still waits at the canonical barrier for active actor proposals; compression does not establish a sustained 30 TPS or remove the barrier.
 

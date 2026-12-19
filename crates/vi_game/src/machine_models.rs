@@ -283,7 +283,11 @@ impl MachineModels {
             MachineKind::Collector => Vec3::ZERO,
             _ => return None,
         };
-        let scale = placement.kind.excavator_scale();
+        let scale = if part_kind == MachineKind::TunnelDrill {
+            MachineKind::TUNNEL_DRILL_SCALE
+        } else {
+            placement.kind.excavator_scale()
+        };
         let mut model = part.instance(placement, scale, offset * scale, elapsed);
         match part_kind {
             MachineKind::Excavator => {
@@ -487,7 +491,7 @@ mod tests {
         let ground = |m: &ModelInstance| m.asset.posed_points(m.animation, m.time, m.looping, m.pose_tweak.as_deref())
             .into_iter().map(|p| m.transform.transform_point3(p).y).reduce(f32::min).unwrap();
         assert!(ground(&transporter).abs() < 0.1);
-        for (kind, size) in [(MachineKind::TunnelDrill, 1.0), (MachineKind::Crusher, 1.0), (MachineKind::Collector, 1.0),
+        for (kind, size) in [(MachineKind::TunnelDrill, MachineKind::TUNNEL_DRILL_SCALE), (MachineKind::Crusher, 1.0), (MachineKind::Collector, 1.0),
             (MachineKind::Excavator, 0.5), (MachineKind::MiniExcavator, 0.25)] {
             let placement = Placement::new(kind, origin, rotation);
             let preview = registry.preview(placement).unwrap();
@@ -501,7 +505,9 @@ mod tests {
             if kind == MachineKind::TunnelDrill {
                 let bit = built.asset.node_index("Дрель").unwrap();
                 let pose = built.asset.pose(built.animation, built.time, true);
-                assert!(built.transform.transform_point3(pose[bit].w_axis.truncate()).z < -430.0);
+                assert!(built.transform.transform_point3(pose[bit].w_axis.truncate()).z < -430.0 * size);
+                let (min, max) = built.asset.bounds().unwrap();
+                assert!(((max.y - min.y) * size - 2.5).abs() < 0.1);
             }
         }
     }

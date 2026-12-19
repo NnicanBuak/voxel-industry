@@ -268,7 +268,8 @@ mod tests {
         let initial_hash = host.hash.unwrap();
         assert_eq!(guest.hash, host.hash);
         let pose = PeerPose { feet: focus, heading: Vec3::Z, pitch: 0.0, grounded: false };
-        let neutral = request(focus, false);
+        let mut neutral = request(focus, false);
+        neutral.player_capsule.center = focus;
         for material in [a, b] {
             let mut proposal = neutral.clone();
             proposal.inventory_actions.push(InventoryAction::Analyze { material });
@@ -278,7 +279,11 @@ mod tests {
             assert!(!result.confirmed);
             assert_eq!(result.network_actors[0].tools.backpack[&material], 3);
             assert_eq!(result.network_actors[0].tools.rail_mode, vi_machines::rail_geometry::RailMode::Corner);
-            guest.submit(&mut gw, &neutral, pose.clone(), Vec::new()).unwrap();
+            let mut guest_proposal = neutral.clone();
+            if material == a {
+                guest_proposal.inventory_actions.push(InventoryAction::GrantAll { target: Some(0) });
+            }
+            guest.submit(&mut gw, &guest_proposal, pose.clone(), Vec::new()).unwrap();
             assert!(!finish(&mut gw).confirmed);
         }
         // Sustain several ticks of transport delay and fill the bounded queue.
@@ -313,6 +318,8 @@ mod tests {
             let result = finish(&mut hw);
             assert!(result.confirmed);
             assert_eq!(result.tick, TickId(round));
+            assert_eq!(result.network_actors[0].tools.campaign().jetpack, 4);
+            assert!(result.network_actors[1].tools.campaign().jetpack < 4);
         }
         // Guest receives all grants before applying any, including correct
         // checkpoint and order validation. No duplicate action is applied.
@@ -331,6 +338,8 @@ mod tests {
             let result = finish(&mut gw);
             assert!(result.confirmed);
             assert_eq!(result.tick, TickId(round));
+            assert_eq!(result.network_actors[0].tools.campaign().jetpack, 4);
+            assert!(result.network_actors[1].tools.campaign().jetpack < 4);
         }
         assert!(host.local_pending.is_empty() && guest.local_pending.is_empty());
         assert_eq!(hw.request_state_hashes().unwrap().recv().unwrap(),
@@ -360,6 +369,21 @@ mod tests {
             command: TickCommand::from_request(&request),
             pose: PeerPose { feet: focus, heading: Vec3::Z, pitch: -0.0, grounded: true },
         }
+    }
+
+    #[test]
+    fn multiplayer_grant_all_survives_command_encoding() {
+        use crate::tools::InventoryAction;
+        let mut input = input_fixture();
+        input.command.inventory_actions = vec![
+            InventoryAction::GrantAll { target: None },
+            InventoryAction::GrantAll { target: Some(2) },
+        ];
+        let (_, request) = GameSession::checked_input(&input.encode().unwrap()).unwrap();
+        assert!(matches!(request.inventory_actions.as_slice(), [
+            InventoryAction::GrantAll { target: None },
+            InventoryAction::GrantAll { target: Some(2) },
+        ]));
     }
 
     #[test]

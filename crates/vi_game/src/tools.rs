@@ -449,6 +449,7 @@ pub struct Toolbelt {
     #[cfg(any(debug_assertions, test))]
     pub(crate) debug_results: Vec<String>,
     campaign: CampaignProgress,
+    network_grant_all: bool,
     dynamite_energy_scale: f32,
     shovel_capacity: u32,
     /// Voxels pulled out of the world and still flying to a tool; they count on arrival only.
@@ -534,6 +535,7 @@ pub(crate) enum InventoryAction {
     Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
     ControlRig { id: u32, turn: i8, drive: i8, dig: bool },
     ControlExcavator { id: u32, turn: i8, drive: i8, vertical: i8 },
+    GrantAll { target: Option<u32> },
     #[cfg(any(debug_assertions, test))]
     Debug(crate::debug_console::WorldCommand),
 }
@@ -597,6 +599,7 @@ impl Toolbelt {
 
     pub(crate) fn transfer_inventory(&mut self, action: InventoryAction, machines: &mut MachineSystem, materials: &MaterialRegistry) {
         match action {
+            InventoryAction::GrantAll { .. } => {} // Handled by the multiplayer actor batch.
             #[cfg(any(debug_assertions, test))]
             InventoryAction::Debug(_) => unreachable!("debug commands require mutable world access"),
             InventoryAction::DroneFilter { material, allowed } => {
@@ -622,7 +625,7 @@ impl Toolbelt {
                 campaign.research.analyzed.push(name.clone());
                 *campaign.research.spent.entry(material).or_default() += 1;
                 machines.set_campaign(campaign.clone());
-                self.campaign = campaign;
+                self.set_actor_campaign(campaign);
                 self.message = Some(format!("Образец изучен — {}", materials.get(material).display_name));
             }
             InventoryAction::Research { project } => {
@@ -641,7 +644,7 @@ impl Toolbelt {
                             self.remove_carried(CarrySlot::Shovel, id, count - from_backpack);
                         }
                         machines.set_campaign(campaign.clone());
-                        self.campaign = campaign;
+                        self.set_actor_campaign(campaign);
                         self.message = Some("Исследование завершено".into());
                     }
                     Err(error) => {
@@ -819,8 +822,31 @@ impl Toolbelt {
     }
 
     /// Progression is copied from the authoritative machine simulation, never from UI actions.
-    pub fn sync_campaign(&mut self, campaign: CampaignProgress, _strength: [f32; 4], backpack: [u32; 4], shovel_capacity: [u32; 4], explosive_energy: [f32; 4]) {
+    pub(crate) fn campaign(&self) -> &CampaignProgress {
+        &self.campaign
+    }
+
+    pub(crate) fn grant_network_upgrades(&mut self) {
+        self.network_grant_all = true;
+    }
+
+    pub(crate) fn hash_network_progression(&self, h: &mut vi_core::determinism::StateHasher) {
+        h.write_bool(self.network_grant_all);
+    }
+
+    fn set_actor_campaign(&mut self, mut campaign: CampaignProgress) {
+        if self.network_grant_all {
+            campaign.grant_all_upgrades_and_buildings();
+            campaign.research.drone = 1;
+            campaign.research.suction = 4;
+            campaign.research.storage = 4;
+            campaign.research.drill = 4;
+        }
         self.campaign = campaign;
+    }
+
+    pub fn sync_campaign(&mut self, campaign: CampaignProgress, _strength: [f32; 4], backpack: [u32; 4], shovel_capacity: [u32; 4], explosive_energy: [f32; 4]) {
+        self.set_actor_campaign(campaign);
         let tier = |level: u8| (level.clamp(1, 4) - 1) as usize;
         // Levels widen the head and drive it deeper (more work per blow); the impact stays the same.
         // A heavier head per level: more rock per blow; the chip speed stays the same.
@@ -943,6 +969,7 @@ impl Toolbelt {
             #[cfg(any(debug_assertions, test))]
             debug_results: Vec::new(),
             campaign: CampaignProgress::default(),
+            network_grant_all: false,
             dynamite_energy_scale: 0.0,
             shovel_capacity: 100,
             pending: Vec::new(),
@@ -1368,7 +1395,7 @@ impl Toolbelt {
         self.line_start = None;
         let spec = plan.line;
         // The plan already clears local voxels; place exactly the previewed collider.
-        let (built, refused) = machines.place_line_exact(world, &spec);
+        let (built, refused) = machines.place_line_exact_with_access(world, &spec, self.network_grant_all);
         self.report_build(kind, built.len(), refused);
     }
 
@@ -2056,7 +2083,14 @@ impl Toolbelt {
         let cycle = if from_shovel { &mut self.shovel_eject } else { &mut self.vacuum_eject };
         // Blocked or empty launches never bank whole portions for a later burst.
         cycle.cooldown = interval;
-        if blown > 0 { cycle.fraction = volume.fract(); }
+        if blown > 0 {
+            cycle.fraction = volume.fract();
+            if from_shovel {
+                self.tool_contact_count += 1;
+                self.tool_contact_kind = Tool::Shovel;
+                self.last_tool_contact = None;
+            }
+        }
         self.recoil_m_s = -look * (0.15 / SIM_HZ) * (blown as f32 / beam.per_tick.max(1.0)).min(1.0);
     }
 
@@ -3180,6 +3214,8 @@ mod tests {
         assert_eq!(tools.shovel_total(), 0);
         let balls = world.export_sand_balls();
         assert_eq!(balls.len(), 1);
+        assert_eq!(tools.tool_contact_count, 1);
+        assert_eq!(tools.tool_contact_kind, Tool::Shovel);
         let expected = blade + world.up_at(blade) * (world.sand_ball_radius(100) + 0.5);
         assert!(balls[0].0.abs_diff_eq(expected, 1e-4));
         for _ in 0..SHOVEL_POUR_TICKS {
@@ -3190,6 +3226,7 @@ mod tests {
         tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
         assert_eq!(tools.shovel_total(), 100, "blocked blade must not eject from the camera");
         assert_eq!(world.sand_ball_count(), 1);
+        assert_eq!(tools.tool_contact_count, 1);
     }
 
     #[test]

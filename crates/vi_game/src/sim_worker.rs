@@ -418,6 +418,16 @@ impl AuthoritativeSim {
                 if *actor == 0 { tools.clone() } else { Toolbelt::new() }
             });
         }
+        for (actor, request) in requests {
+            for &action in &request.inventory_actions {
+                if let InventoryAction::GrantAll { target } = action {
+                    let target = target.unwrap_or(*actor);
+                    if requests.binary_search_by_key(&target, |(id, _)| *id).is_ok() {
+                        actor_tools.get_mut(&target).unwrap().grant_network_upgrades();
+                    }
+                }
+            }
+        }
         for (&actor, inventory) in actor_tools.iter_mut() {
             let Ok(index) = requests.binary_search_by_key(&actor, |(id, _)| *id) else {
                 // A retired actor supplies no contacts or commands, but its
@@ -746,6 +756,7 @@ fn network_hashes(state: &AuthoritativeSim, actor_tools: &BTreeMap<u32, Toolbelt
         for (&actor, tools) in actor_tools {
             h.write_u32(actor);
             tools.hash_state(&mut h, true);
+            tools.hash_network_progression(&mut h);
             h.write_f32s(&actor_positions[&actor].to_array());
         }
         hashes.tools = h.finish();
@@ -1077,6 +1088,45 @@ pub(crate) mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn multiplayer_grant_all_is_actor_local_and_survives_campaign_sync() {
+        let world = small_world(640);
+        let focus = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 32.0);
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let initial_credits = machines.credits;
+        let mut state = AuthoritativeSim::new(world, sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0);
+        let mut actors = BTreeMap::new();
+        let mut positions = BTreeMap::new();
+        let mut batch = [0, 1, 2].map(|actor| (actor, request(focus, false)));
+
+        batch[1].1.inventory_actions.push(InventoryAction::GrantAll { target: None });
+        state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        let progress = actors[&1].campaign();
+        assert_eq!([
+            progress.shovel, progress.pickaxe, progress.vacuum, progress.drill,
+            progress.backpack, progress.dynamite, progress.jetpack, progress.light_cube,
+        ], [4; 8]);
+        assert_eq!([
+            progress.research.drone, progress.research.suction,
+            progress.research.storage, progress.research.drill,
+        ], [1, 4, 4, 4]);
+        assert!(MachineKind::ALL.into_iter().all(|kind| progress.unlocked(kind)));
+        assert_eq!(actors[&0].campaign().jetpack, state.machines.campaign().jetpack);
+        assert_eq!(actors[&2].campaign().jetpack, state.machines.campaign().jetpack);
+
+        batch[1].1.inventory_actions.clear();
+        batch[0].1.inventory_actions.push(InventoryAction::GrantAll { target: Some(2) });
+        batch[0].1.inventory_actions.push(InventoryAction::GrantAll { target: Some(99) });
+        state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(actors[&2].campaign().jetpack, 4);
+        assert_eq!(actors[&1].campaign().jetpack, 4);
+        assert!(actors[&0].campaign().jetpack < 4);
+        assert!(!actors.contains_key(&99));
+        assert!(state.machines.campaign().jetpack < 4);
+        assert_eq!(state.machines.credits, initial_credits);
     }
 
     #[test]

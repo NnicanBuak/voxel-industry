@@ -16,8 +16,6 @@ pub const CORNER_RADIUS_M: f32 = LEGACY_CORNER_RADIUS_M * RAIL_SCALE;
 /// Longest single section, metres.
 pub const MAX_LENGTH_M: f32 = 20.0;
 /// Steepest allowed incline, degrees.
-pub const MAX_SLOPE_DEG: f32 = 20.0;
-const MAX_SLOPE: f32 = 0.363_970_25; // tan(20°)
 const STEPS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,45 +116,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_excess_length_and_slope() {
-        let a = anchor(Vec3::ZERO, Vec3::Z);
-        let far = anchor(Vec3::Z * 201.0, -Vec3::Z);
-        assert!(RailPath::between(a, far, RailMode::Auto, 0.1).is_none());
-        let dir = Vec3::new(0.0, 0.5, 1.0).normalize();
-        let a = anchor(Vec3::ZERO, dir);
-        let b = anchor(dir * 50.0, -dir);
-        assert!(RailPath::between(a, b, RailMode::Straight, 0.1).is_none());
-    }
-
-    fn near_route(path: &RailPath, point: Vec3) -> f32 {
-        path.samples().iter().map(|p| p.position.distance(point)).fold(f32::MAX, f32::min)
+    fn accepts_steep_and_vertical_straight_rails() {
+        for direction in [Vec3::new(0.0, 2.0, 1.0).normalize(), Vec3::Y] {
+            let a = anchor(Vec3::ZERO, direction);
+            let b = anchor(direction * 50.0, -direction);
+            let path = RailPath::between(a, b, RailMode::Straight, 0.1).unwrap();
+            assert!((path.len_m() - 5.0).abs() < 1e-4);
+            assert!((path.sample(2.5).rotation * Vec3::Z).abs_diff_eq(direction, 1e-5));
+        }
     }
 
     #[test]
-    fn diagnoses_tight_bend_with_available_and_required_radius() {
+    fn accepts_tight_quarter_turn_and_rejects_larger_heading_change() {
         let a = anchor(Vec3::ZERO, Vec3::Z);
         let b = anchor(Vec3::new(1.0, 0.0, 1.0), -Vec3::X);
-        assert!(RailPath::between(a, b, RailMode::Straight, 0.1).is_none());
-        let d = RailPath::diagnose(a, b, RailMode::Straight, 0.1);
-        let path = d.path.expect("ghost route");
-        let v = d.violation.expect("violation");
-        let RailFault::Curvature { radius_m, required_m } = v.fault else { panic!("{:?}", v.fault) };
-        assert!((radius_m - 0.1).abs() < 1e-4 && (required_m - CORNER_RADIUS_M).abs() < 1e-6);
-        assert!(path.len_m() > 0.0 && v.distance_m <= path.len_m());
-        assert!(near_route(&path, v.position) < 1.0);
-    }
-
-    #[test]
-    fn diagnoses_steep_incline_at_the_steepest_point() {
-        let dir = Vec3::new(0.0, 0.5, 1.0).normalize();
-        let (a, b) = (anchor(Vec3::ZERO, dir), anchor(dir * 50.0, -dir));
-        assert!(RailPath::between(a, b, RailMode::Straight, 0.1).is_none());
-        let d = RailPath::diagnose(a, b, RailMode::Straight, 0.1);
-        let path = d.path.expect("ghost route");
-        let v = d.violation.expect("violation");
-        let RailFault::Slope { degrees, max_degrees } = v.fault else { panic!("{:?}", v.fault) };
-        assert!((degrees - 26.565).abs() < 0.05 && max_degrees == MAX_SLOPE_DEG);
-        assert!(near_route(&path, v.position) < 1e-3 && v.distance_m <= path.len_m());
+        assert!(RailPath::between(a, b, RailMode::Straight, 0.1).is_some());
+        assert!(RailPath::between(a, b, RailMode::Auto, 0.1).is_some());
+        let reverse = anchor(b.position, Vec3::Z);
+        let diagnosis = RailPath::diagnose(a, reverse, RailMode::Auto, 0.1);
+        assert!(matches!(diagnosis.violation.unwrap().fault, RailFault::Turn { degrees } if degrees > 90.0));
+        assert!(RailPath::restore(a, reverse, RailMode::Auto, 0.1, false).is_some());
     }
 
     #[test]
@@ -170,7 +149,7 @@ mod tests {
         let RailFault::Length { length_m, max_m } = v.fault else { panic!("{:?}", v.fault) };
         assert!((length_m - 20.1).abs() < 0.01 && max_m == MAX_LENGTH_M);
         assert!((v.distance_m - MAX_LENGTH_M).abs() < 0.3);
-        assert!(near_route(&path, v.position) < 1.0);
+        assert!(path.samples().iter().any(|p| p.position.distance(v.position) < 1.0));
     }
 
     #[test]
@@ -278,7 +257,7 @@ pub struct RailPath {
 
 fn rotation(forward: Vec3, up: Vec3) -> Option<Quat> {
     let forward = forward.try_normalize()?;
-    let right = up.cross(forward).try_normalize()?;
+    let right = up.cross(forward).try_normalize().unwrap_or_else(|| forward.any_orthonormal_vector());
     let up = forward.cross(right).normalize();
     Some(Quat::from_mat3(&Mat3::from_cols(right, up, forward)).normalize())
 }
@@ -288,8 +267,8 @@ fn rotation(forward: Vec3, up: Vec3) -> Option<Quat> {
 pub enum RailFault {
     /// The tightest bend that fits is smaller than the rail can turn.
     Curvature { radius_m: f32, required_m: f32 },
-    /// Steepest incline of the route.
-    Slope { degrees: f32, max_degrees: f32 },
+    /// The horizontal headings turn farther than a quarter turn.
+    Turn { degrees: f32 },
     Length { length_m: f32, max_m: f32 },
     /// Handles, planes or alignment do not match the selected mode.
     Shape,
@@ -317,9 +296,10 @@ type Fault = Option<(RailFault, Vec3)>;
 
 impl RailPath {
     /// Constructs a section with outward-facing handles, in world voxels.
-    /// Rejects degenerate routes, sections over 20 m and inclines over 20°.
+    /// Rejects degenerate routes, sections over 20 m and turns over 90°.
     pub fn between(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32) -> Option<Self> {
-        Self::restore(a, b, mode, voxel_m, false)
+        let diagnosis = Self::diagnose(a, b, mode, voxel_m);
+        diagnosis.violation.is_none().then_some(diagnosis.path).flatten()
     }
 
     pub(crate) fn restore(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32, legacy: bool) -> Option<Self> {
@@ -340,7 +320,24 @@ impl RailPath {
     /// Same rules as [`Self::between`], but keeps the route it would have built and
     /// reports the first offence instead of discarding everything.
     pub fn diagnose(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32) -> RailDiagnosis {
-        Self::diagnose_with_geometry(a, b, mode, voxel_m, false)
+        let mut diagnosis = Self::diagnose_with_geometry(a, b, mode, voxel_m, false);
+        if let (Some(path), None, Some(up)) =
+            (&diagnosis.path, &diagnosis.violation, (a.up + b.up).try_normalize())
+        {
+            let horizontal = |v: Vec3| (v - up * v.dot(up)).try_normalize();
+            if let (Some(start), Some(end)) = (horizontal(a.outward), horizontal(-b.outward)) {
+                let cosine = start.dot(end);
+                if cosine < -1e-4 {
+                    let distance_m = path.len_m() * 0.5;
+                    diagnosis.violation = Some(RailViolation {
+                        fault: RailFault::Turn { degrees: cosine.clamp(-1.0, 1.0).acos().to_degrees() },
+                        position: path.sample(distance_m).position,
+                        distance_m,
+                    });
+                }
+            }
+        }
+        diagnosis
     }
 
     fn diagnose_with_geometry(a: RailAnchor, b: RailAnchor, mode: RailMode, voxel_m: f32, legacy: bool) -> RailDiagnosis {
@@ -414,21 +411,13 @@ impl RailPath {
                 || (delta - f0 * along0 - f1 * along1).length() * voxel_m > 0.001
             {
                 *fault = Some((RailFault::Shape, middle));
-                return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1], fault);
+                return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1]);
             }
             // Largest arc that still fits between the two arms.
             let fit = radius.min(along0).min(along1);
-            if along0 < radius || along1 < radius {
-                *fault = Some((
-                    RailFault::Curvature {
-                        radius_m: fit.max(0.0) * voxel_m,
-                        required_m: corner_radius_m,
-                    },
-                    a.position + f0 * along0,
-                ));
-            }
             if fit <= 1e-4 {
-                return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1], &mut None);
+                *fault = Some((RailFault::Shape, middle));
+                return Self::curve(a, b, voxel_m, false, [f0, f1, up0, up1]);
             }
             let arc_start = a.position + f0 * (along0 - fit);
             let arc_end = arc_start + (f0 + f1) * fit;
@@ -462,7 +451,7 @@ impl RailPath {
                 || (side_distance.abs() - radius).abs() * voxel_m > 0.001
             {
                 *fault = Some((RailFault::Shape, middle));
-                return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1], &mut None);
+                return Self::curve(a, b, voxel_m, true, [f0, f1, up0, up1]);
             }
             // Saved 3x rails also accepted half their radius. Keep both paths segmented.
             let early_export = legacy && [1.5, 3.0].into_iter()
@@ -500,17 +489,16 @@ impl RailPath {
             *fault = Some((RailFault::Shape, middle));
             straight = true;
         }
-        Self::curve(a, b, voxel_m, straight, [f0, f1, up0, up1], fault)
+        Self::curve(a, b, voxel_m, straight, [f0, f1, up0, up1])
     }
 
-    /// Straight line or cubic with handles along the anchors; records the steepest incline.
+    /// Straight line or cubic with handles along the anchors.
     fn curve(
         a: RailAnchor,
         b: RailAnchor,
         voxel_m: f32,
         straight: bool,
         [f0, f1, up0, up1]: [Vec3; 4],
-        fault: &mut Fault,
     ) -> Option<Self> {
         let delta = b.position - a.position;
         let handle = delta.length() / 3.0;
@@ -519,8 +507,6 @@ impl RailPath {
         let p3 = b.position;
         let p2 = p3 - f1 * handle;
         let mut poses = Vec::with_capacity(STEPS + 1);
-        // (excess over the limit, degrees, position) of the worst sample.
-        let mut worst: Option<(f32, f32, Vec3)> = None;
         for i in 0..=STEPS {
             let t = i as f32 / STEPS as f32;
             let s = 1.0 - t;
@@ -533,21 +519,9 @@ impl RailPath {
                 )
             };
             let up = up0.lerp(up1, t).try_normalize()?;
-            let vertical = tangent.dot(up).abs();
-            let horizontal = (tangent - up * tangent.dot(up)).length();
-            if horizontal <= 1e-6 || vertical > horizontal * MAX_SLOPE + 1e-5 {
-                let excess = vertical - horizontal * MAX_SLOPE;
-                if worst.is_none_or(|(old, _, _)| excess > old) {
-                    worst = Some((excess, vertical.atan2(horizontal).to_degrees(), position));
-                }
-            }
-            // A vertical tangent has no frame; reuse the previous one so the ghost still draws.
             let frame = rotation(tangent, up)
                 .or_else(|| poses.last().map(|p: &RailPose| p.rotation));
             poses.push(RailPose { position, rotation: frame? });
-        }
-        if let (Some((_, degrees, position)), None) = (worst, &*fault) {
-            *fault = Some((RailFault::Slope { degrees, max_degrees: MAX_SLOPE_DEG }, position));
         }
         Self::from_poses(poses, voxel_m)
     }

@@ -1,10 +1,10 @@
 //! Shared GLB assets and transforms for rail sections and vehicles.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 use vi_core::units::{RAIL_SCALE, WORLD_VOXEL_SIZE_M};
 use vi_machines::rail_geometry::{RailAnchor, RailPath, RailPose, PORT_AXIS_M, PORT_REACH_M};
-use vi_render::{ModelAsset, ModelInstance, ModelLayer};
+use vi_render::{ModelAsset, ModelInstance, ModelLayer, PoseTweak};
 
 const STRAIGHT: &[u8] = include_bytes!("../../../assets/models/rail_straight.glb");
 const SUPPORT: &[u8] = include_bytes!("../../../assets/models/rail_support.glb");
@@ -16,6 +16,9 @@ const CART: &[u8] = include_bytes!("../../../assets/models/Trolley.glb");
 // Anchors are measured in GLB scene metres, including the authored node transforms.
 const STRAIGHT_LENGTH_M: f32 = 0.453_864_22 * RAIL_SCALE;
 pub(crate) const SUPPORT_AXIS_M: f32 = 0.302_668_2 * RAIL_SCALE;
+// Authored shaft rings in scene metres. Its lower ring overlaps the foot collar.
+const SHAFT_BASE_M: f32 = 0.100_546_226 * RAIL_SCALE;
+const SHAFT_TOP_M: f32 = 0.149_536_18 * RAIL_SCALE;
 const CART_ANCHOR: Vec3 = Vec3::new(0.0, 0.006_185 * RAIL_SCALE, 0.097_225 * RAIL_SCALE);
 // Scene-space bounds include the GLB node scale and translation.
 const DEPOT_REAR_Z: f32 = -0.417_708_16 * RAIL_SCALE - 0.808_338_76;
@@ -31,6 +34,7 @@ const DEPOT_ANCHOR: Vec3 = Vec3::new(
 pub struct RailModels {
     straight: Arc<ModelAsset>,
     support: Arc<ModelAsset>,
+    support_masks: [Arc<PoseTweak>; 3],
     corner: Arc<ModelAsset>,
     turnaround: Arc<ModelAsset>,
     depot: Arc<ModelAsset>,
@@ -63,9 +67,19 @@ fn instance(
 
 impl RailModels {
     pub fn new() -> Result<Self> {
+        let support = Arc::new(ModelAsset::from_slice(SUPPORT)?);
+        let parts = ["SupportFoot", "SupportShaft", "SupportHead"]
+            .map(|name| support.node_index(name).with_context(|| format!("missing {name} in rail support")));
+        let [foot, shaft, head] = parts;
+        let parts = [foot?, shaft?, head?];
+        let support_masks = parts.map(|part| Arc::new(PoseTweak {
+            hidden_meshes: parts.into_iter().filter(|&node| node != part).collect(),
+            ..Default::default()
+        }));
         Ok(Self {
             straight: Arc::new(ModelAsset::from_slice(STRAIGHT)?),
-            support: Arc::new(ModelAsset::from_slice(SUPPORT)?),
+            support,
+            support_masks,
             corner: Arc::new(ModelAsset::from_slice(CORNER)?),
             turnaround: Arc::new(ModelAsset::from_slice(TURNAROUND)?),
             depot: Arc::new(ModelAsset::from_slice(DEPOT)?),
@@ -170,15 +184,28 @@ impl RailModels {
         )
     }
 
-    /// Source support's top aligns with the rail axis; height is ground-to-axis in metres.
-    pub fn support_instance(&self, pose: RailPose, height_m: f32) -> ModelInstance {
-        instance(
-            &self.support,
-            pose.position,
-            pose.rotation,
-            Vec3::new(1.0, (height_m / SUPPORT_AXIS_M).max(1.0), 1.0),
-            Vec3::new(0.0, SUPPORT_AXIS_M, 0.0),
-        )
+    /// The head stays at the rail axis and the foot follows the ground.
+    pub fn support_instances(&self, pose: RailPose, height_m: f32) -> impl Iterator<Item = ModelInstance> {
+        let extension = (height_m - SUPPORT_AXIS_M).max(0.0);
+        let axis = Vec3::Y * SUPPORT_AXIS_M;
+        let mut models = [None, None, None];
+        if extension == 0.0 {
+            models[0] = Some(instance(&self.support, pose.position, pose.rotation, Vec3::ONE, axis));
+        } else {
+            let foot_anchor = axis + Vec3::Y * extension;
+            let shaft_scale = 1.0 + extension / (SHAFT_TOP_M - SHAFT_BASE_M);
+            let shaft_anchor = Vec3::Y * (SHAFT_TOP_M + (SUPPORT_AXIS_M - SHAFT_TOP_M) / shaft_scale);
+            for (i, (scale, anchor)) in [
+                (Vec3::ONE, foot_anchor),
+                (Vec3::new(1.0, shaft_scale, 1.0), shaft_anchor),
+                (Vec3::ONE, axis),
+            ].into_iter().enumerate() {
+                let mut model = instance(&self.support, pose.position, pose.rotation, scale, anchor);
+                model.pose_tweak = Some(self.support_masks[i].clone());
+                models[i] = Some(model);
+            }
+        }
+        models.into_iter().flatten()
     }
 
     /// Authored quarter-turn, with the input port at `pose.position`.
@@ -213,7 +240,7 @@ fn rigid_rail_models_preserve_authored_dimensions_and_anchors() {
     let depot = models.depot_instance(anchor);
     let turnaround = models.turnaround_instance(anchor);
     let corner = models.corner_instance(pose);
-    let support = models.support_instance(pose, SUPPORT_AXIS_M);
+    let support = models.support_instances(pose, SUPPORT_AXIS_M).next().unwrap();
     for (model, local_anchor) in [
         (cart, CART_ANCHOR),
 
@@ -266,5 +293,30 @@ fn supplied_corner_connects_both_turn_directions() {
         let (entry, exit) = if sign > 0.0 { (a, b) } else { (b, a) };
         assert!(transform.transform_point3(Vec3::ZERO).abs_diff_eq(entry.position, 1e-5));
         assert!(transform.transform_point3(local_exit).abs_diff_eq(exit.position, 1e-5));
+    }
+}
+
+
+#[test]
+fn tall_support_moves_the_foot_and_stretches_only_the_shaft() {
+    let models = RailModels::new().unwrap();
+    let pose = RailPose { position: Vec3::Y * 100.0, rotation: Quat::IDENTITY };
+    let height = 8.0;
+    let vpm = vi_core::units::VOXELS_PER_METRE;
+    let parts: Vec<_> = models.support_instances(pose, height).collect();
+    let [foot, shaft, head] = parts.as_slice() else { panic!("expected three support parts") };
+    let points = |part: &ModelInstance| part.asset.posed_points(None, 0.0, false, part.pose_tweak.as_deref());
+    let bound = |part: &ModelInstance, reduce: fn(f32, f32) -> f32| {
+        points(part).into_iter().map(|p| part.transform.transform_point3(p).y).reduce(reduce).unwrap()
+    };
+    assert!((bound(foot, f32::min) - (pose.position.y - height * vpm)).abs() < 1e-4);
+    assert!((bound(head, f32::max) - pose.position.y).abs() < 1e-4);
+    for rigid in [foot, head] {
+        assert!(rigid.transform.to_scale_rotation_translation().0.abs_diff_eq(Vec3::splat(vpm), 1e-4));
+    }
+    for y in [SHAFT_BASE_M, SHAFT_TOP_M] {
+        let fixed = if y == SHAFT_BASE_M { foot } else { head };
+        let seam = Vec3::Y * y;
+        assert!(shaft.transform.transform_point3(seam).abs_diff_eq(fixed.transform.transform_point3(seam), 1e-4));
     }
 }

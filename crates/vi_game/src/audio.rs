@@ -174,11 +174,13 @@ impl SuitAudio {
         self.impacts.set_volume(volume);
         if let Some(tool) = signal.swing {
             self.swings.append(hand_tool(tool, false, self.sound_seed, self.room));
+            self.swings.play();
             self.sound_seed = self.sound_seed.wrapping_add(1);
         }
         if signal.tool_contact > 0.0 {
             self.impacts.append(hand_tool(game.tools.tool_contact_kind, true, self.sound_seed, self.room)
                 .amplify(signal.tool_contact));
+            self.impacts.play();
             self.sound_seed = self.sound_seed.wrapping_add(1);
         }
         // Restart finite events at the designed attack, even on rapid retriggers.
@@ -186,7 +188,12 @@ impl SuitAudio {
             if strength <= 0. { continue; }
             let sink = SpatialSink::connect_new(self.mixer(), [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
             sink.pause();
-            sink.append(self.controls[i].source(self.clips[i].clone()));
+            let clip = self.controls[i].source(self.clips[i].clone());
+            if i == 4 {
+                sink.append(clip.take_duration(std::time::Duration::from_millis(110)));
+            } else {
+                sink.append(clip);
+            }
             self.sound_events[i] = sink;
         }
         for (index, (sink, gain)) in self.sound_events.iter().zip(targets).enumerate() {
@@ -242,7 +249,8 @@ fn hand_tool(tool: Tool, contact: bool, seed: u32, room: Room) -> SamplesBuffer 
     let rate = 24000;
     let length = match (hammer, contact) {
         (true, true) => 9600, (true, false) => 7200,
-        (false, true) => 6000, (false, false) => 4560,
+        // Even with the longest room reflection, a shovel cue fits between scoops.
+        (false, _) => 2400,
     };
     let mut samples = vec![0.; length + (room.delay * rate as f32) as usize];
     let mut rng = seed.wrapping_mul(2654435761);

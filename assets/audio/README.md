@@ -26,7 +26,9 @@ ffmpeg -i "$movementMp3" -map_metadata -1 -vn -ac 1 -ar 32000 -c:a libvorbis -b:
 ## Spatial effects and voice
 
 Run `python scripts/generate_suit_audio.py` with NumPy and ffmpeg available to synthesize
-the four continuous motor/air loops and five finite action clips at 24 kHz.
+the four continuous motor/air loops and four finite action clips at 24 kHz.
+The sand contact cue `suit_collision.ogg` is the archived recording from before
+`0507333`. The generator leaves it in place.
 The nearest meteor drives a quieter, size- and distance-dependent 21-second
 airflow loop: overlapping broadband noise, slow irregular turbulence, and
 only a subtle approach-speed pitch shift. Its impact is a separate 1.8-second

@@ -61,6 +61,7 @@ pub(crate) enum PlayerControl {
 enum PlayerCommand {
     Players,
     Fly(Option<String>),
+    GrantAll(Option<String>),
     TeleportSelfToPlayer(String),
     TeleportPlayerToPlayer(String, String),
     TeleportCoordinates(Option<String>, [String; 3]),
@@ -72,7 +73,7 @@ enum PlayerCommand {
 fn player_command(input: &str) -> Result<Option<PlayerCommand>, &'static str> {
     let input = input.trim().trim_start_matches('/');
     let verb = input.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-    if !matches!(verb.as_str(), "players" | "fly" | "tp") { return Ok(None); }
+    if !matches!(verb.as_str(), "players" | "fly" | "grant" | "tp") { return Ok(None); }
     let mut words = Vec::new();
     let mut word = String::new();
     let mut started = false;
@@ -97,12 +98,17 @@ fn player_command(input: &str) -> Result<Option<PlayerCommand>, &'static str> {
         ("players", []) => PlayerCommand::Players,
         ("fly", []) => PlayerCommand::Fly(None),
         ("fly", [name]) => PlayerCommand::Fly(Some(name.clone())),
+        ("grant", [all]) if all.eq_ignore_ascii_case("all") => PlayerCommand::GrantAll(None),
+        ("grant", [all, name]) if all.eq_ignore_ascii_case("all") && !name.trim().is_empty() => {
+            PlayerCommand::GrantAll(Some(name.clone()))
+        }
         ("tp", [name]) => PlayerCommand::TeleportSelfToPlayer(name.clone()),
         ("tp", [source, target]) => PlayerCommand::TeleportPlayerToPlayer(source.clone(), target.clone()),
         ("tp", [x, y, z]) => PlayerCommand::TeleportCoordinates(None, [x.clone(), y.clone(), z.clone()]),
         ("tp", [name, x, y, z]) => PlayerCommand::TeleportCoordinates(Some(name.clone()), [x.clone(), y.clone(), z.clone()]),
         ("players", _) => return Err("Использование: /players"),
         ("fly", _) => return Err("Использование: /fly [игрок]"),
+        ("grant", _) => return Err("Использование: /grant all [игрок]"),
         _ => return Err("Использование: /tp <игрок> | <игрок> <игрок> | [игрок] <x> <y> <z>"),
     };
     Ok(Some(command))
@@ -382,6 +388,14 @@ impl Console {
                     let actor = name.as_deref().map(|name| game.debug_resolve_player(name)).transpose()?;
                     self.say(game.debug_player_control(actor, PlayerControl::ToggleFly)?);
                 }
+                PlayerCommand::GrantAll(name) => {
+                    let target = name.as_deref().map(|name| game.debug_resolve_player(name)).transpose()?;
+                    if game.is_multiplayer() {
+                        game.queue_inventory_action(InventoryAction::GrantAll { target });
+                    } else {
+                        game.debug_grant_all_upgrades_and_buildings();
+                    }
+                }
                 PlayerCommand::TeleportSelfToPlayer(name) => {
                     let actor = game.debug_resolve_player(&name)?;
                     if game.debug_is_local_actor(actor) { return Err("Вы уже у этого игрока"); }
@@ -423,9 +437,9 @@ impl Console {
                     "/spawn <building|light_cube> <x> <y> <z>  ·  /pos  ·  /list",
                     "/players  ·  /fly [игрок]  ·  /tp <игрок>",
                     "/tp [игрок] <x> <y> <z>  ·  /tp <игрок> <игрок>",
-                    "Других игроков меняет только хост; команды действуют только в debug-сборках.",
+                    "/fly и /tp для других игроков доступны хосту. Команды доступны в debug-сборках.",
                     "Имена с пробелами — в кавычках; /players показывает #номер. Координаты ~ — относительно игрока.",
-                    "/grant all  ·  /launch  ·  /ship  ·  /recordings",
+                    "/grant all [игрок]  ·  /launch  ·  /ship  ·  /recordings",
                     "/puppet — сетевой манекен, RTT 90 мс (debug)",
                 ] {
                     self.say(line);
@@ -443,10 +457,6 @@ impl Console {
                     "Позиция в мировых вокселях: {:.2}",
                     game.player.feet
                 ));
-                return Ok(None);
-            }
-            ["grant", "all"] => {
-                game.debug_grant_all_upgrades_and_buildings();
                 return Ok(None);
             }
             ["launch"] => {
@@ -549,6 +559,16 @@ mod tests {
         assert!(player_command("/tp \"unfinished").is_err());
         assert!(player_command("/players more").is_err());
         assert_eq!(player_command("/research all"), Ok(None));
+    }
+
+    #[test]
+    fn grant_all_accepts_self_or_one_player() {
+        assert_eq!(player_command("/grant all"), Ok(Some(PlayerCommand::GrantAll(None))));
+        assert_eq!(player_command("/GRANT ALL \"Новый Игрок\""), Ok(Some(PlayerCommand::GrantAll(Some("Новый Игрок".into())))));
+        assert_eq!(player_command("/grant all #2"), Ok(Some(PlayerCommand::GrantAll(Some("#2".into())))));
+        assert!(player_command("/grant all One Two").is_err());
+        assert!(player_command("/grant all \"\"").is_err());
+        assert!(player_command("/grant").is_err());
     }
 
     #[test]

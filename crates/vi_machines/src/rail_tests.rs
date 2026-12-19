@@ -32,7 +32,7 @@ fn line_with_length(length: f32) -> Line {
     let spacing_m = MachineKind::Container.size_m(0.0).z + 2.0 * crate::rail_geometry::PORT_REACH_M + length;
     let sink_origin = origin + Vec3::Z * vox(spacing_m);
     let a = machines.place(&mut world, Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
-    let b = machines.place(&mut world, Placement::new(MachineKind::Container, sink_origin, Quat::IDENTITY)).unwrap();
+    let b = machines.place(&mut world, Placement::new(MachineKind::Container, sink_origin, Quat::from_rotation_y(std::f32::consts::PI))).unwrap();
     let from = RailEndpoint::Port { machine: a, kind: PortKind::Output };
     let to = RailEndpoint::Port { machine: b, kind: PortKind::Input };
     let plan = machines.rail_plan(&world, RailBuild::Section { from, to, mode: RailMode::Straight }).expect("section plan");

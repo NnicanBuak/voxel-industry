@@ -4,7 +4,7 @@
     "id": "MP-GRANT-ALL",
     "goal": "Grant all upgrades to the invoking multiplayer player or the named player.",
     "scope_change": "User explicitly approved suspending POTATO-SHADER and preserving its complete record.",
-    "status": "in_progress",
+    "status": "implemented",
     "revision": null,
     "snapshot": null,
     "blocker": null,
@@ -73,30 +73,81 @@
   ],
   "pending_tasks": [
     {
-      "id": "RAIL-FREEDOM-DRILL",
-      "goal": "Allow steep rails and quarter turns, allow object crossings while blocking solid terrain, keep support fittings rigid, and shrink the tunnel drill to 2.5 m.",
-      "status": "in_progress",
+      "id": "RAIL-UI-CYCLE",
+      "goal": "Simplify rail connections, display loaded outbound carts above and empty returns below, and provide visual building and research catalogs.",
+      "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": null,
+      "blocker": "The active ledger belongs to a separate task. No committed snapshot or interactive in-game visual review.",
+      "criteria": [
+        {
+          "id": "PORTS",
+          "requirement": "Use single-purpose sockets and co-locate container input and output on one face, retaining existing routes.",
+          "status": "pending",
+          "evidence": [
+            "Container and compressor port assertions, legacy outlet restore, single-depot drill and compressor render tests passed."
+          ]
+        },
+        {
+          "id": "CART",
+          "requirement": "Loaded outbound travel above, empty return below, including correct picking.",
+          "status": "pending",
+          "evidence": [
+            "Offline cargo test -p vi_machines -p vi_game rail: 43 passed, including transport, lane poses, save and replay."
+          ]
+        },
+        {
+          "id": "BUILD",
+          "requirement": "Visible rail category, building and rail previews, details, correct selection and locks.",
+          "status": "pending",
+          "evidence": [
+            "Headless egui test at 960 and 1280 by 620 verified all four rail cards and detail preview inside the viewport."
+          ]
+        },
+        {
+          "id": "RESEARCH",
+          "requirement": "Category navigation, visual connected research nodes and detail panel with working research and pin actions.",
+          "status": "pending",
+          "evidence": [
+            "Offline cargo test -p vi_game -p vi_machines research: 12 passed including actual egui graph and detail preview rendering."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "RAIL-FREEDOM-DRILL",
+      "goal": "Allow steep rails and quarter turns, allow object crossings while blocking solid terrain, keep support fittings rigid, and shrink the tunnel drill to 2.5 m.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "The task is recorded alongside the active multiplayer task. No committed candidate or acceptance snapshot has been created. Interactive visual testing remains open. Offline changed_tests stopped at the previously recorded lobby capsule/pressure and v7 meteor reference failures (525 passed, 2 failed, 8 ignored in the vi_game main binary).",
       "criteria": [
         {
           "id": "RAILS",
           "requirement": "Place steep sections and turns through 90 degrees; allow machine and rail crossings while rejecting terrain.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Focused vi_machines and vi_game tests passed for steep and vertical sections, tight quarter turns, rejected greater heading changes, machine and rail crossings, terrain rejection and preview/placement.",
+            "vi_game monorail_save_restores_a_loaded_travelling_cart and a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count passed.",
+            "The offline vi_game main binary passed 525 tests when rerun with the two recorded failures skipped. All 78 Python tooling tests passed with isolated Drive settings."
+          ]
         },
         {
           "id": "SUPPORT",
           "requirement": "Extend only the vertical shaft as support height increases; keep the foot and rail attachment at their respective anchors.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Tall support transform test passed for rigid fittings, matching shaft seams and correct ground-to-axis height. Independent GLB comparison against HEAD found the same 512 triangles, vertex attributes and materials."
+          ]
         },
         {
           "id": "DRILL",
           "requirement": "Use a roughly 2.5 m tall tunnel drill in preview and simulation, including existing saves.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Focused tests passed for legacy hull pruning, cutting, movement and preview/model alignment. Independent authoring-space measurement of the scaled mesh found a height of 2.497 m.",
+            "Final grid-aligned drill size is 2.6 x 2.5 x 11.2 m. cargo test -q -p vi_machines passed 132 tests with one ignored, including whole-voxel bounds, edge behavior and legacy occupancy. The offline vi_game machine model placement test passed on the final dimensions."
+          ]
         }
       ]
     },

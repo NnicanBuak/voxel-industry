@@ -643,7 +643,7 @@ mod input_tests {
     }
 
     #[test]
-    fn compressor_renders_its_glb_and_two_ports_with_an_oriented_collider() {
+    fn compressor_renders_its_glb_and_one_input_with_an_oriented_collider() {
         let mut game = flying_game();
         let before = game.object_instances().len();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
@@ -655,13 +655,12 @@ mod input_tests {
         assert!(game.machines.visuals_with_models(0.0).is_empty());
         assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
         let models = game.authored_model_instances();
-        assert_eq!(models.len(), 3, "compressor needs its body and two ports");
+        assert_eq!(models.len(), 2, "compressor needs its body and one input");
         let ports = game.machines.rail_ports();
-        assert_eq!(ports.len(), 2);
-        for port in ports {
-            let depot = game.rail_models.depot_instance(port.anchor);
-            assert!(models.iter().any(|model| std::sync::Arc::ptr_eq(&model.asset, &depot.asset) && model.transform == depot.transform));
-        }
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].kind, vi_machines::PortKind::Input);
+        let depot = game.rail_models.depot_instance(ports[0].anchor);
+        assert!(models.iter().any(|model| std::sync::Arc::ptr_eq(&model.asset, &depot.asset) && model.transform == depot.transform));
         assert_eq!(game.world.get(inside), original);
         assert_eq!(game.machines.model_colliders().count(), 1);
         assert!(game.machines.remove_by_id(&mut game.world, id));
@@ -1154,6 +1153,14 @@ impl Game {
         { false }
     }
 
+    pub(crate) fn player_campaign(&self) -> &vi_machines::CampaignProgress {
+        if self.is_multiplayer() {
+            self.tools.campaign()
+        } else {
+            self.machines.campaign()
+        }
+    }
+
     pub fn is_multiplayer_host(&self) -> bool {
         #[cfg(vi_eos)]
         { return self.network.as_ref().is_some_and(|session| session.local_actor == 0); }
@@ -1594,7 +1601,7 @@ impl Game {
 
     /// The drone's glTF model, upright at its position and facing the player's heading.
     fn drone_model(&self) -> Option<vi_render::ModelInstance> {
-        let position = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0)?;
+        let position = self.tools.drone.position.filter(|_| self.player_campaign().research.drone > 0)?;
         let up = self.world.up_at(position);
         let heading = self.player.heading;
         let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
@@ -1657,13 +1664,13 @@ impl Game {
         }
         let support_model = |support: &vi_machines::rail::RailSupport| {
             let up = support.anchor.up.normalize_or(Vec3::Y);
-            let forward = support.anchor.outward.normalize_or(Vec3::Z);
-            let right = up.cross(forward).normalize_or(Vec3::X);
-            let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, forward.cross(right), forward));
+            let right = up.cross(support.anchor.outward).normalize_or(up.any_orthonormal_vector());
+            let forward = right.cross(up);
+            let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, up, forward));
             let height = support.anchor.position.distance(support.ground) * vi_core::units::WORLD_VOXEL_SIZE_M;
-            self.rail_models.support_instance(vi_machines::rail_geometry::RailPose { position: support.anchor.position, rotation }, height)
+            self.rail_models.support_instances(vi_machines::rail_geometry::RailPose { position: support.anchor.position, rotation }, height)
         };
-        models.extend(self.machines.rails().supports().iter().map(&support_model));
+        models.extend(self.machines.rails().supports().iter().flat_map(&support_model));
         for port in self.machines.rail_ports() { models.push(self.rail_models.depot_instance(port.anchor)); }
         for cart in self.machines.rails().carts() {
             if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
@@ -1682,7 +1689,7 @@ impl Game {
             if !matches!(plan.command, RailBuild::Turnaround { .. }) {
                 if let Some(path) = &plan.path { models.extend(self.rail_models.path_instances(path)); }
             }
-            models.extend(plan.auto_supports.iter().map(&support_model));
+            models.extend(plan.auto_supports.iter().flat_map(&support_model));
             if let RailBuild::Cart { section, distance_m, lane } = plan.command {
                 let preview_cart = RailCart {
                     id: 0, section, distance_m, lane,
@@ -2315,7 +2322,7 @@ impl Game {
     pub fn menu_open(&self) -> bool { self.build_menu_open || self.rocket_menu_open || self.research_menu_open || self.drone_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
 
     pub fn drone_in_reach(&self) -> bool {
-        let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0) else { return false };
+        let Some(position) = self.tools.drone.position.filter(|_| self.player_campaign().research.drone > 0) else { return false };
         let camera = self.camera();
         let delta = position - camera.position;
         let along = delta.dot(camera.forward);
@@ -2856,7 +2863,7 @@ impl Game {
 
     /// The jetpack of the current level, `None` until its card has been taken.
     fn jetpack(&self) -> Option<Jetpack> {
-        let level = self.machines.campaign().jetpack;
+        let level = self.player_campaign().jetpack;
         let spec = self.machines.progression().jetpack.get((level as usize).checked_sub(1)?)?;
         Some(Jetpack { fill_s: spec.fill_s, lift_m_s2: spec.lift_m_s2, max_rise_m_s: spec.max_rise_m_s })
     }
@@ -3039,7 +3046,7 @@ impl Game {
             }
         }
         // Fallback: the cube, only when the drone model did not load.
-        if let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0 && self.drone_model().is_none()) {
+        if let Some(position) = self.tools.drone.position.filter(|_| self.player_campaign().research.drone > 0 && self.drone_model().is_none()) {
             if let Some(material) = self.world.materials().id("drone_orange") {
                 let half = crate::drone::BODY_HALF_EXTENTS_M * vi_core::units::VOXELS_PER_METRE;
                 let up = self.world.up_at(position);

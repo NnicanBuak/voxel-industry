@@ -31,6 +31,7 @@ pub struct Tracker {
     meteor: u64, blast: u64, suit_hit: u64, jump: u64, landing: u64, tool_contact: u64,
     previous: Option<(Tool, f32)>,
     scoop_cooldown: f32,
+    sand_touching_suit: bool,
 }
 
 impl Tracker {
@@ -66,10 +67,19 @@ impl Tracker {
         self.jump = game.player.jump_count;
         self.landing = game.player.landing_count;
 
-        let suit_hit = if !game.player.noclip && game.tools.suit_hit_count != self.suit_hit {
+        let mut suit_hit = if !game.player.noclip && game.tools.suit_hit_count != self.suit_hit {
             suit_hit_strength(game.tools.suit_hit_energy)
         } else { 0.0 };
         self.suit_hit = game.tools.suit_hit_count;
+        // Inspect the same motion that is rendered, without adding the player to debris physics.
+        let sand_touching_suit = !game.player.noclip && {
+            let capsule = game.player.collider(&game.world);
+            game.world.flights().iter().any(|flight| sand_contacts_suit(flight, capsule))
+        };
+        if sand_touching_suit && !self.sand_touching_suit {
+            suit_hit = suit_hit.max(0.65);
+        }
+        self.sand_touching_suit = sand_touching_suit;
         let swing = self.swing(game.tools.tool, game.tools.swing_phase(0.0));
         let tool_contact = self.contact(game.tools.tool_contact_count, game.tools.tool_contact_kind, dt);
         let drill = game.machines.vibration_level(game.player.feet, game.world.body().voxel_m());
@@ -94,6 +104,26 @@ impl Tracker {
         let positions = [game.machines.vibration_origins(game.player.feet)[0], game.target.map(|hit| hit.point), meteor_position, None, None, None, None, dynamite_position];
         SoundEvents { swing, drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, tool_rate, positions }
     }
+}
+
+fn sand_contacts_suit(flight: &vi_world::Flight, suit: vi_core::OrientedCapsule) -> bool {
+    if flight.radius <= 0.0 { return false; }
+    let offset = glam::Vec3::splat(flight.radius);
+    let from = flight.from + offset;
+    let to = flight.to + offset;
+    let half = suit.aabb_half() + offset;
+    if from.min(to).cmpgt(suit.center + half).any() ||
+        from.max(to).cmplt(suit.center - half).any() {
+        return false;
+    }
+
+    // Sample the trajectory at the same half-voxel spacing as sand collision.
+    let steps = (from.distance(to) * 2.0).ceil().max(1.0) as u32;
+    (0..=steps).any(|step| {
+        let relative = from.lerp(to, step as f32 / steps as f32) - suit.center;
+        let along = relative.dot(suit.axis).clamp(-suit.half_segment, suit.half_segment);
+        (relative - suit.axis * along).length_squared() <= (suit.radius + flight.radius).powi(2)
+    })
 }
 
 /// A consumed counter and its optional world position represent exactly
@@ -140,7 +170,28 @@ fn impact_strength(distance_m: f32, energy_j: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::impact_strength;
+    use super::{impact_strength, sand_contacts_suit};
+    use glam::Vec3;
+
+    #[test]
+    fn sand_contact_detects_a_sweep_through_the_suit_and_ignores_nearby_grains() {
+        let suit = vi_core::OrientedCapsule {
+            center: Vec3::ZERO, axis: Vec3::Y, radius: 2.0, half_segment: 4.0,
+        };
+        let mut flight = vi_world::Flight {
+            from: Vec3::new(-11.0, 3.0, -1.0), to: Vec3::new(9.0, 3.0, -1.0),
+            material: 1, age: 0, duration: 1, hides_destination: false,
+            tag: 0, radius: 1.0, source_normal: Vec3::ZERO,
+        };
+        assert!(sand_contacts_suit(&flight, suit));
+        flight.from.z += 4.0;
+        flight.to.z += 4.0;
+        assert!(!sand_contacts_suit(&flight, suit));
+        flight.from.z -= 4.0;
+        flight.to.z -= 4.0;
+        flight.radius = 0.0;
+        assert!(!sand_contacts_suit(&flight, suit));
+    }
     #[test]
     fn shock_weakens_with_distance_and_scales_with_energy() {
         assert!(impact_strength(0.0, 100_000.0) > impact_strength(18.0, 100_000.0));
