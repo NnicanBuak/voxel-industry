@@ -1,128 +1,31 @@
 {
   "schema": 1,
   "active": {
-    "id": "POTATO-SHADER",
-    "goal": "Verify the industrial stress scenario, Potato performance and cold shader preparation on the combined build.",
-    "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria. On 2026-12-18 the user explicitly requested selective startup compilation, split GPU passes, build-time WGSL preparation and isolated preflight. Startup acceptance now measures the active configuration; exhaustive compilation remains a separate verification mode.",
+    "id": "MP-GRANT-ALL",
+    "goal": "Grant all upgrades to the invoking multiplayer player or the named player.",
+    "scope_change": "User explicitly approved suspending POTATO-SHADER and preserving its complete record.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "PARTICLE-NORMAL",
-        "requirement": "Preserve source normals on flying fragments, verify orientation and compare matched particle workload timings.",
-        "status": "pending",
-        "evidence": [
-          "55e7708 carries source normals from intact voxel surfaces and fragment-local rotation into packed GPU flight records. Review corrected flat shading and interpolation of normal strength; fast normal visualization no longer pulls in the full AO/shadow traversal. Benchmark explicitly pins Standard mode, 960x540 native scale, frozen identical 576-submitted-particle workload, validates native GPU timestamps, tests signed source normals and normal strength. Linux exact-text cargo check vi_game and vi_render --tests succeeded with placeholder binary assets; 30 modules/199 SPIR-V stages validated at build time. Native GPU test not run; preserve pending criterion for real matched workload and visual results.",
-          "Actual vi_world crate fracture::tests passed all four (source normal preserved across ticks, adjacent grains sampled intact, mass conservation, bonds). Debug/flat normal render and GPU timings still need hardware."
-        ]
+        "requirement": "In a multiplayer debug session, grant all unlocks all upgrades for the invoking player.",
+        "evidence": [],
+        "id": "SELF",
+        "status": "pending"
       },
       {
-        "id": "SURFACE-STUTTER",
-        "requirement": "Identify contributors to ordinary surface play frame spikes with reproducible frame-time evidence.",
-        "status": "pending",
-        "evidence": [
-          "Live frame reports previously compared the time since the preceding swapchain acquisition with CPU work measured on the following frame. Align window interval to its preceding frame; GPU measurements remain asynchronous. Actual user recording and matching hardware required to identify real stutter causes.",
-          "Cave geometry probes and six neighbor reads per eligible mined voxel are plausible contributors but not measured; no changes to cave/KREEP lighting without a matched replay. F6 report now aligns previous work to the subsequent interval, separates asynchronous simulation/GPU context from attributable CPU timing, reports unattributed time without calling it GPU time. Need user F6 render recording on actual surface path, fixed resolution/preset, adapter and driver.",
-          "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet.",
-          "Actual vi_game presentation_tests passed. Need F6 recording of actual surface stutters; no real user GPU benchmark performed."
-        ]
+        "requirement": "The optional player argument selects exactly one active player; invalid targets are rejected and other players retain their progression.",
+        "evidence": [],
+        "id": "TARGET",
+        "status": "pending"
       },
       {
-        "id": "CAVE",
-        "requirement": "Prevent false sky flashes in covered caves during loading and movement while preserving outdoor light. Verify transient and settled lighting.",
-        "status": "passed",
-        "evidence": [
-          "Vulkan light_gpu_tests, serial: far cave/open visibility 0/1 pending and settled. sky_visibility_of_open_ground_ignores_light_settle_state also passed with simulated window shift, unknown fine samples and fully bright coarse samples for primary and indirect sky. Original camera path not replayed."
-        ]
-      },
-      {
-        "id": "KREEP",
-        "requirement": "Keep dense KREEP ore caves dim with visible ore glow and no washout. Verify dense ore lighting.",
-        "status": "passed",
-        "evidence": [
-          "Vulkan dense_ore_keeps_headroom_for_surface_lighting: maximum glow field plus emission RGB (0.144, 0.072, 0.194), blue self-emission 0.091 before postprocessing."
-        ]
-      },
-      {
-        "id": "G1",
-        "requirement": "Selectable persistent Potato preset with lower voxel rendering and LOD update cost, preserving world simulation and existing presets.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "G2",
-        "requirement": "Add reproducible modern stress workload with actual buildings, transport and active simulation, verify scale and throughput.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "G3",
-        "requirement": "Measure warm full-loop performance on user hardware, target at least 60 FPS under stress. Report resolution, frame distribution, GPU and simulation separately.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "G4",
-        "requirement": "Verify visual usability, tests, index and integration.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "P1",
-        "requirement": "Establish cold and warm timings by named pipeline and document GPU, driver, cache isolation and confounders.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "P2",
-        "requirement": "Measure full selected-mode startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware. Keep all supported modes and features available, and separately measure exhaustive verification.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "P3",
-        "requirement": "Verify output parity, frame cost and regression tests before acceptance. Do not defer pipelines required by the active startup configuration or reduce its quality; other configurations may compile on selection.",
-        "status": "pending",
-        "evidence": []
-      },
-      {
-        "id": "AUDIO",
-        "requirement": "Original layered sounds audible across air with simplified voxel and glTF occlusion and reflections. Keep repeating sounds calm and avoid strong periodic beats or whistles.",
-        "status": "pending",
-        "evidence": [
-          "30 targeted Rust tests passed including airborne clear, voxel wall, wall removal, rotated compressor, treble attenuation and delayed reflection. Decoded 23/19/29 s noise-band loops measured 0.063 RMS. In-game listening remains open."
-        ]
-      },
-      {
-        "id": "VOICE",
-        "requirement": "Verify spatial network speech with the same acoustics and dedicated persistent voice controls.",
-        "status": "pending",
-        "evidence": [
-          "Targeted voice codec, session framing and persistent settings tests passed. Windows EOS lobby v4 channel 19, microphone off by default. Live microphone, two-peer playback and in-game tab inspection remain open."
-        ]
-      },
-      {
-        "id": "METEOR",
-        "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
-        "status": "pending",
-        "evidence": [
-          "User requested the blue atmospheric wake, nickel–iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
-          "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
-          "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
-          "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
-          "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending.",
-          "User correction: normal meteor diameter ≤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
-          "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle ±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
-          "Final combined code: 10 production meteor-module tests passed with real vi_core/world/physics/machines rlibs; all three classes land, leave iron_nickel mined to iron_grit, and an oversized saved meteor caps radius and energy. Actual visual box sphere test typechecked. No live playtest."
-        ]
-      },
-      {
-        "id": "HAND-TOOLS",
-        "requirement": "Distinct audible hammer and shovel swings even on a miss, with separate contact sounds and one scoop per swing.",
-        "status": "pending",
-        "evidence": []
+        "requirement": "Preserve solo grant behavior and verify multiplayer command and simulation compatibility.",
+        "evidence": [],
+        "id": "REGRESSION",
+        "status": "pending"
       }
     ]
   },
@@ -169,6 +72,68 @@
     }
   ],
   "pending_tasks": [
+    {
+      "id": "RAIL-FREEDOM-DRILL",
+      "goal": "Allow steep rails and quarter turns, allow object crossings while blocking solid terrain, keep support fittings rigid, and shrink the tunnel drill to 2.5 m.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "RAILS",
+          "requirement": "Place steep sections and turns through 90 degrees; allow machine and rail crossings while rejecting terrain.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "SUPPORT",
+          "requirement": "Extend only the vertical shaft as support height increases; keep the foot and rail attachment at their respective anchors.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "DRILL",
+          "requirement": "Use a roughly 2.5 m tall tunnel drill in preview and simulation, including existing saves.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
+    },
+    {
+      "id": "SAND-HAND-TOOL-AUDIO",
+      "goal": "Restore the legacy sand contact sound and make shovel and hammer contacts audible.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Full changed-tests run has vi_game lobby capsule and v7 meteor reference failures. Interactive listening and committed-candidate acceptance remain open.",
+      "criteria": [
+        {
+          "id": "SAND-SOUND",
+          "requirement": "Use the archived suit collision sound for sand contact without changing physics.",
+          "status": "pending",
+          "evidence": [
+            "Archived Ogg blob c8c522b889c9eb2390262ccf5c3552d317f2a7f3 matches 0507333^; ffmpeg decoded the first 110 ms. The sweep test passed for a sand portion crossing the suit and rejected near misses and grain flights."
+          ]
+        },
+        {
+          "id": "TOOL-SOUND",
+          "requirement": "Play distinct shovel and hammer contact sounds on successful interactions, including after an audio pause.",
+          "status": "pending",
+          "evidence": [
+            "All 13 sound event and 5 audio tests passed. Immediate hammer contact and shovel ejection tests passed, including no event on a blocked launch. Rodio swing and impact sinks now resume when a cue is queued."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Verify the archived asset and affected gameplay and audio tests.",
+          "status": "pending",
+          "evidence": [
+            "Source map/index and git diff --check passed. All 78 Python tests passed with isolated per-test Drive configuration. Changed-tests reached vi_game: 521 passed, 8 ignored, two failures in lobby_transfer and replay_tests."
+          ]
+        }
+      ]
+    },
     {
       "id": "DEBUG-CONSOLE-WORLD-POLISH",
       "goal": "Add the debug command console, display cart cargo, and improve light cube and voxel fragment visuals.",
@@ -1671,5 +1636,133 @@
         ]
       }
     ]
-  }
+  },
+  "suspended": [
+    {
+      "id": "POTATO-SHADER",
+      "goal": "Verify the industrial stress scenario, Potato performance and cold shader preparation on the combined build.",
+      "scope_change": "User requested committing the current work in main before performance and visual verification. Retain all outstanding criteria. On 2026-12-18 the user explicitly requested selective startup compilation, split GPU passes, build-time WGSL preparation and isolated preflight. Startup acceptance now measures the active configuration; exhaustive compilation remains a separate verification mode.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "PARTICLE-NORMAL",
+          "requirement": "Preserve source normals on flying fragments, verify orientation and compare matched particle workload timings.",
+          "status": "pending",
+          "evidence": [
+            "55e7708 carries source normals from intact voxel surfaces and fragment-local rotation into packed GPU flight records. Review corrected flat shading and interpolation of normal strength; fast normal visualization no longer pulls in the full AO/shadow traversal. Benchmark explicitly pins Standard mode, 960x540 native scale, frozen identical 576-submitted-particle workload, validates native GPU timestamps, tests signed source normals and normal strength. Linux exact-text cargo check vi_game and vi_render --tests succeeded with placeholder binary assets; 30 modules/199 SPIR-V stages validated at build time. Native GPU test not run; preserve pending criterion for real matched workload and visual results.",
+            "Actual vi_world crate fracture::tests passed all four (source normal preserved across ticks, adjacent grains sampled intact, mass conservation, bonds). Debug/flat normal render and GPU timings still need hardware."
+          ]
+        },
+        {
+          "id": "SURFACE-STUTTER",
+          "requirement": "Identify contributors to ordinary surface play frame spikes with reproducible frame-time evidence.",
+          "status": "pending",
+          "evidence": [
+            "Live frame reports previously compared the time since the preceding swapchain acquisition with CPU work measured on the following frame. Align window interval to its preceding frame; GPU measurements remain asynchronous. Actual user recording and matching hardware required to identify real stutter causes.",
+            "Cave geometry probes and six neighbor reads per eligible mined voxel are plausible contributors but not measured; no changes to cave/KREEP lighting without a matched replay. F6 report now aligns previous work to the subsequent interval, separates asynchronous simulation/GPU context from attributable CPU timing, reports unattributed time without calling it GPU time. Need user F6 render recording on actual surface path, fixed resolution/preset, adapter and driver.",
+            "Exact report.rs/stage_stats.rs functions compiled with real serde/glam in standalone harness, using matching FrameRecord and minimal domain stubs: five report/phase tests passed, including a 90 ms presented interval caused by 80 ms preceding CPU upload preparation. Linux app integration typechecked. No actual stutter trace yet.",
+            "Actual vi_game presentation_tests passed. Need F6 recording of actual surface stutters; no real user GPU benchmark performed."
+          ]
+        },
+        {
+          "id": "CAVE",
+          "requirement": "Prevent false sky flashes in covered caves during loading and movement while preserving outdoor light. Verify transient and settled lighting.",
+          "status": "passed",
+          "evidence": [
+            "Vulkan light_gpu_tests, serial: far cave/open visibility 0/1 pending and settled. sky_visibility_of_open_ground_ignores_light_settle_state also passed with simulated window shift, unknown fine samples and fully bright coarse samples for primary and indirect sky. Original camera path not replayed."
+          ]
+        },
+        {
+          "id": "KREEP",
+          "requirement": "Keep dense KREEP ore caves dim with visible ore glow and no washout. Verify dense ore lighting.",
+          "status": "passed",
+          "evidence": [
+            "Vulkan dense_ore_keeps_headroom_for_surface_lighting: maximum glow field plus emission RGB (0.144, 0.072, 0.194), blue self-emission 0.091 before postprocessing."
+          ]
+        },
+        {
+          "id": "G1",
+          "requirement": "Selectable persistent Potato preset with lower voxel rendering and LOD update cost, preserving world simulation and existing presets.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "G2",
+          "requirement": "Add reproducible modern stress workload with actual buildings, transport and active simulation, verify scale and throughput.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "G3",
+          "requirement": "Measure warm full-loop performance on user hardware, target at least 60 FPS under stress. Report resolution, frame distribution, GPU and simulation separately.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "G4",
+          "requirement": "Verify visual usability, tests, index and integration.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "P1",
+          "requirement": "Establish cold and warm timings by named pipeline and document GPU, driver, cache isolation and confounders.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "P2",
+          "requirement": "Measure full selected-mode startup compilation in at most 60 seconds with a cold application and driver cache on target Windows Vulkan hardware. Keep all supported modes and features available, and separately measure exhaustive verification.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "P3",
+          "requirement": "Verify output parity, frame cost and regression tests before acceptance. Do not defer pipelines required by the active startup configuration or reduce its quality; other configurations may compile on selection.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "AUDIO",
+          "requirement": "Original layered sounds audible across air with simplified voxel and glTF occlusion and reflections. Keep repeating sounds calm and avoid strong periodic beats or whistles.",
+          "status": "pending",
+          "evidence": [
+            "30 targeted Rust tests passed including airborne clear, voxel wall, wall removal, rotated compressor, treble attenuation and delayed reflection. Decoded 23/19/29 s noise-band loops measured 0.063 RMS. In-game listening remains open."
+          ]
+        },
+        {
+          "id": "VOICE",
+          "requirement": "Verify spatial network speech with the same acoustics and dedicated persistent voice controls.",
+          "status": "pending",
+          "evidence": [
+            "Targeted voice codec, session framing and persistent settings tests passed. Windows EOS lobby v4 channel 19, microphone off by default. Live microphone, two-peer playback and in-game tab inspection remain open."
+          ]
+        },
+        {
+          "id": "METEOR",
+          "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
+          "status": "pending",
+          "evidence": [
+            "User requested the blue atmospheric wake, nickel–iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
+            "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
+            "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
+            "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
+            "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending.",
+            "User correction: normal meteor diameter ≤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
+            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle ±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
+            "Final combined code: 10 production meteor-module tests passed with real vi_core/world/physics/machines rlibs; all three classes land, leave iron_nickel mined to iron_grit, and an oversized saved meteor caps radius and energy. Actual visual box sphere test typechecked. No live playtest."
+          ]
+        },
+        {
+          "id": "HAND-TOOLS",
+          "requirement": "Distinct audible hammer and shovel swings even on a miss, with separate contact sounds and one scoop per swing.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
+    }
+  ]
 }
