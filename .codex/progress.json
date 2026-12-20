@@ -4,28 +4,34 @@
     "id": "SKY-MOTION",
     "goal": "Stabilize distant quarry lighting during motion",
     "scope_change": "User approved suspending MP-GRANT-ALL and keeping its complete record.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "verified",
+    "revision": "ec0a9fdf29e5cafdbcf8b4852921d56113dc82d9",
+    "snapshot": "0666a71ff6f8ff27de49d6a4bd03ffa74e3091a1c825d5cc6c940fe643e0ea7b",
     "blocker": null,
     "criteria": [
       {
         "id": "MOTION",
         "requirement": "Preserve distant exposed quarry fill across pending and settled windows including under local cover.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Vulkan pending_light_uses_geometry_to_distinguish_open_sky_from_cover: covered far sample fell from 0.8 to 0 before fix, now 0.8 for all four readiness combinations. Edited 26-voxel shaft maintains ambient visibility. Original save not replayed."
+        ]
       },
       {
         "id": "CAVE",
         "requirement": "Keep sealed caves dark and preserve cast shadows.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Vulkan base_light_is_stable_across_shadows_distance_and_residency, far_cave_stays_dark_when_light_settles and sealed_cavity_is_black_and_open_sky_is_lit passed. Cast ray and AO code unchanged."
+        ]
       },
       {
         "id": "GPU",
         "requirement": "Exercise the transition on GPU and validate render regressions.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "cargo test -p vi_render --lib: 202 passed. cargo test -p vi_world light::tests: 18 passed. Vulkan light_gpu_tests --ignored: 15 passed, final recheck of pending_light_uses_geometry, base_light_is_stable and shader_light_levels_match_cpu_field: 3 passed."
+        ]
       }
     ]
   },
