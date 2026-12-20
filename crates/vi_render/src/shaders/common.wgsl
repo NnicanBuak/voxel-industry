@@ -1660,7 +1660,7 @@ fn coarse_sky_level(surface: vec3f) -> f32 {
         if (lifted_sky_raw > 0.05 || exterior) {
             if (any(cell != cover_probe_cell)) {
                 cover_probe_cell = cell;
-                cover_probe_result = surface_sky_probe(cell);
+                cover_probe_result = sky_probe_steps(cell, 64);
             }
             if (exterior && cover_probe_result == 1u) { level = 1.0; }
             if (cover_probe_result == 0u && lifted_sky_raw > 0.05) { level = light_levels(surface).x; }
@@ -2092,6 +2092,9 @@ const SKY_PROBE_STEPS: i32 = 12;
 // 1 open sky, 0 covered (explicit voxels or pristine rock), 2 unknown (a coarse proxy above the start
 // cell, probe budget). Unknown is not cover: it must never paint a far surface black.
 fn surface_sky_probe(start: vec3i) -> u32 {
+    return sky_probe_steps(start, SKY_PROBE_STEPS);
+}
+fn sky_probe_steps(start: vec3i, budget: i32) -> u32 {
     let p = vec3f(start) + 0.5;
     let radial = p - frame.world.xyz;
     let radius = length(radial);
@@ -2107,7 +2110,7 @@ fn surface_sky_probe(start: vec3i) -> u32 {
     var vox = start;
     var axis = 0;
     var cell = SvoCell(0u, vec3i(-1), 0);
-    for (var step = 0; step < SKY_PROBE_STEPS; step++) {
+    for (var step = 0; step < budget; step++) {
         if (t >= clearance || any(vox < vec3i(0)) || any(vox >= vec3i(world_size()))) { return 1u; }
         if (any(vec3u(vox - cell.min) >= vec3u(u32(cell.size)))) { cell = svo_cell(vox); }
         var size = cell.size;
@@ -2151,7 +2154,21 @@ fn surface_reaches_sky(start: vec3i) -> bool { return surface_sky_probe(start) =
 // A shade can ask for both direct and ambient sky at the same air voxel.
 var<private> sky_probe_cell: vec3i = vec3i(-1);
 var<private> sky_probe_open: bool = false;
-var<private> sky_probe_fine_only: bool = false;
+var<private> sky_probe_covered: bool = false;
+var<private> sky_probe_side: i32 = -1;
+// A single adjacent air column reaching sky is sufficient evidence of lateral
+// exposure. Check both tangent axes, including on the sides of the planet.
+fn adjacent_sky(cell: vec3i, radial: vec3f) -> bool {
+    let a = abs(radial);
+    let major = select(select(2, 1, a.y >= a.z), 0, a.x >= max(a.y, a.z));
+    for (var i = 0; i < 4; i++) {
+        var q = cell;
+        q[(major + 1 + i / 2) % 3] += select(-1, 1, i % 2 == 0);
+        if (any(q < vec3i(0)) || any(q >= vec3i(world_size()))) { continue; }
+        if ((svo_cell(q).word & COARSE_FLAG) == 0u && surface_reaches_sky(q)) { return true; }
+    }
+    return false;
+}
 fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
     if (frame.light_origin.w > 0 && frame.light_far.w > 0) { return sky; }
     // A surface hit lies on a voxel face: floor(p) alone flips between the solid voxel and the air
@@ -2162,19 +2179,32 @@ fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
     let cell = vec3i(floor(lifted));
     if (any(cell != sky_probe_cell)) {
         sky_probe_cell = cell;
-        let proof = surface_sky_probe(cell);
+        // Edited quarry walls can force unit steps through several regions of air.
+        // Give the pending receiver a longer walk without increasing the GI probe budget.
+        let proof = sky_probe_steps(cell, 64);
         // Keep the open-ground fallback around the procedural silhouette. Deep underground an
         // inconclusive probe gives no evidence of daylight, and a coarse cell may straddle a roof.
         sky_probe_open = proof == 1u;
-        sky_probe_fine_only = false;
+        sky_probe_covered = false;
+        sky_probe_side = -1;
         if (proof != 1u && world_size() > 0) {
             let depth = surface_height(radial) - length(radial);
             sky_probe_open = proof == 2u && depth <= 1.0;
-            sky_probe_fine_only = proof == 0u || depth > 1.0;
+            sky_probe_covered = proof == 0u || depth > 1.0;
         }
     }
-    if (sky_probe_fine_only) {
+    if (sky_probe_covered) {
         let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
+        // A blocked vertical ray does not rule out lateral skylight under machinery.
+        // Match settled cover sampling at the receiver, never above the roof.
+        // Unknown far taps and space beyond the cascade contribute no light.
+        if (fine.weight < 1.0 && world_size() > 0) {
+            let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE, true);
+            if (far.weight * far.levels.x > 0.0) {
+                if (sky_probe_side < 0) { sky_probe_side = select(0, 1, adjacent_sky(cell, radial)); }
+                if (sky_probe_side == 1) { return mix(far.levels.x * far.weight, fine.levels.x, fine.weight); }
+            }
+        }
         return fine.levels.x * fine.weight;
     }
     return select(sky, 1.0, sky_probe_open);

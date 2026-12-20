@@ -99,3 +99,17 @@ a deliberately dark cascade, both settled and pending. Edited and unknown
 geometry, cave mouths, deep points, exact hits and stale LOD tags must not
 receive projection. The streamed-pyramid test checks that the real region
 table retains the pristine flag on load and clears eligibility on edit.
+
+### Edited terrain during light-window movement
+
+The pending surface receiver and settled cover check can walk up to 64
+geometry steps through edited air. The short probe used by GI retains its
+12-step limit. Under cover, a neighbouring open column permits the unlifted
+far flood to supply the missing fraction of the fine sample. Unknown far
+taps contribute zero. A sealed cavity cannot rely on coarse brightness alone.
+The geometry check is bounded, so a wide overhang with no visible adjacent
+sky column may still need the fine flood.
+
+GPU light uploads include the second neighbouring slab when an opaque
+intermediate cell can relay borrowed light. Recentring invalidates the same
+two-slab margin on both sides of each cleared slice, including toroidal wrap.

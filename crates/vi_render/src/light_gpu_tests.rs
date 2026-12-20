@@ -331,6 +331,13 @@ fn pending_light_uses_geometry_to_distinguish_open_sky_from_cover() {
     let rock = world.generator().surface_material();
     let roof = covered_cell + 2 * IVec3::Y;
     world.set(roof, rock);
+    // Keep every crossed cell nonuniform so the radial walk needs more than 12 steps.
+    let shaft = open_cell - 26 * IVec3::Y;
+    for y in 0..=26 {
+        let cell = shaft + y * IVec3::Y;
+        world.set(cell, vi_core::AIR);
+        world.set(cell + 2 * IVec3::X, rock);
+    }
     let sky_point = open_cell.as_vec3() + Vec3::splat(0.5);
     let covered_point = covered_cell.as_vec3() + Vec3::splat(0.5);
     assert_eq!(world.get(open_cell), vi_core::AIR);
@@ -338,9 +345,11 @@ fn pending_light_uses_geometry_to_distinguish_open_sky_from_cover() {
     renderer.set_focus(sky_point);
     renderer.cave_ambient = 0.0;
     let roof_region = world.chunk_index(VoxelWorld::chunk_of(roof)).unwrap();
+    let shaft_region = world.chunk_index(VoxelWorld::chunk_of(shaft)).unwrap();
     for _ in 0..32 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        if !renderer.gpu_world.region_unsettled(&world, roof_region) {
+        if !renderer.gpu_world.region_unsettled(&world, roof_region)
+            && !renderer.gpu_world.region_unsettled(&world, shaft_region) {
             break;
         }
     }
@@ -376,6 +385,31 @@ fn pending_light_uses_geometry_to_distinguish_open_sky_from_cover() {
     assert!(samples[1][2] < 0.03 && samples[1][3] < 0.03, "under roof: {:?}", samples[1]);
     assert!(samples[2][0] > 0.99, "open sky at far LOD: {:?}", samples[2]);
     assert!(samples[3][0] < 0.01, "under roof at far LOD: {:?}", samples[3]);
+
+    // A nearby roof blocks the vertical ray, but the sides admit diffuse light.
+    // Moving the fine window away must not discard the known far flood.
+    frame.light_origin[0] += LIGHT_WINDOW as i32;
+    let offset = LIGHT_FAR_BASE_VEC4 * 16;
+    let far = vec![12.0f32; FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, offset, bytemuck::cast_slice(&far));
+    let bottom = shaft.as_vec3() + Vec3::splat(0.5);
+    let receiver = [
+        [covered_point.x, covered_point.y, covered_point.z, 7.0],
+        [bottom.x, bottom.y, bottom.z, 5.0],
+        [bottom.x, bottom.y, bottom.z, 7.0],
+    ];
+    let mut settled_bottom = 0.0;
+    for (fine_sign, far_sign) in [(1, 1), (-1, 1), (1, -1), (-1, -1)] {
+        frame.light_origin[3] = fine_sign * frame.light_origin[3].abs();
+        frame.light_far[3] = far_sign * frame.light_far[3].abs();
+        let result = run_probe(&gpu, &renderer, &frame, &receiver);
+        let level = result[0][2];
+        assert!((level - 0.8).abs() < 0.001, "window signs {fine_sign}/{far_sign}: {level}");
+        assert_eq!(result[2][0], 0.0, "short probe must exhaust its budget");
+        if fine_sign == 1 && far_sign == 1 { settled_bottom = result[1][3]; }
+        assert!(settled_bottom > 0.1 && result[1][3] >= settled_bottom - 0.01,
+            "shaft lost ambient light: {settled_bottom} -> {:?}", result[1]);
+    }
 }
 
 /// Fog sky access (probe mode w = 2) must be 1 outside light coverage and for unclassified cells
@@ -1034,6 +1068,7 @@ fn procedural_shell_projection_guard_shader() {
         fn brick_voxel(word: u32, p: vec3i) -> u32 {{ return word & 255u; }}
         struct LightWindow {{ levels: vec4f, weight: f32 }}
         const LIGHT_BASE: u32 = 256u;
+        const LIGHT_FAR_BASE: u32 = 65792u;
         fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: bool) -> LightWindow {{
             return LightWindow(vec4f(0.0), 0.0);
         }}
