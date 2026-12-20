@@ -1,31 +1,31 @@
 {
   "schema": 1,
   "active": {
-    "id": "MP-GRANT-ALL",
-    "goal": "Grant all upgrades to the invoking multiplayer player or the named player.",
-    "scope_change": "User explicitly approved suspending POTATO-SHADER and preserving its complete record.",
-    "status": "implemented",
+    "id": "SKY-MOTION",
+    "goal": "Stabilize distant quarry lighting during motion",
+    "scope_change": "User approved suspending MP-GRANT-ALL and keeping its complete record.",
+    "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "requirement": "In a multiplayer debug session, grant all unlocks all upgrades for the invoking player.",
-        "evidence": [],
-        "id": "SELF",
-        "status": "pending"
+        "id": "MOTION",
+        "requirement": "Preserve distant exposed quarry fill across pending and settled windows including under local cover.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "requirement": "The optional player argument selects exactly one active player; invalid targets are rejected and other players retain their progression.",
-        "evidence": [],
-        "id": "TARGET",
-        "status": "pending"
+        "id": "CAVE",
+        "requirement": "Keep sealed caves dark and preserve cast shadows.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "requirement": "Preserve solo grant behavior and verify multiplayer command and simulation compatibility.",
-        "evidence": [],
-        "id": "REGRESSION",
-        "status": "pending"
+        "id": "GPU",
+        "requirement": "Exercise the transition on GPU and validate render regressions.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
@@ -1812,6 +1812,35 @@
           "requirement": "Distinct audible hammer and shovel swings even on a miss, with separate contact sounds and one scoop per swing.",
           "status": "pending",
           "evidence": []
+        }
+      ]
+    },
+    {
+      "id": "MP-GRANT-ALL",
+      "goal": "Grant all upgrades to the invoking multiplayer player or the named player.",
+      "scope_change": "User explicitly approved suspending POTATO-SHADER and preserving its complete record.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "requirement": "In a multiplayer debug session, grant all unlocks all upgrades for the invoking player.",
+          "evidence": [],
+          "id": "SELF",
+          "status": "pending"
+        },
+        {
+          "requirement": "The optional player argument selects exactly one active player; invalid targets are rejected and other players retain their progression.",
+          "evidence": [],
+          "id": "TARGET",
+          "status": "pending"
+        },
+        {
+          "requirement": "Preserve solo grant behavior and verify multiplayer command and simulation compatibility.",
+          "evidence": [],
+          "id": "REGRESSION",
+          "status": "pending"
         }
       ]
     }
