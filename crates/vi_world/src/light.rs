@@ -173,9 +173,15 @@ impl LightField {
 
     #[inline]
     fn mark(&mut self, b: IVec3) {
-        // Opaque bricks sample their neighbours' light on the GPU, so the next slabs change too.
+        // slab_samples reads direct neighbours and borrowed_light reads two hops away.
         for dz in -1..=1 {
             self.dirty_slabs[((b.z + dz) & self.mask) as usize] = true;
+        }
+        for dz in [-1, 1] {
+            let wall = b + IVec3::Z * dz;
+            if self.contains(wall) && self.kind[self.index(wall)] == OPAQUE {
+                self.dirty_slabs[((b.z + 2 * dz) & self.mask) as usize] = true;
+            }
         }
         self.any_dirty = true;
     }
@@ -280,7 +286,10 @@ impl LightField {
                     self.refresh_queued[i] = false;
                 }
             }
-            self.dirty_slabs[(z & self.mask) as usize] = true;
+            // Clearing a whole slice can remove donors on either side of the wrap.
+            for dz in -2..=2 {
+                self.dirty_slabs[((z + dz) & self.mask) as usize] = true;
+            }
         }
         self.any_dirty = true;
     }

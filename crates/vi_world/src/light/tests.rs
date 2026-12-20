@@ -340,6 +340,11 @@ fn opaque_bricks_two_steps_from_open_air_borrow_dimmed_light() {
     assert_eq!(sample(5, 5, 17), 10, "wall touching the tunnel takes the air level");
     assert_eq!(sample(5, 5, 18), 8, "second wall brick borrows the level minus the fall-off");
     assert_eq!(sample(5, 5, 19), 0, "deeper rock stays dark");
+    f.take_dirty_slabs();
+    f.set_emitters(&[(IVec3::new(5, 5, 16), 3)]);
+    f.update(&scene, usize::MAX);
+    let slabs = f.take_dirty_slabs();
+    assert!(slabs.contains(&14) && slabs.contains(&18), "missing second wall: {slabs:?}");
 }
 
 #[test]
