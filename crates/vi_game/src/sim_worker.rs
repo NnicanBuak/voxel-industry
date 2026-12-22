@@ -65,13 +65,18 @@ pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape
 /// same state. Model collision geometry is independent of terrain and never wakes granular
 /// activity.
 pub(crate) fn step_loose_matter(world: &mut VoxelWorld, machines: &MachineSystem, dt: f32) -> f32 {
+    step_loose_matter_with_backend(world,machines,dt,None)
+}
+
+fn step_loose_matter_with_backend(world:&mut VoxelWorld,machines:&MachineSystem,dt:f32, accelerator:Option<&mut dyn vi_world::debris::GrainFlightAccelerator>)->f32 {
     if world.grain_count() == 0 && world.fragment_count() == 0 { return 0.0; }
     let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
     if world.fragment_count() > 0 {
         vi_physics::fragments::step_fragments(world, dt, &buildings);
     }
     if world.grain_count() == 0 { return 0.0; }
-    world.step_debris_with_contacts(dt, &[], &buildings)
+    if let Some(accelerator)=accelerator {world.step_debris_accelerated(dt,&buildings,accelerator)}
+    else {world.step_debris_with_contacts(dt,&[],&buildings)}
 }
 
 #[derive(Clone)]
@@ -176,7 +181,7 @@ enum RoundReceipt { Full(Sender<StateHashes>), Peer(Sender<NetworkRoundCompletio
 
 /// Work for the simulation thread.
 enum Job {
-    Tick(Box<TickRequest>),
+    Tick(Box<TickRequest>, bool),
     /// One agreed lockstep world tick including all active actor requests.
     /// Its hash is taken at the exact shared step boundary.
     NetworkBatch { requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>, reply: RoundReceipt, profile: Option<Arc<NetworkProfile>> },
@@ -274,6 +279,10 @@ impl AuthoritativeSim {
     /// and tools, then granular matter, machines, meteors, loose debris, and the moon.
     /// `wait_ms` is profiling only and never read by the rules.
     pub fn tick(&mut self, request: &TickRequest, wait_ms: f32) -> TickResult {
+        self.tick_with_grain_backend(request,wait_ms,None)
+    }
+
+    fn tick_with_grain_backend(&mut self,request:&TickRequest,wait_ms:f32,accelerator:Option<&mut dyn vi_world::debris::GrainFlightAccelerator>) -> TickResult {
         let Self { world, sim, machines, tools, meteors, generator_revision, tick } = self;
         *tick = tick.next();
         let started = Instant::now();
@@ -345,7 +354,7 @@ impl AuthoritativeSim {
                 tools.message = Some(crate::meteors::strike_message(strike));
             }
             let debris_started = Instant::now();
-            let hit_energy = step_loose_matter(world, machines, 1.0 / SIM_HZ);
+            let hit_energy = step_loose_matter_with_backend(world,machines,1.0/SIM_HZ,accelerator);
             timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
             if hit_energy > 0.0 {
                 tools.suit_hit_count += 1;
@@ -883,6 +892,9 @@ impl SimWorker {
             .name("voxel-simulation".into())
             .spawn(move || {
                 let mut idle_since = Instant::now();
+                let mut gpu_grains=None::<crate::gpu_grains::GpuGrains>;
+                let mut gpu_failed=false;
+                let mut gpu_initializing=None::<Receiver<Result<Option<crate::gpu_grains::GpuGrains>>>>;
                 let mut actor_tools = BTreeMap::<u32, Toolbelt>::new();
                 let mut actor_positions = BTreeMap::<u32, Vec3>::new();
                 let mut prediction = NetworkPrediction::default();
@@ -891,8 +903,25 @@ impl SimWorker {
                 while let Ok(job) = receiver.recv() {
                     let waited = idle_since.elapsed();
                     match job {
-                        Job::Tick(request) => {
-                            let result = state.tick(&request, waited.as_secs_f32() * 1000.0);
+                        Job::Tick(request,use_gpu_grains) => {
+                            if let Some(rx)=&gpu_initializing {
+                                match rx.try_recv(){
+                                    Ok(Ok(backend))=>{gpu_grains=backend;gpu_initializing=None;},
+                                    Ok(Err(error))=>{gpu_failed=true;gpu_initializing=None;log::warn!("GPU grain backend unavailable; CPU fallback: {error:#}");},
+                                    Err(TryRecvError::Disconnected)=>{gpu_failed=true;gpu_initializing=None;},
+                                    Err(TryRecvError::Empty)=>{},
+                                }
+                            }
+                            if use_gpu_grains && gpu_grains.is_none() && gpu_initializing.is_none() && !gpu_failed && crate::gpu_grains::GpuGrains::registered_device_available() {
+                                // Driver pipeline compilation is not a simulation tick. The
+                                // worker continues using CPU until the background job is ready.
+                                let (tx,rx)=mpsc::channel();
+                                match thread::Builder::new().name("gpu-grain-pipeline".into()).spawn(move||{let _=tx.send(crate::gpu_grains::GpuGrains::from_registered_device());}) {
+                                    Ok(_)=>gpu_initializing=Some(rx),Err(error)=>{gpu_failed=true;log::warn!("Could not start GPU grain pipeline; CPU fallback: {error}");}
+                                }
+                            }
+                            let accelerator=if use_gpu_grains {gpu_grains.as_mut().map(|a|a as &mut dyn vi_world::debris::GrainFlightAccelerator)} else {None};
+                            let result=state.tick_with_grain_backend(&request,waited.as_secs_f32()*1000.0,accelerator);
                             if sender.send(result).is_err() {
                                 break;
                             }
@@ -1002,13 +1031,17 @@ impl SimWorker {
     pub(crate) fn prediction_queue_available(&self)->bool {self.pending_results<4}
 
     pub fn submit(&mut self, request: TickRequest) -> Result<()> {
+        self.submit_interactive(request,false)
+    }
+
+    pub(crate) fn submit_interactive(&mut self,request:TickRequest,gpu_grains:bool)->Result<()> {
         if self.busy() {
             return Err(anyhow!("simulation tick already in flight"));
         }
         self.requests
             .as_ref()
             .expect("live simulation worker")
-            .send(Job::Tick(Box::new(request)))
+            .send(Job::Tick(Box::new(request),gpu_grains))
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         self.pending_results = 1;
         Ok(())

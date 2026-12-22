@@ -3902,6 +3902,7 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                crate::gpu_grains::register_device(&gfx.gpu.device,&gfx.gpu.queue);
                 self.gfx = Some(gfx);
                 if self.focused && focused {
                     self.set_grab(true);

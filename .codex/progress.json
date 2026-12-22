@@ -2080,6 +2080,57 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "GPU-FULL-SIM",
+      "goal": "Optional genuine GPU simulation backend for voxel world, flying matter, fragments, machines and global systems; parallelized CPU fallback.",
+      "status": "in_progress",
+      "scope_change": "User requested separate main commits, an optional Game setting and full GPU eventual goal; publish only functional stages, default CPU while native A/B remains unverified.",
+      "revision": "3643dc1dad6e45b8d4e233bb4cc56388b4ef2eb5",
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "GRAIN-PROTOTYPE",
+          "requirement": "Genuine GPU dense individual grain trajectories and voxel collision, explicit CPU fallback without duplicate/lost material, default CPU.",
+          "status": "pending",
+          "evidence": [
+            "Isolated 3643dc1 passed 15 debris tests including GPU mock fallback and ordered settlement, 2 determinism lint tests, Naga 30.0.1 shader validation. Native dispatch and final host typecheck still pending.",
+            "Combined with published prediction/fragment changes; cargo check with vi_eos Rust cfg passed (SDK offline, no link), source index and diff check passed. Native performance remains untested.",
+            "Exact combined GPU Rust host code: normal offline Linux cargo check including test sources passed; separate forced vi_eos Rust cfg typecheck passed without SDK link. 15 focused debris tests, 2 determinism lint tests, Naga 30.0.1 shader validation passed on scoped GPU candidate. Actual hardware GPU dispatch and performance remain pending."
+          ]
+        },
+        {
+          "id": "GPU-GRANULAR",
+          "requirement": "Authoritative granular voxel automaton on GPU, exact region boundaries, conserved transfers, sleeping and deterministic iteration.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "GPU-OTHER",
+          "requirement": "GPU coherent balls, rigid fragments, machine/logistics/progression and global body/event simulation, or explicit dependency-safe CPU partition justified by profiling.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "GPU-PERSISTENT",
+          "requirement": "Keep authoritative GPU state resident; transfer only changed commands/regions and required readbacks; no expensive whole-world transfer per tick.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "GPU-PARITY",
+          "requirement": "Verify GPU/CPU numerical rules, saves, multiplayer determinism and fallback. Replay and current multiplayer stay CPU until parity established.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "GPU-PERF",
+          "requirement": "Native 1/4-player identical workload CPU/GPU A/B; real TPS/FPS, GPU/CPU time, VRAM, bytes and readback. Remain opt-in until measured.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "model_baseline": {

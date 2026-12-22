@@ -66,6 +66,7 @@ mod scenarios;
 mod replay_tests;
 mod scene;
 mod sim_worker;
+mod gpu_grains;
 mod tool_model;
 mod tools;
 mod tutorial;

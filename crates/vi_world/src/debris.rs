@@ -204,6 +204,61 @@ pub struct DebrisStats {
 }
 
 /// What happened to a grain during one step.
+/// An independent ballistic query. Gravity is sampled by the existing CPU world field;
+/// the accelerator integrates velocity and sweeps against a 24³ exact occupancy tile.
+#[derive(Clone, Copy, Debug)]
+pub struct GrainFlightQuery {
+    pub position: [f32; 4], // xyz, dt
+    pub velocity: [f32; 4],
+    pub velocity_delta: [f32; 4], // xyz, world size
+    pub tile: [i32; 4], // xyz origin, index into packed occupancy
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrainFlightFate { Flying, Land, Escape }
+
+#[derive(Clone, Copy, Debug)]
+pub struct GrainFlightAnswer {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub fate: GrainFlightFate,
+}
+
+/// Accelerator may return None for any query or the entire batch. The CPU
+/// commits no world or grain changes until a complete, validated reply arrives.
+pub trait GrainFlightAccelerator {
+    fn available(&self)->bool { true }
+    fn observe_preparation(&mut self, _elapsed: std::time::Duration, _grains: usize, _tiles: usize) {}
+    fn integrate(&mut self, queries: &[GrainFlightQuery], occupancy: &[u32]) -> Option<Vec<Option<GrainFlightAnswer>>>;
+}
+
+const GPU_TILE_WORDS: usize = 27 * 16;
+const GPU_MIN_GRAINS: usize = 1024;
+const GPU_MAX_GRAINS: usize = 32768;
+const GPU_MAX_TILES: usize = 128;
+
+fn pack_grain_tile(world: &VoxelWorld, origin: IVec3, packed: &mut Vec<u32>) -> bool {
+    let begin=packed.len();
+    for z in 0..3 { for y in 0..3 { for x in 0..3 {
+        let start = origin + IVec3::new(x,y,z)*8;
+        let mut words = [0u32;16];
+        match world.brick_view(start) {
+            BrickView::Uniform(AIR) => {},
+            BrickView::Uniform(_) => words.fill(u32::MAX),
+            BrickView::Dense(cells) => {
+                for (i,&material) in cells.iter().enumerate() {
+                    if material != AIR { words[i/32] |= 1 << (i%32); }
+                }
+            }
+            // Do not force cold procedural/archive detail into a GPU batch.
+            // CPU collision reads those exact voxels on demand instead.
+            BrickView::Unknown => { packed.truncate(begin); return false; }
+        }
+        packed.extend(words);
+    } } }
+    true
+}
+
 enum Fate {
     Flying,
     SuitHit(f32),
@@ -370,9 +425,19 @@ impl VoxelWorld {
         self.step_debris_with_collision_sets(dt, &[], &[], buildings)
     }
 
+    pub fn step_debris_accelerated(&mut self, dt: f32, buildings: &[vi_core::CollisionShape], accelerator: &mut dyn GrainFlightAccelerator) -> f32 {
+        self.step_debris_impl(dt, &[], &[], buildings, Some(accelerator))
+    }
+
     fn step_debris_with_collision_sets(&mut self, dt: f32,
         grain_obstacles: &[vi_core::CollisionShape], ball_obstacles: &[vi_core::CollisionShape],
         buildings: &[vi_core::CollisionShape]) -> f32 {
+        self.step_debris_impl(dt, grain_obstacles, ball_obstacles, buildings, None)
+    }
+
+    fn step_debris_impl(&mut self, dt: f32,
+        grain_obstacles: &[vi_core::CollisionShape], ball_obstacles: &[vi_core::CollisionShape],
+        buildings: &[vi_core::CollisionShape], accelerator: Option<&mut dyn GrainFlightAccelerator>) -> f32 {
         if self.grains.is_empty() {
             self.step_sand_balls(dt, ball_obstacles, buildings);
             self.debris_stats.flying = self.grain_count();
@@ -398,26 +463,85 @@ impl VoxelWorld {
         // Shared broad phase: never scan every building for every grain/substep.
         let travel_reach = grains.iter().map(|g| g.vel.length() * dt).fold(0.0_f32, f32::max)
             + 1.0 + self.body.reference_gravity() / voxel_m * dt * dt;
-        let building_cells: HashMap<IVec3, Vec<vi_core::CollisionShape>> = cells.iter().map(|&c| {
+        let gather_buildings = |&c: &IVec3| {
             let half = (1 << (FIELD_CELL_SHIFT - 1)) as f32;
             let center = (c << FIELD_CELL_SHIFT).as_vec3() + Vec3::splat(half);
             let shapes = buildings.iter().copied().filter(|shape|
                 (shape.center() - center).abs().cmple(shape.aabb_half() + Vec3::splat(half + travel_reach)).all()).collect();
             (c, shapes)
-        }).collect();
+        };
+        // Independent spatial bins can be prepared concurrently; their map is
+        // looked up by key, never used to order authoritative writes.
+        let building_cells: HashMap<IVec3,Vec<vi_core::CollisionShape>>=if cells.len()>=16 { cells.par_iter().map(gather_buildings).collect() } else {cells.iter().map(gather_buildings).collect()};
         let before: Vec<Vec3> = grains.iter().map(|g| g.pos).collect();
         let world: &VoxelWorld = self;
+        let gravity_delta = |grain: &Grain| {
+            let g = world.body.sphere_gravity().at(world.body.center(), grain.pos)
+                + deviation[&key(grain.pos)] + world.body.artificial_at(grain.pos);
+            g / voxel_m * dt
+        };
+        // Only dense, short swept paths without building/suit colliders belong to
+        // the GPU slice. Packing tiles is bounded and avoids expanding the whole moon.
+        let mut gpu_answers = Vec::new();
+        if let Some(accelerator) = accelerator.filter(|a| a.available() && grain_obstacles.is_empty() && grains.len() >= GPU_MIN_GRAINS) {
+            // determinism: ok — only opt-in local GPU, unreachable during multiplayer/replay.
+            let pack_started=std::time::Instant::now();
+            let candidates: Vec<_> = grains.par_iter().enumerate().filter_map(|(index,grain)| {
+                if !building_cells[&key(grain.pos)].is_empty() || !world.in_bounds(grain.pos.floor().as_ivec3()) { return None; }
+                let dv = gravity_delta(grain);
+                let travel = (grain.vel + dv)*dt;
+                if !travel.is_finite() || travel.length() > 7.0 { return None; }
+                let origin = grain.pos.floor().as_ivec3().div_euclid(IVec3::splat(8))*8-IVec3::splat(8);
+                Some((index,dv,origin))
+            }).collect();
+            let mut counts = HashMap::<IVec3,usize>::new();
+            for &(_,_,origin) in &candidates { *counts.entry(origin).or_default() += 1; }
+            // determinism: ok — exact integer sum independent of iteration order.
+            let dense_count:usize=counts.values().filter(|&&count|count>=64).sum();
+            let mut packed=Vec::new(); let mut queries=Vec::new(); let mut indices=Vec::new();
+            let mut tiles=HashMap::<IVec3,i32>::new();
+            // A GPU probe may not consume the tick before dispatch; this is an
+            // experimental single-player-only wall-clock choice, not protocol state.
+            for (index,dv,origin) in candidates {
+                if dense_count < GPU_MIN_GRAINS || (!cfg!(test) && pack_started.elapsed()>=std::time::Duration::from_millis(2)) { break; }
+                if queries.len() == GPU_MAX_GRAINS { break; }
+                if counts[&origin] < 64 { continue; }
+                let tile = if let Some(&tile)=tiles.get(&origin) { tile } else {
+                    let tile=(packed.len()/GPU_TILE_WORDS) as i32;
+                    if tile as usize == GPU_MAX_TILES { continue; }
+                    let tile=if pack_grain_tile(world,origin,&mut packed) {tile} else {-1};
+                    tiles.insert(origin,tile); tile
+                };
+                if tile<0 {continue;}
+                let grain=&grains[index];
+                queries.push(GrainFlightQuery { position:grain.pos.extend(dt).to_array(), velocity:grain.vel.extend(0.0).to_array(),
+                    velocity_delta:dv.extend(world.size_voxels() as f32).to_array(), tile:[origin.x,origin.y,origin.z,tile] });
+                indices.push(index);
+            }
+            debug_assert_eq!(packed.len()%GPU_TILE_WORDS,0);
+            accelerator.observe_preparation(pack_started.elapsed(),queries.len(),packed.len()/GPU_TILE_WORDS);
+            if accelerator.available() && queries.len() >= GPU_MIN_GRAINS {
+                if let Some(answers)=accelerator.integrate(&queries,&packed).filter(|a| a.len()==queries.len()) {
+                    gpu_answers.resize(grains.len(),None);
+                    for (index,answer) in indices.into_iter().zip(answers) {
+                        gpu_answers[index]=answer.filter(|a| a.position.is_finite() && a.velocity.is_finite() && world.in_bounds(a.position.floor().as_ivec3()));
+                    }
+                }
+            }
+        }
         // Integrate grains independently: collisions are against world/buildings only, never
         // against every other fragment, so the fragment pass stays linear in voxel count.
         let results: Vec<(Grain, Fate)> = grains
             .par_iter_mut()
-            .map(|grain| {
+            .enumerate()
+            .map(|(index,grain)| {
+                if let Some(Some(answer))=gpu_answers.get(index) {
+                    grain.pos=answer.position; grain.vel=answer.velocity;
+                    return (*grain,match answer.fate { GrainFlightFate::Flying=>Fate::Flying, GrainFlightFate::Land=>Fate::Land, GrainFlightFate::Escape=>Fate::Escape });
+                }
                 let buildings = &building_cells[&key(grain.pos)];
-                let g = world.body.sphere_gravity().at(world.body.center(), grain.pos)
-                    + deviation[&key(grain.pos)]
-                    + world.body.artificial_at(grain.pos);
                 // Semi-implicit Euler: stable for the ballistic arcs and slow orbits at 30 Hz.
-                grain.vel += g / voxel_m * dt;
+                grain.vel += gravity_delta(grain);
                 let travel = grain.vel * dt;
                 let steps = (travel.length() / MAX_SUBSTEP).ceil().max(1.0) as u32;
                 let sub = travel / steps as f32;
@@ -693,6 +817,44 @@ fn blocks(world: &VoxelWorld, cell: IVec3) -> bool {
 mod tests {
     use super::*;
     use crate::test_util::moon_world;
+
+    #[test]
+    fn failed_grain_acceleration_keeps_original_cpu_step() {
+        struct Failed { calls: usize }
+        impl GrainFlightAccelerator for Failed {
+            fn integrate(&mut self, q:&[GrainFlightQuery], occupancy:&[u32])->Option<Vec<Option<GrainFlightAnswer>>>{
+                self.calls+=1; assert!(q.len()>=GPU_MIN_GRAINS); assert_eq!(occupancy.len()%GPU_TILE_WORDS,0); None
+            }
+        }
+        let mut cpu=moon_world(96);
+        let cell=launch_cell(&cpu);
+        let origin=cell.div_euclid(IVec3::splat(8))*8-IVec3::splat(8);
+        cpu.prepare_region(origin.as_vec3(),(origin+IVec3::splat(23)).as_vec3());
+        let sand=cpu.materials().require("regolith").unwrap();
+        for _ in 0..GPU_MIN_GRAINS {cpu.launch_grain(cell,sand,Vec3::ZERO);}
+        let mut gpu=cpu.simulation_snapshot(); let mut mock=Failed{calls:0};
+        cpu.step_debris(1.0/30.0); gpu.step_debris_accelerated(1.0/30.0,&[],&mut mock);
+        assert_eq!(mock.calls,1); assert_eq!(cpu.export_individual_grains(),gpu.export_individual_grains());
+        assert_eq!(cpu.export_edits(),gpu.export_edits()); assert_eq!(cpu.grain_count(),gpu.grain_count());
+    }
+
+    #[test]
+    fn completed_grain_queries_are_applied_without_extra_grains() {
+        struct Completed;
+        impl GrainFlightAccelerator for Completed {
+            fn integrate(&mut self,q:&[GrainFlightQuery],_:&[u32])->Option<Vec<Option<GrainFlightAnswer>>>{
+                Some(q.iter().map(|query|Some(GrainFlightAnswer {position:Vec3::new(query.position[0]+0.25,query.position[1],query.position[2]),velocity:Vec3::X,fate:GrainFlightFate::Flying})).collect())
+            }
+        }
+        let mut world=moon_world(96);let cell=launch_cell(&world);
+        let origin=cell.div_euclid(IVec3::splat(8))*8-IVec3::splat(8);
+        world.prepare_region(origin.as_vec3(),(origin+IVec3::splat(23)).as_vec3());
+        let sand=world.materials().require("regolith").unwrap();
+        for _ in 0..GPU_MIN_GRAINS {world.launch_grain(cell,sand,Vec3::ZERO);}
+        world.step_debris_accelerated(1.0/30.0,&[],&mut Completed);
+        assert_eq!(world.grain_count(),GPU_MIN_GRAINS);
+        assert!(world.export_individual_grains().iter().all(|(p,v,m)| *p==cell.as_vec3()+Vec3::new(0.75,0.5,0.5) && *v==Vec3::X && *m==sand));
+    }
 
     #[test]
     fn bounded_intake_keeps_excess_and_outside_grains_in_flight() {

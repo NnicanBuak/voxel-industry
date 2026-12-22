@@ -60,6 +60,8 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/exposure.rs`
 - `crates/vi_game/src/game.rs`
 - `crates/vi_game/src/game/rig_control.rs`
+- `crates/vi_game/src/gpu_grains.rs`
+- `crates/vi_game/src/gpu_grains.wgsl`
 - `crates/vi_game/src/graphics.rs`
 - `crates/vi_game/src/hardware.rs`
 - `crates/vi_game/src/hardware/windows.rs`

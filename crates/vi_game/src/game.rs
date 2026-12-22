@@ -1963,13 +1963,16 @@ impl Game {
                 };
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.on_tick(&request); }
+                let gpu_grains=self.graphics.gpu_grain_simulation;
+                #[cfg(any(debug_assertions,test))]
+                let gpu_grains=gpu_grains && self.recorder.is_none();
                 #[cfg(vi_eos)]
                 if let Some(session) = &mut self.network {
                     let observations = request.observed_targets(&self.machines);
                     session.submit(worker, &request, crate::lobby_transfer::PeerPose::from_player(&self.player), observations)?;
-                } else { worker.submit(request)?; }
+                } else { worker.submit_interactive(request,gpu_grains)?; }
                 #[cfg(not(vi_eos))]
-                worker.submit(request)?;
+                worker.submit_interactive(request,gpu_grains)?;
                 #[cfg(any(debug_assertions, test))]
                 if let Some(recorder) = &mut self.recorder { recorder.after_submit(worker); }
                 if !self.paused {
