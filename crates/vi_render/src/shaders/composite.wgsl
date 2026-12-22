@@ -1,4 +1,4 @@
-// Final pass: tone maps the HDR scene and adds everything drawn in display space — the build
+// Final pass: tone maps the HDR scene and adds everything drawn in display space вЂ” the build
 // limit grid, the placement ghost, the sun disk, its glare and the first-person helmet.
 
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
@@ -218,10 +218,9 @@ fn suit_helmet(scene: vec3f, ip: vec2f) -> vec3f {
     let q = (p - vec2f(0.0, -0.01)) / vec2f(2.6, 0.94);
     let radius = length(q);
     let aa = max(frame.resolution.y / 0.94, 0.0001);
-    let shell = smoothstep(1.0 - aa, 1.0 + aa, radius);
-    let seal = smoothstep(0.982 - aa, 0.982 + aa, radius);
-    let bevel = smoothstep(1.0, 1.055, radius);
-    let white = mix(vec3f(0.58, 0.63, 0.66), vec3f(0.90, 0.92, 0.91), bevel);
+    // Keep the translucent rim within the outer 0.5% of the display height.
+    let rim_y = abs(p.y) + 0.004 * p.x * p.x;
+    let rim = smoothstep(0.994 - aa, 0.994 + aa, rim_y);
 
     // A spherical cap, attached to the helmet. Its normal changes across the glass;
     // lighting stays in world space so the highlight travels when the head turns.
@@ -246,8 +245,7 @@ fn suit_helmet(scene: vec3f, ip: vec2f) -> vec3f {
     // A weaker second surface makes the thickness visible near a bright glint.
     let inner_normal = normalize(normal + normalize(frame.cam_up.xyz) * 0.045);
     let secondary = pow(max(dot(inner_normal, halfway), 0.0), 1400.0) * 0.075;
-    // The coating follows the very same ellipse as the shell and seal, slightly
-    // inset into the glass. Light changes its brightness, never the lens outline.
+    // Keep the coating on the original glass curvature.
     let arc_width = max(0.0025, aa * 1.25);
     let arc = exp(-pow((radius - 0.958) / arc_width, 2.0))
         * pow(max(dot(normal, frame.sun_dir.xyz), 0.0), 6.0)
@@ -259,8 +257,7 @@ fn suit_helmet(scene: vec3f, ip: vec2f) -> vec3f {
     let glint = (vec3f(1.0, 0.92, 0.76) * (halo + reflection)
         + vec3f(0.30, 0.72, 1.0) * secondary + coating * arc) * light;
     glass = 1.0 - (1.0 - glass) * (1.0 - clamp(glint, vec3f(0.0), vec3f(0.85)));
-    let gasket = mix(glass, vec3f(0.065, 0.085, 0.095), seal);
-    return mix(gasket, white, shell);
+    return mix(glass, vec3f(0.065, 0.085, 0.095), 0.42 * rim);
 }
 
 @fragment

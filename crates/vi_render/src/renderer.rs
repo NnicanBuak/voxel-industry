@@ -6404,12 +6404,20 @@ mod tests {
         let helmet = draw(&mut renderer, &scene);
         let pixel = |image: &[u8], x: usize, y: usize| image[(y * 320 + x) * 4..(y * 320 + x) * 4 + 3].to_vec();
         for y in [0, 179] {
-            assert!(pixel(&helmet, 160, y).iter().all(|&c| c > 180), "white shell missing at y={y}");
+            for x in [0, 160, 319] {
+                assert!(pixel(&helmet, x, y).iter().zip(pixel(&clear, x, y)).all(|(&a, b)| a.abs_diff(b) < 70),
+                    "rim obscures the view at {x},{y}");
+            }
         }
         assert!(pixel(&helmet, 160, 90).iter().zip(pixel(&clear, 160, 90)).all(|(&a, b)| a.abs_diff(b) < 12), "glass obscures the centre");
         renderer.render_scale = 0.5;
         let scaled = draw(&mut renderer, &scene);
-        for y in [0, 179] { assert_eq!(pixel(&helmet, 160, y), pixel(&scaled, 160, y)); }
+        for y in [2, 177] {
+            for x in [0, 160, 319] {
+                assert!(pixel(&helmet, x, y).iter().zip(pixel(&scaled, x, y)).all(|(&a, b)| a.abs_diff(b) < 12),
+                    "render scale expands the rim at {x},{y}");
+            }
+        }
         renderer.render_scale = 1.0;
         scene.helmet_visible = false;
         assert_eq!(clear, draw(&mut renderer, &scene), "helmet left a trace after being hidden");
