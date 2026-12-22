@@ -139,6 +139,49 @@
   ],
   "pending_tasks": [
     {
+      "id": "AUDIO-COMFORT",
+      "goal": "Soften existing harsh game sound effects without muting distinctive cues, altering gameplay, or reducing speech intelligibility",
+      "status": "implemented",
+      "revision": "93a8c895543d75b7f60bcff8c717a1b59d1cac22",
+      "snapshot": "0d6fd1d8f350559fae4cdfb675415137b40b79f06cb6e75e463e96fd469eb769",
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "FX-ROUTING",
+          "requirement": "All existing native game effects share a comfort mix; speech uses the direct output; do not invent credit sounds",
+          "status": "passed",
+          "evidence": [
+            "Actual Rodio 0.21.1 offline harness: 5/5 DSP/asset/acoustic tests passed; code map and diff checks pass. Speech routes directly to output; all existing effects use comfort mixer."
+          ]
+        },
+        {
+          "id": "FX-DYNAMICS",
+          "requirement": "Reduce high-frequency edge and combined transient peaks while retaining quiet low-frequency cues and stereo placement",
+          "status": "passed",
+          "evidence": [
+            "Actual Rodio 0.21.1 offline harness: 5/5 DSP/asset/acoustic tests passed; code map and diff checks pass. Speech routes directly to output; all existing effects use comfort mixer."
+          ]
+        },
+        {
+          "id": "FX-ATTACK",
+          "requirement": "Finite clips and procedural impacts have smooth boundaries without changing intended durations/loop behavior",
+          "status": "passed",
+          "evidence": [
+            "Actual Rodio 0.21.1 offline harness: 5/5 DSP/asset/acoustic tests passed; code map and diff checks pass. Speech routes directly to output; all existing effects use comfort mixer."
+          ]
+        },
+        {
+          "id": "FX-NATIVE",
+          "requirement": "Native game audition preserves audibility and timbre of real game effects",
+          "status": "pending",
+          "evidence": [
+            "Native device audition not performed; user to audition."
+          ]
+        }
+      ],
+      "scope_change": "User requested a separate direct-main audio commit and will audition on the actual device; native audio remains pending."
+    },
+    {
       "id": "NETWORK-PROFILER",
       "goal": "Correlate network telemetry across all peers in existing game logs; no additional log files.",
       "status": "implemented",

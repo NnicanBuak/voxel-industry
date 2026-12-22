@@ -6,12 +6,106 @@ use crate::sound_events::{VOICES, METEOR_VOICE, DYNAMITE_VOICE};
 
 
 use anyhow::Result;
-use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, OutputStreamBuilder, Sink, Source, SpatialSink};
+use rodio::{buffer::SamplesBuffer, mixer::{self, Mixer}, source::Zero, Decoder, OutputStream, OutputStreamBuilder, Sink, Source, SpatialSink};
 
 const BREATHING: &[u8] = include_bytes!("../../../assets/audio/suit_breathing_loop.ogg");
 const MOVEMENT: &[u8] = include_bytes!("../../../assets/audio/suit_movement_loop.ogg");
 const ENTRY: &[u8] = include_bytes!("../../../assets/audio/suit_meteor.ogg");
 const STRIKE: &[u8] = include_bytes!("../../../assets/audio/suit_meteor_hit.ogg");
+
+/// Process the summed effects (not speech), once per stereo frame. A gentle
+/// high shelf takes the edge off noise and metal without dulling low rumbles.
+/// Linked soft-knee peak control keeps a blast layered on a tool from clipping
+/// or shifting its stereo position. Release is slow enough to avoid chatter.
+struct ComfortFilter {
+    low: [f32; 2],
+    alpha: f32,
+    release: f32,
+    gain: f32,
+}
+
+impl ComfortFilter {
+    fn new(rate: u32) -> Self {
+        let rate = rate.max(1) as f32;
+        Self {
+            low: [0.0; 2],
+            alpha: 1.0 - (-std::f32::consts::TAU * 2200.0 / rate).exp(),
+            release: 1.0 - (-1.0 / (0.055 * rate)).exp(),
+            gain: 1.0,
+        }
+    }
+
+    fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let mut frame = [0.0; 2];
+        for i in 0..2 {
+            let sample = if input[i].is_finite() { input[i] } else { 0.0 };
+            self.low[i] += (sample - self.low[i]) * self.alpha;
+            frame[i] = 0.48 * sample + 0.52 * self.low[i];
+        }
+        let peak = frame[0].abs().max(frame[1].abs());
+        const KNEE: f32 = 0.24;
+        const HEADROOM: f32 = 0.42;
+        let target = if peak <= KNEE { 1.0 } else {
+            // Smooth knee, unit slope at the threshold; asymptotic ceiling 0.66.
+            let excess = peak - KNEE;
+            (KNEE + excess / (1.0 + excess / HEADROOM)) / peak
+        };
+        // Catch the first peak immediately, recover smoothly.
+        self.gain = if target < self.gain { target } else {
+            self.gain + (target - self.gain) * self.release
+        };
+        [frame[0] * self.gain, frame[1] * self.gain]
+    }
+}
+
+/// The private effects mixer stays alive even when all individual sinks
+/// pause. Speech deliberately bypasses this processing path.
+struct ComfortMix<S> {
+    inner: S,
+    filter: ComfortFilter,
+    right: Option<f32>,
+}
+
+impl<S: Source> ComfortMix<S> {
+    fn new(inner: S) -> Self {
+        debug_assert_eq!(inner.channels(), 2);
+        Self { filter: ComfortFilter::new(inner.sample_rate()), inner, right: None }
+    }
+}
+
+impl<S: Source> Iterator for ComfortMix<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(right) = self.right.take() { return Some(right); }
+        let left = self.inner.next()?;
+        let right = self.inner.next().unwrap_or(0.0);
+        let frame = self.filter.frame([left, right]);
+        self.right = Some(frame[1]);
+        Some(frame[0])
+    }
+}
+
+impl<S: Source> Source for ComfortMix<S> {
+    fn current_span_len(&self) -> Option<usize> { None }
+    fn channels(&self) -> u16 { 2 }
+    fn sample_rate(&self) -> u32 { self.inner.sample_rate() }
+    fn total_duration(&self) -> Option<std::time::Duration> { self.inner.total_duration() }
+}
+
+/// Preserve finite cue lengths while removing the instant attack/stop edges.
+fn soften_boundaries(samples: &mut [f32], channels: u16, rate: u32) {
+    let channels = usize::from(channels);
+    let frames = samples.len() / channels;
+    let attack = (rate as usize * 8 / 1000).max(1);
+    let release = (rate as usize * 24 / 1000).max(1);
+    for (i, frame) in samples.chunks_exact_mut(channels).enumerate() {
+        let t = (i as f32 / attack as f32)
+            .min((frames - 1 - i) as f32 / release as f32).clamp(0.0, 1.0);
+        let envelope = t * t * (3.0 - 2.0 * t);
+        for sample in frame { *sample *= envelope; }
+    }
+}
 
 struct Flyby {
     sink: SpatialSink,
@@ -29,9 +123,9 @@ fn approach(distance_m: f32, closing: f32) -> (f32, f32) {
 }
 
 impl Flyby {
-    fn new(stream: &OutputStream) -> Result<Self> {
+    fn new(effects: &Mixer) -> Result<Self> {
         let control = Control::default();
-        let sink = SpatialSink::connect_new(stream.mixer(), [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
+        let sink = SpatialSink::connect_new(effects, [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
         sink.pause();
         sink.set_volume(0.);
         sink.append(control.source(decode(ENTRY)?.repeat_infinite()));
@@ -84,6 +178,7 @@ pub struct SuitAudio {
     room_timer: f32,
     pub room: Room,
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
+    effects: Mixer,
     _stream: OutputStream,
 }
 
@@ -91,6 +186,17 @@ fn decode(bytes: &'static [u8]) -> Result<SamplesBuffer> {
     let source = Decoder::new(Cursor::new(bytes))?;
     let (channels, rate) = (source.channels(), source.sample_rate());
     Ok(SamplesBuffer::new(channels, rate, source.collect::<Vec<f32>>()))
+}
+
+fn decode_event(bytes: &'static [u8], limit_ms: Option<usize>) -> Result<SamplesBuffer> {
+    let source = decode(bytes)?;
+    let (channels, rate) = (source.channels(), source.sample_rate());
+    let mut samples: Vec<_> = source.collect();
+    if let Some(ms) = limit_ms {
+        samples.truncate(rate as usize * ms / 1000 * usize::from(channels));
+    }
+    soften_boundaries(&mut samples, channels, rate);
+    Ok(SamplesBuffer::new(channels, rate, samples))
 }
 
 impl SuitAudio {
@@ -109,9 +215,13 @@ impl SuitAudio {
         let movement_source = decode(MOVEMENT)?;
         let mut stream = OutputStreamBuilder::open_default_stream()?;
         stream.log_on_drop(false);
-        let flyby = Flyby::new(&stream)?;
-        let breathing = Sink::connect_new(stream.mixer());
-        let movement = Sink::connect_new(stream.mixer());
+        let rate = stream.config().sample_rate();
+        let (effects, summed) = mixer::mixer(2, rate);
+        effects.add(Zero::new(2, rate));
+        stream.mixer().add(ComfortMix::new(summed));
+        let flyby = Flyby::new(&effects)?;
+        let breathing = Sink::connect_new(&effects);
+        let movement = Sink::connect_new(&effects);
         breathing.pause();
         movement.pause();
         breathing.set_volume(0.05625);
@@ -119,7 +229,7 @@ impl SuitAudio {
         breathing.append(breathing_source.repeat_infinite());
         movement.append(movement_source.repeat_infinite());
         let controls: [Control; VOICES] = Default::default();
-        let clips = [
+        let bytes = [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             STRIKE,
@@ -128,19 +238,24 @@ impl SuitAudio {
             include_bytes!("../../../assets/audio/suit_jump.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_landing.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
-        ].map(|bytes| decode(bytes).expect("embedded sound asset"));
+        ];
+        let clips: [SamplesBuffer; VOICES] = std::array::from_fn(|i| {
+            let clip = if matches!(i, 0 | 1 | 3) { decode(bytes[i]) }
+                else { decode_event(bytes[i], (i == 4).then_some(110)) };
+            clip.expect("embedded sound asset")
+        });
         let sound_events = std::array::from_fn(|i| {
-            let sink = SpatialSink::connect_new(stream.mixer(), [0.0, 0.0, -1.0], [-0.1, 0.0, 0.0], [0.1, 0.0, 0.0]);
+            let sink = SpatialSink::connect_new(&effects, [0.0, 0.0, -1.0], [-0.1, 0.0, 0.0], [0.1, 0.0, 0.0]);
             sink.set_volume(0.0);
             if matches!(i, 0 | 1 | 3) { sink.append(controls[i].source(clips[i].clone().repeat_infinite())); }
             sink.pause();
             sink
         });
-        let footsteps = Sink::connect_new(stream.mixer());
-        let impacts = Sink::connect_new(stream.mixer());
-        let swings = Sink::connect_new(stream.mixer());
+        let footsteps = Sink::connect_new(&effects);
+        let impacts = Sink::connect_new(&effects);
+        let swings = Sink::connect_new(&effects);
         log::info!("spatial sound ready");
-        Ok(Self { flyby, breathing, movement, movement_gain: 0.0, sound_events, clips, controls, tracker: Default::default(), mix: Default::default(), impact_positions: [None; VOICES], footsteps, impacts, swings, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, room: Room::default(), _stream: stream })
+        Ok(Self { flyby, breathing, movement, movement_gain: 0.0, sound_events, clips, controls, tracker: Default::default(), mix: Default::default(), impact_positions: [None; VOICES], footsteps, impacts, swings, step_timer: 0.0, sound_seed: 1, room_timer: 0.0, room: Room::default(), effects, _stream: stream })
     }
 
     pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::sound_events::SoundEvents {
@@ -186,14 +301,10 @@ impl SuitAudio {
         // Restart finite events at the designed attack, even on rapid retriggers.
         for (i, strength) in [(METEOR_VOICE, signal.impact), (DYNAMITE_VOICE, signal.dynamite), (4, signal.suit_hit), (5, signal.jump), (6, signal.landing)] {
             if strength <= 0. { continue; }
-            let sink = SpatialSink::connect_new(self.mixer(), [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
+            let sink = SpatialSink::connect_new(&self.effects, [0.,0.,-1.], [-0.1,0.,0.], [0.1,0.,0.]);
             sink.pause();
             let clip = self.controls[i].source(self.clips[i].clone());
-            if i == 4 {
-                sink.append(clip.take_duration(std::time::Duration::from_millis(110)));
-            } else {
-                sink.append(clip);
-            }
+            sink.append(clip);
             self.sound_events[i] = sink;
         }
         for (index, (sink, gain)) in self.sound_events.iter().zip(targets).enumerate() {
@@ -220,7 +331,8 @@ impl SuitAudio {
         signal
     }
 
-    pub fn mixer(&self) -> &rodio::mixer::Mixer { self._stream.mixer() }
+    /// Direct output for multiplayer speech: retain consonants and dynamics.
+    pub fn mixer(&self) -> &Mixer { self._stream.mixer() }
 
     pub fn pause(&mut self) {
         self.flyby.sink.pause();
@@ -268,7 +380,7 @@ fn hand_tool(tool: Tool, contact: bool, seed: u32, room: Room) -> SamplesBuffer 
             let envelope = (std::f32::consts::PI * phase).sin().powi(2);
             (air * 0.39 + low * 0.42) * envelope
         } else if hammer {
-            let attack = (t * 650.).min(1.);
+            let attack = (t * 200.).min(1.);
             attack * (air * 1.15 * (-36.*t).exp()
                 + 0.34 * ring(194.) * (-27.*t).exp()
                 + 0.19 * ring(577.) * (-17.*t).exp()
@@ -282,6 +394,7 @@ fn hand_tool(tool: Tool, contact: bool, seed: u32, room: Room) -> SamplesBuffer 
         *sample = sample.clamp(-0.94, 0.94);
     }
     acoustics::Filter::default().process(&mut samples, rate, false, room);
+    soften_boundaries(&mut samples, 1, rate);
     SamplesBuffer::new(1, rate, samples)
 }
 
@@ -321,12 +434,74 @@ fn make_transient(seed: u32, digging: bool, delay: f32, reflection: f32) -> Samp
         samples[i + offset] += body * reflection;
         samples[i + offset * 2] += body * reflection * reflection * 0.65;
     }
+    soften_boundaries(&mut samples, 1, rate);
     SamplesBuffer::new(1, rate, samples)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comfort_retains_quiet_low_tones_and_reduces_harsh_treble() {
+        let response = |hz: f32| {
+            let mut f = ComfortFilter::new(48000);
+            let mut sums = [0.0; 2];
+            for i in 0..4800 {
+                let x = 0.12 * (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin();
+                let out = f.frame([x, x]);
+                if i >= 2400 { sums[0] += x * x; sums[1] += out[0] * out[0]; }
+            }
+            (sums[1] / sums[0]).sqrt()
+        };
+        assert!(response(200.0) > 0.98);
+        assert!(response(8000.0) < 0.70);
+    }
+
+    #[test]
+    fn effects_bus_limits_overlaps_and_stays_live_in_silence() {
+        let (bus, source) = mixer::mixer(2, 48000);
+        bus.add(Zero::new(2, 48000));
+        let mut output = ComfortMix::new(source);
+        assert_eq!(output.by_ref().take(128).collect::<Vec<_>>(), vec![0.0; 128]);
+        for _ in 0..4 {
+            bus.add(SamplesBuffer::new(2, 48000, vec![1.0; 1024]));
+        }
+        let mixed: Vec<_> = output.by_ref().take(1024).collect();
+        assert!(mixed.iter().all(|sample| sample.is_finite() && sample.abs() <= 0.661));
+        assert!(mixed.iter().any(|sample| sample.abs() > 0.5));
+        assert!(output.by_ref().take(48000).last().unwrap().abs() < 0.001);
+        bus.add(SamplesBuffer::new(2, 48000, vec![0.12; 1024]));
+        assert!(output.take(1024).any(|sample| sample > 0.11));
+    }
+
+    #[test]
+    fn comfort_is_stereo_linked_without_cross_talk() {
+        let mut f = ComfortFilter::new(48000);
+        let sample = f.frame([2.0, 1.0]);
+        assert!((sample[0] - 2.0 * sample[1]).abs() < 0.00001);
+        assert!(sample[0] <= 0.66);
+        let mut f = ComfortFilter::new(48000);
+        for _ in 0..100 { assert_eq!(f.frame([1.0, 0.0])[1], 0.0); }
+    }
+
+    #[test]
+    fn finite_boundaries_ramp_smoothly_without_changing_cue_length() {
+        let mut samples = vec![1.0; 4800];
+        soften_boundaries(&mut samples, 2, 24000);
+        assert_eq!(&samples[..2], &[0.0, 0.0]);
+        assert_eq!(&samples[4798..], &[0.0, 0.0]);
+        assert_eq!(samples[1000], 1.0);
+        assert!(samples[2] < samples[100]);
+        let hit = decode_event(include_bytes!("../../../assets/audio/suit_collision.ogg"), Some(110)).unwrap();
+        assert!((hit.total_duration().unwrap().as_secs_f32() - 0.11).abs() <= 0.001);
+        let hit: Vec<_> = hit.collect();
+        assert_eq!(hit[0], 0.0);
+        assert_eq!(*hit.last().unwrap(), 0.0);
+        assert!(hit.iter().any(|sample| sample.abs() > 0.01));
+        let strike = decode_event(STRIKE, None).unwrap();
+        assert_eq!(strike.total_duration(), decode(STRIKE).unwrap().total_duration());
+    }
 
     #[test]
     fn meteor_approach_is_soft_at_range_and_drops_in_pitch_after_passing() {

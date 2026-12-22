@@ -45,3 +45,15 @@ Windows EOS lobbies are isolated by game, wire and simulation-rules versions. Tr
 unreliable channel (19), 20 ms mono frames and session/sequence validation.
 Audio goes to session peers. Distance and obstruction are playback effects,
 so distance is not a privacy boundary. The microphone defaults to off.
+
+## Listening comfort
+
+Native gameplay effects (ambience, movement, tools, jetpack, contact, meteor
+and blast sounds) feed a dedicated stereo mix. A gentle high-shelf attenuation
+and linked soft-knee peak control reduce harsh treble and overlapping peaks
+without changing sound speed, spatial direction or the user's volume setting.
+Finite recordings and procedural action cues receive an 8 ms attack and
+24 ms release; continuous loops keep their original boundaries. The sand hit
+still lasts 110 ms. Multiplayer voice uses the direct output and is unaffected.
+There are currently no separate credit-transaction or UI sound assets hooked
+up in the native game.

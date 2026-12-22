@@ -217,7 +217,8 @@ impl Control {
             filter,
             control: self.clone(),
             block: [0.; 128],
-            offset: 128,
+            offset: 0,
+            valid: 0,
         }
     }
 }
@@ -227,21 +228,26 @@ struct Processed<S> {
     control: Control,
     block: [f32; 128],
     offset: usize,
+    valid: usize,
 }
 impl<S: Source> Iterator for Processed<S> {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        if self.offset == self.block.len() {
+        if self.offset == self.valid {
+            self.valid = 0;
             for x in &mut self.block {
-                *x = self.inner.next()?;
+                let Some(sample) = self.inner.next() else { break; };
+                *x = sample;
+                self.valid += 1;
             }
+            if self.valid == 0 { return None; }
             let state = self.control.0.load(Ordering::Relaxed);
             let room = Room {
                 delay: ((state >> 1) & 32767) as f32 / 10000.,
                 wet: (state >> 16) as f32 / 10000.,
             };
             self.filter.process(
-                &mut self.block,
+                &mut self.block[..self.valid],
                 self.inner.sample_rate(),
                 state & 1 != 0,
                 room,
@@ -287,4 +293,12 @@ fn obstruction_cuts_treble_and_room_tail_survives_packet_boundary() {
     packet.fill(0.);
     filter.process(&mut packet, 16000, false, room);
     assert!(packet[80] > 0.1);
+}
+
+#[test]
+fn processed_finite_clip_keeps_the_final_partial_block() {
+    let source = rodio::buffer::SamplesBuffer::new(1, 24000, vec![0.1; 257]);
+    let samples: Vec<_> = Control::default().source(source).collect();
+    assert_eq!(samples.len(), 257);
+    assert!(samples.iter().all(|x| x.is_finite()));
 }
