@@ -137,6 +137,34 @@
   ],
   "pending_tasks": [
     {
+      "id": "SOFT-SHADOW-RECEIVER",
+      "goal": "Keep smooth cast shadow interiors solid on stepped voxel terrain; soften only valid receiver edges.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "RECEIVER",
+          "requirement": "Reject interpolation taps not backed by a same-plane exposed voxel face; retain the central sample instead.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "EDGE",
+          "requirement": "Keep valid planar penumbra interpolation and Hard/Off behavior unchanged; verify shader paths.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Verify stepped terrain shadow interiors and edge transition on a representative native GPU.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
+    },
+    {
       "id": "BUILD-DRIVE-PROMPT",
       "goal": "Ask before uploading builds to Google Drive and offer the most recent validated destination as the default.",
       "status": "implemented",
