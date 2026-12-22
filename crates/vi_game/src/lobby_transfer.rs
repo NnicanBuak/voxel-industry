@@ -621,6 +621,7 @@ use glam::Vec3;
 use crate::sim_worker::{SimWorker, StateHashes, TickRequest};
 use crate::peer_pose::{self, PoseTrack, VisualPose};
 use crate::voice::{self, Frame as VoiceFrame};
+use crate::network_profile::{NetworkProfile, PeerProbe, probe_packet, decode_probe};
 #[cfg(any(debug_assertions, test))]
 use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
@@ -933,20 +934,27 @@ struct GameplayTraffic {
     sent_packets: usize,
     received_bytes: usize,
     received_packets: usize,
+    failed_sends: usize,
+    send_limit_hits: usize,
+    receive_limit_hits: usize,
 }
 impl GameplayTraffic {
     fn new() -> Self {
-        Self { since: Instant::now(), sent_bytes: 0, sent_packets: 0, received_bytes: 0, received_packets: 0 }
+        Self { since: Instant::now(), sent_bytes: 0, sent_packets: 0, received_bytes: 0, received_packets: 0, failed_sends: 0, send_limit_hits: 0, receive_limit_hits: 0 }
     }
-    fn report_if_due(&mut self) {
+    fn report_if_due(&mut self, profile: &NetworkProfile) -> bool {
         let seconds = self.since.elapsed().as_secs_f64();
-        if seconds < 2.0 { return; }
+        if seconds < 2.0 { return false; }
         if self.sent_packets + self.received_packets > 0 {
             log::info!("gameplay payload: send {:.1} KiB/s, {:.1} packets/s; receive {:.1} KiB/s, {:.1} packets/s",
                 self.sent_bytes as f64 / (1024.0 * seconds), self.sent_packets as f64 / seconds,
                 self.received_bytes as f64 / (1024.0 * seconds), self.received_packets as f64 / seconds);
         }
+        let (incoming, incoming_peak) = profile.incoming.sample();
+        let (outgoing, outgoing_peak) = profile.outgoing.sample();
+        profile.record(format_args!("traffic seconds={seconds:.3} sent_bytes={} sent_packets={} received_bytes={} received_packets={} failed_sends={} send_limit_hits={} receive_limit_hits={} incoming_queue={incoming} incoming_peak={incoming_peak} outgoing_queue={outgoing} outgoing_peak={outgoing_peak}", self.sent_bytes,self.sent_packets,self.received_bytes,self.received_packets,self.failed_sends,self.send_limit_hits,self.receive_limit_hits));
         *self = Self::new();
+        true
     }
 }
 
@@ -970,6 +978,8 @@ pub(crate) struct SessionBridge {
     voice_incoming: SyncSender<VoiceInbox>,
     voice_rates: Mutex<[(Instant, f32); 4]>,
     gameplay_traffic: Mutex<GameplayTraffic>,
+    profile: Arc<NetworkProfile>,
+    probes: Mutex<([PeerProbe;4], Instant, u64)>,
 }
 impl SessionBridge {
     // The EOS roster describes transport reachability, not simulation
@@ -978,18 +988,28 @@ impl SessionBridge {
         let mask = self.roster.iter().enumerate().fold(0u8, |mask, (i, id)| {
             if members.contains(id) { mask | (1 << i) } else { mask }
         });
-        *self.present.lock().unwrap_or_else(|e| e.into_inner()) = mask;
+        let mut present = self.present.lock().unwrap_or_else(|e| e.into_inner());
+        if *present != mask { self.profile.record(format_args!("presence old_mask={} new_mask={mask}", *present)); }
+        *present = mask;
+    }
+
+    pub(crate) fn record_end_reason(&self, requested_leave: bool, resume: bool) {
+        self.profile.record(format_args!("transport_end_reason requested_leave={requested_leave} resume_lobby={resume} reconnect_attempt={}",!requested_leave && !resume));
     }
 
     pub fn pump(&self, client: &mut crate::eos::LobbyClient) -> Result<()> {
         let mut traffic = self.gameplay_traffic.lock().unwrap_or_else(|e| e.into_inner());
-        for _ in 0..96 {
+        for i in 0..96 {
             match self.outgoing.try_recv() {
                 Ok((peers, packet)) => {
+                    self.profile.outgoing.pop();
+                    if i == 95 { traffic.send_limit_hits += 1; }
                     let host = self.roster.first() == Some(&self.local_id);
                     for peer in peers {
                         if peer == self.local_id { continue; }
                         if let Err(error) = client.send(&peer, &packet) {
+                            traffic.failed_sends += 1;
+                            if !host { self.profile.record(format_args!("gameplay_send_failed")); }
                             if !host { return Err(error); }
                             // The host retires failed/missing peers at the next
                             // barrier instead of ending every healthy player's game.
@@ -1041,13 +1061,15 @@ impl SessionBridge {
                 if let Err(error) = client.send_visual(peer, &packet) { log::debug!("Visual pose send failed: {error:#}"); }
             }
         }
-        for _ in 0..96 {
+        for i in 0..96 {
             let Some((sender, packet)) = client.receive()? else { break };
+            if i == 95 { traffic.receive_limit_hits += 1; }
             if !reachable(&sender) || sender == self.local_id { continue; }
             if packet.starts_with(GAME_PREFIX) || packet.starts_with(GRANT_PREFIX) {
                 traffic.received_bytes += packet.len();
                 traffic.received_packets += 1;
-                self.incoming.send((sender, packet)).context("Game session ended")?;
+                self.profile.incoming.push();
+                if self.incoming.send((sender, packet)).is_err() { self.profile.incoming.pop(); return Err(anyhow!("Game session ended")); }
             } else if packet.starts_with(CHAT_PREFIX) && packet.len() <= CHAT_HEADER + MAX_CHAT_BYTES {
                 // A flooded or departed chat receiver must not block gameplay.
                 let _ = self.chat_incoming.try_send((sender, packet));
@@ -1061,8 +1083,19 @@ impl SessionBridge {
                 }
             }
         }
-        traffic.report_if_due();
+        let report = traffic.report_if_due(&self.profile);
         drop(traffic);
+        let mut probe_state = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        let (probes, next_probe, sequence) = &mut *probe_state;
+        let now = Instant::now();
+        if now >= *next_probe {
+            *next_probe = now + Duration::from_secs(1);
+            *sequence = sequence.wrapping_add(1);
+            let packet = probe_packet(self.pose_manifest, *sequence, false);
+            for (actor,peer) in self.roster.iter().enumerate().filter(|(_,peer)| *peer != &self.local_id && reachable(peer)) {
+                if client.send_visual(peer, &packet).is_ok() { probes[actor].sent(*sequence,now); }
+            }
+        }
         // Drain the separate unreliable visual channel only after reliable packets.
         for _ in 0..16 {
             let (sender,packet) = match client.receive_visual() {
@@ -1071,12 +1104,24 @@ impl SessionBridge {
                 Err(error) => { log::debug!("Visual pose receive failed: {error:#}"); break; }
             };
             if sender == self.local_id || !reachable(&sender) { continue; }
+            if let Some((sequence,reply)) = decode_probe(self.pose_manifest,&packet) {
+                if reply {
+                    if let Some(actor)=self.roster.iter().position(|peer| *peer==sender) { probes[actor].reply(sequence,Instant::now()); }
+                } else {
+                    let _ = client.send_visual(&sender,&probe_packet(self.pose_manifest,sequence,true));
+                }
+                continue;
+            }
             let Some((sequence,pose)) = peer_pose::decode(self.pose_manifest,&packet) else { continue };
             let mut inbox = self.pose_incoming.lock().unwrap_or_else(|e| e.into_inner());
             if inbox.get(&sender).is_none_or(|(old,_)| sequence > *old) {
                 inbox.insert(sender,(sequence,pose));
             }
         }
+        if report { for (actor,probe) in probes.iter_mut().enumerate().take(self.roster.len()) {
+            if self.roster[actor] != self.local_id { probe.report(&self.profile,actor); }
+        } }
+        drop(probe_state);
         for _ in 0..6 {
             let Ok((frame, captured)) = self.voice_outgoing.try_recv() else { break };
             if captured.elapsed() > voice::MAX_AGE { continue; }
@@ -1161,6 +1206,11 @@ pub(crate) struct GameSession {
     report_rounds: u32,
     report_ticks: u32,
     report_wait_ms: f64,
+    profile: Arc<NetworkProfile>,
+    last_service: Instant,
+    stall_kind: usize,
+    stall_ms: [f64;5],
+    stall_report_since: Instant,
 }
 impl GameSession {
     pub fn new(manifest: Manifest, snapshot: &crate::eos::LobbySnapshot) -> Result<(Self, SessionBridge)> {
@@ -1186,6 +1236,8 @@ impl GameSession {
         let active = Arc::new(Mutex::new(active_mask));
         let pose_outgoing = PoseOutbox::default();
         let pose_incoming = PoseInbox::default();
+        let profile = NetworkProfile::new(manifest.id, local_actor, roster.len());
+        profile.record(format_args!("build {} simulation_rules={}", crate::diagnostics::build_id(), NETWORK_SIMULATION_RULES_VERSION));
         let bridge = SessionBridge {
             roster: roster.clone(), local_id: snapshot.local_id.clone(), outgoing: bridge_rx, incoming: bridge_tx,
             present: present.clone(), active: active.clone(),
@@ -1198,6 +1250,7 @@ impl GameSession {
             voice_outgoing: voice_bridge_rx, voice_incoming: voice_bridge_tx,
             voice_rates: Mutex::new([(Instant::now(), 8.0); 4]),
             gameplay_traffic: Mutex::new(GameplayTraffic::new()),
+            profile: profile.clone(), probes: Mutex::new((std::array::from_fn(|_| PeerProbe::default()), Instant::now(), 0)),
         };
         let names = roster.iter().enumerate().map(|(index, id)| {
             let name = snapshot.members.iter().position(|member| member == id)
@@ -1229,6 +1282,7 @@ impl GameSession {
             partial: BTreeMap::new(), local_pending: VecDeque::new(),
             hash_reply: None, hash: None, confirmed_tick: TickId::ZERO, confirmed_hashes: BTreeMap::new(), wait_since: Instant::now(),
             report_since: Instant::now(), report_rounds: 0, report_ticks: 0, report_wait_ms: 0.0,
+            profile, last_service: Instant::now(), stall_kind: 0, stall_ms: [0.0;5], stall_report_since: Instant::now(),
         };
         Ok((session, bridge))
     }
@@ -1256,7 +1310,7 @@ impl GameSession {
         frames
     }
     pub fn take_roster_changed(&mut self) -> bool { std::mem::take(&mut self.roster_changed) }
-    pub(crate) fn set_closing(&mut self, closing: bool) { self.closing = closing; }
+    pub(crate) fn set_closing(&mut self, closing: bool) { if self.closing != closing { self.profile.record(format_args!("closing value={closing}")); } self.closing = closing; }
 
     pub(crate) fn actor_active(&self, actor: u32) -> bool {
         actor < 4 && self.active_mask & (1 << actor) != 0
@@ -1275,6 +1329,7 @@ impl GameSession {
         #[cfg(any(debug_assertions, test))]
         self.peer_pose_at.remove(&actor);
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = self.active_mask;
+        self.profile.record(format_args!("retired actor={actor} active_mask={}", self.active_mask));
         log::warn!("Retired actor {actor}; active mask={:#06b}", self.active_mask);
     }
 
@@ -1564,7 +1619,8 @@ impl GameSession {
                 packet.extend_from_slice(&((index * GRANT_CHUNK) as u32).to_le_bytes());
                 packet.push(self.active_mask);
                 packet.extend_from_slice(chunk);
-                self.outgoing.send((recipients.clone(), packet)).context("EOS transport stopped")?;
+                self.profile.outgoing.push();
+                if self.outgoing.send((recipients.clone(), packet)).is_err() { self.profile.outgoing.pop(); return Err(anyhow!("EOS transport stopped")); }
             }
         }
         Ok(Some(batch))
@@ -1619,12 +1675,23 @@ impl GameSession {
     }
 
     pub fn service(&mut self, worker: &mut SimWorker) -> Result<()> {
+        let now = Instant::now();
+        self.stall_ms[self.stall_kind] += now.saturating_duration_since(self.last_service).as_secs_f64()*1000.0;
+        self.last_service = now;
+        self.stall_kind = 0;
+        if now.duration_since(self.stall_report_since) >= Duration::from_secs(2) {
+            self.profile.record(format_args!("scheduler confirmed_tick={} pending_local={} pending_grants={} partial_packets={} idle_or_ready_ms={:.2} worker_busy_ms={:.2} hash_wait_ms={:.2} missing_inputs_ms={:.2} missing_grant_ms={:.2} missing_actor_count={}", self.confirmed_tick.0,self.local_pending.len(),self.grants.len(),self.partial.len(),self.stall_ms[0],self.stall_ms[1],self.stall_ms[2],self.stall_ms[3],self.stall_ms[4],if self.local_actor==0 {self.barrier.missing_actors().len()} else {0}));
+            self.stall_ms=[0.0;5]; self.stall_report_since=now;
+        }
+        worker.set_network_profile(self.profile.clone());
         // A guest may already report the hash of the current in-flight host
         // grant. Drain transport only once the real worker hash is available.
-        if self.closing || worker.busy() || !self.collect_confirmed_hash(worker)? { return Ok(()); }
+        if self.closing { return Ok(()); }
+        if worker.busy() { self.stall_kind=1; return Ok(()); }
+        if !self.collect_confirmed_hash(worker)? { self.stall_kind=2; return Ok(()); }
         for _ in 0..256 {
             match self.incoming.try_recv() {
-                Ok((peer, bytes)) => self.receive(peer, bytes)?,
+                Ok((peer, bytes)) => { self.profile.incoming.pop(); self.receive(peer, bytes)?; },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Err(anyhow!("Сетевая сессия завершена")),
             }
@@ -1648,6 +1715,7 @@ impl GameSession {
                 log::info!("multiplayer grants: {:.1} shared world ticks/s, {:.1}ms mean wait, {} active actors, {} pending local",
                     self.report_ticks as f64 / report_elapsed,
                     self.report_wait_ms / self.report_rounds as f64, self.player_count(), self.local_pending.len());
+                self.profile.record(format_args!("grants seconds={report_elapsed:.3} rounds={} grant_rate={:.2} elapsed_round_mean_ms={:.2} active={} pending_local={}",self.report_rounds, self.report_ticks as f64/report_elapsed,self.report_wait_ms/self.report_rounds as f64,self.player_count(),self.local_pending.len()));
                 self.report_since = Instant::now();
                 self.report_rounds = 0;
                 self.report_ticks = 0;
@@ -1669,9 +1737,11 @@ impl GameSession {
             });
             self.wait_since = Instant::now();
         } else if self.local_actor != 0 {
+            self.stall_kind=4;
             let timeout = if round == TickId(1) { SESSION_TIMEOUT } else { ROUND_TIMEOUT };
             ensure!(self.wait_since.elapsed() < timeout, "Хост не ответил: сетевая сессия остановлена");
         }
+        else { self.stall_kind=3; }
         Ok(())
     }
 
@@ -1705,7 +1775,8 @@ impl GameSession {
                 packet.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 packet.extend_from_slice(&((index * GAME_CHUNK) as u32).to_le_bytes());
                 packet.extend_from_slice(chunk);
-                self.outgoing.send((vec![host.clone()], packet)).context("EOS transport stopped")?;
+                self.profile.outgoing.push();
+                if self.outgoing.send((vec![host.clone()], packet)).is_err() { self.profile.outgoing.pop(); return Err(anyhow!("EOS transport stopped")); }
             }
         } else {
             self.barrier.submit(round, self.local_actor, Input { previous_hash: 0, commands: vec![bytes.clone()] })
@@ -1716,3 +1787,5 @@ impl GameSession {
         Ok(())
     }
 }
+
+impl Drop for SessionBridge { fn drop(&mut self) { self.profile.record(format_args!("transport_end")); } }

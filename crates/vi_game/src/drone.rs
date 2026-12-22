@@ -24,6 +24,14 @@ const RETURN_DISTANCE_M: f32 = 40.0;
 const DELIVERY_DISTANCE_M: f32 = 2.0;
 const FOLLOW_SPEED_M_S: f32 = 2.5;
 const RETURN_SPEED_M_S: f32 = 10.0;
+/// Reach from the drone centre to exposed loose matter; keep the hull clear.
+const COLLECTION_REACH_M: f32 = 1.35;
+const COLLECTION_HOVER_M: f32 = 0.85;
+const COLLECTION_SAMPLE_SPACING_M: f32 = 0.25;
+const SEARCH_OFFSETS: [(f32, f32); 9] = [
+    (0.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0),
+    (-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0),
+];
 
 impl DroneMotion {
     #[cfg(test)]
@@ -143,34 +151,89 @@ impl Drone {
             let up = world.up_at(eye);
             let right = look.cross(up).normalize_or(Vec3::X);
             let forward = up.cross(right).normalize_or(Vec3::Z);
-            let offsets = [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)];
-            let (x, z) = offsets[((self.scan_tick / scan_interval) as usize) % offsets.len()];
-            let start = eye + (right * x + forward * z) * scale;
-            if let Some(hit) = vi_world::raycast(world, start, -up, 3.5 * scale) {
-                if eligible(world, hit.material) { self.target = Some(hit.cell); }
+            // Rotate the starting point so an unreachable candidate can never
+            // monopolize the search. Check all nearby rays in a stable order.
+            const RADII_M: [f32; 3] = [0.4, 0.8, 1.2];
+            const RAY_COUNT: usize = 1 + (SEARCH_OFFSETS.len() - 1) * RADII_M.len();
+            let first = (self.scan_tick / scan_interval) as usize % RAY_COUNT;
+            for i in 0..RAY_COUNT {
+                let ray = (first + i) % RAY_COUNT;
+                let (x, z, radius) = if ray == 0 { (0.0, 0.0, 0.0) } else {
+                    let (x, z) = SEARCH_OFFSETS[1 + (ray - 1) % (SEARCH_OFFSETS.len() - 1)];
+                    (x, z, RADII_M[(ray - 1) / (SEARCH_OFFSETS.len() - 1)])
+                };
+                let start = eye + (right * x + forward * z) * (radius * scale);
+                if let Some(hit) = vi_world::raycast(world, start, -up, 3.5 * scale) {
+                    if eligible(world, hit.material) {
+                        self.target = Some(hit.cell);
+                        break;
+                    }
+                }
             }
         }
         if let Some(cell) = self.target {
-            let up = world.up_at(cell.as_vec3());
-            let destination = cell.as_vec3() + Vec3::splat(0.5) + up * (0.5 * vi_core::units::VOXELS_PER_METRE);
-            if position.distance(destination) <= 0.35 * vi_core::units::VOXELS_PER_METRE {
-                let material = world.get(cell);
-                if self.allowed.contains(&material) && world.materials().is_granular(material) && world.set(cell, AIR) {
-                    *self.inventory.entry(material).or_default() += 1;
+            let center = cell.as_vec3() + Vec3::splat(0.5);
+            let up = world.up_at(center);
+            let material = world.get(cell);
+            let granular = world.materials().is_granular(material) && self.allowed.contains(&material);
+            let delta = center - position;
+            let range = delta.length();
+            if granular && range <= COLLECTION_REACH_M * scale {
+                // Take a small batch of exposed cells from the pile directly.
+                // No need to fit the wide hull over every individual voxel.
+                let remaining = Self::capacity(storage).saturating_sub(self.inventory.values().copied().sum());
+                if self.collect_visible_pile(world, position, center, up, remaining) > 0 {
                     self.suction_visual_s = SUCTION_CLIP_S;
                     self.target = None;
-                } else if drill > 0 {
-                    self.motion = DroneMotion::Drill;
-                    let hardness = world.materials().get(material).hardness;
-                    self.drill_work += dt * drill as f32;
-                    if self.drill_work >= hardness {
-                        vi_machines::fracture(world, cell);
-                        self.drill_work = 0.0;
-                    }
+                    self.drill_work = 0.0;
+                    return false;
                 }
-            } else { self.move_towards(world, destination, dt, up, FOLLOW_SPEED_M_S); }
+            } else if !granular && drill > 0 && range <= scale
+                && vi_world::raycast(world, position, delta, range + 0.1).is_some_and(|hit| hit.cell == cell)
+            {
+                self.motion = DroneMotion::Drill;
+                let hardness = world.materials().get(material).hardness;
+                self.drill_work += dt * drill as f32;
+                if self.drill_work >= hardness {
+                    vi_machines::fracture(world, cell);
+                    self.drill_work = 0.0;
+                }
+                return false;
+            }
+            let destination = center + up * (COLLECTION_HOVER_M * scale);
+            if !self.move_towards(world, destination, dt, up, FOLLOW_SPEED_M_S) {
+                // Terrain may obstruct the direct approach. Release the target
+                // and try rising into free space before scanning again.
+                self.target = None;
+                self.drill_work = 0.0;
+                self.move_towards(world, position + up * scale, dt, up, FOLLOW_SPEED_M_S);
+            }
         } else { self.follow(world, eye, look, dt); }
         false
+    }
+
+    /// Collect exposed, allowed cells in a bounded deterministic footprint.
+    /// A ray stops on any material, including rejected material or a wall.
+    fn collect_visible_pile(&mut self, world: &mut VoxelWorld, position: Vec3,
+        center: Vec3, up: Vec3, remaining: u32) -> u32 {
+        let scale = vi_core::units::VOXELS_PER_METRE;
+        let right = up.any_orthonormal_vector();
+        let forward = up.cross(right);
+        let mut taken = 0;
+        for (x, z) in SEARCH_OFFSETS {
+            if taken >= remaining { break; }
+            let delta = center + (right * x + forward * z) * (COLLECTION_SAMPLE_SPACING_M * scale) - position;
+            let range = delta.length().min(COLLECTION_REACH_M * scale);
+            if let Some(hit) = vi_world::raycast(world, position, delta, range) {
+                if self.allowed.contains(&hit.material) && world.materials().is_granular(hit.material)
+                    && world.set(hit.cell, AIR)
+                {
+                    *self.inventory.entry(hit.material).or_default() += 1;
+                    taken += 1;
+                }
+            }
+        }
+        taken
     }
 
     /// Follow at a bounded speed without passing through solid terrain.
@@ -194,11 +257,11 @@ impl Drone {
         self.move_towards(world, desired, dt, up, speed);
     }
 
-    fn move_towards(&mut self, world: &VoxelWorld, desired: Vec3, dt: f32, up: Vec3, speed: f32) {
-        let Some(position) = self.position else { return };
+    fn move_towards(&mut self, world: &VoxelWorld, desired: Vec3, dt: f32, up: Vec3, speed: f32) -> bool {
+        let Some(position) = self.position else { return false };
         let scale = vi_core::units::VOXELS_PER_METRE;
         let delta = desired - position;
-        if delta.length_squared() < (0.1 * scale).powi(2) { return; }
+        if delta.length_squared() < (0.1 * scale).powi(2) { return false; }
         let distance = delta.length().min(speed * scale * dt);
         let direction = delta.normalize_or_zero();
         let right = up.cross(direction).normalize_or(up.any_orthonormal_vector());
@@ -222,6 +285,7 @@ impl Drone {
             self.position = Some(position + direction * distance);
             self.motion = DroneMotion::Move;
         }
+        clear
     }
 }
 
@@ -296,6 +360,60 @@ mod tests {
         }
         assert_eq!(drone.inventory.get(&sand), Some(&1));
         assert!(drone.position.unwrap().y - BODY_HALF_EXTENTS_M.y * vi_core::units::VOXELS_PER_METRE > cell.y as f32);
+    }
+
+    #[test]
+    fn base_drone_collects_a_pile_repeatedly_without_a_manual_target() {
+        let mut world = vi_world::test_util::small_world(96);
+        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let sand = world.materials().require("regolith").unwrap();
+        let rock = world.materials().require("breccia").unwrap();
+        let mut pile = Vec::new();
+        for z in -6..=6 { for x in -6..=6 {
+            world.set(cell + IVec3::new(x, -1, z), rock);
+            for y in 0..=2 {
+                let p = cell + IVec3::new(x, y, z);
+                assert!(world.set(p, sand));
+                pile.push(p);
+            }
+        } }
+        let eye = cell.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 20.0;
+        let mut drone = Drone { position: Some(eye + Vec3::X * 5.0), ..Default::default() };
+        drone.initialize_filters(world.materials());
+        for _ in 0..240 {
+            drone.tick(&mut world, eye, Vec3::Z, 1.0 / 30.0, 0, 0, 0);
+        }
+        let collected = drone.inventory.get(&sand).copied().unwrap_or(0);
+        assert!(collected >= 20, "base drone stalled after {collected} units");
+        assert_eq!(pile.iter().filter(|&&p| world.get(p) == AIR).count() as u32, collected);
+        assert!(collected <= Drone::capacity(0));
+    }
+
+    #[test]
+    fn blocked_target_is_released_and_other_resources_are_collected() {
+        let mut world = vi_world::test_util::small_world(96);
+        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let sand = world.materials().require("regolith").unwrap();
+        let rock = world.materials().require("breccia").unwrap();
+        let eye = cell.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 20.0;
+        let target = cell + IVec3::new(20, 0, 0);
+        world.set(target, sand);
+        for z in -10..=10 { for y in -2..=28 {
+            world.set(cell + IVec3::new(8, y, z), rock);
+        } }
+        for z in -5..=5 { for x in -5..=2 {
+            world.set(cell + IVec3::new(x, -1, z), rock);
+            world.set(cell + IVec3::new(x, 0, z), sand);
+        } }
+        let mut drone = Drone { position: Some(eye), target: Some(target), ..Default::default() };
+        drone.initialize_filters(world.materials());
+        drone.tick(&mut world, eye, Vec3::Z, 0.25, 0, 0, 0);
+        assert_ne!(drone.target, Some(target), "blocked target must not be held indefinitely");
+        for _ in 0..240 {
+            drone.tick(&mut world, eye, Vec3::Z, 1.0 / 30.0, 0, 0, 0);
+        }
+        assert!(drone.inventory.get(&sand).copied().unwrap_or(0) > 1);
+        assert_eq!(world.get(target), sand, "wall blocks collection");
     }
 
     #[test]

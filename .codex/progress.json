@@ -3,13 +3,13 @@
   "active": {
     "id": "MULE-PICKUP",
     "goal": "Fill soft shadow interiors on stepped terrain and soften only silhouettes. Improve monorail continuity, depots, warehouse and spawn. Restore Mule delivery, capsule intake and controlled vacuum launches",
-    "scope_change": "User requested collection fixes. Preserve existing work.",
+    "scope_change": "User requested continuous Mule collection and direct main integration after focused tests; preserve existing work and leave native visual acceptance pending.",
     "status": "implemented",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
-      {"id": "SOFT-EDGE", "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.", "status": "pending", "evidence": []},
+      {"id": "SOFT-EDGE", "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.", "status": "pending", "evidence": ["Fresh main e5ebaad production world WGSL parsed and validated with Naga 30.0.1. Native stepped shadow GPU regression still unrun."]},
       {"id": "TRACK", "requirement": "Continuous curved rail edges including joints", "status": "passed", "evidence": ["Full profile seam test passed for both turn directions and straight joints. No in-game capture."]},
       {"id": "SPAWN", "requirement": "No initial ship; preserve later trading", "status": "passed", "evidence": ["Sales tutorial passed including absence of decorative transporter."]},
       {"id": "DEPOT", "requirement": "One depot per supported non-container building", "status": "passed", "evidence": ["Single drill and compressor depot and warehouse no-depot tests passed."]},
@@ -23,11 +23,12 @@
       {
         "id": "MULE",
         "requirement": "First unlock collects all by default, upgradable 500 capacity, return and unload when full or 40 m away without loss.",
-        "status": "passed",
+        "status": "pending",
         "evidence": [
-          "First unlock, filters, full and distant returns and overflow tests passed in vi_game."
+          "First unlock, filters, full and distant returns and overflow tests passed in vi_game before the reported stall. User observed one collected unit then no progress; full game recheck remains pending after fix."
         ]
       },
+      {"id": "MULE-PILE", "requirement": "Repeated pickup from a multi-voxel pile with no manual target, release blocked target, no wall penetration or excess cargo.", "status": "passed", "evidence": ["Isolated harness importing the actual drone.rs and vi_world/vi_machines/vi_core at rebased main: 6 drone tests passed, including repeated pile collection and blocked-target recovery. Rust 1.97.1; native game build and playtest not performed."]},
       {
         "id": "INPUT",
         "requirement": "E opens Mule inventory, LMB does not.",
@@ -137,6 +138,19 @@
     }
   ],
   "pending_tasks": [
+    {
+      "id": "NETWORK-PROFILER",
+      "goal": "Correlate network telemetry across all peers in existing game logs; no additional log files.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Full native game/EOS connection test is not verified in the cloud environment.",
+      "criteria": [
+        {"id": "CORRELATION", "requirement": "Shared manifest session ID, stable actor index and current host/guest role prefix all structured telemetry records in the existing game log; create no extra files.", "status": "passed", "evidence": ["Focused Rust module tests passed for a shared session ID with distinct host and guest prefixes; source path has no file-open or writer logic."]},
+        {"id": "METRICS", "requirement": "Record periodic packet counts and bytes, send errors, queue peaks, application RTT/jitter/missed probes, frame-sampled wait reasons, worker phase times and hashed region/debris counts.", "status": "pending", "evidence": ["Code review and source index check passed; no live multiplayer session executed."]},
+        {"id": "REGRESSION", "requirement": "No per-packet normal-path logging; measurement does not change deterministic state or require new protocol versions.", "status": "pending", "evidence": ["Optional lightweight visual-channel probes; legacy peers ignore them. Game-level integration and performance not measured."]}
+      ]
+    },
     {
       "id": "BUILD-DRIVE-PROMPT",
       "goal": "Ask before uploading builds to Google Drive and offer the most recent validated destination as the default.",

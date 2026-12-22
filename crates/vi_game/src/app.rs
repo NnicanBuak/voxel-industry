@@ -2034,6 +2034,7 @@ impl LobbyWorker {
                         bridge.pump(client)
                     })();
                     if return_ready {
+                        bridge.record_end_reason(requested_leave, true);
                         // Set the reason before dropping the bridge so the app
                         // returns to this lobby rather than issuing LeaveLobby.
                         returning.store(true, Ordering::Release);
@@ -2042,6 +2043,7 @@ impl LobbyWorker {
                         continue;
                     }
                     if let Err(error) = result {
+                        bridge.record_end_reason(requested_leave, false);
                         log::warn!("Multiplayer session ended: {error:#}");
                         // Drop the bridge first so the game observes disconnection. Never
                         // continue the old lockstep with a new platform or stale peer roster.

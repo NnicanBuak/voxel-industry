@@ -1480,6 +1480,9 @@ impl VoxelWorld {
         out
     }
 
+    /// Number of edited regions included in the canonical voxel hash.
+    pub fn modified_region_count(&self) -> usize { self.modified.len() }
+
     /// Visit the same canonical ordered byte stream as `export_edits`, one
     /// region at a time. Hashing does not need to retain a whole world's raw edits.
     pub fn visit_edits(&self, mut visit: impl FnMut(u32, Vec<MaterialId>)) {

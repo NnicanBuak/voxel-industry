@@ -318,6 +318,11 @@ impl VoxelWorld {
         self.grains.len() + self.sand_balls.iter().map(|b| b.count as usize).sum::<usize>()
     }
 
+    /// Counts of hashed debris objects, without exporting their contents.
+    pub fn debris_profile_counts(&self) -> (usize,usize) {
+        (self.grains.len(), self.sand_balls.len())
+    }
+
     /// Diagnostics in SI units: mass, kinetic energy, sum of scalar grain momenta.
     /// Evaluated on demand, outside the normal simulation tick.
     pub fn debris_kinetics(&self) -> (f64, f64, f64) {

@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use crate::network_profile::NetworkProfile;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -172,7 +174,7 @@ enum Job {
     Tick(Box<TickRequest>),
     /// One agreed lockstep world tick including all active actor requests.
     /// Its hash is taken at the exact shared step boundary.
-    NetworkBatch { requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>, reply: Sender<StateHashes> },
+    NetworkBatch { requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>, reply: Sender<StateHashes>, profile: Option<Arc<NetworkProfile>> },
     /// A locally captured, immutable action sequence. Never emits a hash or save.
     Predict { sequence: TickId, actor: u32, active_mask: u8, request: Box<TickRequest> },
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
@@ -746,6 +748,7 @@ pub struct SimWorker {
     thread: Option<JoinHandle<()>>,
     /// One immutable world snapshot per job, including a complete network round.
     pending_results: usize,
+    network_profile: Option<Arc<NetworkProfile>>,
 }
 
 fn network_hashes(state: &AuthoritativeSim, actor_tools: &BTreeMap<u32, Toolbelt>,
@@ -792,13 +795,19 @@ impl NetworkWorkTimings {
         self.total_ms[phase] / f64::from(self.count[phase].max(1))
     }
 
-    fn report(&self, seconds: f64) {
+    fn report(&self, seconds: f64, profile: Option<&NetworkProfile>, world: &VoxelWorld) {
         log::info!(
             "network worker: {:.1} confirmed TPS, prediction {:.2}/{:.2}ms, canonical {:.2}/{:.2}ms, reconciliation {:.2}/{:.2}ms, hash {:.2}/{:.2}ms (mean/max), {} speculative ticks replayed",
             f64::from(self.count[1]) / seconds,
             self.mean(0), self.max_ms[0], self.mean(1), self.max_ms[1],
             self.mean(2), self.max_ms[2], self.mean(3), self.max_ms[3], self.replayed,
         );
+        if let Some(profile) = profile {
+            let modified_regions=world.modified_region_count();
+            let raw_voxel_bytes=modified_regions.saturating_mul((vi_world::CHUNK_SIZE as usize).pow(3)).saturating_mul(std::mem::size_of::<vi_core::MaterialId>());
+            let (individual_grains,sand_balls)=world.debris_profile_counts();
+            profile.record(format_args!("worker seconds={seconds:.3} confirmed_tps={:.2} prediction_count={} prediction_mean_ms={:.2} prediction_max_ms={:.2} canonical_count={} canonical_mean_ms={:.2} canonical_max_ms={:.2} replay_count={} reconciliation_count={} reconciliation_mean_ms={:.2} reconciliation_max_ms={:.2} hash_count={} hash_mean_ms={:.2} hash_max_ms={:.2} modified_regions_last_tick={modified_regions} raw_voxel_bytes_last_tick={raw_voxel_bytes} individual_grains_last_tick={individual_grains} sand_balls_last_tick={sand_balls} fragments_last_tick={}", f64::from(self.count[1])/seconds,self.count[0],self.mean(0),self.max_ms[0],self.count[1],self.mean(1),self.max_ms[1],self.replayed,self.count[2],self.mean(2),self.max_ms[2],self.count[3],self.mean(3),self.max_ms[3],world.fragment_count()));
+        }
     }
 }
 
@@ -843,7 +852,7 @@ impl SimWorker {
                                 Err(error) => { log::error!("Prediction failed: {error:#}"); break; }
                             }
                         }
-                        Job::NetworkBatch { requests, prediction: ack, reply } => {
+                        Job::NetworkBatch { requests, prediction: ack, reply, profile } => {
                             let started = Instant::now();
                             network_report_since.get_or_insert(started);
                             let result = match state.network_round(&requests, &mut actor_tools, &mut actor_positions,
@@ -869,7 +878,7 @@ impl SimWorker {
                             if let Some(since) = network_report_since {
                                 let elapsed = since.elapsed().as_secs_f64();
                                 if elapsed >= 2.0 {
-                                    network_timings.report(elapsed);
+                                    network_timings.report(elapsed, profile.as_deref(), &state.world);
                                     network_timings = NetworkWorkTimings::default();
                                     network_report_since = Some(Instant::now());
                                 }
@@ -899,7 +908,7 @@ impl SimWorker {
             requests: Some(requests),
             results,
             thread: Some(thread),
-            pending_results: 0,
+            pending_results: 0, network_profile: None,
         })
     }
 
@@ -912,6 +921,10 @@ impl SimWorker {
             .send(Job::Hash { reply })
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         Ok(receiver)
+    }
+
+    pub(crate) fn set_network_profile(&mut self, profile: Arc<NetworkProfile>) {
+        self.network_profile = Some(profile);
     }
 
     pub fn busy(&self) -> bool {
@@ -948,7 +961,7 @@ impl SimWorker {
             && requests.windows(2).all(|pair| pair[0].0 < pair[1].0), "invalid canonical actor batch");
         let (reply, receiver) = mpsc::channel();
         self.requests.as_ref().expect("live simulation worker")
-            .send(Job::NetworkBatch { requests, prediction, reply })
+            .send(Job::NetworkBatch { requests, prediction, reply, profile: self.network_profile.clone() })
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         self.pending_results = 1;
         Ok(receiver)

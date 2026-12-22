@@ -31,6 +31,7 @@ mod build;
 mod build_pose;
 mod debug_console;
 mod diagnostics;
+mod network_profile;
 #[cfg(any(test, vi_eos))]
 #[cfg_attr(not(vi_eos), allow(dead_code))]
 mod eos;
