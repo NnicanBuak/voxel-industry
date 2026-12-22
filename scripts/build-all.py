@@ -264,16 +264,28 @@ def choose_drive_folder(args):
     if args.no_drive:
         return None
     value = args.drive_folder
+    interactive = value is None and sys.stdin.isatty()
+    if interactive:
+        try:
+            answer = input("Save builds to Google Drive? (y/N): ")
+        except EOFError:
+            return None
+        if answer.strip().lower() not in ("y", "yes"):
+            return None
+
     saved = load_drive_settings() if value is None else {}
-    if value is None and saved.get("folder"):
-        value = saved["folder"]
+    default_folder = saved.get("folder")
+    if interactive:
+        hint = "Enter to use the last saved destination" if default_folder else "Enter to skip"
+        try:
+            value = input(f"Google Drive parent folder URL, ID or synced folder path ({hint}): ").strip()
+        except EOFError:
+            return None
+        value = value or default_folder
+    elif value is None and default_folder:
+        value = default_folder
         print("Using saved Google Drive destination. Use --drive-folder to change it or --no-drive to skip.")
     args.drive_remote = getattr(args, "drive_remote", None) or saved.get("remote") or "vi-drive"
-    if value is None and sys.stdin.isatty():
-        try:
-            value = input("Google Drive parent folder URL, ID or synced folder path (Enter to skip): ")
-        except EOFError:
-            value = None
     if not value or not value.strip():
         return None
     value = value.strip()
@@ -460,7 +472,7 @@ def main():
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
     parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
     drive = parser.add_mutually_exclusive_group()
-    drive.add_argument("--drive-folder", help="Google Drive parent folder URL, ID or absolute synced path. Remember after validation; prompt only if not saved.")
+    drive.add_argument("--drive-folder", help="Google Drive parent folder URL, ID or absolute synced path. Skip prompts and remember after validation.")
     drive.add_argument("--no-drive", action="store_true", help="Skip the Google Drive prompt and upload.")
     drive.add_argument("--forget-drive-folder", action="store_true", help="Clear the saved local Drive destination and exit without building.")
     parser.add_argument("--drive-remote", help="Authenticated rclone Google Drive remote name (default: saved remote or vi-drive).")

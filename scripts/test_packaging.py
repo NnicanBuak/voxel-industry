@@ -62,11 +62,18 @@ class PackagingTests(unittest.TestCase):
                 build_all.drive_folder_id(value)
         from argparse import Namespace
         args = Namespace(drive_folder=None, no_drive=False)
-        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="folder1"):
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(build_all, "load_drive_settings", return_value={}), \
+                patch("builtins.input", side_effect=["y", "folder1"]) as prompt:
             self.assertEqual(build_all.choose_drive_folder(args), "folder1")
-        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value=""):
+            self.assertIn("(y/N)", prompt.call_args_list[0].args[0])
+            self.assertIn("folder URL", prompt.call_args_list[1].args[0])
+        with patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="") as prompt, \
+                patch.object(build_all, "load_drive_settings") as load:
             self.assertIsNone(build_all.choose_drive_folder(args))
-        with patch.object(sys.stdin, "isatty", return_value=False), patch("builtins.input") as prompt:
+            prompt.assert_called_once()
+            load.assert_not_called()
+        with patch.object(sys.stdin, "isatty", return_value=False), patch("builtins.input") as prompt, \
+                patch.object(build_all, "load_drive_settings", return_value={}):
             self.assertIsNone(build_all.choose_drive_folder(args))
             prompt.assert_not_called()
         args.no_drive = True
@@ -80,20 +87,26 @@ class PackagingTests(unittest.TestCase):
             self.versioned_output(root)
             target = root / "Мой диск" / "Voxel Industry"
             target.mkdir(parents=True)
+            replacement = root / "New Drive folder"
+            replacement.mkdir()
             args = ["build-all.py", "--debug", "--platforms", "windows-x64"]
             with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
-                    patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value=str(target)) as prompt, \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch("builtins.input", side_effect=["y", str(target), "Y", str(replacement), "y", ""]) as prompt, \
                     patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
                     patch.object(build_all, "run_package", side_effect=SystemExit(101)):
                 with self.assertRaises(SystemExit):
                     build_all.main()
                 self.assertEqual(build_all.load_drive_settings(), {"folder": str(target), "remote": "vi-drive"})
-                prompt.assert_called_once()
-                prompt.reset_mock()
-                # A second failed invocation still reuses the saved setting.
+                self.assertEqual(prompt.call_count, 2)
                 with self.assertRaises(SystemExit):
                     build_all.main()
-                prompt.assert_not_called()
+                self.assertEqual(build_all.load_drive_settings(), {"folder": str(replacement), "remote": "vi-drive"})
+                with patch.object(build_all, "prepare_drive", wraps=build_all.prepare_drive) as prepare:
+                    with self.assertRaises(SystemExit):
+                        build_all.main()
+                    prepare.assert_called_once_with(replacement, "vi-drive")
+                self.assertEqual(prompt.call_count, 6)
 
     def test_saved_drive_override_skip_and_forget(self):
         from argparse import Namespace
@@ -102,7 +115,7 @@ class PackagingTests(unittest.TestCase):
             with patch.object(build_all, "ROOT", root):
                 build_all.save_drive_settings("test-folder", "other-remote")
                 args = Namespace(drive_folder=None, no_drive=False, drive_remote=None)
-                with patch("builtins.input") as prompt:
+                with patch.object(sys.stdin, "isatty", return_value=False), patch("builtins.input") as prompt:
                     self.assertEqual(build_all.choose_drive_folder(args), "test-folder")
                     self.assertEqual(args.drive_remote, "other-remote")
                     args.no_drive = True
