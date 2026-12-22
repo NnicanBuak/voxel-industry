@@ -163,6 +163,8 @@ const WIREFRAME_FLAG: u32 = 16;
 const FLAT_SHADING_FLAG: u32 = 2048;
 /// Minimal stone detail and volumetric ice; `material_detail()` in WGSL.
 const MATERIAL_DETAIL_FLAG: u32 = 0x2000_0000;
+/// Enable half-voxel glTF surface texels in the model shader.
+const MODEL_TEXEL_FLAG: u32 = 0x4000_0000;
 /// Samples averaged equally before the history becomes an exponential moving average.
 /// Rgba16Float cannot hold much smaller blend weights.
 const SAMPLE_WINDOW: u32 = 128;
@@ -1325,7 +1327,7 @@ pub struct VoxelRenderer {
     /// Maximum distance to object bounds, in world voxels.
     pub object_draw_radius: f32,
     pub model_pbr: crate::ModelPbrSettings,
-    /// Experimental world-voxel lattice surface texels for glTF models only.
+    /// Sample glTF materials on a half-voxel world lattice.
     pub model_texel_splatting: bool,
     objects_dirty: bool,
     object_view: Option<[f32; 20]>,
@@ -3484,12 +3486,6 @@ impl VoxelRenderer {
     }
 
     /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
-    /// Number of active model texel quads in the most recently prepared frame.
-    /// Zero when disabled or every eligible primitive retained its original mesh.
-    pub fn model_texel_splat_count(&self) -> u32 {
-        self.models.as_ref().map_or(0, |models| models.texel_splat_count())
-    }
-
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
         crate::model_gpu::ModelRenderer::validate_instances(instances)?;
         if self.models.is_none() && !instances.is_empty() {
@@ -3706,8 +3702,6 @@ impl VoxelRenderer {
             if let Err(error) = models.prepare_instances(device, queue) {
                 log::error!("preparing models: {error:#}");
             }
-            models.prepare_texel_splats(device, camera.position, self.object_draw_radius,
-                self.model_texel_splatting && !self.wireframe);
             if self.reflections && !self.wireframe {
                 models.prepare_reflections(device, queue, camera.position, self.object_draw_radius);
             }
@@ -3791,6 +3785,7 @@ impl VoxelRenderer {
             | if self.hashdag { 4096 } else { 0 }
             | if self.flat_shading { FLAT_SHADING_FLAG } else { 0 }
             | if self.material_detail { MATERIAL_DETAIL_FLAG } else { 0 }
+            | if self.model_texel_splatting { MODEL_TEXEL_FLAG } else { 0 }
             | self.normals.frame_flags()
             | (ray_cost as u32) << 1
             | (self.structure_debug.min(15)) << 24

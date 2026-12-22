@@ -176,7 +176,7 @@ pub struct GraphicsSettings {
     pub rt_split: u32,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
-    /// Optional glTF surface texel splatting at the world voxel scale (0.1 m).
+    /// Optional glTF surface texels at half a world voxel (0.05 m).
     /// A player-selected art option: presets and auto calibration leave it alone.
     pub model_texel_splatting: bool,
     /// Light dust accompanying moving voxels.
@@ -964,7 +964,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.label("Texel Splatting");
         let mut splatting = settings.model_texel_splatting;
         if ui.checkbox(&mut splatting, "On")
-            .on_hover_text("Экспериментальный режим: квады glTF-моделей размером 0,1 м, привязанные к мировой сетке. Исходные модели, коллизии и воксельный мир не меняются. Прозрачные, дальние (более 20 м) и слишком сложные модели рисуются обычным способом.")
+            .on_hover_text("Пикселизация поверхностей всех glTF-моделей с шагом 5 см. Сохраняет форму и прозрачность моделей. Вдали эффект плавно ослабевает, чтобы детали не мерцали.")
             .changed()
         {
             settings.set_model_texel_splatting(splatting);

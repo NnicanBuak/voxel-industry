@@ -124,9 +124,6 @@ struct Draw {
     /// Per-instance vertices of skinned nodes; static nodes draw the shared mesh.
     skinned: Option<wgpu::Buffer>,
     reflection_vertices: Option<Vec<Vertex>>,
-    // Only allocated while model texel splatting is enabled and in range.
-    splats: Option<(wgpu::Buffer, u32)>,
-    splat_unsupported: bool,
     material: usize,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -218,7 +215,6 @@ pub(crate) struct ModelRenderer {
     reflection_key: Vec<(Arc<ModelAsset>, InstanceState, [[f32;4];2])>,
     reflection_settings: Option<crate::ModelPbrSettings>,
     pub(crate) pending: Vec<ModelInstance>,
-    splats_enabled: bool,
 }
 
 impl ModelRenderer {
@@ -407,7 +403,6 @@ impl ModelRenderer {
             reflection_key: Vec::new(),
             reflection_settings: None,
             pending: Vec::new(),
-            splats_enabled: false,
         }
     }
 
@@ -424,88 +419,6 @@ impl ModelRenderer {
     pub(crate) fn prepare_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
         let inputs = self.pending.clone();
         self.set_instances(device, queue, &inputs)
-    }
-
-    /// Capture nearby opaque model surfaces on a fixed world-voxel lattice. Off is a
-    /// constant-time branch; enabling never adds pipeline compilation or world passes.
-    pub(crate) fn prepare_texel_splats(&mut self, device: &wgpu::Device, camera: Vec3, draw_radius: f32, enabled: bool) {
-        use crate::model_splats::{self as splat, Capture};
-        if !enabled {
-            if self.splats_enabled {
-                for instance in &mut self.instances {
-                    for draw in &mut instance.draws {
-                        draw.splats = None;
-                        draw.splat_unsupported = false;
-                    }
-                }
-            }
-            self.splats_enabled = false;
-            return;
-        }
-        self.splats_enabled = true;
-        let mut budget = splat::SplatBudget::default();
-        let mut remaining = splat::MAX_SPLATS_PER_FRAME;
-        let distance = draw_radius.min(splat::MAX_DISTANCE);
-        let mut order: Vec<_> = (0..self.instances.len()).collect();
-        order.sort_by(|&a,&b| self.instances[a].center.distance_squared(camera)
-            .total_cmp(&self.instances[b].center.distance_squared(camera)));
-        for index in order {
-            let instance = &mut self.instances[index];
-            let eligible = !instance.shadow_only && instance.layer != crate::ModelLayer::Viewmodel
-                && instance.radius.is_finite() && instance.radius <= splat::MAX_DRAW_RADIUS
-                && crate::renderer::within_object_radius(instance.center - camera, instance.radius, distance);
-            for draw in &mut instance.draws {
-                if !eligible || draw.hidden || draw.build[0][3].abs() > 0.5 || remaining == 0 {
-                    draw.splats = None;
-                    continue;
-                }
-                // Hidden or not-yet-uploaded primitives do not own a live material.
-                let Some(material) = instance.materials[draw.material].as_ref() else {
-                    draw.splats = None;
-                    continue;
-                };
-                if material.uniform.flags[1] != 0.0 {
-                    draw.splats = None;
-                    continue;
-                }
-                if let Some((_, count)) = &draw.splats {
-                    let samples = *count as usize / 6;
-                    if samples <= remaining {
-                        remaining -= samples;
-                        continue;
-                    }
-                    draw.splats = None;
-                }
-                if draw.splat_unsupported { continue; }
-                let Some(world) = draw.uploaded_world else { continue; };
-                let node = &instance.asset.nodes[draw.node];
-                let primitive = &instance.asset.meshes[node.mesh.unwrap()][draw.primitive];
-                let vertices = draw.reflection_vertices.as_deref().unwrap_or(&primitive.vertices);
-                match splat::capture(vertices, &primitive.indices, world, material.uniform.uv[2], &mut budget,
-                    remaining.min(splat::MAX_SPLATS_PER_DRAW)) {
-                    Capture::Vertices(vertices) => {
-                        remaining -= vertices.len() / 6;
-                        let count = vertices.len() as u32;
-                        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("glTF world texel quads"),
-                            contents: bytemuck::cast_slice(&vertices),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                        crate::renderer::note_upload(std::mem::size_of_val(vertices.as_slice()));
-                        draw.splats = Some((buffer, count));
-                    }
-                    Capture::Unsupported => draw.splat_unsupported = true,
-                    Capture::Deferred => {}
-                }
-            }
-        }
-    }
-
-    pub(crate) fn texel_splat_count(&self) -> u32 {
-        if !self.splats_enabled { return 0; }
-        self.instances.iter().flat_map(|instance| instance.draws.iter())
-            .filter_map(|draw| draw.splats.as_ref().map(|(_, vertices)| *vertices / 6))
-            .sum()
     }
 
     pub fn set_settings(&mut self, queue: &wgpu::Queue, settings: crate::ModelPbrSettings) {
@@ -592,17 +505,11 @@ impl ModelRenderer {
                 if draw.hidden {
                     // Forces the uniform upload when the mesh comes back.
                     draw.uploaded_world = None;
-                    draw.splats = None;
-                    draw.splat_unsupported = false;
                     continue;
                 }
                 let node = &gpu.asset.nodes[draw.node];
                 let p = &gpu.asset.meshes[node.mesh.unwrap()][draw.primitive];
                 let world = instance.transform * pose[draw.node];
-                if draw.uploaded_world != Some(world) || node.skin.is_some() || draw.build != build {
-                    draw.splats = None;
-                    draw.splat_unsupported = false;
-                }
                 let mut local_min = draw.mesh.local_min;
                 let mut local_max = draw.mesh.local_max;
                 if let Some(skin) = node
@@ -761,8 +668,6 @@ impl ModelRenderer {
                         mesh: geometry[&(mesh, j)].clone(),
                         skinned,
                         reflection_vertices: None,
-                        splats: None,
-                        splat_unsupported: false,
                         material: p.material,
                         uniform,
                         group,
@@ -1179,21 +1084,6 @@ impl ModelRenderer {
             bound.pipeline = Some(kind);
             if let Some(reflection) = &self.reflection_scene {
                 pass.set_bind_group(3, &reflection.group, &[]);
-            }
-        }
-        if !wire && !m.blend {
-            if let Some((vertices, count)) = &d.splats {
-                if changed(&bound.material, m) {
-                    pass.set_bind_group(1, &m.group, &[]);
-                    bound.material = Some(m);
-                }
-                pass.set_bind_group(2, &d.group, &[]);
-                if changed(&bound.vertices, vertices) {
-                    pass.set_vertex_buffer(0, vertices.slice(..));
-                    bound.vertices = Some(vertices);
-                }
-                pass.draw(0..*count, 0..1);
-                return;
             }
         }
         Self::bind(pass, bound, d, m, wire);

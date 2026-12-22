@@ -47,7 +47,7 @@ fn gltf_pbr_gpu_regression() {
         helmet_visible: false, flashlight: false,
         sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(),
         sun_intensity: 3.0, exposure: 1.0,
-        sun_visibility: 0.0,
+        sun_visibility: 1.0,
         earth_dir: Vec3::Z,
         earth_radius: 0.01,
         earth_rotation: 0.0,
@@ -83,8 +83,10 @@ fn gltf_pbr_gpu_regression() {
     let asset = Arc::new(
         ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap(),
     );
-    let transform =
-        Mat4::from_translation(aim - Vec3::Y * 3.0) * Mat4::from_scale(Vec3::splat(6.0));
+    // Keep the red/blue texture boundary off the half-voxel lattice so its
+    // quantization is observable independently of subtle solid-color grain.
+    let transform = Mat4::from_translation(aim - Vec3::Y * 3.0 + Vec3::X * 0.21)
+        * Mat4::from_scale(Vec3::splat(6.0));
     let mut instance = ModelInstance {
         asset,
         transform,
@@ -109,12 +111,24 @@ fn gltf_pbr_gpu_regression() {
     assert!(difference(&start, &baseline) > 500, "model not visible");
     renderer.model_texel_splatting = true;
     let splatted = draw(&mut renderer, &mut world);
-    let quads = renderer.model_texel_splat_count();
-    assert!(quads > 0, "experimental model path must emit actual world texel quads");
+    if let Some(dir) = std::env::var_os("VI_TEXEL_CAPTURE_DIR") {
+        for (name, pixels) in [("original.png", &start), ("texels.png", &splatted)] {
+            image::save_buffer(std::path::Path::new(&dir).join(name), pixels, size, size, image::ColorType::Rgba8).unwrap();
+        }
+    }
+    assert!(difference(&splatted, &start) > 10, "surface sampling had no visible effect");
+    for ((original, styled), background) in start.chunks_exact(4)
+        .zip(splatted.chunks_exact(4)).zip(baseline.chunks_exact(4))
+    {
+        if original == background {
+            assert_eq!(styled, background, "surface texels expanded the silhouette");
+        } else if original[..3].iter().zip(background).any(|(&a, &b)| a.abs_diff(b) > 40) {
+            assert_ne!(styled, background, "background visible through a model");
+        }
+    }
     assert!(difference(&splatted, &baseline) > 500, "splat model is not visible");
     renderer.model_texel_splatting = false;
     assert_eq!(draw(&mut renderer, &mut world), start, "disabling splats restores the original PBR mesh");
-    assert_eq!(renderer.model_texel_splat_count(), 0, "disabled splats retain no active geometry");
     assert!(
         start
             .chunks_exact(4)

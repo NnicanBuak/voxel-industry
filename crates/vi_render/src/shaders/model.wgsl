@@ -43,6 +43,62 @@ struct ModelOut {
     return out;
 }
 fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_set == 1u); }
+
+const MODEL_TEXEL_FLAG: u32 = 0x40000000u;
+const MODEL_TEXEL_EDGE: f32 = 0.5; // world voxels
+
+fn model_texels_enabled() -> bool { return (frame.dims.y & MODEL_TEXEL_FLAG) != 0u; }
+
+struct ModelTexelSample {
+    screen_offset: vec2f,
+    tint: f32,
+};
+
+fn model_texel_plane(p: vec3f, axis: u32) -> vec2f {
+    return select(select(p.xy, p.xz, axis == 1u), p.yz, axis == 0u);
+}
+
+fn model_texel_sample(world: vec3f, dx: vec3f, dy: vec3f) -> ModelTexelSample {
+    let original = ModelTexelSample(vec2f(0.0), 1.0);
+    if (!model_texels_enabled()) { return original; }
+    let face = abs(cross(dx, dy));
+    // Break near ties consistently on diagonal faces despite interpolator rounding.
+    let dominant = max(face.x, max(face.y, face.z)) * 0.995;
+    let axis = select(select(2u, 1u, face.y >= dominant), 0u, face.x >= dominant);
+    let x = model_texel_plane(dx, axis);
+    let y = model_texel_plane(dy, axis);
+    let det = x.x * y.y - x.y * y.x;
+    if (!(abs(det) > 1e-14)) { return original; }
+
+    // Blend out subpixel cells before they turn into moving noise at a distance
+    // or at a grazing angle. The lattice itself stays fixed in world space.
+    let footprint = max(length(x), length(y));
+    let amount = 1.0 - smoothstep(MODEL_TEXEL_EDGE * 0.5, MODEL_TEXEL_EDGE, footprint);
+    if (amount <= 0.0) { return original; }
+    let p = model_texel_plane(world, axis);
+    let cell = floor(p / MODEL_TEXEL_EDGE);
+    let delta = (cell + 0.5) * MODEL_TEXEL_EDGE - p;
+    // Invert the projected surface derivatives to move only the material
+    // sample to the cell center. Coverage, depth and lighting use the mesh.
+    let offset = vec2f(delta.x * y.y - delta.y * y.x, x.x * delta.y - x.y * delta.x) / det;
+    let grain = hash3f(vec3i(vec2i(cell), i32(axis))).x;
+    return ModelTexelSample(offset * amount, 1.0 + (grain - 0.5) * 0.07 * amount);
+}
+
+fn sample_model_map(map: texture_2d<f32>, map_sampler: sampler, uv: vec2f, offset: vec2f) -> vec4f {
+    if (!model_texels_enabled()) { return textureSample(map, map_sampler, uv); }
+    // Differentiating snapped UVs would force a coarse mip at every cell edge.
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    // Keep the sample inside its original UV tile. Even a small overshoot
+    // would pull the opposite edge across a seam on repeating samplers.
+    let tile = floor(uv);
+    let inset = 0.5 / vec2f(textureDimensions(map, 0));
+    let snapped = uv + dx * offset.x + dy * offset.y;
+    let bounded = clamp(snapped, min(uv, tile + inset), max(uv, tile + 1.0 - inset));
+    return textureSampleGrad(map, map_sampler, bounded, dx, dy);
+}
+
 // The lit window resembles a pixelated cast-resin face, while the
 // refracted ray samples a shared 3D luminous core instead of a flat decal.
 fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: vec3f,
@@ -73,12 +129,28 @@ fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: v
 }
 
 @fragment fn fs_model(v: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let base_texel = textureSample(base_map, base_sampler, model_uv(v, material.uv.x));
-    let mr_texel = textureSample(mr_map, mr_sampler, model_uv(v, material.uv.y));
-    let normal_texel = textureSample(normal_map, normal_sampler, model_uv(v, material.uv.z));
-    let ao_texel = textureSample(ao_map, ao_sampler, model_uv(v, material.uv.w));
-    let emission_texel = textureSample(emission_map, emission_sampler, model_uv(v, u32(material.flags.x)));
-    var base = select(vec4f(1.0),base_texel, (material.switches.x & 1u) != 0u) * material.base * v.color;
+    let dp1 = dpdx(v.world);
+    let dp2 = dpdy(v.world);
+    let texel = model_texel_sample(v.world, dp1, dp2);
+    let offset = texel.screen_offset;
+    let base_uv = model_uv(v, material.uv.x);
+    let has_base_map = (material.switches.x & 1u) != 0u;
+    let base_texel = sample_model_map(base_map, base_sampler, base_uv, offset);
+    let mr_texel = sample_model_map(mr_map, mr_sampler, model_uv(v, material.uv.y), offset);
+    let normal_texel = sample_model_map(normal_map, normal_sampler, model_uv(v, material.uv.z), offset);
+    let ao_texel = sample_model_map(ao_map, ao_sampler, model_uv(v, material.uv.w), offset);
+    let emission_texel = sample_model_map(emission_map, emission_sampler, model_uv(v, u32(material.flags.x)), offset);
+    var vertex_rgb = v.color.rgb;
+    if (model_texels_enabled()) {
+        vertex_rgb = clamp(vertex_rgb + dpdx(v.color.rgb) * offset.x + dpdy(v.color.rgb) * offset.y,
+            vec3f(0.0), vec3f(1.0));
+    }
+    var base = select(vec4f(1.0), base_texel, has_base_map) * material.base * vec4f(vertex_rgb, v.color.a);
+    if (material.flags.y > 0.5 && has_base_map && model_texels_enabled()) {
+        // Cutouts and blended materials keep the same coverage as the mesh's
+        // ordinary PBR and shadow draws.
+        base.a = textureSample(base_map, base_sampler, base_uv).a * material.base.a * v.color.a;
+    }
     let mr = select(vec4f(1.0),mr_texel, (material.switches.x & 2u) != 0u);
     let nm = select(vec3f(0.0,0.0,1.0),normal_texel.xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
     let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
@@ -87,7 +159,6 @@ fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: v
     let side = select(-1.0, 1.0, is_front);
     // Evaluate derivatives unconditionally, before discard; orient a valid
     // triangle normal with respect to the visible side of the model.
-    let dp1 = dpdx(v.world); let dp2 = dpdy(v.world);
     let face = cross(dp1,dp2);
     let toward_camera = model_unit_or(frame.cam_pos.xyz - v.world, vec3f(0.0,1.0,0.0));
     let safe_face = model_unit_or(face, toward_camera);
@@ -106,6 +177,8 @@ fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: v
         emission = resin.rgb;
         base = vec4f(emission * 0.08, resin.a);
     }
+    base = vec4f(base.rgb * texel.tint, base.a);
+    emission *= texel.tint;
     // Derivative tangent frame also works for meshes exported without TANGENT attributes.
     let duv1 = dpdx(model_uv(v, material.uv.z)); let duv2 = dpdy(model_uv(v, material.uv.z));
     let det = duv1.x * duv2.y - duv1.y * duv2.x;
