@@ -2,13 +2,42 @@
 use std::collections::{BTreeMap, BTreeSet};
 use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
-use vi_core::{MaterialId, MaterialState, AIR};
+use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_world::VoxelWorld;
 
 /// The authored model's rest bounds, rounded out to the nearest millimetre.
 pub(crate) const BODY_HALF_EXTENTS_M: Vec3 = Vec3::new(0.455, 0.407, 0.413);
 /// Horizontal envelope at any heading.
 pub(crate) const BODY_RADIUS_M: f32 = 0.615;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DroneMotion {
+    #[default]
+    Idle,
+    Move,
+    Suction,
+    Drill,
+}
+
+const SUCTION_CLIP_S: f32 = 1.0;
+const RETURN_DISTANCE_M: f32 = 40.0;
+const DELIVERY_DISTANCE_M: f32 = 2.0;
+const FOLLOW_SPEED_M_S: f32 = 2.5;
+const RETURN_SPEED_M_S: f32 = 10.0;
+
+impl DroneMotion {
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 4] = [Self::Idle, Self::Move, Self::Suction, Self::Drill];
+
+    pub(crate) fn clip(self) -> &'static str {
+        match self {
+            Self::Idle => "Дрон_Idle",
+            Self::Move => "Дрон_Move",
+            Self::Suction => "Дрон_Sosat",
+            Self::Drill => "Дрон_Drill",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Drone {
@@ -21,19 +50,84 @@ pub struct Drone {
     scan_tick: u32,
     #[serde(default)]
     drill_work: f32,
+    #[serde(default)]
+    filters_initialized: bool,
+    #[serde(default)]
+    returning: bool,
+    #[serde(skip)]
+    motion: DroneMotion,
+    #[serde(skip)]
+    suction_visual_s: f32,
 }
 
 impl Drone {
-    pub fn capacity(storage_level: u8) -> u32 { 100 * (1u32 << storage_level.min(4)) }
+    pub(crate) fn animation(&self, time: f32) -> (DroneMotion, f32) {
+        if self.motion != DroneMotion::Drill && self.suction_visual_s > 0.0 {
+            (DroneMotion::Suction, SUCTION_CLIP_S - self.suction_visual_s)
+        } else {
+            (self.motion, time)
+        }
+    }
 
-    pub fn tick(&mut self, world: &mut VoxelWorld, eye: Vec3, look: Vec3, dt: f32, suction: u8, storage: u8, drill: u8) {
-        if self.position.is_none() { self.follow(world, eye, look, dt); }
-        let Some(position) = self.position else { return };
-        let full = self.inventory.values().map(|&n| n as u64).sum::<u64>() >= Self::capacity(storage) as u64;
-        if suction == 0 || self.allowed.is_empty() || full {
-            self.target = None;
-            self.follow(world, eye, look, dt);
+    pub fn capacity(storage_level: u8) -> u32 { 500 * (1u32 << storage_level.min(4)) }
+
+    pub(crate) fn initialize_filters(&mut self, materials: &MaterialRegistry) {
+        if self.filters_initialized {
             return;
+        }
+        if self.allowed.is_empty() {
+            self.allowed.extend(materials.iter().map(|m| m.id).filter(|&id| materials.is_granular(id)));
+        }
+        self.filters_initialized = true;
+    }
+
+    pub(crate) fn hash_state(&self, h: &mut vi_core::determinism::StateHasher) {
+        // Keep the historical representation for locked drones in replay fixtures.
+        let legacy = (&self.position, &self.inventory, &self.allowed, &self.target, self.scan_tick, self.drill_work);
+        h.write_bytes(&bincode::serialize(&legacy).unwrap_or_default());
+        if self.filters_initialized || self.returning {
+            h.write_bool(self.filters_initialized);
+            h.write_bool(self.returning);
+        }
+    }
+
+    pub(crate) fn finish_delivery(&mut self) {
+        self.returning = !self.inventory.is_empty();
+    }
+
+    /// Returns whether the drone reached its operator for delivery this tick.
+    pub fn tick(&mut self, world: &mut VoxelWorld, eye: Vec3, look: Vec3, dt: f32, suction: u8, storage: u8, drill: u8) -> bool {
+        self.motion = DroneMotion::Idle;
+        self.suction_visual_s = (self.suction_visual_s - dt).max(0.0);
+        if self.position.is_none() { self.follow(world, eye, look, dt); }
+        let Some(position) = self.position else { return false };
+        let scale = vi_core::units::VOXELS_PER_METRE;
+        let full = self.inventory.values().map(|&n| n as u64).sum::<u64>() >= Self::capacity(storage) as u64;
+        self.returning |= full || position.distance_squared(eye) >= (RETURN_DISTANCE_M * scale).powi(2);
+        if self.returning {
+            self.target = None;
+            self.drill_work = 0.0;
+            self.suction_visual_s = 0.0;
+            self.follow_at_speed(world, eye, look, dt, RETURN_SPEED_M_S);
+            let current = self.position.unwrap_or(position);
+            let delta = eye - current;
+            let range = delta.length();
+            if range <= DELIVERY_DISTANCE_M * scale
+                && (range <= f32::EPSILON || vi_world::raycast(world, current, delta / range, range).is_none())
+            {
+                return true;
+            }
+            if current == position {
+                let up = world.up_at(current);
+                self.move_towards(world, current + up * scale, dt, up, RETURN_SPEED_M_S);
+            }
+            return false;
+        }
+        if self.allowed.is_empty() {
+            self.target = None;
+            self.drill_work = 0.0;
+            self.follow(world, eye, look, dt);
+            return false;
         }
         let eligible = |world: &VoxelWorld, id: MaterialId| {
             let material = world.materials().get(id);
@@ -44,13 +138,13 @@ impl Drone {
         };
         if self.target.is_some_and(|cell| !eligible(world, world.get(cell))) { self.target = None; self.drill_work = 0.0; }
         self.scan_tick = self.scan_tick.wrapping_add(1);
-        if self.target.is_none() && self.scan_tick % 8 == 0 {
+        let scan_interval = 8 - u32::from(suction.min(4));
+        if self.target.is_none() && self.scan_tick % scan_interval == 0 {
             let up = world.up_at(eye);
             let right = look.cross(up).normalize_or(Vec3::X);
             let forward = up.cross(right).normalize_or(Vec3::Z);
             let offsets = [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)];
-            let (x, z) = offsets[((self.scan_tick / 8) as usize) % offsets.len()];
-            let scale = vi_core::units::VOXELS_PER_METRE;
+            let (x, z) = offsets[((self.scan_tick / scan_interval) as usize) % offsets.len()];
             let start = eye + (right * x + forward * z) * scale;
             if let Some(hit) = vi_world::raycast(world, start, -up, 3.5 * scale) {
                 if eligible(world, hit.material) { self.target = Some(hit.cell); }
@@ -63,8 +157,10 @@ impl Drone {
                 let material = world.get(cell);
                 if self.allowed.contains(&material) && world.materials().is_granular(material) && world.set(cell, AIR) {
                     *self.inventory.entry(material).or_default() += 1;
+                    self.suction_visual_s = SUCTION_CLIP_S;
                     self.target = None;
                 } else if drill > 0 {
+                    self.motion = DroneMotion::Drill;
                     let hardness = world.materials().get(material).hardness;
                     self.drill_work += dt * drill as f32;
                     if self.drill_work >= hardness {
@@ -72,12 +168,17 @@ impl Drone {
                         self.drill_work = 0.0;
                     }
                 }
-            } else { self.move_towards(world, destination, dt, up); }
+            } else { self.move_towards(world, destination, dt, up, FOLLOW_SPEED_M_S); }
         } else { self.follow(world, eye, look, dt); }
+        false
     }
 
     /// Follow at a bounded speed without passing through solid terrain.
     pub fn follow(&mut self, world: &VoxelWorld, eye: Vec3, look: Vec3, dt: f32) {
+        self.follow_at_speed(world, eye, look, dt, FOLLOW_SPEED_M_S);
+    }
+
+    fn follow_at_speed(&mut self, world: &VoxelWorld, eye: Vec3, look: Vec3, dt: f32, speed: f32) {
         let scale = vi_core::units::VOXELS_PER_METRE;
         let up = world.up_at(eye);
         let right = look.cross(up).normalize_or(Vec3::X);
@@ -90,15 +191,15 @@ impl Drone {
                     * scale).floor().as_ivec3()) == AIR)));
             if free { desired } else { eye }
         });
-        self.move_towards(world, desired, dt, up);
+        self.move_towards(world, desired, dt, up, speed);
     }
 
-    fn move_towards(&mut self, world: &VoxelWorld, desired: Vec3, dt: f32, up: Vec3) {
+    fn move_towards(&mut self, world: &VoxelWorld, desired: Vec3, dt: f32, up: Vec3, speed: f32) {
         let Some(position) = self.position else { return };
         let scale = vi_core::units::VOXELS_PER_METRE;
         let delta = desired - position;
         if delta.length_squared() < (0.1 * scale).powi(2) { return; }
-        let distance = delta.length().min(2.5 * scale * dt);
+        let distance = delta.length().min(speed * scale * dt);
         let direction = delta.normalize_or_zero();
         let right = up.cross(direction).normalize_or(up.any_orthonormal_vector());
         let side = right * (BODY_RADIUS_M * scale);
@@ -117,7 +218,10 @@ impl Drone {
                     && vi_world::raycast(world, start, direction, distance).is_none()
             })
         });
-        if clear { self.position = Some(position + direction * distance); }
+        if clear {
+            self.position = Some(position + direction * distance);
+            self.motion = DroneMotion::Move;
+        }
     }
 }
 
@@ -133,6 +237,7 @@ mod tests {
         let initial = drone.position.unwrap();
         drone.follow(&world, eye, Vec3::Z, 0.1);
         assert!(drone.position.unwrap().distance(eye) < initial.distance(eye));
+        assert_eq!(drone.animation(0.1), (DroneMotion::Move, 0.1));
         let rock = world.materials().require("breccia").unwrap();
         let start = drone.position.unwrap();
         let wall_x = start.x.floor() as i32 + 4;
@@ -159,6 +264,7 @@ mod tests {
         drone.tick(&mut world, eye, Vec3::Z, 1.0 / 30.0, 1, 0, 0);
         assert_eq!(world.get(cell), AIR);
         assert_eq!(drone.inventory[&material], 1);
+        assert_eq!(drone.animation(10.0), (DroneMotion::Suction, 0.0));
         world.set(cell, material);
         drone.inventory.insert(material, Drone::capacity(0));
         drone.target = Some(cell);
@@ -208,6 +314,7 @@ mod tests {
         drone.target = Some(cell);
         drone.tick(&mut world, eye, Vec3::Z, 10.0, 1, 0, 2);
         assert_eq!(world.get(cell), product);
+        assert_eq!(drone.animation(0.1), (DroneMotion::Drill, 0.1));
         drone.tick(&mut world, eye, Vec3::Z, 0.1, 1, 0, 2);
         assert_eq!(world.get(cell), AIR);
         assert_eq!(drone.inventory[&product], 1);

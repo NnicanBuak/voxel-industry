@@ -70,7 +70,7 @@ fn build_monorail_at(
     )).map_err(|error| anyhow::anyhow!("monorail source: {error:?}"))?;
     let sink = game.machines.place(&mut game.world, Placement::new(
         receiver, origin + forward * (receiver_spacing_m * vpm),
-        if receiver == MachineKind::Container { rotation * Quat::from_rotation_y(std::f32::consts::PI) } else { rotation },
+        rotation,
     )).map_err(|error| anyhow::anyhow!("monorail sink: {error:?}"))?;
     place_monorail(game, RailBuild::Section {
         from: RailEndpoint::Port { machine: source, kind: PortKind::Output },

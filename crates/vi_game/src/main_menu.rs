@@ -341,6 +341,7 @@ pub struct MainMenu {
     selected: Option<usize>,
     delete_target: Option<PathBuf>,
     seed: String,
+    radius_voxels: u32,
     join_code: Option<String>,
     nickname: String,
     lobby: Option<LobbyView>,
@@ -382,6 +383,7 @@ impl MainMenu {
             selected: None,
             delete_target: None,
             seed: config.seed.to_string(),
+            radius_voxels: 2048,
             join_code: None,
             nickname,
             lobby: None,
@@ -876,6 +878,7 @@ impl MainMenu {
                                 } else {
                                     if button(ui, "Новая игра") {
                                         self.screen = Screen::New;
+                                        self.radius_voxels = 2048;
                                         self.seed = crate::worldgen::random_seed().to_string();
                                     }
                                     if button(ui, "Загрузить игру") {
@@ -990,12 +993,20 @@ impl MainMenu {
                                     },
                                 );
                                 ui.add_space(12.0);
-                                let default_config = WorldConfig::default();
+                                ui.label("Радиус мира в вокселях");
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().slider_width = form_width - 80.0;
+                                    ui.add(egui::Slider::new(&mut self.radius_voxels, 2048..=16384)
+                                        .logarithmic(true));
+                                });
                                 ui.label(format!(
-                                    "Радиус мира: {} вокселя ({:.1} м). Остальные параметры фиксированы.",
-                                    default_config.radius_voxels,
-                                    default_config.radius_voxels as f32 * vi_core::units::WORLD_VOXEL_SIZE_M,
+                                    "Диаметр Луны ≈ {:.1} м",
+                                    2.0 * self.radius_voxels as f32 * vi_core::units::WORLD_VOXEL_SIZE_M,
                                 ));
+                                if self.radius_voxels > 5000 {
+                                    ui.colored_label(egui::Color32::LIGHT_YELLOW,
+                                        "Большой мир требует больше памяти и дольше создаётся.");
+                                }
                                 ui.add_space(16.0);
                                 let seed = self.seed.parse::<u32>().ok();
                                 let valid = seed.is_some();
@@ -1012,7 +1023,11 @@ impl MainMenu {
                                     if let Some(seed) = seed {
                                         action = Some(Action::Create {
                                             name: format!("Луна {seed}"),
-                                            config: crate::worldgen::config_for_seed(seed),
+                                            config: WorldConfig {
+                                                radius_voxels: self.radius_voxels,
+                                                heightmap_resolution: Some(crate::worldgen::heightmap_for_radius(self.radius_voxels)),
+                                                ..crate::worldgen::config_for_seed(seed)
+                                            },
                                         });
                                     }
                                 }
@@ -1430,6 +1445,41 @@ mod tests {
         let done = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(20, 20, true));
         assert!(!done.is_running());
         assert_eq!(done.progress(), Some((20, 20)));
+    }
+
+    #[test]
+    fn new_world_menu_creates_with_selected_radius() {
+        let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-radius"), WorldConfig::default());
+        assert_eq!(menu.radius_voxels, 2048);
+        menu.screen = Screen::New;
+        menu.seed = "123".into();
+        let ctx = egui::Context::default();
+        for (requested, expected) in [(1, 2048), (4096, 4096), (20000, 16384)] {
+            menu.radius_voxels = requested;
+            let mut action = None;
+            let mut draw = |events| ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 720.0))),
+                events,
+                ..Default::default()
+            }, |ui| action = menu.draw(ui));
+            draw(vec![]).textures_delta.clear();
+            let mut output = draw(vec![]);
+            output.textures_delta.clear();
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Создать и начать" =>
+                    Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).unwrap();
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]).textures_delta.clear();
+            }
+            let Some(Action::Create { config, .. }) = action else { panic!("missing create action") };
+            assert_eq!(config.seed, 123);
+            assert_eq!(config.radius_voxels, expected);
+            assert_eq!(config.heightmap_resolution, Some(crate::worldgen::heightmap_for_radius(expected)));
+        }
     }
 
     #[test]

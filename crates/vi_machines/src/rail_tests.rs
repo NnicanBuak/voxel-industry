@@ -29,10 +29,10 @@ fn line_with_length(length: f32) -> Line {
     let centre = ground_point(&world, IVec3::ZERO);
     level_ground(&mut world, centre, 30.0, centre.y);
     let origin = centre + Vec3::Y * vox(1.0);
-    let spacing_m = MachineKind::Container.size_m(0.0).z + 2.0 * crate::rail_geometry::PORT_REACH_M + length;
+    let spacing_m = 4.086 + length;
     let sink_origin = origin + Vec3::Z * vox(spacing_m);
     let a = machines.place(&mut world, Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
-    let b = machines.place(&mut world, Placement::new(MachineKind::Container, sink_origin, Quat::from_rotation_y(std::f32::consts::PI))).unwrap();
+    let b = machines.place(&mut world, Placement::new(MachineKind::Container, sink_origin, Quat::IDENTITY)).unwrap();
     let from = RailEndpoint::Port { machine: a, kind: PortKind::Output };
     let to = RailEndpoint::Port { machine: b, kind: PortKind::Input };
     let plan = machines.rail_plan(&world, RailBuild::Section { from, to, mode: RailMode::Straight }).expect("section plan");
@@ -66,6 +66,76 @@ impl Line {
         let carts = self.machines.rails().carts().iter().flat_map(|c| c.cargo.iter().map(|(&m, &n)| (m, n)));
         let stored = [self.a, self.b].into_iter().filter_map(|id| self.machines.inventory_at(self.cell(id))).flat_map(|i| i.input.into_iter());
         carts.chain(stored).map(|(m, n)| materials.get(m).density as f64 * n as f64).sum()
+    }
+}
+
+#[test]
+fn closed_ring_carts_keep_circulating_after_restore() {
+    use crate::rail::{RailSystem, CART_SPACING_M};
+    use crate::rail_geometry::{RailAnchor, CORNER_RADIUS_M};
+
+    for lane in [RailLane::Upper, RailLane::Lower] {
+        let mut world = small_world(128);
+        let mut machines = system(&world);
+        let centre = ground_point(&world, IVec3::ZERO);
+        level_ground(&mut world, centre, 30.0, centre.y);
+        let centre = centre + Vec3::Y * vox(2.0);
+        let radius = vox(CORNER_RADIUS_M);
+        let anchors = [(-Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X), (Vec3::X, -Vec3::Z), (-Vec3::Z, -Vec3::X)];
+        let ground = |index: usize, sign: f32| RailEndpoint::Ground {
+            anchor: RailAnchor {
+                position: centre + anchors[index].0 * radius,
+                outward: anchors[index].1 * sign,
+                up: Vec3::Y,
+            },
+        };
+        let mut first = 0;
+        let mut last = 0;
+        for index in 0..4 {
+            let from = if index == 0 { ground(0, 1.0) } else { RailEndpoint::Free { section: last, end: 1 } };
+            let to = if index == 3 { RailEndpoint::Free { section: first, end: 0 } } else { ground(index + 1, -1.0) };
+            let plan = machines.rail_plan(&world, RailBuild::Section { from, to, mode: RailMode::Corner }).unwrap();
+            machines.rail_commit(&world, plan).unwrap();
+            last = machines.rails().sections().last().unwrap().id;
+            if index == 0 { first = last; }
+        }
+
+        let route = machines.rails().route(first).unwrap();
+        assert_eq!(route.len(), 4);
+        assert_eq!(machines.rails().route(last).unwrap(), route);
+        let lengths = machines.rails().section_lengths(&route);
+        let total: f32 = lengths.iter().sum();
+        let cart = |section, distance_m| RailBuild::Cart { section, distance_m, lane };
+        let plan = machines.rail_plan(&world, cart(first, 0.0)).unwrap();
+        machines.rail_commit(&world, plan).unwrap();
+        assert!(matches!(machines.rail_plan(&world, cart(last, lengths[3])), Err(RailBuildError::TooClose)));
+        let plan = machines.rail_plan(&world, cart(route[2].0, 0.0)).unwrap();
+        machines.rail_commit(&world, plan).unwrap();
+        machines.restore_rails(machines.rails_save()).unwrap();
+
+        let positions = |machines: &MachineSystem| {
+            let carts = machines.rails().carts();
+            assert_eq!(carts.len(), 2);
+            assert!(carts.iter().all(|cart| cart.phase == RailCartPhase::Travelling
+                && cart.lane == lane && cart.cargo.is_empty() && machines.rail_cart_pose(cart).is_some()));
+            std::array::from_fn::<_, 2, _>(|i| RailSystem::route_position(&route, &lengths, &carts[i]).unwrap())
+        };
+        let mut previous = positions(&machines);
+        let mut travelled = [0.0; 2];
+        let direction = if lane == RailLane::Upper { 1.0 } else { -1.0 };
+        for _ in 0..600 {
+            machines.tick(&mut world);
+            let current = positions(&machines);
+            let gap = (current[0] - current[1]).abs();
+            assert!(gap.min(total - gap) >= CART_SPACING_M - 1e-4);
+            for i in 0..2 {
+                let advance = ((current[i] - previous[i]) * direction).rem_euclid(total);
+                assert!(advance > 0.0 && advance < total * 0.25);
+                travelled[i] += advance;
+            }
+            previous = current;
+        }
+        assert!(travelled.iter().all(|&distance| distance > 2.0 * total));
     }
 }
 

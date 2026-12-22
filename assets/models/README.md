@@ -71,19 +71,20 @@ CLI доступен в нативной версии. Общий renderer API �
 
 ## Monorail models
 
-The nine GLBs from `Рельсовая система.zip` retain their source scene transforms.
+The rail GLBs retain their source scene transforms. The renderer fits the small depot to the existing port envelope.
 
 | Archive entry | Repository file | Use |
 | --- | --- | --- |
-| `Рельс_Заполненный.glb` | `rail_straight.glb` | Rail spans |
-| `Рельс_90.glb` | `rail_corner.glb` | Quarter turns |
+| `Рельс_Заполненный.glb` | `rail_straight.glb` | Straight and curved rail spans |
+| `Рельс_90.glb` | `rail_corner.glb` | Reference quarter-turn asset |
 | `Рельс_Опора.glb` | `rail_support.glb` | Ground supports |
 | `Рельс_Разворот.glb` | `rail_turnaround.glb` | Depot turnarounds |
 | `Вагонетка.glb` | `Trolley.glb` | Carts |
 | `Заезд_Small.glb` | `Check_in_small.glb` | Machine-port depots |
+| `Warehouse.glb` | `warehouse.glb` | Container, 2 × 2 × 5 m. End-panel depth is painted into the base color. |
 | `Заезд_Big.glb` | `rail_depot_large.glb` | Available for a future large depot |
 | `Аванпост.glb` | `rail_outpost.glb` | Available for a future outpost |
-| `Рельс_Подопорник.glb` | `rail_under_brace.glb` | Available as a separate support accessory |
+| `Рельс_Подопорник.glb` | `rail_under_brace.glb` | Vertical extension between the support base and the terrain |
 
 ## Проверки
 

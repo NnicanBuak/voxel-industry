@@ -40,6 +40,7 @@ pub struct RailPort {
     pub kind: PortKind,
     pub anchor: RailAnchor,
     pub connected: bool,
+    pub depot: bool,
 }
 
 /// Why a cart in a depot is not moving; derived from state, never stored.
@@ -233,6 +234,19 @@ impl RailSystem {
         Some(lengths[..i].iter().sum::<f32>() + offset)
     }
 
+    pub(crate) fn move_cart(route: &[(u32, bool)], lengths: &[f32], cart: &mut RailCart, position: f32) {
+        let mut base = 0.0;
+        for (index, (&(id, reversed), &length)) in route.iter().zip(lengths).enumerate() {
+            if position <= base + length || index + 1 == route.len() {
+                cart.section = id;
+                let distance = (position - base).clamp(0.0, length);
+                cart.distance_m = if reversed { length - distance } else { distance };
+                return;
+            }
+            base += length;
+        }
+    }
+
     pub(crate) fn departure_blocked(&self, route: &[(u32, bool)], lengths: &[f32], cart_id: u32, target: RailLane) -> bool {
         let exit = if target == RailLane::Upper { 0.0 } else { lengths.iter().sum() };
         self.carts.iter().any(|other| {
@@ -348,19 +362,24 @@ impl RailSystem {
         self.sections.iter().filter(|s| component.contains(&s.id)).flat_map(|s| [s.from, s.to]).filter(|e| matches!(e, RailEndpoint::Port { .. })).collect()
     }
 
-    /// Complete non-branching route in output-to-input order.
+    /// Complete route in output-to-input order, or a ring starting at its lowest section ID.
     pub(crate) fn route(&self, section: u32) -> Option<Vec<(u32, bool)>> {
         let mut head = (section, 0u8);
         let mut seen = Vec::new();
         loop {
-            if seen.contains(&head.0) { return None; }
+            if seen.contains(&head.0) {
+                if head != (section, 0) { return None; }
+                head = (*seen.iter().min()?, 0);
+                break;
+            }
             seen.push(head.0);
             if self.neighbour(head.0, head.1).is_none() { break; }
             let (id, end) = self.neighbour(head.0, head.1)?;
             head = (id, 1 - end);
         }
         let terminal = self.end(head.0, head.1)?;
-        if !matches!(terminal, RailEndpoint::Port { .. }) { return None; }
+        let closed = self.neighbour(head.0, head.1).is_some();
+        if !closed && !matches!(terminal, RailEndpoint::Port { .. }) { return None; }
         let mut route = Vec::new();
         let mut current = head;
         loop {
@@ -368,6 +387,7 @@ impl RailSystem {
             route.push((current.0, current.1 == 1));
             let out = 1 - current.1;
             match self.neighbour(current.0, out) {
+                Some(next) if closed && next == head => return Some(route),
                 Some(next) => current = next,
                 None => {
                     let other = self.end(current.0, out)?;

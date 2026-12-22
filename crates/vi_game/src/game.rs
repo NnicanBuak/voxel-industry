@@ -278,7 +278,7 @@ mod input_tests {
     }
 
     #[test]
-    fn working_tools_use_the_world_pass_only_with_a_reachable_first_person_target() {
+    fn only_the_drill_leaves_the_hands_at_a_reachable_target() {
         use vi_render::ModelLayer;
 
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
@@ -297,8 +297,9 @@ mod input_tests {
 
             game.target = Some(target);
             let aimed = game.model_instances();
-            assert!(aimed.iter().all(|m| m.layer != ModelLayer::Viewmodel));
-            assert!(aimed.iter().filter(|m| m.layer == ModelLayer::World).count() > world_models);
+            let drill = tool == Tool::HandDrill;
+            assert_eq!(aimed.iter().any(|m| m.layer == ModelLayer::Viewmodel), !drill);
+            assert_eq!(aimed.iter().filter(|m| m.layer == ModelLayer::World).count() > world_models, drill);
 
             game.target = Some(RayHit { distance: 4.0 * VPM, point: eye + look * (4.0 * VPM), ..target });
             assert!(game.model_instances().iter().any(|m| m.layer == ModelLayer::Viewmodel));
@@ -306,13 +307,13 @@ mod input_tests {
 
         game.target = Some(target);
         game.tools.tool = Tool::Shovel;
-        let surface = game.working_surface().unwrap();
         let blade = game.shovel_blade_point().unwrap();
-        assert!(blade.abs_diff_eq(surface.origin + surface.up * (0.12 * VPM), 1e-4));
+        game.target = None;
+        assert!(game.shovel_blade_point().unwrap().abs_diff_eq(blade, 1e-4));
 
         game.player.grounded = false;
         game.player.velocity = -game.player.up(&game.world) * (5.0 * VPM);
-        game.update_body_rig(0.25);
+        game.update_body_rig(0.25, false);
         for third_person in [false, true] {
             game.third_person = third_person;
             let models = game.model_instances();
@@ -451,6 +452,7 @@ mod input_tests {
         assert!(game.machines.is_rocket_cell(hull));
         assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, material, 1), 0);
         let models = game.model_instances();
+        assert!(models.iter().all(|m| m.asset.animation_index("Транспортник_Idle").is_none()));
         let capsule = models.iter().find(|m| m.asset.animation_index("landing_open").is_some()).unwrap();
         let body = models.iter().find(|m| m.layer == vi_render::ModelLayer::Player).unwrap();
         let feet_on_floor = capsule.transform.transform_point3(Vec3::Y * crate::tutorial::CAPSULE_FLOOR_M);
@@ -467,6 +469,7 @@ mod input_tests {
         game.update_tutorial(1.0);
         assert_eq!(game.tutorial.step, Step::FindResource);
         let models = game.model_instances();
+        assert!(models.iter().all(|m| m.asset.animation_index("Транспортник_Idle").is_none()));
         let landed = models.iter().find(|m| std::sync::Arc::ptr_eq(&m.asset, &capsule.asset)).unwrap();
         assert!(landed.transform.transform_point3(Vec3::ZERO).abs_diff_eq(origin, 1e-3));
         game.target = Some(RayHit { cell: glam::IVec3::ZERO, normal: glam::IVec3::Y, distance: 1.0, point: Vec3::ZERO, material });
@@ -640,6 +643,28 @@ mod input_tests {
         let depot = game.rail_models.depot_instance(ports[0].anchor);
         assert!(models.iter().any(|model| std::sync::Arc::ptr_eq(&model.asset, &depot.asset) && model.transform == depot.transform));
         assert!(game.machines.visuals_with_models(0.0).is_empty());
+    }
+
+    #[test]
+    fn warehouse_uses_one_model_and_direct_ports() {
+        let mut game = flying_game();
+        let placement = vi_machines::Placement::new(vi_machines::MachineKind::Container, game.world.center(), glam::Quat::IDENTITY);
+        game.machines.place(&mut game.world, placement).unwrap();
+        let preview = game.machine_models.preview(placement).unwrap();
+        let models = game.authored_model_instances();
+        assert_eq!(models.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&models[0].asset, &preview.asset));
+        assert_eq!(models[0].transform, preview.transform);
+        assert!(game.machines.visuals_with_models(0.0).is_empty());
+        assert_eq!(game.machines.model_colliders().count(), 1);
+        let ports = game.machines.rail_ports();
+        assert_eq!(ports.len(), 2);
+        for port in ports {
+            assert!(!port.depot);
+            let local = preview.transform.inverse().transform_point3(port.anchor.position);
+            let panel_z = if port.kind == vi_machines::PortKind::Input { -2.007 } else { 2.079 };
+            assert!(local.x.abs() < 0.001 && (local.z - panel_z).abs() < 0.001);
+        }
     }
 
     #[test]
@@ -922,7 +947,6 @@ mod debug_teleport_geometry_tests {
 pub struct Game {
     pub build_menu_open: bool,
     operator: Option<rig_control::Operator>,
-    transporter: Option<(Vec3, glam::Quat)>,
     /// Independent playthrough identity and display name, unrelated to the generation seed.
     pub save_id: crate::save::SaveId,
     pub save_name: String,
@@ -1084,7 +1108,6 @@ impl Game {
             third_person: false,
             build_menu_open: false,
             operator: None,
-            transporter: None,
             orbit_camera: false,
             scene: crate::scene_ecs::Scene::new(player_model, spawn.frame.north),
             tool_palette,
@@ -1569,16 +1592,8 @@ impl Game {
                 self.append_held_tool(&mut boxes, Some(&body));
                 models.extend(self.box_models.instances(boxes));
             }
-        } else if let Some(surface) = self.working_surface() {
-            if tool == Tool::Pickaxe {
-                let mut boxes = Vec::new();
-                self.tool_palette.append_aimed_hammer(&mut boxes, surface, held);
-                models.extend(self.box_models.instances(boxes));
-            } else {
-                let model = self.scene.avatar().model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
-                models.extend(self.shovel_load_boxes(Some(&model), tool));
-                models.push(model);
-            }
+        } else if let Some(surface) = self.drill_surface() {
+            models.push(self.scene.avatar().model.aimed_drill(held, surface));
         } else {
             // In the hands the tool uses the foreground pass. The hidden body casts its shadow.
             if PlayerModel::has_hand_model(tool) {
@@ -1605,20 +1620,18 @@ impl Game {
         let up = self.world.up_at(position);
         let heading = self.player.heading;
         let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
-        self.machine_models.drone_instance(position, rotation)
+        let (motion, time) = self.tools.drone.animation(self.time);
+        self.machine_models.drone_instance(position, rotation, motion, time)
     }
 
-    fn working_surface(&self) -> Option<Basis> {
+    fn drill_surface(&self) -> Option<Basis> {
+        if self.tools.tool != Tool::HandDrill { return None; }
         let (eye, look) = self.aim_eye_look();
         let (origin, normal) = self.tools.working_surface(&self.world, self.target.as_ref(), eye, look)?;
         let up = normal.normalize_or(self.player.up(&self.world));
         let tangent = |v: Vec3| (v - up * v.dot(up)).try_normalize();
         let forward = tangent(look).or_else(|| tangent(self.player.heading)).unwrap_or_else(|| up.any_orthonormal_vector());
         Some(Basis { origin, right: forward.cross(up), up, forward })
-    }
-
-    fn shovel_work_phase(pose: &crate::body_rig::BodyPose) -> Option<f32> {
-        (pose.clip == crate::body_rig::Clip::ShovelDig).then(|| pose.time / crate::body_rig::DIG_CLIP_S)
     }
 
     fn tools_hidden_in_air(&self) -> bool {
@@ -1645,9 +1658,6 @@ impl Game {
             pose
         });
         models.extend(self.machine_models.instances(placements, self.time));
-        if let Some((origin, rotation)) = self.transporter {
-            models.push(self.machine_models.transporter(origin, rotation));
-        }
         if matches!(self.tools.tool, Tool::Build(_)) && self.remove_zone.is_none() {
             if let Some(plan) = self.build_plan() {
                 let invalid = plan.in_air || self.build_verdict(&plan.line) == BuildVerdict::Forbidden;
@@ -1671,7 +1681,7 @@ impl Game {
             self.rail_models.support_instances(vi_machines::rail_geometry::RailPose { position: support.anchor.position, rotation }, height)
         };
         models.extend(self.machines.rails().supports().iter().flat_map(&support_model));
-        for port in self.machines.rail_ports() { models.push(self.rail_models.depot_instance(port.anchor)); }
+        for port in self.machines.rail_ports().into_iter().filter(|p| p.depot) { models.push(self.rail_models.depot_instance(port.anchor)); }
         for cart in self.machines.rails().carts() {
             if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
             if let Some(pose) = self.machines.rail_cart_pose(cart) {
@@ -1875,7 +1885,8 @@ impl Game {
         self.update_space_death();
 
         self.refresh_target();
-        self.update_body_rig(dt);
+        let sprinting = movement.sprint && !movement.using_tool && (movement.forward != 0.0 || movement.right != 0.0);
+        self.update_body_rig(dt, sprinting);
         self.update_tutorial(dt);
         #[cfg(vi_eos)]
         if self.network.is_some() {
@@ -2648,7 +2659,7 @@ impl Game {
     /// A visual passenger exits through the open front door. Physics already has the player
     /// standing at the end of that path, outside the hull and clear of the returning ship.
     /// Advances the visual body (torso, head, clips) from the player's current state.
-    fn update_body_rig(&mut self, dt: f32) {
+    fn update_body_rig(&mut self, dt: f32, sprinting: bool) {
         let up = self.player.up(&self.world);
         let swing = self.tools.swing_phase(0.0);
         // Third person: the body looks at the point under the crosshair, not parallel to the view,
@@ -2676,6 +2687,7 @@ impl Game {
             up,
             velocity: self.player.velocity / VPM,
             grounded: self.player.grounded,
+            sprinting: sprinting && !self.player.noclip,
             ground_nearby,
             jump_count: self.player.jump_count,
             pitch,
@@ -2688,7 +2700,7 @@ impl Game {
             aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             crouch: self.player.is_crouching(),
-            pouring: self.tools.tool == Tool::Shovel && self.tools.blowing(),
+            thrust: self.tools.shovel_thrust(),
             carrying: self.tools.tool == Tool::Shovel && self.tools.shovel_loaded(),
             aim_look,
             dt,
@@ -2914,13 +2926,6 @@ impl Game {
     /// Centre of the animated shovel's blade, world voxels.
     fn shovel_blade_point(&self) -> Option<Vec3> {
         let pose = self.scene.avatar().rig.pose();
-        if self.camera_override.is_none() && !self.tools_hidden_in_air() && !self.player_body_visible(&self.player) {
-            if let Some(surface) = self.working_surface() {
-                let held = self.held_tool(self.tools.swing_phase(0.0));
-                let shovel = self.scene.avatar().model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
-                return Some(self.scene.avatar().model.shovel_blade_point(&shovel));
-            }
-        }
         let body = self.scene.avatar().model.body_instance(&self.player, &self.world, &pose, true);
         let shovel = self.scene.avatar().model.tool_instance(&body, &pose, Tool::Shovel, true)?;
         Some(self.scene.avatar().model.shovel_blade_point(&shovel))
@@ -3190,10 +3195,7 @@ impl Game {
             self.machines.place_crater_launch_site(&mut self.world, floor, rotation)
         };
         match result {
-            Ok(_) => {
-                self.park_transporter();
-                self.stand_at_rocket()
-            },
+            Ok(_) => self.stand_at_rocket(),
             Err(e) => {
                 log::warn!("no room for the launch site: {e:?}");
                 false

@@ -65,7 +65,7 @@ impl Game {
             let vertical = input.movement.jump as i8 - input.movement.crouch as i8;
             InventoryAction::ControlExcavator { id: op.id, turn, drive, vertical }
         } else {
-            InventoryAction::ControlRig { id: op.id, turn, drive, dig: input.primary }
+            InventoryAction::ControlRig { id: op.id, turn: 0, drive, dig: input.primary }
         })
     }
 
@@ -90,14 +90,5 @@ impl Game {
             }
         }
         Some(Camera { position, forward, up, fov_y: 70f32.to_radians() })
-    }
-
-    pub(crate) fn park_transporter(&mut self) {
-        self.transporter = self.machines.rocket_placement().and_then(|(origin, rotation)| {
-            let center = self.world.center();
-            let up = (origin + rotation * Vec3::X * (13.0 * VPM) - center).try_normalize()?;
-            let radius = top_solid_radius(&self.world, up);
-            (radius > 0.0).then(|| (center + up * radius, basis_rotation(up, rotation * -Vec3::Z)))
-        });
     }
 }

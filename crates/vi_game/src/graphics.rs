@@ -23,8 +23,7 @@ pub const DEFAULT_VOXEL_DISTANCE_CHUNKS: u32 = 176;
 /// Voxels per chunk edge for [`GraphicsSettings::voxel_distance_chunks`].
 const DISTANCE_CHUNK_VOXELS: f32 = 8.0;
 
-/// Absolute draw ranges in metres from the camera. `None` keeps the value that `voxel_detail`,
-/// `voxel_distance` (Voxel Distance in chunks) and `object_draw_radius_m` give, so old files behave as before.
+/// Absolute draw ranges in metres from the camera. `None` keeps the value Voxel Distance (in chunks) and `object_draw_radius_m` supply.
 /// An exact/near/far radius given here replaces Voxel Distance and the detail setting for the LOD ladder.
 ///
 /// The voxel LOD ladder has one scale: `exact_voxel_radius_m`, `near_lod_radius_m` and
@@ -82,11 +81,11 @@ pub struct GraphicsSettings {
     /// Smoothing of the lighting normal of voxel surfaces (voxels always have face normals); one
     /// choice instead of separate filter switches. Saved as `normals` by earlier versions.
     pub smoothness: SmoothnessQuality,
-    /// Largest voxel LOD cell on screen. Changes how sparse the far world is, never its geometry.
+    /// Relative LOD factor for the developer command line.
+    #[serde(skip)]
     pub voxel_detail: VoxelDetail,
-    /// Range of exact voxels at High detail, 8³ chunks; every coarser LOD level reaches twice as
-    /// far as the previous one. `voxel_detail` scales it (Low ¼, Medium ½, Ultra 2×). Independent
-    /// of resolution and FOV. The renderer still caps it by planet size.
+    /// Range of exact voxels in 8³ chunks. Each coarser level reaches twice as far as the previous one.
+    /// Independent of resolution and FOV. The renderer still caps it by planet size.
     /// Not a quality option: presets and auto calibration leave it alone.
     pub voxel_distance_chunks: u32,
     /// GPU memory for exact voxel detail, MiB; `None` lets the renderer take its default share.
@@ -855,23 +854,11 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
 
         render_resolution_row(ui, settings, env);
 
-        ui.label("Voxel detail");
-        egui::ComboBox::from_id_salt("voxel detail")
-            .selected_text(voxel_detail_name(settings.voxel_detail))
-            .show_ui(ui, |ui| {
-                for detail in VoxelDetail::ALL {
-                    ui.selectable_value(&mut settings.voxel_detail, detail, voxel_detail_name(detail));
-                }
-            })
-            .response
-            .on_hover_text("Largest voxel LOD cell allowed on screen. Lower levels make the distant world sparser; the terrain itself and its physics do not change, and no holes appear. Measured today: Low is not faster than High (up to 1.5x slower), Ultra costs about the same as High.");
-        ui.end_row();
-
         ui.label("Voxel distance");
         ui.add(egui::Slider::new(&mut settings.voxel_distance_chunks, VOXEL_DISTANCE_RANGE)
             .logarithmic(true)
             .suffix(" chunks"))
-            .on_hover_text("How far exact voxels reach, in 8³ chunks (at High detail; Low ¼, Medium ½, Ultra 2×). Every coarser LOD level reaches twice as far as the previous one. Lower is cheaper. The renderer also cuts exact detail beyond a fixed range for the planet size, so values above that range change nothing.");
+            .on_hover_text("How far exact voxels reach, in 8³ chunks. Every coarser LOD level reaches twice as far as the previous one. The renderer also cuts exact detail beyond a fixed range for the planet size, so values above that range change nothing.");
         ui.end_row();
 
         ui.label("VRAM Usage");
@@ -1190,17 +1177,6 @@ pub enum VoxelDetail {
 }
 
 impl VoxelDetail {
-    pub const ALL: [VoxelDetail; 4] = [VoxelDetail::Low, VoxelDetail::Medium, VoxelDetail::High, VoxelDetail::Ultra];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-            Self::Ultra => "Ultra",
-        }
-    }
-
     /// Largest LOD cell on screen, pixels.
     pub fn lod_pixels(self) -> f32 {
         match self {
@@ -1208,16 +1184,6 @@ impl VoxelDetail {
             Self::Medium => 2.0,
             Self::High => 1.0,
             Self::Ultra => 0.5,
-        }
-    }
-
-    /// The level closest to a cell size saved by the old pixel slider.
-    pub fn from_pixels(pixels: f32) -> Self {
-        match pixels {
-            p if !p.is_finite() || p <= 0.75 => Self::Ultra,
-            p if p <= 1.5 => Self::High,
-            p if p <= 3.0 => Self::Medium,
-            _ => Self::Low,
         }
     }
 }
@@ -1341,7 +1307,6 @@ impl ModelQuality {
 #[derive(Deserialize)]
 #[serde(default)]
 struct LegacyFields {
-    voxel_lod_pixels: f32,
     /// Former LOD distance multiplier, ×1 = [`DEFAULT_VOXEL_DISTANCE_CHUNKS`].
     voxel_distance: f32,
     normal_strength: f32,
@@ -1354,15 +1319,12 @@ struct LegacyFields {
 
 impl Default for LegacyFields {
     fn default() -> Self {
-        Self { voxel_lod_pixels: f32::NAN, voxel_distance: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent, object_shadow_resolution: 0 }
+        Self { voxel_distance: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent, object_shadow_resolution: 0 }
     }
 }
 
 impl LegacyFields {
     fn migrate(&self, settings: &mut GraphicsSettings) {
-        if self.voxel_lod_pixels.is_finite() {
-            settings.voxel_detail = VoxelDetail::from_pixels(self.voxel_lod_pixels);
-        }
         if self.voxel_distance.is_finite() {
             let chunks = (self.voxel_distance * DEFAULT_VOXEL_DISTANCE_CHUNKS as f32).round() as u32;
             settings.voxel_distance_chunks = chunks.clamp(*VOXEL_DISTANCE_RANGE.start(), *VOXEL_DISTANCE_RANGE.end());
@@ -1456,10 +1418,6 @@ fn legacy_quality() -> Quality {
 
 /// Default size when the voxel memory switches from Auto to a manual value, MiB.
 const DEFAULT_MANUAL_BUDGET_MIB: u32 = 1024;
-
-fn voxel_detail_name(detail: VoxelDetail) -> String {
-    format!("{} ({} px)", detail.label(), detail.lod_pixels())
-}
 
 fn quality_name(settings: &GraphicsSettings) -> String {
     match (settings.quality, settings.auto_preset) {
@@ -1926,7 +1884,7 @@ mod tests {
               voxel_lod_pixels: 3.0, normal_strength: 0.5, normal_filter_radius: 2, normal_interpolation: true)",
         ).unwrap();
         assert_eq!((old.vsync, old.render_height, old.fps_limit), (false, 720, 144));
-        assert_eq!((old.voxel_detail, old.smoothness), (VoxelDetail::Medium, SmoothnessQuality::High));
+        assert_eq!((old.voxel_lod_pixels(), old.smoothness), (1.0, SmoothnessQuality::High));
         assert_eq!((old.svo, old.progressive, old.ray_cost), (false, 2, false));
         let saved = old.clone();
         let text = ron::to_string(&saved).unwrap();
@@ -2011,11 +1969,9 @@ mod tests {
 
     #[test]
     fn voxel_detail_levels_map_to_lod_cell_sizes_and_budget_is_saved() {
-        let pixels: Vec<f32> = VoxelDetail::ALL.iter().map(|d| d.lod_pixels()).collect();
+        let pixels = [VoxelDetail::Low, VoxelDetail::Medium, VoxelDetail::High, VoxelDetail::Ultra]
+            .map(VoxelDetail::lod_pixels);
         assert_eq!(pixels, [4.0, 2.0, 1.0, 0.5]);
-        for detail in VoxelDetail::ALL {
-            assert_eq!(VoxelDetail::from_pixels(detail.lod_pixels()), detail);
-        }
         let mut settings = GraphicsSettings::default();
         assert_eq!((settings.voxel_lod_pixels(), settings.voxel_budget_bytes()), (1.0, None));
         settings.voxel_lod_pixels_override = Some(6.0);
@@ -2028,9 +1984,17 @@ mod tests {
         assert_eq!(migrated.voxel_distance_chunks, 2 * DEFAULT_VOXEL_DISTANCE_CHUNKS);
         let capped = GraphicsSettings::from_ron("(voxel_distance: 9.0)").unwrap();
         assert_eq!(capped.voxel_distance_chunks, *VOXEL_DISTANCE_RANGE.end());
+        let mut old = GraphicsSettings::from_ron("(voxel_detail: Low, voxel_distance_chunks: 40)").unwrap();
+        assert_eq!(old.voxel_lod_pixels(), 1.0);
+        old.choose_preset(Preset::Ultra);
+        assert_eq!(old.voxel_lod_pixels(), 1.0);
+        assert_eq!(old.voxel_distance_chunks, 40);
+        old.voxel_detail = VoxelDetail::Ultra;
+        old.choose_preset(Preset::Low);
+        assert_eq!(old.voxel_lod_pixels(), 0.5);
         let settings = GraphicsSettings { voxel_budget_mib: Some(512), voxel_detail: VoxelDetail::Ultra, ..Default::default() };
         let loaded = GraphicsSettings::from_ron(&ron::to_string(&settings).unwrap()).unwrap();
-        assert_eq!((loaded.voxel_budget_mib, loaded.voxel_detail), (Some(512), VoxelDetail::Ultra));
+        assert_eq!((loaded.voxel_budget_mib, loaded.voxel_detail), (Some(512), VoxelDetail::High));
         assert_eq!(loaded.voxel_budget_bytes(), Some(512 * 1024 * 1024));
         assert!(GraphicsSettings::from_ron("(voxel_budget_mib: Some(1))").is_err());
         // Detail and memory are not quality options: presets leave the manual budget alone.

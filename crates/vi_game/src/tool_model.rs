@@ -492,20 +492,6 @@ impl ToolPalette {
         self.append_posed(out, basis, held);
     }
 
-    /// First-person hammer, with its striking face following the swing around the target.
-    pub fn append_aimed_hammer(&self, out: &mut Vec<ObjectInstance>, surface: Basis, held: HeldTool) {
-        let motion = held.swing.map(|p| swing_pose(Tool::Pickaxe, p)).unwrap_or_default();
-        let impact = swing_pose(Tool::Pickaxe, 0.0);
-        let pitch = -std::f32::consts::FRAC_PI_2 + motion.pitch - impact.pitch;
-        let mut basis = surface.pitched(pitch);
-        let (depth, height) = hammer_head(held.level);
-        let face = Vec3::new(0.0, (4.0 + height) * 0.5, depth + 0.3) * (WORLD_PER_MODEL_VOXEL * HAMMER_MODEL_SCALE);
-        let lift = (motion.lift - impact.lift).max(0.0);
-        let point = surface.origin + surface.up * ((0.05 + lift) * vi_core::units::VOXELS_PER_METRE);
-        basis.origin += point - basis.point(face);
-        self.append_posed(out, basis, held);
-    }
-
     fn append_posed(&self, out: &mut Vec<ObjectInstance>, basis: Basis, held: HeldTool) {
         let spin = if held.working { held.time * BIT_RATE } else { 0.0 };
         let payload = held.payload.map_or(self.dark, |(material, _)| material);

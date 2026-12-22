@@ -1,5 +1,5 @@
 //! World generator panel (F2): edit the moon's settings, preview the surface and the geology,
-//! build a new moon from them. The new-game menu only picks a seed; the full settings live here.
+//! build a new moon from them. The new-game menu exposes the seed and radius.
 //!
 //! Defaults come from WorldConfig::default(); each world.sav stores its complete configuration.
 
@@ -254,7 +254,7 @@ pub fn heightmap_for_radius(radius_voxels: u32) -> u32 {
     (radius_voxels / 3).clamp(64, 1365)
 }
 
-/// Standard new-world settings with the only input the new-game menu offers.
+/// Standard new-world settings for a given seed.
 pub fn config_for_seed(seed: u32) -> WorldConfig {
     WorldConfig {
         seed,

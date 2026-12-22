@@ -857,7 +857,7 @@ pub struct MachineBudget {
 /// Whether a machine's hull is written into the world as voxels. Modelled bodies and the
 /// launch site (rocket and pad) keep ownership of their cells but collide through boxes.
 fn voxel_hull(kind: MachineKind) -> bool {
-    !(matches!(kind, MachineKind::Drill | MachineKind::Compressor) || kind.is_cargo_ship() || kind.is_rig())
+    !(matches!(kind, MachineKind::Drill | MachineKind::Compressor | MachineKind::Container) || kind.is_cargo_ship() || kind.is_rig())
 }
 
 /// Blocks in a placement's column.
@@ -1301,6 +1301,7 @@ impl MachineSystem {
         self.machines.iter().flat_map(|m| -> Vec<Obb> {
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             match m.placement.kind {
+                MachineKind::Container => vec![self.bounds(&m.placement)],
                 kind if kind.is_rig() => vec![self.bounds(&m.placement)],
                 MachineKind::Drill | MachineKind::Compressor => {
                     let size = if m.placement.kind == MachineKind::Compressor {
@@ -2406,14 +2407,18 @@ impl MachineSystem {
     fn rail_ports_for(&self, rails: &crate::rail::RailSystem) -> Vec<crate::rail::RailPort> {
         use crate::rail::{RailEndpoint, RailPort};
         use crate::rail_geometry::RailAnchor;
-        const CONTAINER_PORT_OFFSET_M: f32 = 0.8;
+        // Recessed end panels in warehouse.glb.
+        const WAREHOUSE_PORTS_M: [f32; 2] = [-2.007, 2.079];
         let mut out = Vec::new();
         for m in &self.machines {
             let legacy_output = RailEndpoint::Port { machine: m.id, kind: PortKind::Output };
             let kinds: &[PortKind] = match m.placement.kind {
-                MachineKind::Drill | MachineKind::Excavator | MachineKind::MiniExcavator | MachineKind::TunnelDrill
+                MachineKind::Drill | MachineKind::Excavator | MachineKind::MiniExcavator
                     | MachineKind::Crusher | MachineKind::Collector => &[PortKind::Output],
                 MachineKind::Container => &[PortKind::Input, PortKind::Output],
+                // Keep existing saved tracks loadable until the player dismantles them.
+                MachineKind::TunnelDrill if rails.connected_anchor(legacy_output).is_some()
+                    || rails.turnarounds().contains(&legacy_output) => &[PortKind::Output],
                 MachineKind::Compressor if rails.connected_anchor(legacy_output).is_some()
                     || rails.turnarounds().contains(&legacy_output) => &[PortKind::Input, PortKind::Output],
                 MachineKind::Compressor => &[PortKind::Input],
@@ -2422,22 +2427,23 @@ impl MachineSystem {
             let size = if m.placement.kind == MachineKind::Drill { drill_size(m.drill_scale) } else { m.placement.kind.size_m(m.placement.length_m) };
             for &kind in kinds {
                 let side = if kind == PortKind::Output { 1.0 } else { -1.0 };
-                let (x, face) = if m.placement.kind == MachineKind::Container {
-                    (side * CONTAINER_PORT_OFFSET_M, 1.0)
+                let warehouse = m.placement.kind == MachineKind::Container;
+                let z = if warehouse {
+                    WAREHOUSE_PORTS_M[usize::from(kind == PortKind::Output)]
                 } else {
-                    (0.0, side)
+                    side * (size.z * 0.5 + crate::rail_geometry::PORT_REACH_M)
                 };
                 let rotation = m.placement.rotation;
                 let anchor = RailAnchor {
-                    position: m.placement.origin + rotation * Vec3::new(x, crate::rail_geometry::PORT_AXIS_M, face * (size.z * 0.5 + crate::rail_geometry::PORT_REACH_M)) / self.rates.voxel_m,
-                    outward: rotation * Vec3::Z * face,
+                    position: m.placement.origin + rotation * Vec3::new(0.0, crate::rail_geometry::PORT_AXIS_M, z) / self.rates.voxel_m,
+                    outward: rotation * Vec3::Z * side,
                     up: rotation * Vec3::Y,
                 };
                 let endpoint = RailEndpoint::Port { machine: m.id, kind };
                 let saved_anchor = rails.connected_anchor(endpoint);
                 let connected = saved_anchor.is_some();
                 let anchor = saved_anchor.unwrap_or(anchor);
-                out.push(RailPort { machine: m.id, kind, anchor, connected });
+                out.push(RailPort { machine: m.id, kind, anchor, connected, depot: !warehouse && kind == kinds[0] });
             }
         }
         out
@@ -2527,9 +2533,6 @@ impl MachineSystem {
         match command {
             RailBuild::Section { from, to, mode } => {
                 if from == to || self.rails.connected(from) || self.rails.connected(to) { return Err(E::Occupied); }
-                if let (Some(a), Some(b)) = (self.rails.attached_section(from), self.rails.attached_section(to)) {
-                    if self.rails.component(a).contains(&b) { return Err(E::InvalidEndpoint); }
-                }
                 let mut ports = Vec::new();
                 for endpoint in [from, to] {
                     if matches!(endpoint, RailEndpoint::Port { .. }) { ports.push(endpoint); }
@@ -2577,8 +2580,24 @@ impl MachineSystem {
                     && !matches!(c.phase, crate::rail::RailCartPhase::Parked { .. }) && c.lane != lane) { return Err(E::Occupied); }
                 let reserved = self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section) &&
                     (c.lane == lane) != matches!(c.phase, crate::rail::RailCartPhase::Turnaround { .. })).count();
-                if reserved >= crate::rail::DEPOT_CAPACITY { return Err(E::DepotFull); }
-                if self.rails.carts.iter().any(|c| c.section == section && (c.distance_m - distance_m).abs() < crate::rail::CART_SPACING_M) { return Err(E::TooClose); }
+                if self.rails.terminals(&route).is_some() {
+                    if reserved >= crate::rail::DEPOT_CAPACITY { return Err(E::DepotFull); }
+                    if self.rails.carts.iter().any(|c| c.section == section && (c.distance_m - distance_m).abs() < crate::rail::CART_SPACING_M) { return Err(E::TooClose); }
+                } else {
+                    let lengths = self.rails.section_lengths(&route);
+                    let total: f32 = lengths.iter().sum();
+                    let candidate = crate::rail::RailCart {
+                        id: 0, section, distance_m, lane, cargo: BTreeMap::new(),
+                        phase: crate::rail::RailCartPhase::Travelling,
+                    };
+                    let position = crate::rail::RailSystem::route_position(&route, &lengths, &candidate).unwrap();
+                    for cart in &self.rails.carts {
+                        if let Some(other) = crate::rail::RailSystem::route_position(&route, &lengths, cart) {
+                            let gap = (position - other).abs();
+                            if gap.min(total - gap) <= crate::rail::CART_SPACING_M { return Err(E::TooClose); }
+                        }
+                    }
+                }
             }
         }
         Ok(plan)
@@ -2781,11 +2800,26 @@ impl MachineSystem {
         for i in 0..rails.carts.len() {
             let mut cart = rails.carts[i].clone();
             let Some(route) = rails.route(cart.section) else { continue };
-            let Some((source, destination)) = rails.terminals(&route) else { continue };
             if !route.iter().any(|(id, _)| *id == cart.section) { continue; }
             let lengths = rails.section_lengths(&route);
             let total: f32 = lengths.iter().sum();
             let global = |c: &crate::rail::RailCart| crate::rail::RailSystem::route_position(&route, &lengths, c);
+            let Some((source, destination)) = rails.terminals(&route) else {
+                let current = global(&cart).unwrap();
+                let direction = if cart.lane == RailLane::Upper { 1.0 } else { -1.0 };
+                let mut advance = speed;
+                for other in &rails.carts {
+                    if other.id == cart.id { continue; }
+                    if let Some(position) = global(other) {
+                        let gap = ((position - current) * direction).rem_euclid(total);
+                        advance = advance.min((gap - crate::rail::CART_SPACING_M).max(0.0));
+                    }
+                }
+                let next = (current + direction * advance).rem_euclid(total);
+                crate::rail::RailSystem::move_cart(&route, &lengths, &mut cart, next);
+                rails.carts[i] = cart;
+                continue;
+            };
             // Older saves can contain carts travelling in opposite directions on
             // what is now one physical track. Retire the higher-id direction to
             // its destination depot before advancing either cart.
@@ -2810,16 +2844,7 @@ impl MachineSystem {
                             if !forward && pos <= current { next = next.max((pos + crate::rail::CART_SPACING_M).min(current)); }
                         }
                     }
-                    let mut base = 0.0;
-                    for (j, &(id, reversed)) in route.iter().enumerate() {
-                        if next <= base + lengths[j] || j + 1 == route.len() {
-                            cart.section = id;
-                            let d = (next - base).clamp(0.0, lengths[j]);
-                            cart.distance_m = if reversed { lengths[j] - d } else { d };
-                            break;
-                        }
-                        base += lengths[j];
-                    }
+                    crate::rail::RailSystem::move_cart(&route, &lengths, &mut cart, next);
                     if (forward && next >= total) || (!forward && next <= 0.0) { cart.phase = Phase::Waiting; }
                 }
                 Phase::Waiting | Phase::Entering { .. } | Phase::Turnaround { .. } => {
@@ -2892,7 +2917,7 @@ impl MachineSystem {
     fn visuals_impl(&self, alpha: f32, imported_models: bool) -> Vec<Visual> {
         let mut out: Vec<Visual> = Vec::new();
         for m in &self.machines {
-            if !imported_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor | MachineKind::Platform) {
+            if !imported_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor | MachineKind::Container | MachineKind::Platform) {
                 out.extend(m.visuals.iter().copied());
             }
             let x = Xform::new(&m.placement, self.rates.voxel_m);
@@ -3147,13 +3172,17 @@ impl MachineSystem {
     pub fn rocket_receiver_at(&self, cell: IVec3, from: Vec3) -> Option<Vec3> {
         let id = self.occupied.get(&cell)?;
         let machine = self.machines.iter().find(|m| m.id == *id && m.placement.kind.is_cargo_ship())?;
-        Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from))
+        Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from,
+            machine.placement.kind == MachineKind::CargoCapsule))
     }
 
     /// Positions of the collection mouths, in world voxel coordinates.
     pub fn rocket_receivers(&self) -> Vec<Vec3> {
         let Some(machine) = self.cargo_ship() else { return Vec::new() };
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
+        if machine.placement.kind == MachineKind::CargoCapsule {
+            return rocket::CAPSULE_MOUTHS.into_iter().map(|center| x.to_world(center)).collect();
+        }
         rocket::PAD_INTAKES.iter().map(|(center, _)| x.to_world(*center)).collect()
     }
 
@@ -3161,6 +3190,16 @@ impl MachineSystem {
     pub fn rocket_receiver_zones(&self) -> Vec<[Vec3; 8]> {
         let Some(machine) = self.cargo_ship() else { return Vec::new() };
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
+        if machine.placement.kind == MachineKind::CargoCapsule {
+            const SIDES: usize = 16;
+            return (0..SIDES).map(|side| std::array::from_fn(|i| {
+                let angle = std::f32::consts::TAU * (side + (i % 2)) as f32 / SIDES as f32;
+                let (sin, cos) = angle.sin_cos();
+                let radius = rocket::CAPSULE_RADIUS_M;
+                let height = if i % 4 < 2 { rocket::CAPSULE_FLOOR_M } else { rocket::CAPSULE_TOP_M };
+                x.to_world(Vec3::new(radius * cos, height, radius * sin))
+            })).collect();
+        }
         rocket::PAD_INTAKES.iter().map(|&(center, outward)| {
             let across = Vec3::Y.cross(outward);
             std::array::from_fn(|i| {
@@ -3502,55 +3541,77 @@ impl MachineSystem {
                 (State::Rocket(rocket), Function::Rocket) => {
                     if rocket.phase == RocketPhase::Loading {
                         let x = Xform::new(&machine.placement, rates.voxel_m);
+                        let capsule = machine.placement.kind == MachineKind::CargoCapsule;
+                        let pad_half = platform_edge_m(PAD_PLATFORM_M) * 0.5;
+                        let voxel_m3 = (rates.voxel_m as f64).powi(3);
                         let materials = world.materials().clone();
                         let caught = world.catch_grains_matching(256, |position, material| {
                             let p = x.to_local(position);
-                            let in_intake = rocket::PAD_INTAKES.iter().any(|&(center, outward)| {
-                                let delta = p - center;
-                                let depth = delta.dot(outward);
-                                let across = delta.dot(Vec3::Y.cross(outward)).abs();
-                                (rocket::INTAKE_NEAR..=rocket::INTAKE_FAR).contains(&depth) && across <= rocket::intake_half_width(depth)
-                                    && delta.y.abs() <= rocket::intake_half_width(depth)
-                            });
-                            if !in_intake { return false; }
-                            material != AIR && !materials.is_machine(material)
+                            if material == AIR || materials.is_machine(material) { return false; }
+                            if capsule {
+                                rocket::capsule_contains(p, pad_half)
+                            } else {
+                                rocket::PAD_INTAKES.iter().any(|&(center, outward)| {
+                                    let delta = p - center;
+                                    let depth = delta.dot(outward);
+                                    let across = delta.dot(Vec3::Y.cross(outward)).abs();
+                                    (rocket::INTAKE_NEAR..=rocket::INTAKE_FAR).contains(&depth)
+                                        && across <= rocket::intake_half_width(depth)
+                                        && delta.y.abs() <= rocket::intake_half_width(depth)
+                                })
+                            }
                         });
                         for (position, material) in caught {
-                            let mouth = rocket::receiver_near(x, position);
-                            rocket.load_from_hand(world.materials(), (rates.voxel_m as f64).powi(3), material, 1);
+                            let mouth = rocket::receiver_near(x, position, capsule);
+                            rocket.load_from_hand(world.materials(), voxel_m3, material, 1);
                             world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), material, receiver_flight_ticks(position));
                         }
                         // Sample the exposed surface in the intake volumes in bounded rotating
-                        // batches. This removes only granular cells, waking their neighbours;
-                        // Any loose resource entering the intake can be sold.
+                        // batches. Only exposed granular cells can be sold.
                         let depth_count = (rocket::INTAKE_FAR / rates.voxel_m).ceil() as usize;
                         let max_half = rocket::intake_half_width(rocket::INTAKE_FAR);
                         let width_count = (2.0 * max_half / rates.voxel_m).ceil() as usize;
                         let per_side = depth_count * width_count;
-                        let columns = per_side * rocket::PAD_INTAKES.len();
+                        // The capsule can rotate relative to the voxel grid. A half-voxel pitch
+                        // avoids gaps where a full-voxel grid can miss an entire loose cell.
+                        let capsule_pitch = rates.voxel_m * 0.5;
+                        let capsule_width = (2.0 * rocket::CAPSULE_RADIUS_M / capsule_pitch).ceil() as usize;
+                        let columns = if capsule { capsule_width * capsule_width } else { per_side * rocket::PAD_INTAKES.len() };
                         let first = (tick as usize).wrapping_mul(512) % columns;
                         let mut taken = 0;
                         for offset in 0..512.min(columns) {
                             if taken >= 64 { break; }
                             let i = (first + offset) % columns;
-                            let (center, outward) = rocket::PAD_INTAKES[i / per_side];
-                            let local = i % per_side;
-                            let depth = (local / width_count) as f32 * rates.voxel_m + rates.voxel_m * 0.5;
-                            let across = (local % width_count) as f32 * rates.voxel_m + rates.voxel_m * 0.5 - max_half;
-                            let half = rocket::intake_half_width(depth);
-                            if across.abs() > half { continue; }
-                            let top = center + outward * depth + Vec3::Y.cross(outward) * across + Vec3::Y * (half + rates.voxel_m);
+                            let (top, bottom, center_y, half) = if capsule {
+                                let sample = |index| (index as f32 + 0.5) * capsule_pitch - rocket::CAPSULE_RADIUS_M;
+                                let top = Vec3::new(sample(i % capsule_width), rocket::CAPSULE_TOP_M, sample(i / capsule_width));
+                                if !rocket::capsule_contains(top, pad_half) { continue; }
+                                let bottom = if top.x.abs().max(top.z.abs()) <= pad_half { 0.0 } else { rocket::CAPSULE_FLOOR_M };
+                                (top + Vec3::Y * rates.voxel_m, bottom, 0.0, 0.0)
+                            } else {
+                                let (center, outward) = rocket::PAD_INTAKES[i / per_side];
+                                let local = i % per_side;
+                                let depth = (local / width_count) as f32 * rates.voxel_m + rates.voxel_m * 0.5;
+                                let across = (local % width_count) as f32 * rates.voxel_m + rates.voxel_m * 0.5 - max_half;
+                                let half = rocket::intake_half_width(depth);
+                                if across.abs() > half { continue; }
+                                let top = center + outward * depth + Vec3::Y.cross(outward) * across + Vec3::Y * (half + rates.voxel_m);
+                                (top, center.y - half - rates.voxel_m, center.y, half)
+                            };
                             let Some(hit) = vi_world::raycast(world, x.to_world(top), x.rotation * Vec3::NEG_Y,
-                                2.0 * (half + rates.voxel_m) * x.scale) else { continue };
+                                (top.y - bottom) * x.scale) else { continue };
                             let position = hit.cell.as_vec3() + Vec3::splat(0.5);
                             let local = x.to_local(position);
-                            // The deck starts at local y=0; terrain beneath it is not cargo.
-                            if local.y < 0.0 { continue; }
-                            let local_position = local - center;
-                            if local_position.y.abs() > half || !world.materials().is_granular(hit.material) { continue; }
+                            let in_intake = if capsule { rocket::capsule_contains(local, pad_half) } else {
+                                local.y >= 0.0 && (local.y - center_y).abs() <= half
+                            };
+                            if !in_intake || !world.materials().is_granular(hit.material) { continue; }
+                            // The capsule reaches the ground around its pad. Trade loose cargo
+                            // deposited there without consuming the moon's native surface.
+                            if capsule && world.generator().voxel(hit.cell) == hit.material { continue; }
                             if world.set(hit.cell, AIR) {
-                                rocket.load_from_hand(world.materials(), (rates.voxel_m as f64).powi(3), hit.material, 1);
-                                let mouth = rocket::receiver_near(x, position);
+                                rocket.load_from_hand(world.materials(), voxel_m3, hit.material, 1);
+                                let mouth = rocket::receiver_near(x, position, capsule);
                                 world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), hit.material, receiver_flight_ticks(position));
                                 taken += 1;
                             }
@@ -3792,6 +3853,7 @@ mod drill_save_size_tests {
         let old_cell = origin.as_ivec3() + IVec3::Y * 40;
         old_layout.hull.push(old_cell);
         machines.install_layout(&mut world, placement, false, old_layout, None);
+        assert!(machines.rail_ports().is_empty());
         assert!(machines.occupied.contains_key(&old_cell));
 
         machines.restore_authored_hulls(&mut world);
@@ -3814,11 +3876,7 @@ mod drill_save_size_tests {
         let origin = world.center() + Vec3::Y * (world.generator().radius() + 30.0);
         let mut ids = Vec::new();
         for (kind, z) in [(MachineKind::Drill, -80.0 * RAIL_SCALE), (MachineKind::Compressor, 0.0), (MachineKind::Container, 80.0 * RAIL_SCALE)] {
-            let rotation = if kind == MachineKind::Container {
-                Quat::from_rotation_y(std::f32::consts::PI)
-            } else {
-                Quat::IDENTITY
-            };
+            let rotation = Quat::IDENTITY;
             let placement = Placement::new(kind, origin + Vec3::Z * z, rotation);
             let layout = machines.layout(&placement);
             ids.push(machines.install_layout(&mut world, placement, false, layout, None));
@@ -3829,9 +3887,11 @@ mod drill_save_size_tests {
         assert!(machines.rail_endpoint_anchor(compressor_outlet).is_none());
         let sink_ports: Vec<_> = machines.rail_ports().into_iter().filter(|port| port.machine == ids[2]).collect();
         assert_eq!(sink_ports.len(), 2);
-        assert!(sink_ports.iter().all(|port| port.anchor.outward.abs_diff_eq(-Vec3::Z, 1e-5)));
-        let gap = sink_ports[0].anchor.position - sink_ports[1].anchor.position;
-        assert!(gap.z.abs() < 1e-3 && gap.x.abs() > 1.0);
+        assert_eq!(sink_ports[0].anchor.outward, -Vec3::Z);
+        assert_eq!(sink_ports[1].anchor.outward, Vec3::Z);
+        assert!(sink_ports.iter().all(|port| !port.depot));
+        let gap = sink_ports[1].anchor.position - sink_ports[0].anchor.position;
+        assert!(gap.abs_diff_eq(Vec3::Z * (4.086 / machines.rates.voxel_m), 1e-3));
 
         // An existing outlet remains usable when loading a layout from before single-sided compressors.
         machines.rails.turnarounds.push(compressor_outlet);
@@ -3982,6 +4042,41 @@ mod drill_save_size_tests {
             machines.tick(&mut world);
             assert_eq!(world.grain_count(), 0);
         }
+    }
+
+    #[test]
+    fn capsule_collects_moving_and_grounded_cargo_around_its_full_perimeter() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        // Keep the pickup test clear of material displaced while placing the foundation.
+        let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 32.0);
+        let rotation = Quat::from_rotation_y(0.7);
+        machines.install_launch_site(&mut world, origin, rotation, MachineKind::CargoCapsule).unwrap();
+        machines.finish_capsule_descent();
+        let x = Xform::new(&Placement::new(MachineKind::CargoCapsule, origin, rotation), machines.rates.voxel_m);
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let mut piles = Vec::new();
+        let mut balls = Vec::new();
+        for i in 0..8 {
+            let angle = std::f32::consts::TAU * i as f32 / 8.0;
+            let outward = Vec3::new(angle.cos(), 0.0, angle.sin());
+            balls.push((x.to_world(outward * 3.9 + Vec3::Y * 1.2), Vec3::ZERO, sand, 8));
+            let cell = x.to_world(outward * 4.1 - Vec3::Y * 0.3).floor().as_ivec3();
+            world.set(cell - IVec3::Y, world.materials().require("anorthosite").unwrap());
+            world.set(cell, sand);
+            piles.push(cell);
+        }
+        let outside = x.to_world(Vec3::new(5.0, 1.2, 0.0));
+        balls.push((outside, Vec3::ZERO, sand, 8));
+        world.import_sand_balls(&balls);
+        machines.tick(&mut world);
+        assert_eq!(world.grain_count(), 8, "only the ball outside the intake radius should remain");
+        for _ in 0..65 { machines.tick(&mut world); }
+        for cell in piles {
+            assert_eq!(world.get(cell), AIR, "grounded cargo was not collected at {cell}; earned {}", machines.credits);
+        }
+        assert_eq!(machines.credits, 100.0 + 72.0 * world.materials().get(sand).price as f64,
+            "only deposited and airborne cargo should be sold");
     }
 
     #[test]

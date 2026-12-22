@@ -22,6 +22,8 @@ const WALK_REFERENCE_M_S: f32 = 2.2;
 const WALK_MAX_M_S: f32 = 2.8;
 /// Prevent slope contact corrections from restarting a run at the walk/run boundary.
 const RUN_EXIT_M_S: f32 = 2.55;
+/// Brief losses of tangential speed on step edges can pause a sprint without ending the stride.
+const SPRINT_STALL_S: f32 = 0.1;
 /// Length of the dig clip, seconds: a swing phase 0..1 maps onto it.
 pub(crate) const DIG_CLIP_S: f32 = 0.467;
 /// Length of a throw, seconds, and the share of it at which the object leaves the hand (the arm
@@ -137,6 +139,7 @@ pub struct RigInput {
     /// World-space velocity, m/s.
     pub velocity: Vec3,
     pub grounded: bool,
+    pub sprinting: bool,
     /// A short downward capsule probe sees support, even though the latest physics
     /// substep did not classify its contact as ground. Cosmetic only.
     pub ground_nearby: bool,
@@ -165,8 +168,8 @@ pub struct RigInput {
     /// World direction from the aimed arm's shoulder to the point under the crosshair; zero when
     /// unknown (the arm then follows the view direction).
     pub aim_look: Vec3,
-    /// The shovel is pouring its load out (RMB held): the dig clip plays backwards.
-    pub pouring: bool,
+    /// Extension of the low forward throw, from rest to release.
+    pub thrust: f32,
     /// The shovel blade carries a load: the arms hold the dig clip's grip (arms only).
     pub carrying: bool,
     pub dt: f32,
@@ -218,6 +221,7 @@ pub struct BodyPose {
     /// Share 0..1 of the dig clip's last frame held by the arms only (loaded shovel); body and
     /// legs keep their own clips, so nothing squats.
     pub grip: f32,
+    pub thrust: f32,
     /// Yaw of the shoulders, neck and head chain to the character's left of the pelvis while
     /// digging, radians within `DIG_TWIST_MAX`; the head turn is what remains of the view.
     pub twist: f32,
@@ -287,11 +291,11 @@ pub struct BodyRig {
     idle_arms: f32,
     /// Smoothed share 0..1 of the arms' dig-clip grip while the blade is loaded.
     grip: f32,
+    thrust: f32,
     twist: f32,
     throw: Option<f32>,
-    /// Phase 0..1 of the dig clip being played and its direction (+1 forward, -1 backwards).
-    /// It outlives the swing so a cut-off dig finishes instead of freezing.
-    dig: Option<(f32, f32)>,
+    /// A cut-off scoop finishes its forward motion.
+    dig: Option<f32>,
     /// Seconds since the last ground contact, the fastest fall since, landing time left.
     air_time: f32,
     peak_fall: f32,
@@ -301,6 +305,7 @@ pub struct BodyRig {
     jump_count: u64,
     intentional_air: bool,
     running: bool,
+    sprint_stall: f32,
     /// Direction of the dash while one is under way, kept for the sector hysteresis.
     fly_dir: Option<FlyDir>,
     /// Previous tick was the orbit view; `head_ease_left` keeps the head smoothed after a change.
@@ -384,14 +389,14 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, phase: AirPhase::Ground, jump_count: 0, intentional_air: false, running: false, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, thrust: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, phase: AirPhase::Ground, jump_count: 0, intentional_air: false, running: false, sprint_stall: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, ground_nearby: true, jump_count: 0, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, sprinting: false, ground_nearby: true, jump_count: 0, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, thrust: 0.0, carrying: false, aim_look: Vec3::ZERO, dt: 0.0,
         });
         rig.pose()
     }
@@ -444,7 +449,7 @@ impl BodyRig {
             self.grip = 0.0;
             hands_free = RigInput {
                 tool: Tool::Empty, swing: None, working: false, throw: None,
-                aiming: false, crouch: false, pouring: false, ..*i
+                aiming: false, crouch: false, thrust: 0.0, ..*i
             };
             &hands_free
         } else {
@@ -455,8 +460,12 @@ impl BodyRig {
         let ground = i.velocity - i.up * i.velocity.dot(i.up);
         let speed = ground.length();
         let moving = speed > MOVING_M_S;
+        let sprinting = !airborne && !i.crouch && i.sprinting;
+        self.sprint_stall = if sprinting && !moving && self.running { self.sprint_stall + i.dt } else { 0.0 };
+        let holding_stride = sprinting && !moving && self.running && self.sprint_stall < SPRINT_STALL_S;
         if !airborne {
-            self.running = moving && speed >= if self.running { RUN_EXIT_M_S } else { WALK_MAX_M_S };
+            let threshold = if self.running { RUN_EXIT_M_S } else { WALK_MAX_M_S };
+            self.running = holding_stride || (moving && (sprinting || speed >= threshold));
         } else {
             self.running = false;
         }
@@ -465,22 +474,12 @@ impl BodyRig {
         // Using a tool turns the torso to the view like walking forward, standing or not.
         // Digging turns the upper body only (see `twist`); the pelvis keeps its facing until the
         // twist would pass its limit.
-        // Dig phase: forward with the swing; run out to its end when the swing is cut off; backwards
-        // while pouring (the scoop in reverse). It is dropped with the tool.
-        if i.tool != Tool::Shovel {
-            self.dig = None;
-        } else if let Some(phase) = i.swing {
-            self.dig = Some((phase, 1.0));
-        } else if i.pouring {
-            let phase = match self.dig {
-                Some((p, d)) if d < 0.0 => (p - i.dt / DIG_PASS_S).max(0.0),
-                _ => 1.0,
-            };
-            self.dig = Some((phase, -1.0));
-        } else if let Some((p, d)) = self.dig {
-            let p = p + d * i.dt / DIG_PASS_S;
-            self.dig = (p > 0.0 && p < 1.0).then_some((p, d));
-        }
+        self.thrust = if i.tool == Tool::Shovel { i.thrust } else { 0.0 };
+        self.dig = if i.tool != Tool::Shovel || self.thrust > 0.0 {
+            None
+        } else {
+            i.swing.or_else(|| self.dig.map(|p| p + i.dt / DIG_PASS_S).filter(|&p| p < 1.0))
+        };
         let digging = self.dig.is_some();
         let throwing = i.throw.is_some_and(|p| p < 1.0);
         let using = (i.tool != Tool::Empty && (i.working || i.swing.is_some()) && !digging) || throwing;
@@ -545,22 +544,24 @@ impl BodyRig {
 
         // Legs face where the body goes but stay within `LEG_YAW_MAX` of the torso: a direction
         // further behind is mirrored and the stride plays backwards (with hysteresis at 90 degrees).
-        let heading_angle = if moving { signed_angle(self.torso, dir, i.up) } else { 0.0 };
-        if !moving {
-            self.leg_reverse = false;
-        } else if self.leg_reverse && heading_angle.abs() < LEG_YAW_MAX - LEG_REVERSE_BAND {
-            self.leg_reverse = false;
-        } else if !self.leg_reverse && heading_angle.abs() > LEG_YAW_MAX + LEG_REVERSE_BAND {
-            self.leg_reverse = true;
+        if !holding_stride {
+            let heading_angle = if moving { signed_angle(self.torso, dir, i.up) } else { 0.0 };
+            if !moving {
+                self.leg_reverse = false;
+            } else if self.leg_reverse && heading_angle.abs() < LEG_YAW_MAX - LEG_REVERSE_BAND {
+                self.leg_reverse = false;
+            } else if !self.leg_reverse && heading_angle.abs() > LEG_YAW_MAX + LEG_REVERSE_BAND {
+                self.leg_reverse = true;
+            }
+            let target = if self.leg_reverse {
+                (heading_angle - std::f32::consts::PI.copysign(heading_angle)).clamp(-LEG_YAW_MAX, LEG_YAW_MAX)
+            } else {
+                heading_angle.clamp(-LEG_YAW_MAX, LEG_YAW_MAX)
+            };
+            let limit = LEG_TURN_MAX * i.dt;
+            self.leg_yaw += ((target - self.leg_yaw) * (1.0 - (-LEG_FOLLOW_RATE * i.dt).exp())).clamp(-limit, limit);
+            self.leg_yaw = self.leg_yaw.clamp(-LEG_YAW_MAX, LEG_YAW_MAX);
         }
-        let target = if self.leg_reverse {
-            (heading_angle - std::f32::consts::PI.copysign(heading_angle)).clamp(-LEG_YAW_MAX, LEG_YAW_MAX)
-        } else {
-            heading_angle.clamp(-LEG_YAW_MAX, LEG_YAW_MAX)
-        };
-        let limit = LEG_TURN_MAX * i.dt;
-        self.leg_yaw += ((target - self.leg_yaw) * (1.0 - (-LEG_FOLLOW_RATE * i.dt).exp())).clamp(-limit, limit);
-        self.leg_yaw = self.leg_yaw.clamp(-LEG_YAW_MAX, LEG_YAW_MAX);
 
         // The aimed arm eases in and out; its direction is smoothed on its own so the hand does
         // not snap with every mouse flick. A fresh aim starts from the current view.
@@ -586,7 +587,7 @@ impl BodyRig {
         let fly_dir = dash_dir.unwrap_or_default();
         let landing = self.land_left > 0.0 && !moving && i.tool == Tool::Empty;
         let state = AirState { airborne, phase, landing, fly_dir, crouch: i.crouch };
-        let want = Self::choose(i, digging, moving, self.running, state);
+        let want = Self::choose(i, digging, moving || holding_stride, self.running, state);
         if want.is_crouch() && self.main.clip.is_crouch() {
             self.main.clip = want;
         } else if want != self.main.clip {
@@ -595,7 +596,7 @@ impl BodyRig {
         }
         // Playback follows the real speed; the legs turn to face the movement instead of reversing.
         let direction = if self.leg_reverse { -1.0 } else { 1.0 };
-        let stride = if !airborne { (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7) } else { 0.0 };
+        let stride = if !airborne && !holding_stride { (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7) } else { 0.0 };
         let walk_stride = if !airborne { (speed / WALK_REFERENCE_M_S).clamp(0.35, 1.7) } else { 0.0 };
         let crouch_stride = if !airborne { (speed / CROUCH_REFERENCE_M_S).clamp(0.35, 1.7) } else { 0.0 };
         let rate = match want {
@@ -624,7 +625,7 @@ impl BodyRig {
         }
         // The grip share keeps rising during the dig itself (the layer is skipped while that clip
         // plays whole), so no idle pose shows between the dig and the loaded pose.
-        let grip_want = if i.tool == Tool::Shovel && i.carrying { 1.0 } else { 0.0 };
+        let grip_want = if i.tool == Tool::Shovel && (i.carrying || self.thrust > 0.0) { 1.0 } else { 0.0 };
         self.grip += (grip_want - self.grip) * (1.0 - (-AIM_BLEND_RATE * i.dt).exp());
         if self.grip < 0.001 {
             self.grip = 0.0;
@@ -635,7 +636,7 @@ impl BodyRig {
         self.drilling = self.two_hand && i.working;
         self.throw = i.throw.filter(|p| *p < 1.0);
         self.main.time = match (want, self.dig) {
-            (Clip::ShovelDig, Some((phase, _))) => phase * DIG_CLIP_S,
+            (Clip::ShovelDig, Some(phase)) => phase * DIG_CLIP_S,
             (clip, _) if clip.is_crouch() => self.main.time + i.dt * rate,
             _ => (self.main.time + i.dt * rate).max(0.0),
         };
@@ -646,7 +647,7 @@ impl BodyRig {
             want
         } else if i.crouch && !airborne && !moving {
             Clip::CrouchIdle
-        } else if (moving && !airborne) || (airborne && want != Clip::Idle) {
+        } else if ((moving || holding_stride) && !airborne) || (airborne && want != Clip::Idle) {
             ground_stride
         } else {
             Clip::Idle
@@ -727,6 +728,7 @@ impl BodyRig {
             breath: self.breath,
             idle_arms: self.idle_arms,
             grip: self.grip,
+            thrust: self.thrust,
             twist: self.twist,
             throw: self.throw,
             mirror: match (self.main.clip, self.fly_dir) {
@@ -744,7 +746,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, ground_nearby: false, jump_count: 0, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, sprinting: false, ground_nearby: false, jump_count: 0, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, thrust: 0.0, carrying: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
         }
     }
 
@@ -839,6 +841,36 @@ mod tests {
             assert!(pose.leg_time > last, "the stride must not restart");
             last = pose.leg_time;
         }
+    }
+
+    #[test]
+    fn uphill_sprint_keeps_stride_through_step_edge_slowdowns() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Z * 3.6);
+        i.sprinting = true;
+        rig.update(&i);
+        let mut phase = rig.pose().leg_time;
+        for _ in 0..20 {
+            for speed in [3.6, 1.6, 0.1, 0.1, 2.0] {
+                i.grounded = speed == 3.6;
+                i.ground_nearby = true;
+                i.velocity = Vec3::Z * speed + Vec3::Y * 1.5;
+                rig.update(&i);
+                let pose = rig.pose();
+                assert_eq!((pose.clip, pose.leg_clip), (Clip::Run, Clip::Run));
+                if speed > MOVING_M_S { assert!(pose.leg_time > phase); }
+                else { assert_eq!(pose.leg_time, phase); }
+                phase = pose.leg_time;
+            }
+        }
+        i.grounded = true;
+        i.velocity = Vec3::ZERO;
+        ticks(&mut rig, &i, 12);
+        assert_eq!(rig.pose().leg_clip, Clip::Idle, "holding sprint into a wall still stops the stride");
+        i.sprinting = false;
+        i.velocity = Vec3::Z * 2.2;
+        rig.update(&i);
+        assert_eq!(rig.pose().leg_clip, Clip::Walk);
     }
 
     #[test]
@@ -1572,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_off_dig_runs_out_and_a_pour_plays_the_dig_backwards() {
+    fn a_cut_off_dig_finishes_and_a_throw_keeps_the_standing_pose() {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::ZERO);
         i.tool = Tool::Shovel;
@@ -1585,17 +1617,12 @@ mod tests {
         assert!(rig.pose().time > 0.4 * DIG_CLIP_S, "runs on towards the end");
         ticks(&mut rig, &i, 60);
         assert_eq!(rig.pose().clip, Clip::ShovelIdle);
-        // Pouring: the phase starts at the end of the clip and falls.
-        i.pouring = true;
-        rig.update(&i);
-        let first = rig.pose().time;
-        assert_eq!(rig.pose().clip, Clip::ShovelDig);
-        assert!(first > 0.9 * DIG_CLIP_S);
-        ticks(&mut rig, &i, 10);
-        assert!(rig.pose().time < first, "reversed");
-        ticks(&mut rig, &i, 60);
-        assert_eq!(rig.pose().time, 0.0, "held at the start while pouring goes on");
-        i.pouring = false;
+        for extension in [0.2, 0.6, 1.0, 0.5, 0.0] {
+            i.thrust = extension;
+            rig.update(&i);
+            assert_eq!(rig.pose().clip, Clip::ShovelIdle);
+            assert_eq!(rig.pose().thrust, extension);
+        }
         ticks(&mut rig, &i, 5);
         assert_eq!(rig.pose().clip, Clip::ShovelIdle);
     }

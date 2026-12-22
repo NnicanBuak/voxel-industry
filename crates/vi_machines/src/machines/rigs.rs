@@ -18,8 +18,9 @@ const EXCAVATOR_RAISE_M: f32 = 6.0;
 const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
 // One full revolution per simulated minute.
 const EXCAVATOR_TURN_STEP: f32 = std::f32::consts::TAU / EXCAVATOR_SWEEP_STEPS as f32;
-const ANGLE: f32 = std::f32::consts::TAU / 360.0;
-const RING_STEP_M: f32 = 3.9;
+// At half a voxel above the tangent, the full-size wheel cuts a 1.16 m
+// chord and the mini wheel cuts 0.82 m. Leave overlap on both paths.
+const RING_STEP_M: f32 = 1.5;
 const MOVE_INTERVAL: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,33 +216,25 @@ impl Machine {
                     input.unwrap_or_default()
                 };
                 let mut next = p;
-                let mobile = !connected && (cmd.drive != 0 || cmd.turn != 0);
+                let mobile = !connected && cmd.drive != 0;
                 if mobile {
-                    if cmd.turn != 0 {
-                        next.rotation = (p.rotation
-                            * Quat::from_rotation_y(cmd.turn.signum() as f32 * ANGLE))
-                        .normalize();
-                    }
-                    next.origin -= next.rotation * Vec3::Z * cmd.drive.signum() as f32;
+                    next.origin -= p.rotation * Vec3::Z * cmd.drive.signum() as f32;
                 }
-                let cutting = cmd.dig;
-                let supported = (mobile || cutting)
-                    && has_support(world, occupied, self.id, &p, voxel)
-                    && (!mobile || has_support(world, occupied, self.id, &next, voxel));
-                if !supported {
+                let cutting = cmd.dig && cmd.drive >= 0;
+                let supported = p.kind == MachineKind::TunnelDrill
+                    || (has_support(world, occupied, self.id, &p, voxel)
+                        && (!mobile || has_support(world, occupied, self.id, &next, voxel)));
+                if !(mobile || cutting) || !supported {
                     r.move_cooldown = 0;
                 } else if r.move_cooldown > 0 {
                     r.move_cooldown -= 1;
                     r.working = was_working;
                 } else {
-                    // A turning drill cuts in the direction it is about to drive.
-                    // Reversing can withdraw from an obstructed face without cutting it.
-                    let face = if cmd.drive < 0 { &p } else { &next };
                     let (clear, mined) = if cutting {
                         r.cut_face(
                             world,
                             occupied,
-                            face,
+                            &next,
                             (128 * level) * u32::from(MOVE_INTERVAL),
                             voxel,
                         )
@@ -340,39 +333,67 @@ impl Rig {
         let (inner, outer) = (INNER * scale, OUTER * scale);
         let max_depth = EXCAVATOR_DEPTH_M * scale;
         let turn = EXCAVATOR_TURN_STEP;
+        let previous = (self.yaw, self.radius_m, self.depth_m);
+        let outward = self.layer % 2 == 1;
+        let mut aligned = true;
+        let mut lifting = false;
         if let Some(cmd) = input {
             self.yaw =
                 (self.yaw + cmd.turn.signum() as f32 * turn).rem_euclid(std::f32::consts::TAU);
             self.radius_m = (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(inner, outer);
             self.depth_m = (self.depth_m - cmd.vertical.signum() as f32 * 0.05)
                 .clamp(-EXCAVATOR_RAISE_M * scale, max_depth - voxel);
-            self.working = cmd.turn != 0 || cmd.drive != 0 || cmd.vertical != 0;
         } else {
-            let depth = f32::from(self.layer) * voxel;
-            if depth >= max_depth || budget == 0 {
+            let layer = f32::from(self.layer) * voxel;
+            if layer >= max_depth || budget == 0 {
                 return;
             }
-            self.depth_m = depth;
+            // Reference the lowest tooth to the surface, not the axle.
+            let depth = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale + layer + voxel;
+            let offset = f32::from(self.ring) * RING_STEP_M * scale;
+            let radius = if outward { (inner + offset).min(outer) } else { (outer - offset).max(inner) };
             let target = f32::from(self.sweep) * turn;
             let delta = (target - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            if delta.abs() > turn + 1e-6 {
-                self.yaw = (self.yaw + delta.signum() * turn).rem_euclid(std::f32::consts::TAU);
-                self.working = true;
-                return;
+            lifting = self.depth_m > depth;
+            if lifting {
+                self.depth_m = (self.depth_m - 0.05).max(depth);
+            } else {
+                // Slew, extend and lower concurrently when resuming from manual control.
+                self.yaw = if delta.abs() > turn + 1e-6 {
+                    (self.yaw + delta.signum() * turn).rem_euclid(std::f32::consts::TAU)
+                } else {
+                    target
+                };
+                self.radius_m = radius.clamp(self.radius_m - 0.05, self.radius_m + 0.05);
+                self.depth_m = (self.depth_m + 0.05).min(depth);
             }
-            self.yaw = target;
-            self.radius_m = (outer - f32::from(self.ring) * RING_STEP_M * scale).max(inner);
+            aligned = self.yaw == target && self.radius_m == radius && self.depth_m == depth;
         }
-        if budget == 0 {
-            return;
-        }
-        self.working = true;
+        let mut old = x;
+        old.rotation *= Quat::from_rotation_y(previous.0);
+        let old_centre = Vec3::new(0.0, 5.94 * scale - previous.2, -previous.1);
         x.rotation *= Quat::from_rotation_y(self.yaw);
         let centre = Vec3::new(0.0, 5.94 * scale - self.depth_m, -self.radius_m);
         let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
         let outer_radius = EXCAVATOR_WHEEL_RADIUS_M * scale;
         let inner_radius = (outer_radius - EXCAVATOR_BUCKET_DEPTH_M * scale).max(0.0);
+        let core = Vec3::new(half_width, inner_radius, inner_radius);
+        let inside = |v: Vec3| v.x.abs() <= half_width && v.y * v.y + v.z * v.z < inner_radius * inner_radius;
+        let moving = previous != (self.yaw, self.radius_m, self.depth_m);
+        // Only newly covered cells block motion, so an embedded saved wheel can back out.
+        if moving && iter_obb_cells(&x.obb(centre - core, centre + core)).any(|c| {
+            let p = c.as_vec3() + Vec3::splat(0.5);
+            inside(x.to_local(p) - centre) && !inside(old.to_local(p) - old_centre)
+                && (world.get(c) != AIR || occupied.contains_key(&c))
+        }) {
+            (self.yaw, self.radius_m, self.depth_m) = previous;
+            return;
+        }
+        self.working = moving || input.is_none();
+        if budget == 0 || (lifting && !aligned) {
+            return;
+        }
         let lo = centre - Vec3::new(half_width, outer_radius, outer_radius);
         let hi = centre + Vec3::new(half_width, outer_radius, outer_radius);
         for c in iter_obb_cells(&x.obb(lo, hi)) {
@@ -389,13 +410,13 @@ impl Rig {
                 return;
             }
         }
-        if input.is_some() {
+        if input.is_some() || !aligned {
             return;
         }
         self.sweep += 1;
         if self.sweep == EXCAVATOR_SWEEP_STEPS {
             self.sweep = 0;
-            if self.radius_m <= inner {
+            if (outward && self.radius_m >= outer) || (!outward && self.radius_m <= inner) {
                 self.layer += 1;
                 self.ring = 0;
             } else {

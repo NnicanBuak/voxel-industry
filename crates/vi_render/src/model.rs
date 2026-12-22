@@ -63,6 +63,53 @@ pub struct ModelAsset {
 }
 
 impl ModelAsset {
+    /// Turn a single rigid mesh into a three-joint strip. Its authored vertices must
+    /// lie on the two ends or centre of the strip, with the axis along scene Z.
+    pub fn bind_strip_joints(&mut self, length: f32) -> Result<[usize; 3]> {
+        ensure!(length.is_finite() && length > 0.0, "invalid strip length");
+        ensure!(
+            self.nodes.len() == 1 && self.roots == [0] && self.skins.is_empty()
+                && self.animations.is_empty(),
+            "strip must be a single rigid mesh"
+        );
+        let mesh = self.nodes[0].mesh.context("strip has no mesh")?;
+        let mesh_transform = self.nodes[0].matrix;
+        let rings = [-length * 0.5, 0.0, length * 0.5];
+        let mut assignments = Vec::new();
+        for primitive in &self.meshes[mesh] {
+            let mut joints = Vec::with_capacity(primitive.vertices.len());
+            for v in &primitive.vertices {
+                let z = mesh_transform.transform_point3(v.position.into()).z;
+                let joint = rings.iter().position(|&ring| (z - ring).abs() < 1e-5)
+                    .context("strip vertex lies outside the three cross sections")?;
+                joints.push([joint as u16, 0, 0, 0]);
+            }
+            assignments.push(joints);
+        }
+        for (primitive, joints) in self.meshes[mesh].iter_mut().zip(assignments) {
+            primitive.weights = vec![[1.0, 0.0, 0.0, 0.0]; joints.len()];
+            primitive.joints = joints;
+        }
+        let mut inverse_bind = Vec::new();
+        for z in rings {
+            let pivot = Vec3::Z * z;
+            self.nodes.push(Node {
+                children: Vec::new(),
+                mesh: None,
+                skin: None,
+                matrix: Mat4::from_translation(pivot),
+                translation: pivot,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            });
+            inverse_bind.push(Mat4::from_translation(-pivot) * mesh_transform);
+        }
+        let joints = [1, 2, 3];
+        self.skins.push(Skin { joints: joints.to_vec(), inverse_bind });
+        self.nodes[0].skin = Some(0);
+        Ok(joints)
+    }
+
     /// Builds a rigid, vertex-colored triangle mesh in caller-defined local units.
     pub fn colored_triangles(positions: &[[f32; 3]], colors: &[[f32; 4]], emissive: bool) -> Result<Self> {
         ensure!(!positions.is_empty() && positions.len() % 3 == 0 && positions.len() == colors.len(),
@@ -1048,10 +1095,8 @@ mod tests {
         for clip in ["Idle_Lopata", "Idle_Lopata_Run", "Lopata_Kopka"] {
             assert!(shovel.animation_index(clip).is_some(), "shovel.glb has no clip {clip}");
         }
-        // "Drill_Work" moves the bit; the same-named "Anim_Drill_Work" there is a static pose.
         let drill = ModelAsset::from_slice(include_bytes!("../../../assets/models/hand_drill.glb")).unwrap();
         let clip = drill.animation_index("Drill_Work").expect("hand_drill.glb has no clip Drill_Work");
-        assert!(drill.animation_index("Anim_Drill_Work").is_some());
         let (a, b) = (drill.pose(Some(clip), 0.0, true), drill.pose(Some(clip), 0.05, true));
         assert!(a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-4)), "the drill clip does not move");
     }

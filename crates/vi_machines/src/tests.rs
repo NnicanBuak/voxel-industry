@@ -583,17 +583,35 @@ fn starting_site_is_a_standard_foundation_with_only_the_capsule_model_collider()
 }
 
 #[test]
-fn cargo_intake_sits_on_the_rear_of_the_capsule() {
+fn cargo_capsule_intake_mouths_cover_all_four_faces() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let floor = ground_point(&world, IVec3::ZERO);
     machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
     let (origin, rotation) = machines.cargo_capsule_placement().unwrap();
     let receivers = machines.rocket_receivers();
-    assert_eq!(receivers.len(), 1);
-    let local = rotation.inverse() * (receivers[0] - origin) * voxel_m();
-    assert!(local.x.abs() <= 1.3 && (0.0..=2.78).contains(&local.y), "outside the capsule's width and height: {local:?}");
-    assert!((-1.5..=-1.0).contains(&local.z), "not on the rear face: {local:?}");
+    assert_eq!(receivers.len(), 4);
+    for (receiver, expected) in receivers.into_iter().zip([
+        Vec3::new(0.0, 1.0, -1.22), Vec3::new(0.0, 1.0, 1.0),
+        Vec3::new(-1.14, 1.0, 0.0), Vec3::new(1.14, 1.0, 0.0),
+    ]) {
+        let local = rotation.inverse() * (receiver - origin) * voxel_m();
+        assert!(local.abs_diff_eq(expected, 1e-4), "mouth outside hull face: {local:?}");
+    }
+}
+
+#[test]
+fn fresh_capsule_does_not_sell_untouched_terrain_after_descent() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let floor = ground_point(&world, IVec3::ZERO);
+    machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
+    machines.finish_capsule_descent();
+    let starting_balance = machines.credits;
+    for _ in 0..65 {
+        machines.tick(&mut world);
+    }
+    assert_eq!(machines.credits, starting_balance);
 }
 
 #[test]
@@ -1345,7 +1363,10 @@ fn buildings_and_launch_site_use_their_source_dimensions() {
     let container = machines.place(&mut world, Placement::new(MachineKind::Container, floor + Vec3::Y * vox(0.2), Quat::IDENTITY)).unwrap();
     let compressor = machines.place(&mut world, Placement::new(MachineKind::Compressor, floor + Vec3::new(vox(30.0), vox(0.2), 0.0), Quat::IDENTITY)).unwrap();
     let _ = (container, compressor);
-    let compressor_box = machines.model_colliders().next().expect("the compressor is a model collider");
+    let mut colliders = machines.model_colliders();
+    let container_box = colliders.next().expect("the warehouse is a model collider");
+    assert!((container_box.half_extents * voxel_m()).abs_diff_eq(container_size * 0.5, 1e-3));
+    let compressor_box = colliders.next().expect("the compressor is a model collider");
     assert!((compressor_box.half_extents * voxel_m()).abs_diff_eq(compressor_size * 0.5, 1e-3));
     let container_bounds = machines.bounds(&Placement::new(MachineKind::Container, floor, Quat::IDENTITY));
     assert!((container_bounds.half_extents * voxel_m()).abs_diff_eq(container_size * 0.5, 1e-3));

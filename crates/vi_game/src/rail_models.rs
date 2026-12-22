@@ -7,37 +7,34 @@ use vi_machines::rail_geometry::{RailAnchor, RailPath, RailPose, PORT_AXIS_M, PO
 use vi_render::{ModelAsset, ModelInstance, ModelLayer, PoseTweak};
 
 const STRAIGHT: &[u8] = include_bytes!("../../../assets/models/rail_straight.glb");
+const BRACE: &[u8] = include_bytes!("../../../assets/models/rail_under_brace.glb");
 const SUPPORT: &[u8] = include_bytes!("../../../assets/models/rail_support.glb");
-const CORNER: &[u8] = include_bytes!("../../../assets/models/rail_corner.glb");
 const TURNAROUND: &[u8] = include_bytes!("../../../assets/models/rail_turnaround.glb");
 const DEPOT: &[u8] = include_bytes!("../../../assets/models/Check_in_small.glb");
 const CART: &[u8] = include_bytes!("../../../assets/models/Trolley.glb");
 
 // Anchors are measured in GLB scene metres, including the authored node transforms.
 const STRAIGHT_LENGTH_M: f32 = 0.453_864_22 * RAIL_SCALE;
+const HALF_ANGLE_COS_5_DEGREES: f32 = 0.999_048_2;
 pub(crate) const SUPPORT_AXIS_M: f32 = 0.302_668_2 * RAIL_SCALE;
-// Authored shaft rings in scene metres. Its lower ring overlaps the foot collar.
-const SHAFT_BASE_M: f32 = 0.100_546_226 * RAIL_SCALE;
-const SHAFT_TOP_M: f32 = 0.149_536_18 * RAIL_SCALE;
 const CART_ANCHOR: Vec3 = Vec3::new(0.0, 0.006_185 * RAIL_SCALE, 0.097_225 * RAIL_SCALE);
-// Scene-space bounds include the GLB node scale and translation.
+// Keep the established depot envelope so the mouth and rear stay aligned with the track and machine.
 const DEPOT_REAR_Z: f32 = -0.417_708_16 * RAIL_SCALE - 0.808_338_76;
-const DEPOT_FRONT_Z: f32 = 0.240_907_76 * RAIL_SCALE - 0.808_338_76;
-const DEPOT_OLD_ANCHOR_Z: f32 = PORT_REACH_M - 0.358_875 * RAIL_SCALE - 0.808_338_76;
-const DEPOT_DEPTH_SCALE: f32 = (DEPOT_OLD_ANCHOR_Z - DEPOT_REAR_Z) / (DEPOT_FRONT_Z - DEPOT_REAR_Z);
-const DEPOT_ANCHOR: Vec3 = Vec3::new(
-    0.0,
-    PORT_AXIS_M,
-    DEPOT_FRONT_Z,
-);
+const DEPOT_PORT_Z: f32 = PORT_REACH_M - 0.358_875 * RAIL_SCALE - 0.808_338_76;
+const DEPOT_WIDTH_M: f32 = 0.536_882_34 * RAIL_SCALE;
+const DEPOT_HEIGHT_M: f32 = 1.003_952_1 * RAIL_SCALE;
 
 pub struct RailModels {
     straight: Arc<ModelAsset>,
+    bent: Arc<ModelAsset>,
+    strip_joints: [usize; 3],
     support: Arc<ModelAsset>,
-    support_masks: [Arc<PoseTweak>; 3],
-    corner: Arc<ModelAsset>,
+    brace: Arc<ModelAsset>,
+    brace_height: f32,
     turnaround: Arc<ModelAsset>,
     depot: Arc<ModelAsset>,
+    depot_scale: Vec3,
+    depot_anchor: Vec3,
     cart: Arc<ModelAsset>,
 }
 
@@ -67,89 +64,95 @@ fn instance(
 
 impl RailModels {
     pub fn new() -> Result<Self> {
-        let support = Arc::new(ModelAsset::from_slice(SUPPORT)?);
-        let parts = ["SupportFoot", "SupportShaft", "SupportHead"]
-            .map(|name| support.node_index(name).with_context(|| format!("missing {name} in rail support")));
-        let [foot, shaft, head] = parts;
-        let parts = [foot?, shaft?, head?];
-        let support_masks = parts.map(|part| Arc::new(PoseTweak {
-            hidden_meshes: parts.into_iter().filter(|&node| node != part).collect(),
-            ..Default::default()
-        }));
+        let brace = Arc::new(ModelAsset::from_slice(BRACE)?);
+        let (brace_min, brace_max) = brace.bounds().context("missing rail brace geometry")?;
+        let depot = Arc::new(ModelAsset::from_slice(DEPOT)?);
+        let (depot_min, depot_max) = depot.bounds().context("missing rail depot geometry")?;
+        let depot_scale = Vec3::new(DEPOT_WIDTH_M, DEPOT_HEIGHT_M, DEPOT_PORT_Z - DEPOT_REAR_Z)
+            / (depot_max - depot_min);
+        let depot_anchor = Vec3::new(0.0, PORT_AXIS_M / depot_scale.y, depot_max.z);
+        let mut bent = ModelAsset::from_slice(STRAIGHT)?;
+        let strip_joints = bent.bind_strip_joints(STRAIGHT_LENGTH_M)?;
         Ok(Self {
             straight: Arc::new(ModelAsset::from_slice(STRAIGHT)?),
-            support,
-            support_masks,
-            corner: Arc::new(ModelAsset::from_slice(CORNER)?),
+            bent: Arc::new(bent),
+            strip_joints,
+            support: Arc::new(ModelAsset::from_slice(SUPPORT)?),
+            brace,
+            brace_height: brace_max.y - brace_min.y,
             turnaround: Arc::new(ModelAsset::from_slice(TURNAROUND)?),
-            depot: Arc::new(ModelAsset::from_slice(DEPOT)?),
+            depot,
+            depot_scale,
+            depot_anchor,
             cart: Arc::new(ModelAsset::from_slice(CART)?),
         })
     }
 
-    /// Approximate the simulation centreline, preserving curves and merging straight runs.
+    /// Reuse the authored rail profile at each path sample, with a shared end pose
+    /// between neighbouring pieces. The rail sides then meet across the whole width.
     pub fn path_instances(&self, path: &RailPath) -> Vec<ModelInstance> {
-        if let Some(pose) = path.authored_corner() {
-            return vec![self.corner_instance(pose)];
+        let len = path.len_m();
+        let pieces = (len / STRAIGHT_LENGTH_M).ceil() as usize;
+        let mut models = Vec::with_capacity(pieces);
+        let mut start = (0.0, path.sample(0.0));
+        for i in 1..=pieces {
+            let distance = len * (i as f32 / pieces as f32);
+            let end = (distance, path.sample(distance));
+            self.strip_instances(path, start, end, &mut models);
+            start = end;
         }
-        let mut points = Vec::new();
-        let source = path.samples();
-        points.push(source[0]);
-        for pair in source.windows(2) {
-            let count = (pair[0].position.distance(pair[1].position)
-                * vi_core::units::WORLD_VOXEL_SIZE_M
-                / 5.0)
-                .ceil()
-                .max(1.0) as usize;
-            for i in 1..=count {
-                let t = i as f32 / count as f32;
-                points.push(RailPose {
-                    position: pair[0].position.lerp(pair[1].position, t),
-                    rotation: pair[0].rotation.slerp(pair[1].rotation, t),
-                });
-            }
+        models
+    }
+
+    fn strip_instances(
+        &self,
+        path: &RailPath,
+        (a_distance, a): (f32, RailPose),
+        (b_distance, b): (f32, RailPose),
+        models: &mut Vec<ModelInstance>,
+    ) {
+        let distance = (a_distance + b_distance) * 0.5;
+        let middle = path.sample(distance);
+        // Keep the frame turn under 5 degrees per half-strip. The centre ring
+        // also follows the actual curve, including bends in inclined sections.
+        if b_distance - a_distance > 0.01
+            && (a.rotation.dot(middle.rotation).abs() < HALF_ANGLE_COS_5_DEGREES
+                || middle.rotation.dot(b.rotation).abs() < HALF_ANGLE_COS_5_DEGREES)
+        {
+            self.strip_instances(path, (a_distance, a), (distance, middle), models);
+            self.strip_instances(path, (distance, middle), (b_distance, b), models);
+            return;
         }
-        // Preserve the small fixed-radius corner, merging adjacent near-collinear samples.
-        let mut simplified = vec![points[0]];
-        let mut last = points[0];
-        for i in 1..points.len() {
-            let point = points[i];
-            if last.position.distance(point.position) * vi_core::units::WORLD_VOXEL_SIZE_M >= 5.0
-                || (last.rotation * Vec3::Z).dot(point.rotation * Vec3::Z) < 0.9986
-                || i + 1 == points.len()
-            {
-                simplified.push(point);
-                last = point;
-            }
+        let length_m = (b.position - a.position).length() * WORLD_VOXEL_SIZE_M;
+        let half_axis = middle.rotation * Vec3::Z * (length_m * 0.5 / WORLD_VOXEL_SIZE_M);
+        if a.rotation.abs_diff_eq(middle.rotation, 1e-6)
+            && b.rotation.abs_diff_eq(middle.rotation, 1e-6)
+            && (a.position - middle.position).abs_diff_eq(-half_axis, 1e-4)
+            && (b.position - middle.position).abs_diff_eq(half_axis, 1e-4)
+        {
+            models.push(instance(
+                &self.straight, middle.position, middle.rotation,
+                Vec3::new(1.0, 1.0, length_m / STRAIGHT_LENGTH_M), Vec3::ZERO,
+            ));
+            return;
         }
-        let mut result = Vec::with_capacity(simplified.len());
-        for pair in simplified.windows(2) {
-            let a = pair[0];
-            let b = pair[1];
-            let forward = (b.position - a.position).normalize_or_zero();
-            let up = a.rotation.slerp(b.rotation, 0.5) * Vec3::Y;
-            let right = up.cross(forward).normalize_or_zero();
-            if right.length_squared() < 0.5 {
-                continue;
-            }
-            let rotation =
-                Quat::from_mat3(&glam::Mat3::from_cols(right, forward.cross(right), forward));
-            let length_m = a.position.distance(b.position) * WORLD_VOXEL_SIZE_M;
-            let pieces = (length_m / STRAIGHT_LENGTH_M).ceil() as usize;
-            for piece in 0..pieces {
-                let start_m = piece as f32 * STRAIGHT_LENGTH_M;
-                let end_m = (start_m + STRAIGHT_LENGTH_M).min(length_m);
-                let middle = a.position + forward * ((start_m + end_m) * 0.5 / WORLD_VOXEL_SIZE_M);
-                result.push(instance(
-                    &self.straight,
-                    middle,
-                    rotation,
-                    Vec3::new(1.0, 1.0, (end_m - start_m) / STRAIGHT_LENGTH_M),
-                    Vec3::ZERO,
-                ));
-            }
+        let to_local = middle.rotation.conjugate();
+        let mut tweak = PoseTweak {
+            turns: Vec::with_capacity(2),
+            shifts: Vec::with_capacity(2),
+            ..Default::default()
+        };
+        // The middle joint stays at bind pose because it is the model origin.
+        let [first, _, last] = self.strip_joints;
+        let half = STRAIGHT_LENGTH_M * 0.5;
+        for (joint, pose, z) in [(first, a, -half), (last, b, half)] {
+            tweak.turns.push((joint, to_local * pose.rotation));
+            tweak.shifts.push((joint, to_local * (pose.position - middle.position)
+                * WORLD_VOXEL_SIZE_M - Vec3::Z * z));
         }
-        result
+        let mut model = instance(&self.bent, middle.position, middle.rotation, Vec3::ONE, Vec3::ZERO);
+        model.pose_tweak = Some(Arc::new(tweak));
+        models.push(model);
     }
 
     pub fn cart_instance(&self, pose: RailPose) -> ModelInstance {
@@ -168,8 +171,8 @@ impl RailModels {
             &self.depot,
             anchor.position,
             rotation,
-            Vec3::new(1.0, 1.0, DEPOT_DEPTH_SCALE),
-            DEPOT_ANCHOR,
+            self.depot_scale,
+            self.depot_anchor,
         )
     }
 
@@ -184,39 +187,22 @@ impl RailModels {
         )
     }
 
-    /// The head stays at the rail axis and the foot follows the ground.
+    /// Keep the support at the rail and extend its brace from the base to the ground.
     pub fn support_instances(&self, pose: RailPose, height_m: f32) -> impl Iterator<Item = ModelInstance> {
-        let extension = (height_m - SUPPORT_AXIS_M).max(0.0);
         let axis = Vec3::Y * SUPPORT_AXIS_M;
-        let mut models = [None, None, None];
-        if extension == 0.0 {
-            models[0] = Some(instance(&self.support, pose.position, pose.rotation, Vec3::ONE, axis));
-        } else {
-            let foot_anchor = axis + Vec3::Y * extension;
-            let shaft_scale = 1.0 + extension / (SHAFT_TOP_M - SHAFT_BASE_M);
-            let shaft_anchor = Vec3::Y * (SHAFT_TOP_M + (SUPPORT_AXIS_M - SHAFT_TOP_M) / shaft_scale);
-            for (i, (scale, anchor)) in [
-                (Vec3::ONE, foot_anchor),
-                (Vec3::new(1.0, shaft_scale, 1.0), shaft_anchor),
-                (Vec3::ONE, axis),
-            ].into_iter().enumerate() {
-                let mut model = instance(&self.support, pose.position, pose.rotation, scale, anchor);
-                model.pose_tweak = Some(self.support_masks[i].clone());
-                models[i] = Some(model);
-            }
-        }
-        models.into_iter().flatten()
-    }
-
-    /// Authored quarter-turn, with the input port at `pose.position`.
-    fn corner_instance(&self, pose: RailPose) -> ModelInstance {
-        instance(
-            &self.corner,
-            pose.position,
-            pose.rotation,
-            Vec3::ONE,
-            Vec3::ZERO,
-        )
+        let support = instance(&self.support, pose.position, pose.rotation, Vec3::ONE, axis);
+        let extension = height_m - SUPPORT_AXIS_M;
+        let brace = (extension > 0.0).then(|| {
+            let base = support.transform.transform_point3(Vec3::ZERO);
+            instance(
+                &self.brace,
+                base,
+                pose.rotation,
+                Vec3::new(1.0, extension / self.brace_height, 1.0),
+                Vec3::ZERO,
+            )
+        });
+        std::iter::once(support).chain(brace)
     }
 }
 
@@ -239,27 +225,22 @@ fn rigid_rail_models_preserve_authored_dimensions_and_anchors() {
     let cart = models.cart_instance(pose);
     let depot = models.depot_instance(anchor);
     let turnaround = models.turnaround_instance(anchor);
-    let corner = models.corner_instance(pose);
     let support = models.support_instances(pose, SUPPORT_AXIS_M).next().unwrap();
     for (model, local_anchor) in [
         (cart, CART_ANCHOR),
 
         (turnaround, Vec3::ZERO),
-        (corner, Vec3::ZERO),
         (support, Vec3::Y * SUPPORT_AXIS_M),
     ] {
         let (scale, _, _) = model.transform.to_scale_rotation_translation();
         assert!(scale.abs_diff_eq(Vec3::splat(vi_core::units::VOXELS_PER_METRE), 1e-5));
         assert!(model.transform.transform_point3(local_anchor).abs_diff_eq(position, 1e-5));
     }
-    let (depot_scale, _, _) = depot.transform.to_scale_rotation_translation();
-    assert!(depot_scale.abs_diff_eq(Vec3::new(1.0, 1.0, DEPOT_DEPTH_SCALE) * vi_core::units::VOXELS_PER_METRE, 1e-5));
     let (depot_min, depot_max) = models.depot.bounds().unwrap();
-    assert!((depot_min.z - DEPOT_REAR_Z).abs() < 1e-5);
-    assert!((depot_max.z - DEPOT_FRONT_Z).abs() < 1e-5);
-    assert!(depot.transform.transform_point3(DEPOT_ANCHOR).abs_diff_eq(position, 1e-5));
-    let rear = depot.transform.transform_point3(Vec3::new(0.0, PORT_AXIS_M, depot_min.z));
-    let expected_rear = position + rotation * Vec3::Z * ((DEPOT_REAR_Z - DEPOT_OLD_ANCHOR_Z) * vi_core::units::VOXELS_PER_METRE);
+    assert_eq!(depot_max.z, models.depot_anchor.z);
+    assert!(depot.transform.transform_point3(models.depot_anchor).abs_diff_eq(position, 1e-5));
+    let rear = depot.transform.transform_point3(models.depot_anchor.with_z(depot_min.z));
+    let expected_rear = position + rotation * Vec3::Z * ((DEPOT_REAR_Z - DEPOT_PORT_Z) * vi_core::units::VOXELS_PER_METRE);
     assert!(rear.abs_diff_eq(expected_rear, 1e-5));
     let (min, max) = models.straight.bounds().unwrap();
     assert!(((max.z - min.z) - STRAIGHT_LENGTH_M).abs() < 1e-5);
@@ -271,52 +252,65 @@ fn rigid_rail_models_preserve_authored_dimensions_and_anchors() {
 }
 
 #[test]
-fn supplied_corner_connects_both_turn_directions() {
+fn strips_share_the_full_profile_on_curves_and_at_straight_joints() {
     use vi_machines::rail_geometry::{RailMode, CORNER_RADIUS_M};
 
     let models = RailModels::new().unwrap();
-    let a = RailAnchor { position: Vec3::ZERO, outward: Vec3::Z, up: Vec3::Y };
-    let local_exit = Vec3::new(CORNER_RADIUS_M, 0.0, CORNER_RADIUS_M);
-    let (min, max) = models.corner.bounds().unwrap();
-    assert_eq!(min.z, 0.0);
-    assert!((max.x - local_exit.x).abs() < 1e-5);
+    let bind_points = models.straight.posed_points(None, 0.0, false, None);
+    let cross_section = |model: &ModelInstance, sign: f32| -> Vec<Vec3> {
+        model.asset.posed_points(None, 0.0, false, model.pose_tweak.as_deref())
+            .into_iter().zip(&bind_points)
+            .filter(|(_, bind)| (bind.z - sign * STRAIGHT_LENGTH_M * 0.5).abs() < 1e-5)
+            .map(|(point, _)| model.transform.transform_point3(point))
+            .collect()
+    };
+    let match_profiles = |first: &[Vec3], second: &[Vec3]| {
+        assert!(!first.is_empty() && !second.is_empty());
+        for p in first {
+            assert!(second.iter().any(|q| p.abs_diff_eq(*q, 2e-4)), "open joint at {p:?}");
+        }
+    };
     for sign in [1.0, -1.0] {
+        let radius = CORNER_RADIUS_M / WORLD_VOXEL_SIZE_M;
+        let a = RailAnchor { position: Vec3::ZERO, outward: Vec3::Z, up: Vec3::Y };
         let b = RailAnchor {
-            position: Vec3::new(sign * local_exit.x, 0.0, local_exit.z) / WORLD_VOXEL_SIZE_M,
+            position: Vec3::new(sign * radius, 0.0, radius),
             outward: -sign * Vec3::X,
             up: Vec3::Y,
         };
         let path = RailPath::between(a, b, RailMode::Corner, WORLD_VOXEL_SIZE_M).unwrap();
-        let instances = models.path_instances(&path);
-        assert_eq!(instances.len(), 1);
-        let transform = instances[0].transform;
-        let (entry, exit) = if sign > 0.0 { (a, b) } else { (b, a) };
-        assert!(transform.transform_point3(Vec3::ZERO).abs_diff_eq(entry.position, 1e-5));
-        assert!(transform.transform_point3(local_exit).abs_diff_eq(exit.position, 1e-5));
+        let bend = models.path_instances(&path);
+        assert!(bend.len() > 1);
+        for pair in bend.windows(2) {
+            match_profiles(&cross_section(&pair[0], 1.0), &cross_section(&pair[1], -1.0));
+        }
+
+        // Test a straight continuation built facing the opposite travel direction.
+        let c = RailAnchor { position: b.position - 10.0 * b.outward, ..b };
+        let end = RailAnchor { outward: -b.outward, ..b };
+        let path = RailPath::between(c, end, RailMode::Straight, WORLD_VOXEL_SIZE_M).unwrap();
+        let straight = models.path_instances(&path);
+        match_profiles(&cross_section(bend.last().unwrap(), 1.0),
+            &cross_section(straight.last().unwrap(), 1.0));
     }
 }
 
-
 #[test]
-fn tall_support_moves_the_foot_and_stretches_only_the_shaft() {
+fn tall_support_uses_the_brace_to_reach_the_ground() {
     let models = RailModels::new().unwrap();
-    let pose = RailPose { position: Vec3::Y * 100.0, rotation: Quat::IDENTITY };
-    let height = 8.0;
+    let pose = RailPose { position: Vec3::Y * 100.0, rotation: Quat::from_rotation_z(0.4) };
     let vpm = vi_core::units::VOXELS_PER_METRE;
-    let parts: Vec<_> = models.support_instances(pose, height).collect();
-    let [foot, shaft, head] = parts.as_slice() else { panic!("expected three support parts") };
-    let points = |part: &ModelInstance| part.asset.posed_points(None, 0.0, false, part.pose_tweak.as_deref());
-    let bound = |part: &ModelInstance, reduce: fn(f32, f32) -> f32| {
-        points(part).into_iter().map(|p| part.transform.transform_point3(p).y).reduce(reduce).unwrap()
-    };
-    assert!((bound(foot, f32::min) - (pose.position.y - height * vpm)).abs() < 1e-4);
-    assert!((bound(head, f32::max) - pose.position.y).abs() < 1e-4);
-    for rigid in [foot, head] {
-        assert!(rigid.transform.to_scale_rotation_translation().0.abs_diff_eq(Vec3::splat(vpm), 1e-4));
+    let down = pose.rotation * -Vec3::Y;
+    for height in [SUPPORT_AXIS_M + 0.01, 8.0] {
+        let parts: Vec<_> = models.support_instances(pose, height).collect();
+        let [support, brace] = parts.as_slice() else { panic!("expected support and brace") };
+        let (min, max) = brace.asset.bounds().unwrap();
+        let seam = support.transform.transform_point3(Vec3::ZERO);
+        assert!(seam.abs_diff_eq(pose.position + down * SUPPORT_AXIS_M * vpm, 1e-4));
+        assert!(brace.transform.transform_point3(Vec3::Y * max.y).abs_diff_eq(seam, 1e-4));
+        assert!(brace.transform.transform_point3(Vec3::Y * min.y).abs_diff_eq(pose.position + down * height * vpm, 1e-4));
+        let (scale, _, _) = brace.transform.to_scale_rotation_translation();
+        assert!((scale.x - vpm).abs() < 1e-4 && (scale.z - vpm).abs() < 1e-4);
     }
-    for y in [SHAFT_BASE_M, SHAFT_TOP_M] {
-        let fixed = if y == SHAFT_BASE_M { foot } else { head };
-        let seam = Vec3::Y * y;
-        assert!(shaft.transform.transform_point3(seam).abs_diff_eq(fixed.transform.transform_point3(seam), 1e-4));
-    }
+    assert_eq!(models.support_instances(pose, SUPPORT_AXIS_M).count(), 1);
 }

@@ -90,6 +90,9 @@ pub struct HeldPose {
 /// Player adjustments applied after snapping and autolift.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ManualPose {
+    /// Five-degree steps relative to the default 45° descent.
+    #[serde(default)]
+    pub drill_steps: i8,
     pub held: Option<HeldPose>,
     /// Height offset of the free hologram along local up, metres.
     pub height_m: f32,

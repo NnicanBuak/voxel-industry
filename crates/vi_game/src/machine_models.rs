@@ -16,12 +16,12 @@ use vi_render::{ModelAsset, ModelInstance, PoseTweak};
 use crate::tutorial::LandingCapsule;
 
 
+const WAREHOUSE: &[u8] = include_bytes!("../../../assets/models/warehouse.glb");
 const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
 const TUNNEL_DRILL: &[u8] = include_bytes!("../../../assets/models/tunnel_drill.glb");
 const EXCAVATOR: &[u8] = include_bytes!("../../../assets/models/excavator.glb");
 const COLLECTOR: &[u8] = include_bytes!("../../../assets/models/collector.glb");
 const CRUSHER: &[u8] = include_bytes!("../../../assets/models/crusher.glb");
-const TRANSPORTER: &[u8] = include_bytes!("../../../assets/models/transporter.glb");
 const COMPRESSOR: &[u8] = include_bytes!("../../../assets/models/compressor.glb");
 const ROCKET: &[u8] = include_bytes!("../../../assets/models/rocket.glb");
 const PLATFORM: &[u8] = include_bytes!("../../../assets/models/platform.glb");
@@ -167,37 +167,45 @@ pub struct MachineModels {
     excavator: ExcavatorRig,
     tunnel_idle: usize,
     tunnel_pre_run: usize,
-    transporter: ModelPart,
     /// The launch site: the rocket standing on the pad's circle, and the pad's deck.
     rocket: ModelPart,
     pub(crate) capsule: LandingCapsule,
     platform_deck: ModelPart,
     platform_piston: ModelPart,
     /// Drone body; `None` when the file fails to load, and the caller draws the cube instead.
-    drone: Option<Arc<ModelAsset>>,
+    drone: Option<DroneModel>,
 }
 
 const DRONE: &[u8] = include_bytes!("../../../assets/models/drone.glb");
-/// Drone.glb has one untextured grey material, so it is tinted to the drone's amber (linear RGB).
-const DRONE_TINT: [f32; 3] = [1.0, 0.42, 0.012];
-/// Source-space centre of the drone's bounds, metres; moved to the drone's position.
-const DRONE_CENTER_M: Vec3 = Vec3::new(0.0, 0.000_85, -0.101_55);
+struct DroneModel {
+    asset: Arc<ModelAsset>,
+    center: Vec3,
+    scale: f32,
+}
 
-fn load_drone() -> Option<Arc<ModelAsset>> {
-    let mut asset = ModelAsset::from_slice(DRONE).ok()?;
-    asset.tint(DRONE_TINT);
-    Some(Arc::new(asset))
+impl DroneModel {
+    fn load() -> Option<Self> {
+        let asset = Arc::new(ModelAsset::from_slice(DRONE).ok()?);
+        let (min, max) = asset.bounds()?;
+        let half_extents = (max - min) * 0.5;
+        let scale = (crate::drone::BODY_HALF_EXTENTS_M / half_extents).min_element().min(1.0);
+        Some(Self { asset, center: (min + max) * 0.5, scale })
+    }
 }
 
 impl MachineModels {
     /// Drone model centred at `position` (voxels), standing on `rotation`'s up axis.
-    pub fn drone_instance(&self, position: Vec3, rotation: glam::Quat) -> Option<ModelInstance> {
-        let asset = self.drone.clone()?;
-        let scale = vi_core::units::VOXELS_PER_METRE;
+    pub(crate) fn drone_instance(
+        &self, position: Vec3, rotation: Quat, motion: crate::drone::DroneMotion, time: f32,
+    ) -> Option<ModelInstance> {
+        let drone = self.drone.as_ref()?;
+        let animation = drone.asset.animation_index(motion.clip());
+        let scale = drone.scale * vi_core::units::VOXELS_PER_METRE;
         let transform = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, position)
-            * Mat4::from_translation(-DRONE_CENTER_M);
+            * Mat4::from_translation(-drone.center);
         Some(ModelInstance {
-            asset, transform, animation: None, time: 0.0, looping: false, shadow_only: false,
+            asset: drone.asset.clone(), transform, animation, time,
+            looping: motion != crate::drone::DroneMotion::Suction, shadow_only: false,
             layer: vi_render::ModelLayer::World, build: None, pose_tweak: None,
         })
     }
@@ -227,13 +235,20 @@ impl MachineModels {
                 (MachineKind::Crusher, ModelPart::load(CRUSHER, "crusher", &[], Some("Дробитель_5001_Work"))?),
                 (MachineKind::Collector, ModelPart::load(COLLECTOR, "collector", &[], Some("Собиратель_Work"))?),
             ]),
-            transporter: ModelPart::load_baked(TRANSPORTER, "transporter")?,
-            models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]),
+            models: HashMap::from([
+                (MachineKind::Drill, drill),
+                (MachineKind::Compressor, compressor),
+                (MachineKind::Container, MachineModel {
+                    body: ModelPart::load_baked(WAREHOUSE, "warehouse")?,
+                    offset: Vec3::ZERO,
+                    drill: None,
+                }),
+            ]),
             rocket: ModelPart::load_baked(ROCKET, "rocket")?,
             capsule: LandingCapsule::new()?,
             platform_deck: ModelPart::load(PLATFORM, "platform", &["Platform_5x5"], None)?,
             platform_piston: ModelPart::load(PLATFORM, "platform", &["Opora_Top", "Opora_Middle", "Opora_Down"], None)?,
-            drone: load_drone(),
+            drone: DroneModel::load(),
         })
     }
 
@@ -251,10 +266,6 @@ impl MachineModels {
             }
         }
         out
-    }
-
-    pub fn transporter(&self, origin: Vec3, rotation: Quat) -> ModelInstance {
-        self.transporter.placed(origin, rotation, Vec3::ONE, Vec3::ZERO, 0.0)
     }
 
     pub fn preview(&self, placement: Placement) -> Option<ModelInstance> {
@@ -475,22 +486,22 @@ mod tests {
     fn machine_previews_share_ground_contact_and_work_clips_with_built_models() {
         let registry = MachineModels::new().unwrap();
         let (origin, rotation) = (Vec3::ZERO, Quat::IDENTITY);
-        let transporter = registry.transporter(origin, rotation);
         let authored_scale = Vec3::splat(vi_core::units::VOXELS_PER_METRE);
         let scale = |model: &ModelInstance| model.transform.to_scale_rotation_translation().0;
-        assert!(scale(&transporter).abs_diff_eq(authored_scale, 1e-4));
-        let drone = registry.drone_instance(origin, rotation).unwrap();
-        assert!(scale(&drone).abs_diff_eq(authored_scale, 1e-4));
+        let drone = registry.drone_instance(origin, rotation, crate::drone::DroneMotion::Idle, 0.0).unwrap();
+        for motion in crate::drone::DroneMotion::ALL {
+            let frame = registry.drone_instance(origin, rotation, motion, 0.25).unwrap();
+            assert!(frame.animation.is_some(), "missing {}", motion.clip());
+            assert_eq!(frame.looping, motion != crate::drone::DroneMotion::Suction);
+            assert_eq!(frame.time, 0.25);
+        }
+        assert!(scale(&drone).cmple(authored_scale).all());
         let (min, max) = drone.asset.bounds().unwrap();
         assert!(drone.transform.transform_point3((min + max) * 0.5).abs_diff_eq(origin, 0.03));
-        assert!(((max - min) * 0.5).cmple(crate::drone::BODY_HALF_EXTENTS_M).all());
-        assert!(transporter.animation.is_none() && !transporter.looping);
-        let idle = transporter.asset.animation_index("Транспортник_Idle").unwrap();
-        let idle_pose = transporter.asset.pose(Some(idle), 0.0, false);
-        assert!(transporter.asset.pose(None, 0.0, false).iter().zip(idle_pose).all(|(bind, idle)| bind.abs_diff_eq(idle, 1e-4)));
+        let half_extents_m = ((max - min) * 0.5) * scale(&drone) / authored_scale;
+        assert!(half_extents_m.cmple(crate::drone::BODY_HALF_EXTENTS_M + Vec3::splat(1e-6)).all());
         let ground = |m: &ModelInstance| m.asset.posed_points(m.animation, m.time, m.looping, m.pose_tweak.as_deref())
             .into_iter().map(|p| m.transform.transform_point3(p).y).reduce(f32::min).unwrap();
-        assert!(ground(&transporter).abs() < 0.1);
         for (kind, size) in [(MachineKind::TunnelDrill, MachineKind::TUNNEL_DRILL_SCALE), (MachineKind::Crusher, 1.0), (MachineKind::Collector, 1.0),
             (MachineKind::Excavator, 0.5), (MachineKind::MiniExcavator, 0.25)] {
             let placement = Placement::new(kind, origin, rotation);

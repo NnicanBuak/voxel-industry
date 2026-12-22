@@ -45,7 +45,8 @@ const PICKAXE_TOOL_ID: u8 = 1;
 /// Equals the "Kopka" clip (0.467 s at 30 Hz), so the dig plays at the authored speed.
 const SHOVEL_CYCLE_TICKS: u32 = 14;
 /// Pouring keeps its own cadence, ticks per portion.
-const SHOVEL_POUR_TICKS: u32 = 54;
+const SHOVEL_POUR_TICKS: u32 = 10;
+const SHOVEL_RELEASE_TICK: u32 = 4;
 /// One coherent vacuum portion every half-second at the fixed 30 Hz simulation rate.
 const VACUUM_EJECT_TICKS: u32 = 15;
 const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 4..8;
@@ -57,7 +58,7 @@ const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.
 /// Vacuum reach per level I..IV, metres; only the vacuum grows its reach with upgrades.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
 const VACUUM_RADIUS_M: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
-const SHOVEL_RADIUS_M: [f32; 4] = [0.2, 0.3, 0.4, 1.5];
+const SHOVEL_RADIUS_M: [f32; 4] = [0.2, 0.3, 0.4, 0.75];
 /// Fixed reach of the pickaxe and the hand drill, metres, close to the vacuum's base reach.
 const PICKAXE_REACH_M: f32 = 3.0;
 /// Depth below the surface the suction zone reaches, metres.
@@ -427,7 +428,8 @@ pub struct Toolbelt {
     vacuum_carry: f32,
     /// Independent from intake and from the other tool; releasing or switching cannot bypass it.
     vacuum_eject: EjectionCycle,
-    shovel_eject: EjectionCycle,
+    shovel_pour: Option<u32>,
+    shovel_pour_queued: bool,
     /// Sticks thrown and not yet blown up.
     pub dynamites: Vec<Dynamite>,
     pub blast_count: u64,
@@ -546,7 +548,7 @@ impl Toolbelt {
     pub(crate) fn hash_state(&self, h: &mut vi_core::determinism::StateHasher, hash_pickaxe_cooldown: bool) {
         let v3 = |h: &mut vi_core::determinism::StateHasher, v: Vec3| h.write_f32s(&v.to_array());
         h.write_bytes(format!("{:?}", self.tool).as_bytes());
-        h.write_bytes(&bincode::serialize(&self.drone).unwrap_or_default());
+        self.drone.hash_state(h);
         h.write_bytes(&bincode::serialize(&self.light_cubes).unwrap_or_default());
         for map in [&self.backpack, &self.shovel_load, &self.reserved] {
             h.write_u64(map.len() as u64);
@@ -574,8 +576,16 @@ impl Toolbelt {
         h.write_u32(self.throw.map_or(u32::MAX, |s| s));
         h.write_bytes(format!("{:?}", self.throw_tool).as_bytes());
         h.write_f32(self.vacuum_carry);
-        for e in [&self.vacuum_eject, &self.shovel_eject] { h.write_u32(e.cooldown); h.write_f32(e.fraction); }
+        h.write_u32(self.vacuum_eject.cooldown);
+        h.write_f32(self.vacuum_eject.fraction);
+        // Keep the retired shovel ejection counter's idle representation for old replays.
+        h.write_u32(0);
+        h.write_f32(0.0);
         h.write_bool(self.blowing);
+        if self.shovel_pour.is_some() || self.shovel_pour_queued {
+            h.write_u32(self.shovel_pour.unwrap_or(u32::MAX));
+            h.write_bool(self.shovel_pour_queued);
+        }
     }
 
     pub(crate) fn apply_inventory_action(&mut self, action: InventoryAction, machines: &mut MachineSystem, world: &mut VoxelWorld) {
@@ -604,15 +614,13 @@ impl Toolbelt {
             InventoryAction::Debug(_) => unreachable!("debug commands require mutable world access"),
             InventoryAction::DroneFilter { material, allowed } => {
                 if !materials.is_granular(material) { return; }
+                if self.campaign.research.drone > 0 {
+                    self.drone.initialize_filters(materials);
+                }
                 if allowed { self.drone.allowed.insert(material); } else { self.drone.allowed.remove(&material); }
             }
             InventoryAction::DroneTake { material, count } => {
-                let stored = self.drone.inventory.get(&material).copied().unwrap_or(0);
-                let moved = stored.min(count).min(self.carry_room(CarrySlot::Backpack, material));
-                if moved > 0 {
-                    self.add_carried(CarrySlot::Backpack, material, moved);
-                    if moved == stored { self.drone.inventory.remove(&material); } else { self.drone.inventory.insert(material, stored - moved); }
-                }
+                self.take_drone_cargo(material, count);
             }
             InventoryAction::Analyze { material } => {
                 if material == AIR || materials.is_machine(material) { return; }
@@ -705,7 +713,29 @@ impl Toolbelt {
 
     pub(crate) fn step_drone(&mut self, world: &mut VoxelWorld, eye: Vec3, look: Vec3, dt: f32) {
         if self.campaign.research.drone > 0 {
-            self.drone.tick(world, eye, look, dt, self.campaign.research.suction, self.campaign.research.storage, self.campaign.research.drill);
+            self.drone.initialize_filters(world.materials());
+            if self.drone.tick(world, eye, look, dt, self.campaign.research.suction, self.campaign.research.storage, self.campaign.research.drill) {
+                let materials: Vec<_> = self.drone.inventory.keys().copied().collect();
+                for material in materials {
+                    self.take_drone_cargo(material, u32::MAX);
+                }
+                self.drone.finish_delivery();
+            }
+        }
+    }
+
+    fn take_drone_cargo(&mut self, material: MaterialId, count: u32) {
+        let stored = self.drone.inventory.get(&material).copied().unwrap_or(0);
+        // A delivery may contain several materials before the vacuum learns to collect
+        // mixed loads. Keep any cargo that exceeds the backpack's per-material capacity.
+        let moved = stored.min(count).min(self.backpack_room(material));
+        if moved > 0 {
+            self.add_carried(CarrySlot::Backpack, material, moved);
+            if moved == stored {
+                self.drone.inventory.remove(&material);
+            } else {
+                self.drone.inventory.insert(material, stored - moved);
+            }
         }
     }
 
@@ -759,8 +789,7 @@ impl Toolbelt {
             CarrySlot::Backpack => {
                 let locked = self.backpack.keys().next().copied().or_else(|| self.reserved.keys().next().copied());
                 if self.campaign.backpack == 0 && locked.is_some_and(|m| m != material) { return 0; }
-                let used = self.carried(slot, material).saturating_add(self.reserved.get(&material).copied().unwrap_or(0));
-                self.sizes.backpack.saturating_sub(used)
+                self.backpack_room(material)
             }
             CarrySlot::Shovel => {
                 // A shovel that stopped being a hand tool only hands its load back.
@@ -770,6 +799,12 @@ impl Toolbelt {
                 self.shovel_capacity.saturating_sub(self.shovel_total().saturating_add(self.shovel_reserved))
             }
         }
+    }
+
+    fn backpack_room(&self, material: MaterialId) -> u32 {
+        let used = self.carried(CarrySlot::Backpack, material)
+            .saturating_add(self.reserved.get(&material).copied().unwrap_or(0));
+        self.sizes.backpack.saturating_sub(used)
     }
 
     /// Effects have canonical identities: speculative/replayed counters must
@@ -866,8 +901,6 @@ impl Toolbelt {
             self.sizes.vacuum.per_tick = vi_machines::progression::VACUUM_RATES[vacuum_tier] as f32 * 0.001 / self.voxel_m.powi(3) / SIM_HZ;
             self.sizes.vacuum.reach = VACUUM_REACH_M[vacuum_tier] / self.voxel_m;
             self.sizes.vacuum.nozzle = VACUUM_RADIUS_M[vacuum_tier] / self.voxel_m;
-            let capacities = vi_machines::progression::VACUUM_CAPACITIES;
-            self.sizes.vacuum.eject_m_s = VACUUM_BEAM.eject_m_s * capacities[vacuum_tier] as f32 / capacities[0] as f32;
         }
         let vacuum_capacity = vi_machines::progression::VACUUM_CAPACITIES[tier(self.campaign.vacuum)];
         self.sizes.backpack = if self.campaign.backpack > 0 {
@@ -952,7 +985,8 @@ impl Toolbelt {
             voxel_m: voxel_size_m,
             vacuum_carry: 0.0,
             vacuum_eject: EjectionCycle::default(),
-            shovel_eject: EjectionCycle::default(),
+            shovel_pour: None,
+            shovel_pour_queued: false,
             dynamites: Vec::new(),
             blast_count: 0,
             blast_events: Vec::new(),
@@ -1032,6 +1066,19 @@ impl Toolbelt {
             _ => return None,
         };
         Some(((tick as f32 + alpha) / cycle as f32).min(1.0))
+    }
+
+    /// Smooth shovel extension, peaking when the portion leaves the blade.
+    pub fn shovel_thrust(&self) -> f32 {
+        let Some(tick) = self.shovel_pour.filter(|_| self.tool == Tool::Shovel) else {
+            return 0.0;
+        };
+        let ratio = if tick <= SHOVEL_RELEASE_TICK {
+            tick as f32 / SHOVEL_RELEASE_TICK as f32
+        } else {
+            (SHOVEL_POUR_TICKS - tick) as f32 / (SHOVEL_POUR_TICKS - SHOVEL_RELEASE_TICK) as f32
+        };
+        ratio * ratio * (3.0 - 2.0 * ratio)
     }
 
     /// Progress of the throw in progress, 0..1, with `alpha` the elapsed fraction of the current
@@ -1149,6 +1196,11 @@ impl Toolbelt {
         self.line_start = None;
         self.pose.reset();
         self.build_menu = building;
+        if self.tool == Tool::Shovel && (self.shovel_pour.is_some() || self.shovel_pour_queued) {
+            self.shovel_pour = None;
+            self.shovel_pour_queued = false;
+            self.blowing = false;
+        }
         self.tool = tool;
     }
 
@@ -1240,6 +1292,15 @@ impl Toolbelt {
     /// Back to the gravity-aligned default orientation.
     pub fn reset_rotation(&mut self) {
         self.adjust = Quat::IDENTITY;
+        self.pose.drill_steps = 0;
+    }
+
+    pub fn tilt_drill(&mut self, steps: i32) {
+        self.pose.drill_steps = i32::from(self.pose.drill_steps).saturating_add(steps).clamp(-9, 9) as i8;
+    }
+
+    pub fn drill_degrees(&self) -> f32 {
+        45.0 + 5.0 * f32::from(self.pose.drill_steps.clamp(-9, 9))
     }
 
     /// Player rotation as (yaw, pitch, roll) degrees, for the HUD.
@@ -1263,7 +1324,9 @@ impl Toolbelt {
         let Tool::Build(kind) = self.tool else { return None };
         hit?;
         let length_m = self.length_m(kind);
-        let mut aim = aim_building(world, kind, length_m, hit, eye, look, self.adjust);
+        // The drill cuts along -Z, while ordinary buildings face +Z.
+        let heading = if kind == MachineKind::TunnelDrill { -look } else { look };
+        let mut aim = aim_building(world, kind, length_m, hit, eye, heading, self.adjust);
         let mut snapped_to_building = false;
         if self.grid_align {
             let (horizontal, vertical) = grid_steps_m(kind);
@@ -1306,7 +1369,7 @@ impl Toolbelt {
         }
         // Resting on a building or fixed by hand, the height is the player's call. Foundations are
         // never lifted: they level the ground and reach it with their legs.
-        let autolift = held.is_none() && !snapped_to_building && kind != MachineKind::Platform;
+        let autolift = held.is_none() && !snapped_to_building && !matches!(kind, MachineKind::Platform | MachineKind::TunnelDrill);
         let mut lift_m = 0.0;
         if autolift {
             lift_m = self.lift_for(world, machines, &line);
@@ -1317,6 +1380,11 @@ impl Toolbelt {
         }
         if held.is_none() && self.pose.height_m != 0.0 {
             line.origin += line.rotation * Vec3::Y * (self.pose.height_m / self.voxel_m);
+        }
+        if kind == MachineKind::TunnelDrill {
+            // Pivot about the lower cutting edge. The rest of the hull extends back into air.
+            line.rotation *= Quat::from_rotation_x(-self.drill_degrees().to_radians());
+            line.origin += line.rotation * Vec3::Z * (kind.size_m(length_m).z * 0.5 / self.voxel_m);
         }
         let in_air = held.is_none() && hit.is_none();
         Some(BuildPlan {
@@ -1339,7 +1407,13 @@ impl Toolbelt {
     /// H: freeze the hologram at the pose it shows now, or release it.
     pub fn toggle_hold(&mut self, shown: Option<&BuildPlan>) {
         let Some(plan) = shown else { return };
-        self.pose.toggle_hold(HeldPose { origin: plan.line.origin, rotation: plan.line.rotation });
+        let mut held = HeldPose { origin: plan.line.origin, rotation: plan.line.rotation };
+        if plan.line.kind == MachineKind::TunnelDrill {
+            // Store the entrance frame so yaw and inclination still pivot about the same point.
+            held.origin -= held.rotation * Vec3::Z * (plan.line.kind.size_m(plan.line.height_m).z * 0.5 / self.voxel_m);
+            held.rotation *= Quat::from_rotation_x(self.drill_degrees().to_radians());
+        }
+        self.pose.toggle_hold(held);
         self.pose.kind = Some(plan.line.kind);
         self.message = Some(match (self.pose.is_held(), plan.line.kind) {
             (false, _) => "Hologram released",
@@ -1451,6 +1525,8 @@ impl Toolbelt {
             self.restore_stowed();
         }
         self.swing = None;
+        self.shovel_pour = None;
+        self.shovel_pour_queued = false;
         self.throw = None;
         self.throw_tool = None;
         self.blowing = false;
@@ -1479,7 +1555,6 @@ impl Toolbelt {
         self.cooldown = self.cooldown.saturating_sub(1);
         self.pickaxe_cooldown = self.pickaxe_cooldown.saturating_sub(1);
         self.vacuum_eject.cooldown = self.vacuum_eject.cooldown.saturating_sub(1);
-        self.shovel_eject.cooldown = self.shovel_eject.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
         if advance_light_cubes {
@@ -1489,7 +1564,12 @@ impl Toolbelt {
         self.step_throw(world, eye, look);
         self.advance_pending();
         self.retry_loose(world);
-        self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, !input.primary && (input.secondary || input.secondary_pressed));
+        if self.tool != Tool::Shovel {
+            self.shovel_pour = None;
+            self.shovel_pour_queued = false;
+        }
+        let pouring = self.shovel_pour.is_some() || (!input.primary && (input.secondary || input.secondary_pressed));
+        self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, pouring);
         self.refresh_surface(world, machines, eye, hit.as_ref());
         if let Some(id) = input.remove {
             self.line_start = None;
@@ -1518,7 +1598,7 @@ impl Toolbelt {
         if self.tool != Tool::Shovel {
             self.swing = None;
         }
-        if !self.intake_available() && (input.primary || (!input.secondary && !input.secondary_pressed)) {
+        if self.tool != Tool::Shovel && !self.intake_available() && (input.primary || (!input.secondary && !input.secondary_pressed)) {
             // Finish arrivals, but do not start another scoop or run a full vacuum.
             self.swing = None;
             self.blowing = false;
@@ -1542,14 +1622,38 @@ impl Toolbelt {
             }
             Tool::Shovel => {
                 let mut beam = self.beam();
-                let secondary = input.secondary || input.secondary_pressed;
-                self.blowing = !input.primary && secondary && self.swing.is_none();
+                if input.secondary_pressed && (self.swing.is_some() || self.shovel_pour.is_some()
+                    || self.shovel_total() > 0 || self.shovel_reserved > 0)
+                {
+                    self.shovel_pour_queued = true;
+                }
+                if let Some(tick) = self.shovel_pour {
+                    let tick = tick + 1;
+                    self.shovel_pour = (tick < SHOVEL_POUR_TICKS).then_some(tick);
+                    if tick == SHOVEL_RELEASE_TICK {
+                        let up = world.up_at(self.muzzle.0);
+                        let tangent = (look - up * look.dot(up)).normalize_or(up.any_orthonormal_vector());
+                        // Keep the actual release low even if the player aims into the ground.
+                        self.muzzle.1 = (tangent + up * 0.1).normalize_or_zero();
+                        self.blow(world, beam, true, input.player_capsule);
+                    }
+                }
+                let wants_pour = self.shovel_pour_queued || input.secondary;
+                if self.shovel_pour.is_none() && self.swing.is_none() && wants_pour && self.shovel_total() > 0 {
+                    self.shovel_pour = Some(0);
+                    self.shovel_pour_queued = false;
+                }
+                self.blowing = self.shovel_pour.is_some();
                 if self.blowing {
-                    self.blow(world, beam, true, input.player_capsule);
                     return;
                 }
                 // A click commits the whole scoop, including grains still flying to the blade.
-                self.advance_swing(input.primary || input.primary_pressed, SHOVEL_CYCLE_TICKS);
+                let can_scoop = self.intake_available();
+                let start_scoop = !wants_pour && can_scoop && (input.primary || input.primary_pressed);
+                self.advance_swing(start_scoop, SHOVEL_CYCLE_TICKS);
+                if self.swing.is_none() && self.shovel_reserved == 0 && self.shovel_total() == 0 {
+                    self.shovel_pour_queued = false;
+                }
                 if self.swing.is_some_and(|t| SHOVEL_SCOOP_TICKS.contains(&t)) {
                     let tick = self.swing.unwrap() - SHOVEL_SCOOP_TICKS.start;
                     let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
@@ -1946,7 +2050,10 @@ impl Toolbelt {
         if look == Vec3::ZERO {
             return;
         }
-        let depth = self.sizes.vacuum_pile_depth;
+        // Prefer the centre of the narrower tier-IV cut before widening it.
+        let deep_cut = to_shovel && self.campaign.shovel >= 4;
+        let depth = if deep_cut { 1.5 / self.voxel_m } else { self.sizes.vacuum_pile_depth };
+        let radial_weight = if deep_cut { 3.0 } else { 1.5 };
         let reach = radius.max(depth).ceil() as i32;
         let centre = aim.floor().as_ivec3();
 
@@ -1967,7 +2074,7 @@ impl Toolbelt {
                     if world.materials().is_granular(m) {
                         // A material that is full does not use up the budget of the others.
                         if self.has_room(m, to_shovel) {
-                            candidates.push((along + 1.5 * perp, cell, m));
+                            candidates.push((along + radial_weight * perp, cell, m));
                         } else {
                             full = true;
                         }
@@ -2023,13 +2130,15 @@ impl Toolbelt {
         self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
     }
 
-    /// A click launches a full portion immediately; subsequent portions follow the tool's cadence.
+    /// Release one coherent portion. The shovel calls this only on its release tick.
     fn blow(&mut self, world: &mut VoxelWorld, beam: Beam, from_shovel: bool,
         player_capsule: Option<OrientedCapsule>) {
-        let interval = if from_shovel { SHOVEL_POUR_TICKS } else { VACUUM_EJECT_TICKS };
-        let cycle = if from_shovel { &self.shovel_eject } else { &self.vacuum_eject };
-        if cycle.cooldown > 0 { return; }
-        let volume = cycle.fraction + beam.per_tick * interval as f32;
+        if !from_shovel && self.vacuum_eject.cooldown > 0 { return; }
+        let volume = if from_shovel {
+            vi_machines::progression::SHOVEL_PORTIONS[(self.campaign.shovel.clamp(1, 4) - 1) as usize] as f32
+        } else {
+            self.vacuum_eject.fraction + beam.per_tick * VACUUM_EJECT_TICKS as f32
+        };
         let (origin, look) = self.muzzle;
         let look = look.normalize_or_zero();
         let nozzle = origin.floor().as_ivec3();
@@ -2080,15 +2189,17 @@ impl Toolbelt {
             *count -= blown;
             if *count == 0 { source.remove(&material); }
         }
-        let cycle = if from_shovel { &mut self.shovel_eject } else { &mut self.vacuum_eject };
-        // Blocked or empty launches never bank whole portions for a later burst.
-        cycle.cooldown = interval;
-        if blown > 0 {
-            cycle.fraction = volume.fract();
-            if from_shovel {
+        if from_shovel {
+            if blown > 0 {
                 self.tool_contact_count += 1;
                 self.tool_contact_kind = Tool::Shovel;
                 self.last_tool_contact = None;
+            }
+        } else {
+            // Blocked or empty launches never bank whole portions for a later burst.
+            self.vacuum_eject.cooldown = VACUUM_EJECT_TICKS;
+            if blown > 0 {
+                self.vacuum_eject.fraction = volume.fract();
             }
         }
         self.recoil_m_s = -look * (0.15 / SIM_HZ) * (blown as f32 / beam.per_tick.max(1.0)).min(1.0);
@@ -2247,6 +2358,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tunnel_drill_pivots_at_the_surface_and_preserves_pitch_in_controls() {
+        let mut world = moon_world(256);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = full_kit();
+        let kind = MachineKind::TunnelDrill;
+        tools.select(Tool::Build(kind));
+        let (eye, down) = stand(&world);
+        let look = (down - Vec3::Z * 0.3).normalize();
+        let hit = vi_world::raycast(&world, eye, look, 50.0).unwrap();
+        let plan = |belt: &Toolbelt| belt.build_plan(&world, &machines, Some(&hit), eye, look).unwrap();
+        let initial = plan(&tools);
+        assert!((initial.line.rotation * Vec3::NEG_Z).z < -0.5);
+        assert_eq!(machines.check_line_exact(&world, &initial.line), Ok(()));
+        tools.toggle_hold(Some(&initial));
+        for (steps, expected) in [(0, 45.0_f32), (1, 50.0), (-100, 0.0), (100, 90.0)] {
+            tools.tilt_drill(steps);
+            let replay = Toolbelt::from_controls_record(&tools.controls_record());
+            let line = plan(&replay).line;
+            let back = line.rotation * Vec3::Z;
+            assert!((back.dot(world.up_at(hit.point)) - expected.to_radians().sin()).abs() < 1e-5);
+            let edge = line.origin - back * (kind.size_m(0.0).z * 0.5 / tools.voxel_m);
+            assert!(edge.distance(hit.point) < 0.001);
+        }
+        tools.reset_rotation();
+        assert_eq!(tools.drill_degrees(), 45.0);
+        machines.grant_everything();
+        let (ids, refused) = machines.place_line_exact_with_access(&mut world, &initial.line, false);
+        assert_eq!(refused, None);
+        let pose = machines.rig_pose(ids[0]).unwrap();
+        assert_eq!(pose.origin, initial.line.origin);
+        assert!(pose.rotation.dot(initial.line.rotation).abs() > 0.99999);
+        assert!(machines.rail_ports().is_empty());
+    }
+
+    #[test]
     fn construction_preview_requires_a_surface_hit() {
         let world = moon_world(96);
         let machines = MachineSystem::new(world.materials()).unwrap();
@@ -2379,6 +2525,71 @@ mod tests {
         assert_eq!(tools.drone.inventory.get(&material), Some(&7));
         tools.transfer_inventory(InventoryAction::DroneFilter { material, allowed: false }, &mut machines, materials);
         assert!(!tools.drone.allowed.contains(&material));
+    }
+
+    #[test]
+    fn first_drone_research_starts_collecting_and_allows_disabling_every_filter() {
+        let mut world = vi_world::test_util::small_world(96);
+        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0))
+            .floor().as_ivec3();
+        let sand = world.materials().require("regolith").unwrap();
+        let mut tools = Toolbelt::new();
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let eye = cell.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 20.0;
+        tools.transfer_inventory(
+            InventoryAction::Research { project: vi_machines::research::ResearchProject::Drone },
+            &mut machines,
+            world.materials(),
+        );
+        assert_eq!(tools.campaign.research.suction, 0);
+        assert_eq!(crate::drone::Drone::capacity(tools.campaign.research.storage), 500);
+        assert!(world.set(cell, sand));
+        for _ in 0..120 {
+            tools.step_drone(&mut world, eye, Vec3::Z, 1.0 / SIM_HZ);
+        }
+        assert_eq!(world.get(cell), AIR);
+        assert_eq!(tools.drone.inventory.get(&sand), Some(&1));
+        assert!(world.materials().iter().filter(|m| world.materials().is_granular(m.id))
+            .all(|m| tools.drone.allowed.contains(&m.id)));
+        for material in tools.drone.allowed.clone() {
+            tools.transfer_inventory(InventoryAction::DroneFilter { material, allowed: false }, &mut machines, world.materials());
+        }
+        tools.drone = serde_json::from_slice(&serde_json::to_vec(&tools.drone).unwrap()).unwrap();
+        tools.step_drone(&mut world, eye, Vec3::Z, 1.0 / SIM_HZ);
+        assert!(tools.drone.allowed.is_empty());
+    }
+
+    #[test]
+    fn drone_delivers_full_and_distant_loads_and_preserves_overflow() {
+        let mut world = vi_world::test_util::small_world(512);
+        let eye = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 120.0);
+        let sand = world.materials().require("regolith").unwrap();
+        let gravel = world.materials().require("breccia_rubble").unwrap();
+        let mut tools = Toolbelt::new();
+        tools.campaign.research.drone = 1;
+        tools.backpack.insert(sand, tools.sizes.backpack - 100);
+        tools.drone.inventory.insert(sand, 450);
+        tools.drone.inventory.insert(gravel, 50);
+        tools.drone.position = Some(eye + Vec3::X * 50.0);
+        tools.step_drone(&mut world, eye, Vec3::Z, 1.0 / SIM_HZ);
+        assert_eq!(tools.drone.inventory.get(&sand), Some(&450), "delivery requires arrival");
+        for _ in 0..30 {
+            tools.step_drone(&mut world, eye, Vec3::Z, 1.0 / SIM_HZ);
+        }
+        assert_eq!(tools.backpack.get(&sand), Some(&tools.sizes.backpack));
+        assert_eq!(tools.backpack.get(&gravel), Some(&50));
+        assert_eq!(tools.drone.inventory.get(&sand), Some(&350));
+        tools.remove_carried(CarrySlot::Backpack, sand, 350);
+        tools.step_drone(&mut world, eye, Vec3::Z, 1.0 / SIM_HZ);
+        assert!(tools.drone.inventory.is_empty());
+
+        tools.drone.inventory.insert(gravel, 1);
+        tools.drone.position = Some(eye + Vec3::X * (41.0 * vi_core::units::VOXELS_PER_METRE));
+        for _ in 0..150 {
+            tools.step_drone(&mut world, eye, Vec3::Z, 1.0 / SIM_HZ);
+        }
+        assert_eq!(tools.backpack.get(&gravel), Some(&51));
+        assert!(tools.drone.inventory.is_empty());
     }
 
     #[test]
@@ -2592,6 +2803,11 @@ mod tests {
             // The click is shorter than a tick: the button is already up when the tick runs.
             let click = ToolInput { secondary_pressed: true, ..Default::default() };
             tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
+            if tool == Tool::Shovel {
+                for _ in 0..SHOVEL_RELEASE_TICK {
+                    tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+                }
+            }
             let left = tools.backpack_total() + tools.shovel_total();
             assert!(left < before, "{tool:?}: one click must pour");
             assert_eq!(world.grain_count() as u32, before - left, "{tool:?}: poured grains fly, none invented");
@@ -2636,6 +2852,11 @@ mod tests {
             if tool == Tool::Vacuum { tools.backpack.insert(material, 100); }
             else { tools.shovel_load.insert(material, 100); }
             tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, blow(false, true), 1.0 / SIM_HZ);
+            if tool == Tool::Shovel {
+                for _ in 0..SHOVEL_RELEASE_TICK {
+                    tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, ToolInput::default(), 1.0 / SIM_HZ);
+                }
+            }
             assert!(tools.backpack_total() + tools.shovel_total() < 100);
             assert!(machines.rocket_contents().is_empty(), "tool ejection bypassed the UI");
         }
@@ -2796,6 +3017,9 @@ mod tests {
         assert_eq!((tools.shovel_load.get(&dense).copied(), stored(&machines, cell, dense)), (Some(4), 0));
         let (eye, _) = stand(&world);
         tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput { secondary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        for _ in 0..SHOVEL_RELEASE_TICK {
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+        }
         assert_eq!(tools.shovel_load.get(&dense), Some(&4), "pouring would turn three units of mass into one");
         assert_eq!(world.grain_count(), 0);
         let put = InventoryAction::Machine { id, material: dense, count: 100, to_machine: true, slot: CarrySlot::Shovel };
@@ -2983,6 +3207,11 @@ mod tests {
             assert_eq!(tools.shovel_total() + tools.backpack_total(), before);
             tools.apply(&mut world, &mut machines, None, eye, Vec3::X,
                 ToolInput { secondary: true, secondary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+            if tool == Tool::Shovel {
+                for _ in 0..SHOVEL_RELEASE_TICK {
+                    tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+                }
+            }
             assert!(tools.shovel_total() + tools.backpack_total() < before);
             assert!(tools.intake_available());
         }
@@ -3023,7 +3252,8 @@ mod tests {
             tools.sync_campaign(CampaignProgress { shovel: tier + 1, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
             tools.muzzle = (eye, Vec3::X);
             let origin = eye.floor().as_ivec3();
-            tools.aim = Some(((origin + IVec3::new(3, 0, 0)).as_vec3(), 10.0));
+            tools.aim = Some(((origin + IVec3::new(3, 0, 0)).as_vec3() + Vec3::new(0.0, 0.5, 0.5), 10.0));
+            tools.muzzle.0 = origin.as_vec3() + Vec3::splat(0.5);
             for x in -20..=22 { for y in -20..=20 { for z in -20..=20 {
                 world.set(origin + IVec3::new(x, y, z), AIR);
             } } }
@@ -3042,6 +3272,11 @@ mod tests {
             }
             for _ in 0..24 { tools.advance_pending(); }
             assert_eq!(tools.shovel_total(), portion, "level {}", tier + 1);
+            if tier == 3 {
+                assert_eq!(tools.sizes.shovel.nozzle * tools.voxel_m, 0.75);
+                assert_eq!(world.get(origin + IVec3::new(13, 0, 0)), AIR);
+                assert_eq!(world.get(origin + IVec3::new(3, 8, 0)), material);
+            }
             assert!(tools.tool_contact_count > 0, "real scooping must emit contact sounds");
             assert_eq!(tools.tool_contact_kind, Tool::Shovel);
             let mut remaining = 0;
@@ -3211,6 +3446,10 @@ mod tests {
         anchor.origin -= anchor.point(tool_model::working_point(Tool::Shovel, tools.tool_level(Tool::Shovel))) - blade;
         let click = ToolInput { secondary_pressed: true, anchor: Some(anchor), ..Default::default() };
         tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
+        let held_pose = ToolInput { anchor: Some(anchor), ..Default::default() };
+        for _ in 0..SHOVEL_RELEASE_TICK {
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, held_pose, 1.0 / SIM_HZ);
+        }
         assert_eq!(tools.shovel_total(), 0);
         let balls = world.export_sand_balls();
         assert_eq!(balls.len(), 1);
@@ -3224,9 +3463,61 @@ mod tests {
         world.set(blade.floor().as_ivec3(), rock);
         tools.shovel_load.insert(regolith, 100);
         tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
+        for _ in 0..SHOVEL_RELEASE_TICK {
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, held_pose, 1.0 / SIM_HZ);
+        }
         assert_eq!(tools.shovel_total(), 100, "blocked blade must not eject from the camera");
         assert_eq!(world.sand_ball_count(), 1);
         assert_eq!(tools.tool_contact_count, 1);
+    }
+
+    #[test]
+    fn shovel_buffers_a_press_through_the_scoop_and_the_pour() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let material = world.materials().require("regolith").unwrap();
+        let (eye, _) = stand(&world);
+        let eye = eye + Vec3::Y * 100.0;
+        let mut tools = Toolbelt::new();
+        let portion = vi_machines::progression::SHOVEL_PORTIONS[0];
+        tools.shovel_capacity = portion * 4;
+        tools.shovel_load.insert(material, portion * 3);
+        let look = (Vec3::X - Vec3::Y).normalize();
+        tools.apply(&mut world, &mut machines, None, eye, look,
+            ToolInput { primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        assert_eq!(tools.swing, Some(0));
+        let click = ToolInput { secondary_pressed: true, ..Default::default() };
+        let advance = |tools: &mut Toolbelt, world: &mut VoxelWorld, machines: &mut MachineSystem, input| {
+            tools.apply(world, machines, None, eye, look, input, 1.0 / SIM_HZ);
+        };
+        advance(&mut tools, &mut world, &mut machines, click);
+        for _ in 0..SHOVEL_CYCLE_TICKS {
+            advance(&mut tools, &mut world, &mut machines, ToolInput::default());
+        }
+        assert_eq!(tools.shovel_pour, Some(0));
+        advance(&mut tools, &mut world, &mut machines, click);
+        for _ in 1..SHOVEL_RELEASE_TICK {
+            assert_eq!(world.sand_ball_count(), 0, "release must wait for the thrust");
+            advance(&mut tools, &mut world, &mut machines, ToolInput::default());
+        }
+        assert_eq!(tools.shovel_thrust(), 1.0);
+        assert_eq!(world.sand_ball_count(), 1);
+        let velocity = world.export_sand_balls()[0].1.normalize();
+        assert!(velocity.dot(Vec3::X) > 0.9 && velocity.dot(Vec3::Y).abs() < 0.2);
+        for _ in 0..SHOVEL_POUR_TICKS {
+            advance(&mut tools, &mut world, &mut machines, ToolInput::default());
+        }
+        assert_eq!(world.sand_ball_count(), 2);
+        assert_eq!(tools.shovel_total(), portion);
+        advance(&mut tools, &mut world, &mut machines, click);
+        tools.select(Tool::Empty);
+        tools.select(Tool::Shovel);
+        for _ in 0..SHOVEL_POUR_TICKS * 2 {
+            advance(&mut tools, &mut world, &mut machines, ToolInput::default());
+        }
+        assert_eq!(world.sand_ball_count(), 2, "switching tools cancels the queued pour");
+        assert_eq!(tools.shovel_total(), portion);
+        assert_eq!(tools.shovel_thrust(), 0.0);
     }
 
     #[test]
@@ -3248,19 +3539,22 @@ mod tests {
                 let interval = if tool == Tool::Vacuum { VACUUM_EJECT_TICKS } else { SHOVEL_POUR_TICKS };
                 let portion = if tool == Tool::Vacuum { vi_machines::progression::VACUUM_RATES[tier as usize - 1] * VACUUM_EJECT_TICKS / SIM_HZ as u32 }
                     else { vi_machines::progression::SHOVEL_PORTIONS[tier as usize - 1] };
+                let release = if tool == Tool::Shovel { SHOVEL_RELEASE_TICK } else { 0 };
                 for tick in 0..interval * 3 {
                     tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(false, true), 1.0 / SIM_HZ);
-                    let expected = (tick / interval + 1) * portion;
+                    let launches = if tick < release { 0 } else { (tick - release) / interval + 1 };
+                    let expected = launches * portion;
                     assert_eq!(initial - tools.backpack_total() - tools.shovel_total(), expected, "{tool:?}, level {tier}, tick {tick}");
                     assert_eq!(world.grain_count() as u32, expected);
                     let balls = world.export_sand_balls();
-                    assert_eq!(balls.len() as u32, tick / interval + 1);
+                    assert_eq!(balls.len() as u32, launches);
                     assert!(balls.iter().all(|ball| ball.3 == portion));
-                    let capacities = vi_machines::progression::VACUUM_CAPACITIES;
-                    let speed = if tool == Tool::Vacuum { VACUUM_BEAM.eject_m_s * capacities[tier as usize - 1] as f32 / capacities[0] as f32 }
+                    let speed = if tool == Tool::Vacuum { VACUUM_BEAM.eject_m_s }
                         else { SHOVEL_BEAM.eject_m_s };
-                    assert!((balls.last().unwrap().1.length() * tools.voxel_m - speed).abs() < 1e-4);
-                    if tick % interval == 0 { assert!(tools.recoil_m_s.x < 0.0); }
+                    if let Some(ball) = balls.last() {
+                        assert!((ball.1.length() * tools.voxel_m - speed).abs() < 1e-4);
+                    }
+                    if tick % interval == release { assert!(tools.recoil_m_s.x < 0.0); }
                     else { assert_eq!(tools.recoil_m_s, Vec3::ZERO); }
                 }
             }

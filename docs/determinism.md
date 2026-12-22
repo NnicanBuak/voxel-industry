@@ -4,6 +4,16 @@ Authoritative state (world, granules, machines, tools, meteors, player physics, 
 
 ### Production progress
 
+Replay rules 18 and network rules 21 use model colliders and opposing recessed rail ports for containers. Existing connected anchors retain their saved coordinates.
+
+Single-player and replay rules version 17 and network rules version 20 enable base Mule collection and 500 units of storage. Full loads or a 40 m separation trigger delivery. The cargo capsule collects radially, vacuum launches use 4 m/s at every tier, and the tier IV shovel prioritizes a deeper 0.75 m radius cut. Shovel intake and pouring follow the held blade.
+
+Single-player and replay rules version 16 and network rules version 19 launch tunnel drills from a surface pivot at a selectable incline. They move without ground support along their fixed axis. Only previously attached tracks retain their saved drill outlet.
+
+Single-player and replay rules version 15 and network rules version 18 block excavator wheel core entry and alternate overlapping tangent sweeps one voxel per layer.
+
+Single-player and replay rules version 14 and network rules version 17 allow closed rail rings with continuously circulating carts.
+
 Single-player and replay rules version 13 and network rules version 16 place both container ports on one face and give new compressors an input only. Saved connected outlets retain their anchors.
 
 Single-player and replay rules version 12 and network rules version 15 allow steep and intersecting rail sections, permit tighter quarter turns, and reduce the tunnel drill’s placement and excavation volume.

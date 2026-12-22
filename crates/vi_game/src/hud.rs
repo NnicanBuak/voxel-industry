@@ -144,8 +144,8 @@ fn research_project_info(project: ResearchProject, next: u8) -> (&'static str, S
     use ResearchProject as R;
     match project {
         R::Building(kind) => (building_name(kind), machine_description(kind).to_owned()),
-        R::Drone => ("Дрон", "МУЛ следует за вами и открывает улучшения дрона.".to_owned()),
-        R::DroneSuction => ("Сбор", "МУЛ собирает разрешённые сыпучие материалы.".to_owned()),
+        R::Drone => ("Дрон", format!("МУЛ сразу собирает сыпучие материалы и вмещает {} ед.", crate::drone::Drone::capacity(0))),
+        R::DroneSuction => ("Сбор", "МУЛ чаще ищет сыпучие материалы поблизости.".to_owned()),
         R::DroneStorage => ("Инвентарь", format!("Вместимость МУЛа на ур. {next} — {} ед.", crate::drone::Drone::capacity(next))),
         R::DroneDrill => ("Бур", format!("На ур. {next} МУЛ дробит породу твёрдостью до {}.", vi_machines::progression::MINING_HARDNESS[(next - 1) as usize])),
     }
@@ -262,7 +262,6 @@ fn research_node(
             let requirement = match project {
                 R::Building(kind) => vi_machines::BUILDING_ORDER.windows(2).find(|pair| pair[1] == kind)
                     .map_or("Предыдущая постройка", |pair| building_name(pair[0])),
-                R::DroneDrill => "Дрон и сбор",
                 _ => "Дрон",
             };
             let caption = format!("Нужно · {requirement}");
@@ -747,6 +746,7 @@ fn tool_hint(game: &Game) -> String {
         Tool::Dynamite => format!("ЛКМ  Бросить    Активно  {}", game.tools.dynamites.len()),
         Tool::LightCube => "ЛКМ  Бросить световой куб".into(),
         Tool::Build(MachineKind::Platform) => "ЛКМ  Построить    R  Ряд    Q/E  Поворот".into(),
+        Tool::Build(MachineKind::TunnelDrill) => format!("ЛКМ  Вход в шахту    Q/E  Направление    Shift + колесо  Наклон {:.0}°    G  Сброс", game.tools.drill_degrees()),
         Tool::Build(_) => "ЛКМ  Построить    Q/E  Поворот    Alt  Шаг 5°    G  Сброс".into(),
         Tool::Rail(RailTool::Track) => {
             let mode = game.tools.rail_mode_label();
@@ -981,8 +981,10 @@ fn construction_menu(ctx: &egui::Context, game: &Game, actions: &mut HudActions)
                                 for &tool in row {
                                     let (rect, hit) = ui.allocate_exact_size(egui::vec2(card_width, card_height), egui::Sense::click());
                                     let (price, available) = catalog_status(game, tool);
-                                    if hit.clicked() { selected = tool; }
-                                    if hit.double_clicked() && available { actions.select_tool = Some(tool); }
+                                    if hit.clicked() {
+                                        selected = tool;
+                                        if available { actions.select_tool = Some(tool); }
+                                    }
                                     let active = selected == tool;
                                     let p = ui.painter_at(rect);
                                     p.rect_filled(rect, 7.0, if hit.hovered() { Color32::from_rgb(41, 58, 72) } else { Color32::from_rgb(25, 38, 50) });
@@ -2346,7 +2348,7 @@ pub fn draw(
                     if rig.kind.is_excavator() {
                         ui.label("W/S  Вылет ковша     A/D  Поворот     Space/Ctrl  Поднять/опустить     E  Выйти");
                     } else {
-                        ui.label("W/S  Ход     A/D  Поворот     ЛКМ  Копать     E  Выйти");
+                        ui.label("W/S  Вперёд и назад     ЛКМ  Копать     E  Выйти");
                     }
                 });
             } else {
@@ -2373,7 +2375,7 @@ pub fn draw(
             });
     } else if show_interaction && game.drone_in_reach() {
         egui::Area::new(egui::Id::new("drone_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[ЛКМ] Инвентарь МУЛа").strong().color(Color32::WHITE)); });
+            egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[E] Инвентарь МУЛа").strong().color(Color32::WHITE)); });
         });
     } else if show_interaction && game.research_table_in_reach() {
         egui::Area::new(egui::Id::new("research_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {

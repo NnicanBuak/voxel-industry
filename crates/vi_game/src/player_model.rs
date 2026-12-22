@@ -21,7 +21,7 @@ const DRILL_GLB: &[u8] = include_bytes!("../../../assets/models/hand_drill.glb")
 /// Clips of shovel.glb: carried, carried while running, dig. They are authored in the body's
 /// space against the body clips of the same kind, so the shovel plays them at the body's time.
 const SHOVEL_CLIPS: [&str; 3] = ["Idle_Lopata", "Idle_Lopata_Run", "Lopata_Kopka"];
-/// Working clip inside hand_drill.glb. The model also has a static "Anim_Drill_Work"; this one moves the bit.
+/// Working clip inside hand_drill.glb; it animates the drill bit.
 const DRILL_CLIP: &str = "Drill_Work";
 const VACUUM_GLB: &[u8] = include_bytes!("../../../assets/models/vacuum.glb");
 
@@ -55,7 +55,6 @@ pub struct PlayerModel {
 struct HandTools {
     shovel: Arc<ModelAsset>,
     shovel_blade: usize,
-    shovel_rest_dish: Mat4,
     /// Clips of the shovel model in `SHOVEL_CLIPS` order.
     shovel_clips: [usize; 3],
     drill: Arc<ModelAsset>,
@@ -258,7 +257,7 @@ impl PlayerModel {
         let drill_root_bone = drill.node_index("Кость.003").into_iter().collect();
         let shovel = load(SHOVEL_GLB, "shovel")?;
         let shovel_blade = shovel.node_index("Лопата.001").ok_or_else(|| anyhow::anyhow!("shovel model has no blade mesh"))?;
-        let shovel_rest_dish = shovel.pose(None, 0.0, false)[shovel_blade] * shovel_dish();
+
         let mut shovel_clips = [0; 3];
         for (slot, name) in shovel_clips.iter_mut().zip(SHOVEL_CLIPS) {
             *slot = shovel.animation_index(name).ok_or_else(|| anyhow::anyhow!("shovel model has no clip {name}"))?;
@@ -269,7 +268,7 @@ impl PlayerModel {
         let face: Vec<Vec3> = points.into_iter().filter(|p| p.z > tip - 1e-3).collect();
         let vacuum_nozzle = face.iter().copied().sum::<Vec3>() / face.len().max(1) as f32;
         let vacuum = Arc::new(vacuum);
-        let tools = HandTools { shovel: Arc::new(shovel), shovel_blade, shovel_rest_dish, shovel_clips, drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum, vacuum_nozzle };
+        let tools = HandTools { shovel: Arc::new(shovel), shovel_blade, shovel_clips, drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum, vacuum_nozzle };
         Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, tools: Arc::new(tools) })
     }
 
@@ -363,6 +362,17 @@ impl PlayerModel {
             let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
             let turn = self.aim_turn(&plain, pose);
             add_turn(&mut tweak.turns, self.arm_r, turn);
+        }
+        if pose.thrust > 0.0 {
+            // Extend both hands together. The blade follows their midpoint and grip axis.
+            let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
+            let push = Vec3::new(0.0, -0.035, 0.22) * pose.thrust;
+            for (arm, fore, hand) in [(self.arm_r, self.forearm_r, self.hand_r), (self.arm_l, self.forearm_l, self.hand_l)] {
+                let target = plain[hand].w_axis.truncate() + push;
+                let (upper, lower) = two_bone_turns(&plain, arm, fore, hand, target);
+                add_turn(&mut tweak.turns, arm, upper);
+                add_turn(&mut tweak.turns, fore, lower);
+            }
         }
         if pose.two_hand {
             let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
@@ -549,24 +559,13 @@ impl PlayerModel {
     }
 
     /// First-person working pose at a world surface. The working end stays near the aim point.
-    pub fn aimed_tool(&self, held: HeldTool, surface: Basis, shovel_phase: Option<f32>) -> ModelInstance {
-        let (asset, rotation, origin, animation) = if held.tool == Tool::Shovel {
-            let dish = self.tools.shovel_rest_dish;
-            let motion = shovel_phase.map(|phase| swing_pose(Tool::Shovel, phase)).unwrap_or_default();
-            let tilted = surface.pitched(motion.pitch);
-            let rotation = frame(-tilted.forward, tilted.up)
-                * frame(dish.y_axis.truncate(), dish.z_axis.truncate()).transpose();
-            let center = surface.origin + VPM * (surface.up * (0.12 + motion.lift) + surface.forward * motion.reach);
-            let origin = center - rotation * dish.w_axis.truncate() * VPM;
-            (&self.tools.shovel, rotation, origin, None)
-        } else {
-            debug_assert_eq!(held.tool, Tool::HandDrill);
-            let axis = (surface.forward * 0.45 - surface.up).normalize();
-            let rotation = frame(axis, surface.right) * frame(DRILL_GRIP.axis, DRILL_GRIP.side).transpose();
-            let origin = surface.origin + surface.up * (0.04 * VPM);
-            let animation = held.working.then(|| self.tools.drill.animation_index(DRILL_CLIP)).flatten();
-            (&self.tools.drill, rotation, origin, animation)
-        };
+    pub fn aimed_drill(&self, held: HeldTool, surface: Basis) -> ModelInstance {
+        debug_assert_eq!(held.tool, Tool::HandDrill);
+        let axis = (surface.forward * 0.45 - surface.up).normalize();
+        let rotation = frame(axis, surface.right) * frame(DRILL_GRIP.axis, DRILL_GRIP.side).transpose();
+        let origin = surface.origin + surface.up * (0.04 * VPM);
+        let asset = &self.tools.drill;
+        let animation = held.working.then(|| asset.animation_index(DRILL_CLIP)).flatten();
         ModelInstance {
             asset: asset.clone(),
             transform: Mat4::from_cols(
@@ -909,7 +908,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, thrust: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, build: None, pose_tweak: None,
@@ -1082,15 +1081,9 @@ mod tests {
             assert!(scales(&flat.transform).iter().all(|length| (*length - VPM).abs() < 1e-3), "{tool:?}");
         }
         let surface = Basis { origin: Vec3::new(1.0, 2.0, 3.0), right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
-        for tool in [Tool::Shovel, Tool::HandDrill] {
-            let held = HeldTool { tool, fill: 0.0, working: true, time: 0.0, swing: None, visual_swing: None, level: 1, payload: None };
-            let aimed = model.aimed_tool(held, surface, None);
-            assert!(scales(&aimed.transform).iter().all(|length| (*length - VPM).abs() < 1e-3), "{tool:?}");
-            if tool == Tool::Shovel {
-                let center = surface.origin + surface.up * (0.12 * VPM);
-                assert!(model.shovel_blade_point(&aimed).abs_diff_eq(center, 1e-4));
-            }
-        }
+        let held = HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time: 0.0, swing: None, visual_swing: None, level: 1, payload: None };
+        let aimed = model.aimed_drill(held, surface);
+        assert!(scales(&aimed.transform).iter().all(|length| (*length - VPM).abs() < 1e-3));
     }
 
     fn drill_dir(yaw_deg: f32, pitch_deg: f32) -> Vec3 {
@@ -1292,6 +1285,20 @@ mod tests {
     }
 
     #[test]
+    fn loaded_shovel_thrust_moves_the_blade_forward_without_lifting() {
+        let model = model();
+        let blade = |thrust| {
+            let mut pose = pose_of(Clip::ShovelIdle, 0.0, 0.0, 0.0, 0.0);
+            pose.grip = 1.0;
+            pose.thrust = thrust;
+            let body = body_at(&model, &pose);
+            model.shovel_blade_point(&model.tool_instance(&body, &pose, Tool::Shovel, false).unwrap())
+        };
+        let delta = blade(1.0) - blade(0.0);
+        assert!(delta.z > 0.06 && delta.y < 0.04, "{delta:?}");
+    }
+
+    #[test]
     fn the_blade_point_rides_the_animated_blade_and_the_grip_keeps_the_legs_standing() {
         let model = model();
         // The point lies on the drawn blade: close to the lowest vertices at the bottom of the dig,
@@ -1450,7 +1457,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, thrust: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None,
         }
     }
 

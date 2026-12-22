@@ -701,7 +701,6 @@ impl Game {
         self.world.import_sand_balls(&state.sand_balls);
         self.world.body_mut().restore_state(&state.body);
         self.machines.restore_state(&mut self.world, state.machines);
-        self.park_transporter();
         self.machines.restore_rails(state.rails)
             .map_err(|error| anyhow!("Не удалось восстановить монорельс: {error:?}"))?;
         self.machines.set_campaign(state.campaign.into());

@@ -118,7 +118,7 @@ impl MachineSystem {
         if profile.buried(0.0) > MAX_BURIED_FRACTION + FRACTION_EPS {
             return Err(PlaceError::TooMuchTerrain);
         }
-        if profile.hanging(0.0) > MAX_AIR_FRACTION + FRACTION_EPS {
+        if p.kind != MachineKind::TunnelDrill && profile.hanging(0.0) > MAX_AIR_FRACTION + FRACTION_EPS {
             return Err(PlaceError::TooMuchAir);
         }
         Ok(())
@@ -129,7 +129,7 @@ impl MachineSystem {
     /// twice changes nothing, and for foundations, which are never autolifted. Whether the lifted
     /// row then hangs over too much air is the placement check's call.
     pub fn line_lift_m(&self, world: &VoxelWorld, spec: &LineSpec) -> f32 {
-        if spec.kind == MachineKind::Platform {
+        if matches!(spec.kind, MachineKind::Platform | MachineKind::TunnelDrill) {
             return 0.0;
         }
         let lift = self.line_placements(spec).iter()

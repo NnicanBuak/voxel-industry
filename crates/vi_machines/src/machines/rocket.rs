@@ -450,17 +450,35 @@ pub(super) fn ship_hull_cells(x: Xform, capsule: bool) -> Vec<IVec3> {
     cells
 }
 
-/// Intake centre and outward direction in the ship frame, metres: a single zone on the capsule's
-/// rear face (its hull ends at z = -1.5), no model of its own. The same position drives
-/// collection, navigation and the HUD.
+/// The legacy rocket's intake centre and outward direction, in local metres.
 pub(super) const PAD_INTAKES: [(Vec3, Vec3); 1] = [(Vec3::new(0.0, 1.0, -1.5), Vec3::NEG_Z)];
 pub(super) const INTAKE_NEAR: f32 = -0.2;
 pub(super) const INTAKE_FAR: f32 = 3.0;
 pub(super) fn intake_half_width(depth: f32) -> f32 { 1.1 + depth.max(0.0) * 0.35 }
 
-pub(super) fn receiver_near(x: Xform, from: Vec3) -> Vec3 {
-    PAD_INTAKES.map(|(center, _)| x.to_world(center))
-        .into_iter().min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap()
+/// Capsule mouths on the hull. The nearest mouth supplies the visual endpoint.
+pub(super) const CAPSULE_MOUTHS: [Vec3; 4] = [
+    Vec3::new(0.0, 1.0, -1.22),
+    Vec3::new(0.0, 1.0, 1.0),
+    Vec3::new(-1.14, 1.0, 0.0),
+    Vec3::new(1.14, 1.0, 0.0),
+];
+pub(super) const CAPSULE_RADIUS_M: f32 = 1.5 + INTAKE_FAR;
+pub(super) const CAPSULE_TOP_M: f32 = 3.15;
+pub(super) const CAPSULE_FLOOR_M: f32 = -1.5;
+
+pub(super) fn capsule_contains(p: Vec3, pad_half: f32) -> bool {
+    let under_pad = p.y < 0.0 && p.x.abs().max(p.z.abs()) <= pad_half;
+    !under_pad && (CAPSULE_FLOOR_M..=CAPSULE_TOP_M).contains(&p.y)
+        && p.x * p.x + p.z * p.z <= CAPSULE_RADIUS_M * CAPSULE_RADIUS_M
+}
+
+pub(super) fn receiver_near(x: Xform, from: Vec3, capsule: bool) -> Vec3 {
+    if capsule {
+        return CAPSULE_MOUTHS.map(|center| x.to_world(center))
+            .into_iter().min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap();
+    }
+    x.to_world(PAD_INTAKES[0].0)
 }
 
 /// Draws boxes in a frame of local metres raised by `lift` world voxels.

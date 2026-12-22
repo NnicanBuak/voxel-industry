@@ -383,13 +383,11 @@ LOD при трассировке работает по экранному ра�
 Число резидентных регионов на месте не меняется: мир держит мягкий кэш
 до 4096 регионов и выгружает лишние только сверх него.
 
-Настройка «Voxel detail» (`GraphicsSettings::voxel_lod_pixels`,
-`--voxel-lod-pixels 1..8`, передаётся в `fog_color.w`) задаёт наибольший
-экранный размер ячейки LOD. Страницы уровня 1 выдаются с тем же множителем.
-Замер `moon-surface`, `--bench-render 90`, проход мира: 1 px — 4,72 мс,
-2 px — 4,32 мс, 4 px — 4,84 мс. Дальние шаги LOD не основная стоимость
-трассировки, поэтому по умолчанию оставлено 1 пиксель; 2–4 пикселя визуально
-упрощают дальний грунт.
+Graphics presets use the standard voxel LOD factor of 1.0. Voxel Distance
+controls the exact voxel range in 8³ chunks, with each successive LOD
+extending twice as far. For diagnostic runs, `--voxel-detail` overrides
+the relative factor and `--voxel-lod-pixels 0.5..8` sets an absolute
+screen-space target.
 
 ### Этап 6, часть 1: HVIC в режиме Cached
 

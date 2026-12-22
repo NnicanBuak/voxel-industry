@@ -100,11 +100,11 @@ pub const BUILDING_ORDER: [MachineKind; 9] = [
     MachineKind::Container,
     MachineKind::Drill,
     MachineKind::Compressor,
-    MachineKind::Excavator,
-    MachineKind::TunnelDrill,
     MachineKind::Crusher,
     MachineKind::Collector,
     MachineKind::MiniExcavator,
+    MachineKind::TunnelDrill,
+    MachineKind::Excavator,
 ];
 
 /// What a reward card shows.
@@ -398,7 +398,7 @@ impl CampaignProgress {
         let tier = level.map_or(0, |l| (l.clamp(1, 4) - 1) as usize);
         let first = level == Some(1);
         let description = match reward {
-            Reward::Shovel => format!("Holds {} units; collects up to {} per swing, or {:.0} voxels per second without unloading.", cfg.shovel_capacity_voxels[tier], SHOVEL_PORTIONS[tier], SHOVEL_PORTIONS[tier] as f32 / 1.8),
+            Reward::Shovel => format!("Holds {} units and collects or throws up to {} per swing.", cfg.shovel_capacity_voxels[tier], SHOVEL_PORTIONS[tier]),
             Reward::Pickaxe => format!("A heavier head: each blow breaks up to {} voxels of hardness-1 rock. Maximum hardness: {}.", SHOVEL_PORTIONS[tier], MINING_HARDNESS[tier]),
             Reward::Vacuum if first => format!("New tool. Collects up to {} voxels per second and holds {} units of one resource; a backpack enables mixed storage.", VACUUM_RATES[0], VACUUM_CAPACITIES[0]),
             Reward::Vacuum => format!("Collects up to {} voxels per second; holds {} units per resource before backpack upgrades.", VACUUM_RATES[tier], VACUUM_CAPACITIES[tier]),

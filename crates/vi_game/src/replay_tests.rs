@@ -285,7 +285,7 @@ fn rail_scenario() -> (AuthoritativeSim, Vec3) {
     } }
     let origin = Vec3::new(pad.x as f32 + 0.5, pad.y as f32 + 10.0, pad.z as f32 - 95.5);
     let a = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
-    let b = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin + Vec3::Z * 192.0, Quat::from_rotation_y(std::f32::consts::PI))).unwrap();
+    let b = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin + Vec3::Z * 192.0, Quat::IDENTITY)).unwrap();
     state.machines.inventory_add(a, regolith, 60, &materials);
     let from = RailEndpoint::Port { machine: a, kind: PortKind::Output };
     let to = RailEndpoint::Port { machine: b, kind: PortKind::Input };

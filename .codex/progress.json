@@ -1,36 +1,94 @@
 {
   "schema": 1,
   "active": {
-    "id": "SKY-MOTION",
-    "goal": "Stabilize distant quarry lighting during motion",
-    "scope_change": "User approved suspending MP-GRANT-ALL and keeping its complete record.",
-    "status": "verified",
-    "revision": "ec0a9fdf29e5cafdbcf8b4852921d56113dc82d9",
-    "snapshot": "0666a71ff6f8ff27de49d6a4bd03ffa74e3091a1c825d5cc6c940fe643e0ea7b",
+    "id": "MULE-PICKUP",
+    "goal": "Improve monorail continuity, depots, warehouse and spawn. Restore Mule delivery, capsule intake and controlled vacuum launches",
+    "scope_change": "User requested collection fixes. Preserve existing work.",
+    "status": "implemented",
+    "revision": null,
+    "snapshot": null,
     "blocker": null,
     "criteria": [
+      {"id": "TRACK", "requirement": "Continuous curved rail edges including joints", "status": "passed", "evidence": ["Full profile seam test passed for both turn directions and straight joints. No in-game capture."]},
+      {"id": "SPAWN", "requirement": "No initial ship; preserve later trading", "status": "passed", "evidence": ["Sales tutorial passed including absence of decorative transporter."]},
+      {"id": "DEPOT", "requirement": "One depot per supported non-container building", "status": "passed", "evidence": ["Single drill and compressor depot and warehouse no-depot tests passed."]},
+      {"id": "WAREHOUSE", "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow", "status": "passed", "evidence": ["Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."]},
       {
-        "id": "MOTION",
-        "requirement": "Preserve distant exposed quarry fill across pending and settled windows including under local cover.",
+        "id": "NEW-WORLD-SIZE",
+        "requirement": "Let players select a new world radius in the release menu, default and minimum 2048, maximum 16384 voxels. Pass the selected radius and matching heightmap to creation without changing saved worlds.",
+        "status": "passed",
+        "evidence": ["cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."]
+      },
+      {
+        "id": "MULE",
+        "requirement": "First unlock collects all by default, upgradable 500 capacity, return and unload when full or 40 m away without loss.",
         "status": "passed",
         "evidence": [
-          "Vulkan pending_light_uses_geometry_to_distinguish_open_sky_from_cover: covered far sample fell from 0.8 to 0 before fix, now 0.8 for all four readiness combinations. Edited 26-voxel shaft maintains ambient visibility. Original save not replayed."
+          "First unlock, filters, full and distant returns and overflow tests passed in vi_game."
         ]
       },
       {
-        "id": "CAVE",
-        "requirement": "Keep sealed caves dark and preserve cast shadows.",
+        "id": "INPUT",
+        "requirement": "E opens Mule inventory, LMB does not.",
         "status": "passed",
         "evidence": [
-          "Vulkan base_light_is_stable_across_shadows_distance_and_residency, far_cave_stays_dark_when_light_settles and sealed_cavity_is_black_and_open_sky_is_lit passed. Cast ray and AO code unchanged."
+          "Inspected KeyE routing and MouseButton::Left handler, updated HUD and production prompts. No manual input session."
         ]
       },
       {
-        "id": "GPU",
-        "requirement": "Exercise the transition on GPU and validate render regressions.",
+        "id": "CAPSULE",
+        "requirement": "Cargo capsule collects from every side.",
         "status": "passed",
         "evidence": [
-          "cargo test -p vi_render --lib: 202 passed. cargo test -p vi_world light::tests: 18 passed. Vulkan light_gpu_tests --ignored: 15 passed, final recheck of pending_light_uses_geometry, base_light_is_stable and shader_light_levels_match_cpu_field: 3 passed."
+          "Four capsule tests passed including 72 units from eight directions and unchanged fresh landing balance."
+        ]
+      },
+      {
+        "id": "VACUUM",
+        "requirement": "Bound launch speed at all vacuum tiers.",
+        "status": "passed",
+        "evidence": [
+          "Four-tier ejection cadence and volume test passed with 4 m/s launches. Frame time unmeasured."
+        ]
+      },
+      {
+        "id": "HANDS",
+        "requirement": "Keep shovel and hammer animations in first-person hands while targeting.",
+        "status": "passed",
+        "evidence": [
+          "only_the_drill_leaves_the_hands_at_a_reachable_target passed."
+        ]
+      },
+      {
+        "id": "VISOR",
+        "requirement": "Minimize F1 helmet rim and corners, retain glass effects.",
+        "status": "passed",
+        "evidence": [
+          "Vulkan helmet_preserves_the_view_and_disappears_when_disabled passed including corners, render scale, glints and toggle."
+        ]
+      },
+      {
+        "id": "DIG",
+        "requirement": "Halve max shovel diameter, preserve yield by digging deeper.",
+        "status": "passed",
+        "evidence": [
+          "Large pile swing test passed including tier IV radius, deeper centre, outside cell and 800 units."
+        ]
+      },
+      {
+        "id": "POUR",
+        "requirement": "Low forward shovel thrust with release at stop, responsive repeat and buffered clicks.",
+        "status": "passed",
+        "evidence": [
+          "Buffered scoop and pour, cadence, blocked blade and loaded shovel forward displacement tests passed."
+        ]
+      },
+      {
+        "id": "UPHILL",
+        "requirement": "Keep leg stride continuous while running uphill across voxel steps.",
+        "status": "passed",
+        "evidence": [
+          "Uphill sprint slowdown and stepped terrain physics tests passed."
         ]
       }
     ]
@@ -78,6 +136,178 @@
     }
   ],
   "pending_tasks": [
+    {
+      "id": "BUILD-DRIVE-PROMPT",
+      "goal": "Ask before uploading builds to Google Drive and offer the most recent validated destination as the default.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {"id": "OPT-IN", "requirement": "Interactive builds ask (y/N) before prompting for a destination. Enter or a negative answer skips upload.", "status": "pending", "evidence": ["Working tree: test_drive_folder_selection passed."]},
+        {"id": "DEFAULT", "requirement": "After accepting, Enter reuses the most recent validated destination. A new validated destination replaces it.", "status": "pending", "evidence": ["Working tree: test_first_drive_prompt_is_remembered_even_if_build_fails passed."]},
+        {"id": "FLAGS", "requirement": "Preserve explicit CLI overrides and non-interactive behavior.", "status": "pending", "evidence": ["Working tree: test_saved_drive_override_skip_and_forget passed. Packaging suite passed all 59 tests."]}
+      ]
+    },
+    {
+      "id": "BUILD-CLICK",
+      "goal": "Select construction cards with one click and reorder heavy machines",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "CLICK",
+          "requirement": "One click selects available cards and closes the catalog. Locked cards stay preview-only.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "ORDER",
+          "requirement": "End construction and building research with TunnelDrill then Excavator, preserving other relative order.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
+    },
+    {
+      "id": "MODEL-ASSET-REFRESH",
+      "goal": "Import supplied GLBs and play their applicable clips; extend rail supports using the supplied brace.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "GLB",
+          "requirement": "Install supplied models with embedded materials and preserve model alignment.",
+          "status": "pending",
+          "evidence": [
+            "Compared all nine repository GLBs byte-for-byte against the supplied exports and checked their embedded image buffer ranges and signatures.",
+            "Machine model and player model tests passed, including platform piston placement and held-tool fit."
+          ]
+        },
+        {
+          "id": "CLIPS",
+          "requirement": "Verify connected animation clips through the game model loader.",
+          "status": "pending",
+          "evidence": [
+            "Drone activity and machine model tests passed for idle, move, suction and drill bindings. Player model tests and vi_render tool_glbs_carry_the_clips_the_game_looks_up passed."
+          ]
+        },
+        {
+          "id": "BRACE",
+          "requirement": "Fill the gap below a raised support without shifting the rail or changing brace width.",
+          "status": "pending",
+          "evidence": [
+            "All three rail_models tests passed, including brace seam, terrain reach and constant width on short and tall inclined supports."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "SHAFT",
+      "goal": "Launch a tunnel drill from a surface entrance along a fixed incline.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "ENTRY",
+          "requirement": "Preview and place above the surface at 45 degrees with Shift-wheel pitch adjustment.",
+          "status": "pending",
+          "evidence": [
+            "cargo test -p vi_game --bin voxel-industry tunnel_drill passed 2/2 including paid placement, held pivot and angle limits. Live input and visuals not exercised."
+          ]
+        },
+        {
+          "id": "AXIS",
+          "requirement": "Drive forward and reverse unsupported on the launch axis, ignoring steering and respecting obstacles.",
+          "status": "pending",
+          "evidence": [
+            "cargo test -p vi_machines tunnel_drill_ passed 3/3 including inclined mining, blocked retreat and restore in the shared checkout."
+          ]
+        },
+        {
+          "id": "PORT",
+          "requirement": "Remove the rear connector and check drilling and other machines for regressions.",
+          "status": "pending",
+          "evidence": [
+            "Both tunnel_drill suites check absent ports. Existing attached rails retained for old saves. Crusher passed. Collector InvalidGeometry also reproduced on pre-task binary. No isolated snapshot."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "RAIL-RING",
+      "goal": "Allow carts to circulate continuously on closed rail rings.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": "Interactive visual playtest and committed-candidate integration were not performed.",
+      "criteria": [
+        {
+          "id": "BUILD",
+          "requirement": "Close a rail ring and place carts without depots.",
+          "status": "passed",
+          "evidence": [
+            "Four corner sections close through their free endpoints and accept carts without depots."
+          ]
+        },
+        {
+          "id": "MOTION",
+          "requirement": "Maintain continuous deterministic motion and spacing through the seam.",
+          "status": "passed",
+          "evidence": [
+            "Two carts in each tested direction made more than two uninterrupted laps and maintained spacing, including at the seam."
+          ]
+        },
+        {
+          "id": "COMPAT",
+          "requirement": "Restore ring carts and preserve existing depot traffic.",
+          "status": "passed",
+          "evidence": [
+            "Ring rail state restored successfully. All 13 vi_machines rail tests and both vi_core determinism lint tests passed."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "WHEEL-CONTACT",
+      "goal": "Block wheel core penetration and cut tangent layers",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "CORE",
+          "requirement": "Block core entry without harvesting it and preserve rim extraction and retreat.",
+          "status": "pending",
+          "evidence": [
+            "cargo test -p vi_machines --lib rigs::tests passed all five excavator tests for both sizes. Collector and drill tests failed in shared checkout. No isolated snapshot. "
+          ]
+        },
+        {
+          "id": "AUTO",
+          "requirement": "Sweep overlapping passes before descending one voxel without jumping between passes.",
+          "status": "pending",
+          "evidence": [
+            "cargo test -p vi_machines --lib rigs::tests passed all five excavator tests for both sizes. Collector and drill tests failed in shared checkout. No isolated snapshot. "
+          ]
+        },
+        {
+          "id": "SIM",
+          "requirement": "Verify both sizes and update deterministic rules.",
+          "status": "pending",
+          "evidence": [
+            "cargo test -p vi_machines --lib rigs::tests passed all five excavator tests for both sizes. Collector and drill tests failed in shared checkout. No isolated snapshot. "
+          ]
+        }
+      ]
+    },
     {
       "id": "RAIL-UI-CYCLE",
       "goal": "Simplify rail connections, display loaded outbound carts above and empty returns below, and provide visual building and research catalogs.",
@@ -1143,6 +1373,8 @@
       "snapshot": null,
       "blocker": "Physical GPU moving-camera verification of the residual resident patches remains pending.",
       "criteria": [
+        {"id": "ORBITAL-AMBIENT-ALIASING", "requirement": "Reduce subpixel LOD face noise in orbital sky ambient while retaining crater relief and preserving lighting for nearby, edited and covered surfaces.", "status": "pending", "evidence": ["Vulkan compute on Arc B580: far top/side ambience follows the same inclined heightfield normal for projected and proven outward shell hits. Near, covered, edited and exact cases retain their original normals.", "Matched Vulkan DDA captures at radius 16384 voxels, High, 960x540, 80 warm-up frames: the final Sky Ambient disk retains crater relief and loses the fine dark stipple. In the central 190-pixel-radius mask luminance residuals below -8 after a one-pixel Gaussian local average dropped from 6942 to 0. This is a static frame comparison; the original save and moving-camera playback remain unverified.", "vi_render library: 202 passed, 62 ignored, plus the focused Vulkan compute check. Debug game binary built and captured the final image."]},
+        {"id": "VOXEL-DETAIL-DEFAULT", "requirement": "Remove the player-facing Voxel Detail selector and use the standard High factor with old preferences and presets; preserve Voxel Distance and explicit developer overrides.", "status": "pending", "evidence": ["41 graphics and 20 quality tests passed. Old Voxel Detail preferences are ignored, presets use the standard factor, Voxel Distance remains adjustable, explicit diagnostic overrides remain available. No matched FPS benchmark."]},
         {
           "id": "PROVENANCE",
           "requirement": "Use a bounded projected sky receiver only for a proven generated LOD shell (procedural or pristine resident); preserve exact, edited, cave and cast-shadow geometry.",
@@ -1847,6 +2079,41 @@
           "evidence": [],
           "id": "REGRESSION",
           "status": "pending"
+        }
+      ]
+    },
+    {
+      "id": "SKY-MOTION",
+      "goal": "Stabilize distant quarry lighting during motion",
+      "scope_change": "User approved suspending MP-GRANT-ALL and keeping its complete record.",
+      "status": "verified",
+      "revision": "ec0a9fdf29e5cafdbcf8b4852921d56113dc82d9",
+      "snapshot": "0666a71ff6f8ff27de49d6a4bd03ffa74e3091a1c825d5cc6c940fe643e0ea7b",
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "MOTION",
+          "requirement": "Preserve distant exposed quarry fill across pending and settled windows including under local cover.",
+          "status": "passed",
+          "evidence": [
+            "Vulkan pending_light_uses_geometry_to_distinguish_open_sky_from_cover: covered far sample fell from 0.8 to 0 before fix, now 0.8 for all four readiness combinations. Edited 26-voxel shaft maintains ambient visibility. Original save not replayed."
+          ]
+        },
+        {
+          "id": "CAVE",
+          "requirement": "Keep sealed caves dark and preserve cast shadows.",
+          "status": "passed",
+          "evidence": [
+            "Vulkan base_light_is_stable_across_shadows_distance_and_residency, far_cave_stays_dark_when_light_settles and sealed_cavity_is_black_and_open_sky_is_lit passed. Cast ray and AO code unchanged."
+          ]
+        },
+        {
+          "id": "GPU",
+          "requirement": "Exercise the transition on GPU and validate render regressions.",
+          "status": "passed",
+          "evidence": [
+            "cargo test -p vi_render --lib: 202 passed. cargo test -p vi_world light::tests: 18 passed. Vulkan light_gpu_tests --ignored: 15 passed, final recheck of pending_light_uses_geometry, base_light_is_stable and shader_light_levels_match_cpu_field: 3 passed."
+          ]
         }
       ]
     }

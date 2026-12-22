@@ -2769,6 +2769,7 @@ impl App {
                 self.reset_frame_input();
                 return;
             }
+            if self.game.open_drone_menu() { self.reset_frame_input(); self.set_grab(false); return; }
             if self.game.pickup_reward() { return; }
             if self.game.toggle_research_menu() { self.set_grab(false); return; }
             if self.game.toggle_rail_depot_menu() { self.set_grab(false); return; }
@@ -2887,6 +2888,12 @@ impl App {
             return;
         }
         if self.game.menu_open() || self.game.controlled_rig().is_some() { return; }
+        if self.game.tools.tool == Tool::Build(vi_machines::MachineKind::TunnelDrill)
+            && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight))
+        {
+            self.game.tools.tilt_drill(steps);
+            return;
+        }
         if matches!(self.game.tools.tool, Tool::Build(_) | Tool::Rail(_)) {
             // The wheel turns the building about local gravity; Alt selects the fine step.
             let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
@@ -4058,11 +4065,6 @@ impl ApplicationHandler for App {
                 }
                 match button {
                     MouseButton::Left => {
-                        if pressed && self.game.open_drone_menu() {
-                            self.primary = false;
-                            self.set_grab(false);
-                            return;
-                        }
                         self.primary = pressed;
                         if pressed {
                             self.game.press_primary();

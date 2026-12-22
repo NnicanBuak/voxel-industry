@@ -57,8 +57,7 @@ impl CampaignProgress {
             ResearchProject::Building(kind) => BUILDING_ORDER.iter().position(|&item| item == kind)
                 .is_some_and(|index| index == 0 || self.building_level(BUILDING_ORDER[index - 1]) > 0),
             ResearchProject::Drone => true,
-            ResearchProject::DroneSuction | ResearchProject::DroneStorage => self.research.drone > 0,
-            ResearchProject::DroneDrill => self.research.drone > 0 && self.research.suction > 0,
+            ResearchProject::DroneSuction | ResearchProject::DroneStorage | ResearchProject::DroneDrill => self.research.drone > 0,
         }
     }
 

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use vi_render::wgpu;
 
-use crate::graphics::{GraphicsSettings, ModelQuality, SmoothnessQuality, VoxelDetail};
+use crate::graphics::{GraphicsSettings, ModelQuality, SmoothnessQuality};
 use vi_render::ShadowMode;
 
 /// Frame budget the automatic choice aims for, in GPU milliseconds: 60 FPS with some room left for
@@ -111,20 +111,20 @@ impl Preset {
         // NOTE: measured on the reference adapter (docs/GRAPHICS_PRESETS.md), voxel detail Low and
         // Medium are not cheaper than High yet (Low is 1.1-1.5x slower: coarse cells still cost
         // the same traversal plus more LOD switching), and High normals cost +74 ms at 1080p. So
-        // presets keep High detail up to High and never pick High normals; Ultra buys finer cells.
-        let (voxel_detail, smoothness, shadows, gi, reflections, models, dust) = match self {
-            Self::Potato => (VoxelDetail::High, SmoothnessQuality::Off, ShadowMode::Off, false, false, ModelQuality::Low, false),
-            Self::Low => (VoxelDetail::High, SmoothnessQuality::Screen, ShadowMode::Off, false, false, ModelQuality::Low, false),
-            Self::Medium => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Off, false, false, ModelQuality::Medium, true),
-            Self::High => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Hard, false, true, ModelQuality::High, true),
-            Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowMode::Hard, true, true, ModelQuality::High, true),
+        // presets keep the standard LOD factor and never pick High normals.
+        let (smoothness, shadows, gi, reflections, models, dust) = match self {
+            Self::Potato => (SmoothnessQuality::Off, ShadowMode::Off, false, false, ModelQuality::Low, false),
+            Self::Low => (SmoothnessQuality::Screen, ShadowMode::Off, false, false, ModelQuality::Low, false),
+            Self::Medium => (SmoothnessQuality::Standard, ShadowMode::Off, false, false, ModelQuality::Medium, true),
+            Self::High => (SmoothnessQuality::Standard, ShadowMode::Hard, false, true, ModelQuality::High, true),
+            Self::Ultra => (SmoothnessQuality::Standard, ShadowMode::Hard, true, true, ModelQuality::High, true),
         };
         let lighting = match self {
             Self::Potato | Self::Low | Self::Medium => vi_render::LightingQuality::Low,
             Self::High => vi_render::LightingQuality::Medium,
             Self::Ultra => vi_render::LightingQuality::High,
         };
-        QualityOptions { voxel_detail, smoothness, shadows, gi, reflections, models, dust,
+        QualityOptions { smoothness, shadows, gi, reflections, models, dust,
             reflection_quality: lighting, indirect_quality: lighting }
     }
 
@@ -150,7 +150,6 @@ pub enum Quality {
 /// The settings a preset sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityOptions {
-    pub voxel_detail: VoxelDetail,
     pub smoothness: SmoothnessQuality,
     pub shadows: ShadowMode,
     pub gi: bool,
@@ -165,7 +164,6 @@ pub struct QualityOptions {
 impl QualityOptions {
     pub fn of(settings: &GraphicsSettings) -> Self {
         Self {
-            voxel_detail: settings.voxel_detail,
             smoothness: settings.smoothness,
             shadows: settings.shadows,
             gi: settings.gi,
@@ -178,7 +176,6 @@ impl QualityOptions {
     }
 
     pub fn apply(self, settings: &mut GraphicsSettings) {
-        settings.voxel_detail = self.voxel_detail;
         settings.smoothness = self.smoothness;
         settings.shadows = self.shadows;
         settings.gi = self.gi;
@@ -209,14 +206,6 @@ pub mod reference {
     pub const SMOOTHNESS_SCREEN_MS: f32 = 0.4;
     /// 5x5x5 filter with interpolation: +74 ms in `moon-surface`, +133 `cave`.
     pub const NORMALS_HIGH_MS: f32 = 74.0;
-    /// World pass time relative to voxel detail High, `moon-surface` (`horizon` 1.48, `cave` 1.11 for
-    /// Low): coarser cells are currently slower, finer ones cost nothing measurable.
-    pub fn detail_factor(detail: crate::graphics::VoxelDetail) -> f32 {
-        match detail {
-            crate::graphics::VoxelDetail::Low => 1.12,
-            _ => 1.0,
-        }
-    }
 }
 
 /// Predicted GPU milliseconds per frame on the reference adapter when the world is rendered
@@ -232,8 +221,7 @@ pub fn reference_cost_ms(options: &QualityOptions, render_px: f32) -> f32 {
         SmoothnessQuality::Standard => reference::NORMALS_STANDARD_MS,
         SmoothnessQuality::High => reference::NORMALS_HIGH_MS,
     };
-    let detail = reference::detail_factor(options.voxel_detail);
-    reference::FIXED_MS + pixels * (reference::SURFACE_MS * detail + shadows + gi + smoothness)
+    reference::FIXED_MS + pixels * (reference::SURFACE_MS + shadows + gi + smoothness)
 }
 
 /// The highest preset whose predicted time fits the budget, given the measured GPU time under
@@ -582,18 +570,6 @@ mod tests {
         assert_eq!(Preset::Low.options().smoothness, SmoothnessQuality::Screen);
         assert_eq!(Preset::Medium.options().smoothness, SmoothnessQuality::Standard);
         assert_ne!(Preset::Ultra.options().smoothness, SmoothnessQuality::High, "High normals cost about 30 ms");
-    }
-
-    #[test]
-    fn voxel_detail_costs_follow_the_measurements() {
-        let mut options = Preset::High.options();
-        let mut cost = |detail| {
-            options.voxel_detail = detail;
-            reference_cost_ms(&options, 1080.0)
-        };
-        let (low, medium, high, ultra) = (cost(VoxelDetail::Low), cost(VoxelDetail::Medium), cost(VoxelDetail::High), cost(VoxelDetail::Ultra));
-        // Measured: Low is slower than High, Medium and Ultra are within noise of it.
-        assert!(low > high && medium == high && ultra >= high);
     }
 
     #[test]
