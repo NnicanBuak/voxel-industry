@@ -1046,7 +1046,7 @@ fn procedural_shell_projection_guard_shader() {
         format!("{start}{}", tail.split_once(end).expect("projection regression source end").0)
     };
     let source = format!(r#"
-        struct Frame {{ world: vec4f, terrain: vec4f, helmet: vec4f, light_origin: vec4i, light_far: vec4i }}
+        struct Frame {{ world: vec4f, terrain: vec4f, helmet: vec4f, light_origin: vec4i, light_far: vec4i, cam_pos: vec4f }}
         var<private> frame: Frame;
         var<private> scenario: u32;
         const LOD_SUPER_MAX_LEVEL: i32 = 8;
@@ -1078,7 +1078,11 @@ fn procedural_shell_projection_guard_shader() {
         fn light_levels(p: vec3f) -> vec2f {{ return vec2f(0.0); }}
         fn world_size() -> i32 {{ return 1024; }}
         fn exact_voxels() -> bool {{ return scenario == 2u; }}
-        fn surface_height(d: vec3f) -> f32 {{ return 191.0; }}
+        fn surface_height(d: vec3f) -> f32 {{ return 191.0 + 0.25 * d.x; }}
+        fn heightmap_texel() -> f32 {{ return 1.0; }}
+        fn flat_shading() -> bool {{ return false; }}
+        const DETAIL_SHADING_FADE: f32 = 0.5;
+        const FAR_FOOTPRINT: f32 = 1.4;
         fn surface_cave_distance(d: vec3f) -> f32 {{ return select(1000.0, -1.0, scenario == 5u || scenario == 19u); }}
         fn svo_cell(p: vec3i) -> SvoCell {{
             // The analytic shell is near y=703, and the projected sample
@@ -1102,6 +1106,7 @@ fn procedural_shell_projection_guard_shader() {
         {}
         {}
         {}
+        {}
         @group(0) @binding(0) var<storage, read_write> answers: array<vec4f>;
         @compute @workgroup_size(1)
         fn probe(@builtin(global_invocation_id) id: vec3u) {{
@@ -1111,6 +1116,7 @@ fn procedural_shell_projection_guard_shader() {
             frame.terrain.z = 16.0;
             frame.helmet.y = 220.0;
             frame.helmet.w = 1.0;
+            frame.cam_pos = vec4f(512.0, 15000.0, 512.0, 0.0);
             var p = vec3f(512.0, 699.0, 512.0);
             var lod = 20;
             if (scenario == 1u) {{ lod = 1; }}
@@ -1137,12 +1143,19 @@ fn procedural_shell_projection_guard_shader() {
             let pending = coarse_sky_level(receiver);
             let pending_sun = far_sun_access(receiver);
             answers[id.x + 22u] = vec4f(settled, settled_sun, pending, pending_sun);
+            let top = vec3f(0.0, 1.0, 0.0);
+            let side = vec3f(1.0, 0.0, 0.0);
+            let a = terrain_ambient_normal(hit, p, top, 4.0, projection);
+            let b = terrain_ambient_normal(hit, p, side, 4.0, projection);
+            let near = terrain_ambient_normal(hit, p, side, 0.25, projection);
+            answers[id.x + 44u] = vec4f(length(a - b), a.x, a.y, near.x);
         }}"#,
         source_block("struct Hit {", "// Moves the ray out of the cell"),
         source_block("fn advance(", "// Shading fades independently"),
         source_block("fn pristine_resident_shell_leaf(", "// Shadow traversal"),
         source_block("const FAR_SKY_LIFT:", "fn sun_shadow("),
         source_block("const SKY_PROBE_STEPS:", "// Share (0..1) of open sky at"),
+        source_block("fn procedural_normal(", "// Far LOD shading normal"),
     );
     let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("orbital projection guard"),
@@ -1152,7 +1165,7 @@ fn procedural_shell_projection_guard_shader() {
         label: Some("orbital projection guard"), layout: None, module: &module, entry_point: Some("probe"),
         compilation_options: Default::default(), cache: None,
     });
-    let size = 44 * 16;
+    let size = 66 * 16;
     let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
     });
@@ -1185,6 +1198,14 @@ fn procedural_shell_projection_guard_shader() {
     }
     for index in [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 18, 19, 20, 21] {
         assert_eq!(answers[index][3], 0.0, "projection must be rejected at case {index}: {:?}", answers[index]);
+        if index != 7 {
+            assert!(answers[index + 44][0] > 1.4, "unproven surfaces must keep their original ambient normals, case {index}");
+        }
+    }
+    for index in [0, 7, 8, 9, 10, 11, 16, 17] {
+        let [face_difference, slope_x, slope_y, near_x] = answers[index + 44];
+        assert!(face_difference < 0.001 && slope_x < -0.2 && slope_y > 0.9 && near_x == 1.0,
+            "distant ambient must retain the terrain slope across proxy faces and preserve the near normal, case {index}: {:?}", answers[index + 44]);
     }
     for index in [3, 4, 6, 12, 13, 15] {
         assert!(answers[index + 22].iter().all(|v| *v < 0.05),

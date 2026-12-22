@@ -84,6 +84,38 @@ fn procedural_normal(p: vec3f, footprint: f32) -> vec3f {
     return normalize(up - x * dx - y * dy);
 }
 
+// Ambient light integrates across the coarse shell's terrace faces. The sky
+// receiver proves inward hits; outward hits already above its projection
+// band still need the same filter when they are on the exposed shell.
+fn terrain_ambient_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, sky_receiver: vec4f) -> vec3f {
+    if (footprint <= DETAIL_SHADING_FADE || flat_shading()) { return n; }
+    let radial = p - frame.world.xyz;
+    let up = normalize(radial);
+    if (sky_receiver.w <= 0.0) {
+        let procedural = hit.lod >= 16 && hit.lod <= 16 + LOD_SUPER_MAX_LEVEL;
+        let resident = hit.lod > 32 && hit.lod <= 32 + LOD_MAX_LEVEL;
+        if (exact_voxels() || (!procedural && !resident) || frame.terrain.z <= 0.0) { return n; }
+        let height = surface_height(radial);
+        let lip = max(frame.helmet.w, 1.0);
+        // The rejected inward cases include caves and covered terrain.
+        // Only look for additional support on the outside of the shell.
+        let altitude = length(radial) - height;
+        let size = f32(1 << u32(hit_lod_level(hit.lod)));
+        if (altitude <= 1.0 + 0.87 * lip || altitude > 1.733 * size * lip) { return n; }
+        let word = svo_cell(hit.cell).word;
+        if (procedural && word != PROCEDURAL_FLAG) { return n; }
+        if (resident && !pristine_resident_shell_leaf(word)) { return n; }
+        if (!surface_reaches_sky(vec3i(floor(p + up)))) { return n; }
+    }
+    let view = normalize(frame.cam_pos.xyz - p);
+    let surface_footprint = footprint / max(abs(dot(up, view)), 0.25);
+    let weight = smoothstep(DETAIL_SHADING_FADE, FAR_FOOTPRINT, footprint);
+    let filtered = procedural_normal(p, surface_footprint);
+    let blended = mix(n, filtered, weight);
+    if (dot(blended, blended) <= 1e-6) { return filtered; }
+    return normalize(blended);
+}
+
 // Far LOD shading normal: the entry face `n` of the coarse cell, so a face turned from the sun is
 // never lit and a cliff keeps its own shading. Faces that look up along the radial (ground) take the
 // smooth height-field normal so flat terrain does not facet by cube axis. Keep in sync with

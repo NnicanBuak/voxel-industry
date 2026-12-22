@@ -93,6 +93,13 @@ over a dark settled coarse light interpolation, without granting daylight
 to an edited or underground receiver. No geometric or cache invalidation
 rules, shadow origins, materials or world saves are changed.
 
+Orbital terrain ambient uses a separate heightfield normal on proven coarse
+generated shell hits. A proxy hit above the projection band can also use it
+when it is within the shell error bound and has a clear sky probe. The normal
+blends from the local normal with increasing pixel footprint and widens the
+derivative at grazing angles. The sky-visibility sample and direct sunlight
+keep their existing inputs.
+
 The controlled Vulkan compute regression compares the same generated
 surface in procedural, resident and mixed-residency representations with
 a deliberately dark cascade, both settled and pending. Edited and unknown

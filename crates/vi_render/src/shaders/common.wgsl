@@ -2304,10 +2304,10 @@ fn ambient_sky_level(p: vec3f, base: vec3f, exact_level: f32) -> f32 {
 }
 
 fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
-    return light_channels_with_sky(p, n, ambient_scale, p + n * 0.05);
+    return light_channels_with_sky(p, n, n, ambient_scale, p + n * 0.05);
 }
 
-fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_scale: f32, sky_surface: vec3f) -> LightChannels {
+fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, ambient_scale: f32, sky_surface: vec3f) -> LightChannels {
     let sun = frame.sun_dir.xyz;
     let flags = u32(frame.cam_fwd.w + 0.5);
     let up = normalize(p - frame.world.xyz);
@@ -2318,7 +2318,7 @@ fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_scale: f32, sky_surface: 
     let sun_n = select(n, up, frame.params.w < 0.0);
     c.sun_diffuse = clamp((dot(sun_n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
     let day = day_factor(up);
-    let hemi = 0.55 + 0.45 * dot(n, up);
+    let hemi = 0.55 + 0.45 * dot(ambient_n, up);
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
     // Lamps add warm block light. The faint cave floor is a separate layer: `cave_ambient_lift`.
     let levels4 = light_levels4(p);
@@ -2334,7 +2334,7 @@ fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_scale: f32, sky_surface: 
     // Earthshine is directional but untraced: sky visibility keeps it out of caves.
     c.sky_ambient = SKY_FILL_COLOR * hemi * day * ambient_scale * c.sky_visibility
         + NIGHT_FILL_COLOR * mix(AMBIENT_FLOOR, 1.0, c.sky_visibility)
-        + earth_light(up) * max(dot(n, frame.earth_dir.xyz), 0.0) * c.sky_visibility;
+        + earth_light(up) * max(dot(ambient_n, frame.earth_dir.xyz), 0.0) * c.sky_visibility;
     let green_level = levels4.w;
     let lamps = vec3f(0.12, 1.0, 0.20) * frame.light_params.y * light_curve(green_level) * select(0.0, 1.0, green_level > 0.0) + LAMP_COLOR * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
         + saturate_color(ORE_LIGHT_COLOR, EMISSIVE_SATURATION) * (1.0 / 0.48) * ORE_FIELD_GAIN * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
@@ -2368,29 +2368,24 @@ fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_scale: f32, sky_surface: 
 }
 
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
-    return lighting_with_sky(p, n, shadow, ao, ambient_scale, p + n * 0.05);
+    return apply_light_channels(light_channels(p, n, ambient_scale), shadow, ao);
 }
 
-fn lighting_with_sky(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32, sky_surface: vec3f) -> vec3f {
-    let c = light_channels_with_sky(p, n, ambient_scale, sky_surface);
+fn apply_light_channels(c: LightChannels, shadow: f32, ao: f32) -> vec3f {
     let sun_col = SUN_COLOR * frame.sun_dir.w;
     return sun_col * c.sun_diffuse * shadow + c.sky_ambient * ao + c.artificial;
 }
 
-fn terrain_lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
-    return cave_ambient_lift(lighting_with_sky(p, n, shadow, ao, 1.0 - 0.5 * gi_share, sky_surface),
-        length(p - frame.cam_pos.xyz));
+fn terrain_lighting(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
+    let c = light_channels_with_sky(p, n, ambient_n, 1.0 - 0.5 * gi_share, sky_surface);
+    return cave_ambient_lift(apply_light_channels(c, shadow, ao), length(p - frame.cam_pos.xyz));
 }
 
 // Light-channel debug view (0 = off): 1 sun diffuse, 2 sky visibility, 3 cast shadow, 4 AO,
 // 5 sky ambient radiance (the indirect stand-in; the traced HVIC irradiance has its own view).
 fn light_channel() -> u32 { return (frame.dims.y >> 13u) & 7u; }
-fn light_channel_color(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
-    return light_channel_color_with_sky(p, n, shadow, ao, p + n * 0.05);
-}
-
-fn light_channel_color_with_sky(p: vec3f, n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
-    let c = light_channels_with_sky(p, n, 1.0, sky_surface);
+fn light_channel_color_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
+    let c = light_channels_with_sky(p, n, ambient_n, 1.0, sky_surface);
     switch (light_channel()) {
         case 1u: { return vec3f(c.sun_diffuse); }
         case 2u: { return vec3f(c.sky_visibility); }

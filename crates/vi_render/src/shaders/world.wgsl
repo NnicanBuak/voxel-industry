@@ -372,6 +372,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     let sky_receiver = procedural_shell_sky_receiver(hit, p);
     let sun_sky_surface = select(p + n * 0.05, sky_receiver.xyz, sky_receiver.w > 0.0);
     let ambient_sky_surface = select(p + ns * 0.05, sky_receiver.xyz, sky_receiver.w > 0.0);
+    let ambient_n = terrain_ambient_normal(hit, p, ns, footprint, sky_receiver);
     var shadow = 0.0;
     if (SHADOW_FROM_BUFFER) {
         shadow = shadow_in;
@@ -392,11 +393,11 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     }
     if (light_channel() != 0u) {
         // Channel view rides on the normals debug path (no TAA, no history); AO is the final term.
-        out.hit = true; out.color = vec4f(light_channel_color_with_sky(p, ns, shadow, ao_term, ambient_sky_surface), 1.0);
+        out.hit = true; out.color = vec4f(light_channel_color_with_sky(p, ns, ambient_n, shadow, ao_term, ambient_sky_surface), 1.0);
         out.depth = depth_of(hit.t, rd); out.normal = ns; out.ao = 1.0;
         return out;
     }
-    var col = albedo * terrain_lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term, ambient_sky_surface);
+    var col = albedo * terrain_lighting(p, ns, ambient_n, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term, ambient_sky_surface);
     var emission = vec3f(0.0);
 
     // Indicator voxels glow slightly.
