@@ -162,9 +162,9 @@ struct ShadowSetup {
     surface: vec3f,
     sky_receiver: vec4f,
     start: vec3f,
-    // Hit point and the cell face it lies on (axis-aligned unit vector), for the Smooth stencil.
+    // The true hit position anchors the Smooth stencil in the plane perpendicular to the sun.
     point: vec3f,
-    face: vec3f,
+    natural: bool,
 };
 
 fn terrain_sun_uses_shading_normal(natural: bool) -> bool {
@@ -184,6 +184,16 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     let lift = n * 0.05;
     s.surface = p + lift;
     s.sky_receiver = sky_receiver;
+    s.point = p;
+    s.natural = natural;
+    if (frame.params.w >= 0.5) {
+        s.start = s.surface + n * max(footprint * 1.5, 0.0);
+        if (natural) {
+            // Moving along the light keeps the projected sample fixed across treads and risers.
+            s.start = natural_shadow_start(p) + frame.sun_dir.xyz * max(1.25, footprint * 1.5);
+        }
+        return s;
+    }
     // Voxel shadows: the ray starts at the centre of the hit face, so a face is lit or shadowed
     // as a whole and the shadow edge follows the voxel grid.
     let an = abs(n);
@@ -191,8 +201,6 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     if (an.x >= an.y && an.x >= an.z) { face = vec3f(select(-1.0, 1.0, n.x >= 0.0), 0.0, 0.0); }
     else if (an.y >= an.z) { face = vec3f(0.0, select(-1.0, 1.0, n.y >= 0.0), 0.0); }
     let snapped = floor(p - face * 0.02) + vec3f(0.5) + face * 0.5;
-    s.point = p;
-    s.face = face;
     s.start = snapped + lift + n * max(footprint * 1.5, 0.0);
     if (natural) {
         s.start = natural_shadow_start(snapped + lift + n * max(1.25, footprint * 1.5));
@@ -200,50 +208,59 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     return s;
 }
 
-// Sun visibility of a hit. Hard: one ray from the face centre. Smooth: the face plane is split into
-// half-voxel cells, one ray per cell centre, blended bilinearly by the hit point's world position
-// (never the screen), so edges soften over about a voxel and move continuously with the sun.
-// Cost: 4 rays instead of 1. No early-out on agreeing corners: it would make the value jump.
+// The same four parallel rays sample a projected patch across every receiver face.
 fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
-    let a = abs(setup.face);
-    // Tangent axes of the face plane.
-    let t1 = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), a.x > 0.5);
-    let t2 = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), a.z > 0.5);
-    let u = dot(setup.point, t1);
-    let v = dot(setup.point, t2);
-    // Bilinear blend of the Hard rays of the four nearest face centres (whole-voxel offsets), so every
-    // lit or shadowed region keeps the exact Hard shape and only its border softens over one voxel.
-    let centre_u = floor(u) + 0.5;
-    let centre_v = floor(v) + 0.5;
-    let qu = u - 0.5;
-    let qv = v - 0.5;
-    let fu = qu - floor(qu);
-    let fv = qv - floor(qv);
-    let du0 = floor(qu) + 0.5 - centre_u;
-    let dv0 = floor(qv) + 0.5 - centre_v;
+    let sky_surface = select(setup.surface, setup.sky_receiver.xyz, setup.sky_receiver.w > 0.0);
+    if (frame.params.w < 0.0) { return untraced_sun_sky_access(sky_surface, t_base); }
     let smooth_shadows = frame.params.w >= 0.5;
-    let offsets = array<vec2f, 4>(vec2f(du0, dv0), vec2f(du0 + 1.0, dv0 + 1.0),
-        vec2f(du0 + 1.0, dv0), vec2f(du0, dv0 + 1.0));
+    var u = vec3f(0.0);
+    var v = vec3f(0.0);
+    var fraction = vec2f(0.0);
+    var start = setup.start;
+    var surface = setup.surface;
+    if (smooth_shadows) {
+        let sun = frame.sun_dir.xyz;
+        // Transport the XY basis onto the light plane. It rotates continuously except at the pole.
+        let a = 1.0 / max(1.0 + sun.z, 1e-6);
+        let b = -sun.x * sun.y * a;
+        u = vec3f(1.0 - sun.x * sun.x * a, b, -sun.x);
+        v = vec3f(b, 1.0 - sun.y * sun.y * a, -sun.y);
+        if (sun.z < -0.9999) {
+            u = normalize(cross(sun, vec3f(0.0, 1.0, 0.0)));
+            v = cross(sun, u);
+        }
+        let point = setup.point - frame.world.xyz;
+        fraction = fract(vec2f(dot(point, u), dot(point, v)) / SUBVOXEL - 0.5);
+        start = setup.point + sun * dot(setup.start - setup.point, sun);
+        surface = setup.point + sun * dot(setup.surface - setup.point, sun);
+    }
     var samples: array<f32, 4>;
     // Keep the expensive traversal at one call site for driver compilation.
     let sample_count = select(1u, 4u, smooth_shadows);
     for (var i = 0u; i < sample_count; i++) {
-        var shift = vec3f(0.0);
+        var ray_start = start;
+        var model = 1.0;
         if (smooth_shadows) {
-            let offset = offsets[i];
-            shift = t1 * offset.x + t2 * offset.y;
-            // Shifted rays starting inside a neighbouring solid use the centre ray.
-            if (solid_at(vec3i(floor(setup.start + shift))) > 0.5
-                || solid_at(vec3i(floor(setup.surface + shift))) > 0.5) {
-                shift = vec3f(0.0);
+            let offset = (vec2f(f32(i & 1u), f32(i >> 1u)) - fraction) * SUBVOXEL;
+            let shift = u * offset.x + v * offset.y;
+            ray_start += shift;
+            // A nearby manufactured face can overlap its own stencil.
+            if (!setup.natural && stops(voxel_at(vec3i(floor(ray_start))), hulls_hidden())) {
+                ray_start = setup.start;
             }
+            if (scene_shadow_projection.params.x >= 0.5) {
+                model = model_shadow_tap(surface + shift, 0.0);
+            }
+        } else {
+            model = model_shadow_visibility_margin(surface, 0.0);
         }
-        let surface = setup.surface + shift;
-        let sky_surface = select(surface, setup.sky_receiver.xyz, setup.sky_receiver.w > 0.0);
-        samples[i] = sun_shadow_surface_with_sky(surface, setup.start + shift, t_base, 0.0, sky_surface);
+        samples[i] = sun_shadow_with_model(model, ray_start, t_base, sky_surface);
     }
     if (!smooth_shadows) { return samples[0]; }
-    return mix(mix(samples[0], samples[2], fu), mix(samples[3], samples[1], fu), fv);
+    let visibility = mix(mix(samples[0], samples[1], fraction.x),
+        mix(samples[2], samples[3], fraction.x), fraction.y);
+    // Fill small holes in predominantly occluded patches while keeping the transition smooth.
+    return mix(smoothstep(0.3, 1.0, visibility), visibility, far_shadow_fade(t_base));
 }
 
 fn world_hit(pos: vec2f) -> Hit {

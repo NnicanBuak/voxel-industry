@@ -2,13 +2,14 @@
   "schema": 1,
   "active": {
     "id": "MULE-PICKUP",
-    "goal": "Improve monorail continuity, depots, warehouse and spawn. Restore Mule delivery, capsule intake and controlled vacuum launches",
+    "goal": "Fill soft shadow interiors on stepped terrain and soften only silhouettes. Improve monorail continuity, depots, warehouse and spawn. Restore Mule delivery, capsule intake and controlled vacuum launches",
     "scope_change": "User requested collection fixes. Preserve existing work.",
     "status": "implemented",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
+      {"id": "SOFT-EDGE", "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.", "status": "pending", "evidence": []},
       {"id": "TRACK", "requirement": "Continuous curved rail edges including joints", "status": "passed", "evidence": ["Full profile seam test passed for both turn directions and straight joints. No in-game capture."]},
       {"id": "SPAWN", "requirement": "No initial ship; preserve later trading", "status": "passed", "evidence": ["Sales tutorial passed including absence of decorative transporter."]},
       {"id": "DEPOT", "requirement": "One depot per supported non-container building", "status": "passed", "evidence": ["Single drill and compressor depot and warehouse no-depot tests passed."]},

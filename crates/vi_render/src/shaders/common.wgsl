@@ -1600,7 +1600,10 @@ fn sun_shadow_surface_with_sky(surface: vec3f, voxel_start: vec3f, t_base: f32, 
     if (frame.params.w < 0.0) { return untraced_sun_sky_access(sky_surface, t_base); }
     // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
-    let model = model_shadow_visibility_margin(surface, margin);
+    return sun_shadow_with_model(model_shadow_visibility_margin(surface, margin), voxel_start, t_base, sky_surface);
+}
+
+fn sun_shadow_with_model(model: f32, voxel_start: vec3f, t_base: f32, sky_surface: vec3f) -> f32 {
     if (model <= 0.0) { return 0.0; }
     // Far surfaces (LOD): no cast shadows. Sunlit or not comes from the face normal's Lambert term
     // (far_lod_normal) and the sky share above the ground (far_sun_access). The traced shadow fades

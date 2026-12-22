@@ -176,3 +176,43 @@ fn shadow_mask_is_stable_under_camera_and_sun_motion() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn smooth_shadow_fills_steps_and_keeps_a_soft_boundary() {
+    let mut rig = Rig::new();
+    rig.renderer.shadows = ShadowMode::Smooth;
+    let rock = rig.world.materials().require("anorthosite").unwrap();
+    for x in -18..18 {
+        for z in -10..10 {
+            let height = 6 + (z + 10) / 4;
+            for y in 4..=height {
+                rig.world.set(rig.base.as_ivec3() + IVec3::new(x, y, z), rock);
+            }
+        }
+    }
+    let camera = Camera {
+        position: rig.base + Vec3::Y * 30.0,
+        forward: -Vec3::Y, up: -Vec3::Z, fov_y: 55f32.to_radians(),
+    };
+    // Two adjacent model parts leave a subvoxel seam above several steps.
+    let parts = [-2.0, 2.0].map(|x| {
+        let mut part = rig.model(rig.base, Vec3::ONE);
+        part.transform = Mat4::from_scale_rotation_translation(
+            Vec3::new(3.875, 2.0, 16.0), Quat::IDENTITY, rig.base + Vec3::new(x, 17.0, 0.0),
+        );
+        part.shadow_only = true;
+        part
+    });
+    rig.renderer.set_models(&rig.gpu.device, &rig.gpu.queue, &parts).unwrap();
+    let image = rig.draw(&camera, Vec3::Y);
+    let at = |x: usize, y: usize| image[4 * (y * W + x)];
+    for y in 64..128 {
+        for x in 112..144 {
+            assert!(at(x, y) < 24, "gap at {x},{y}: {}", at(x, y));
+        }
+        let edge = (144..216).map(|x| at(x, y)).collect::<Vec<_>>();
+        assert!(edge.iter().any(|&v| v > 230), "missing lit ground at {y}");
+        assert!(edge.iter().any(|&v| (24..230).contains(&v)), "hard edge at {y}");
+    }
+}
