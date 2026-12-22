@@ -29,8 +29,14 @@ const BOUNCE_MIN_M_S: f32 = 0.4;
 const SLEEP_SPEED_M_S: f32 = 0.06;
 const SLEEP_SPIN: f32 = 0.15;
 const SLEEP_TICKS: u16 = 15;
-/// Sleeping fragments check their support every this many ticks.
+/// Sleeping fragments check their contact neighbourhood every this many ticks.
 const SUPPORT_CHECK_TICKS: u32 = 8;
+/// A resting body is only lifted this far, once, to escape interpenetration.
+const REST_CLEARANCE_STEPS: usize = 32;
+const REST_CLEARANCE_STEP: f32 = 0.25;
+/// Low-energy motion can be pinned immediately if already embedded in terrain.
+const REST_EMBEDDED_SPEED_M_S: f32 = 0.12;
+const REST_EMBEDDED_SPIN: f32 = 0.35;
 /// Impact energy that cracks a fragment, J per work unit of the strike it causes.
 pub const JOULES_PER_WORK: f32 = 40.0;
 /// Impacts below this many work units leave a fragment whole.
@@ -166,9 +172,25 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
         if fragment.held { continue; }
         if fragment.sleeping {
             stats.sleeping += 1;
-            if (fragment.age_ticks + fragment.id as u32) % SUPPORT_CHECK_TICKS == 0 && !supported(world, fragment, obstacles) {
-                fragment.wake();
-                woken.push((fragment.position, fragment.shape.radius));
+            if fragment.age_ticks.wrapping_add(fragment.id as u32) % SUPPORT_CHECK_TICKS == 0 {
+                let environment = rest_environment(world, fragment, obstacles);
+                let changed = fragment.rest_environment.is_some_and(|old| old != environment);
+                let unsupported = fragment.rest_environment.is_none()
+                    && !supported(world, fragment, obstacles) && !overlaps_grid(world, fragment, obstacles, Vec3::ZERO);
+                if changed || unsupported {
+                    fragment.wake();
+                    woken.push((fragment.position, fragment.shape.radius));
+                } else {
+                    // A disk save carries the sleeping pose, not the contact cache.
+                    // If terrain now overlaps that stored pose, correct it once.
+                    if fragment.rest_environment.is_none()
+                        && overlaps_grid(world, fragment, obstacles, Vec3::ZERO) {
+                        settle_fragment(world, fragment, obstacles);
+                    } else {
+                        fragment.rest_environment = Some(environment);
+                    }
+                    continue;
+                }
             } else {
                 continue;
             }
@@ -178,6 +200,16 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
             continue;
         }
         active += 1;
+        // A low-energy body that begins a tick embedded in the grid would otherwise
+        // receive conflicting corrections and angular impulses on every substep.
+        // Resolve its pose once instead. Fast bodies still use the impact solver.
+        if fragment.velocity.length() * voxel_m < REST_EMBEDDED_SPEED_M_S
+            && overlaps_grid(world, fragment, obstacles, Vec3::ZERO)
+            && (fragment.angular_velocity.length() < REST_EMBEDDED_SPIN
+                || deeply_embedded(world, fragment, obstacles)) {
+            settle_fragment(world, fragment, obstacles);
+            continue;
+        }
         let mass = fragment.shape.mass_kg as f32;
         let inv_mass = 1.0 / mass.max(1e-6);
         let speed = fragment.velocity.length() + fragment.angular_velocity.length() * fragment.shape.radius;
@@ -254,14 +286,18 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
             // Rolling resistance on rough rock.
             fragment.angular_velocity *= 0.97;
         }
-        if touching
-            && fragment.velocity.length() * voxel_m < SLEEP_SPEED_M_S
-            && fragment.angular_velocity.length() < SLEEP_SPIN {
+        let slow = fragment.velocity.length() * voxel_m < SLEEP_SPEED_M_S
+            && fragment.angular_velocity.length() < SLEEP_SPIN;
+        // The numerical solver may retain a little velocity despite almost
+        // no actual translation or rotation between successive fixed ticks.
+        let stationary_pose = fragment.velocity.length() * voxel_m < REST_EMBEDDED_SPEED_M_S
+            && fragment.angular_velocity.length() < REST_EMBEDDED_SPIN
+            && fragment.position.distance_squared(fragment.previous.0) < 0.04 * 0.04
+            && fragment.rotation.dot(fragment.previous.1).abs() > 0.99995;
+        if touching && (slow || stationary_pose) {
             fragment.still_ticks += 1;
             if fragment.still_ticks >= SLEEP_TICKS {
-                fragment.sleeping = true;
-                fragment.velocity = Vec3::ZERO;
-                fragment.angular_velocity = Vec3::ZERO;
+                settle_fragment(world, fragment, obstacles);
             }
         } else {
             fragment.still_ticks = 0;
@@ -302,6 +338,70 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
     stats
 }
 
+/// The same sampled shape used by the solver, translated without changing its orientation.
+fn overlaps_grid(world: &VoxelWorld, fragment: &vi_world::Fragment, obstacles: &[CollisionShape], offset: Vec3) -> bool {
+    fragment.shape.contacts.iter().any(|&local| {
+        let cell = (fragment.to_world(local) + offset).floor().as_ivec3();
+        world.in_bounds(cell) && blocked(world, cell, obstacles)
+    })
+}
+
+/// Contact normals inside a completely surrounded cell are arbitrary. An
+/// embedded low-energy spinning body should not be kept awake by those normals.
+fn deeply_embedded(world: &VoxelWorld, fragment: &vi_world::Fragment, obstacles: &[CollisionShape]) -> bool {
+    fragment.shape.contacts.iter().any(|&local| {
+        let cell = fragment.to_world(local).floor().as_ivec3();
+        world.in_bounds(cell) && blocked(world, cell, obstacles)
+            && crate::fracture::FACES.iter().all(|&d| blocked(world, cell+d, obstacles))
+    })
+}
+
+/// A stable local signature detects added, removed or replaced supporting voxels,
+/// even when a deeply trapped fragment has no conventional downward support.
+/// Sample order is fixed; streaming representation and wall time are irrelevant.
+fn rest_environment(world: &VoxelWorld, fragment: &vi_world::Fragment, obstacles: &[CollisionShape]) -> u64 {
+    let mut hash = vi_core::determinism::StateHasher::new();
+    let mut cells = Vec::with_capacity(fragment.shape.contacts.len() * 7);
+    for &local in &fragment.shape.contacts {
+        let p = fragment.to_world(local);
+        let cell = p.floor().as_ivec3();
+        cells.push(cell);
+        cells.extend(crate::fracture::FACES.map(|d| cell + d));
+    }
+    cells.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+    cells.dedup();
+    for cell in cells {
+        for axis in cell.to_array() { hash.write_i32(axis); }
+        hash.write_u32(world.get(cell) as u32);
+        hash.write_u32(obstacles.iter().any(|s| s.overlaps_cell(cell)) as u32);
+    }
+    hash.finish()
+}
+
+/// Lift along local up by the smallest bounded clearance, without injecting
+/// energy or changing the material count. If the pocket is too deep, retain the
+/// last pose instead of teleporting through terrain; retry only after an edit.
+fn settle_fragment(world: &VoxelWorld, fragment: &mut vi_world::Fragment, obstacles: &[CollisionShape]) {
+    if overlaps_grid(world, fragment, obstacles, Vec3::ZERO) {
+        let up = -world.gravity_at(fragment.position).normalize_or(Vec3::NEG_Y);
+        for step in 1..=REST_CLEARANCE_STEPS {
+            let offset = up * (step as f32 * REST_CLEARANCE_STEP);
+            if fragment.shape.contacts.iter().all(|&local| {
+                let cell = (fragment.to_world(local) + offset).floor().as_ivec3();
+                world.in_bounds(cell) && !blocked(world, cell, obstacles)
+            }) {
+                fragment.position += offset;
+                break;
+            }
+        }
+    }
+    fragment.velocity = Vec3::ZERO;
+    fragment.angular_velocity = Vec3::ZERO;
+    fragment.sleeping = true;
+    fragment.still_ticks = SLEEP_TICKS;
+    fragment.rest_environment = Some(rest_environment(world, fragment, obstacles));
+}
+
 /// Whether any sample point of a sleeping fragment still rests on something.
 fn supported(world: &VoxelWorld, fragment: &vi_world::Fragment, obstacles: &[CollisionShape]) -> bool {
     let down = world.gravity_at(fragment.position).normalize_or(Vec3::NEG_Y);
@@ -313,7 +413,6 @@ fn supported(world: &VoxelWorld, fragment: &vi_world::Fragment, obstacles: &[Col
 
 /// Fragment against fragment: sample points of one inside the other's voxels push them apart.
 fn collide_pairs(fragments: &mut [vi_world::Fragment], voxel_m: f32) {
-    let _ = voxel_m;
     let n = fragments.len();
     for a in 0..n {
         for b in a + 1..n {
@@ -334,10 +433,23 @@ fn collide_pairs(fragments: &mut [vi_world::Fragment], voxel_m: f32) {
                 contacts.push((p, normal));
             }
             if contacts.is_empty() { continue; }
-            small.wake();
-            large.wake();
-            let (ma, mb) = (1.0 / small.shape.mass_kg as f32, 1.0 / large.shape.mass_kg as f32);
-            let (ia, ib) = (small.world_inverse_inertia(), large.world_inverse_inertia());
+            // Persistent overlap is not an impact. Keep a settled body fixed until
+            // another body actually approaches it with appreciable speed.
+            let hard_contact = contacts.iter().any(|&(p, n)| {
+                let (ra, rb) = (p - small.position, p - large.position);
+                let rel = small.velocity + small.angular_velocity.cross(ra)
+                    - large.velocity - large.angular_velocity.cross(rb);
+                -rel.dot(n) * voxel_m > REST_EMBEDDED_SPEED_M_S
+            });
+            if hard_contact { small.wake(); large.wake(); }
+            let (ma, mb) = (
+                if small.sleeping { 0.0 } else { 1.0 / small.shape.mass_kg as f32 },
+                if large.sleeping { 0.0 } else { 1.0 / large.shape.mass_kg as f32 },
+            );
+            let (ia, ib) = (
+                if small.sleeping { glam::Mat3::ZERO } else { small.world_inverse_inertia() },
+                if large.sleeping { glam::Mat3::ZERO } else { large.world_inverse_inertia() },
+            );
             for &(p, normal) in contacts.iter().take(12) {
                 let (ra, rb) = (p - small.position, p - large.position);
                 let rel = small.velocity + small.angular_velocity.cross(ra) - large.velocity - large.angular_velocity.cross(rb);
@@ -353,9 +465,11 @@ fn collide_pairs(fragments: &mut [vi_world::Fragment], voxel_m: f32) {
             }
             // Separate by a fraction of a voxel per tick, the lighter body moving more.
             let push = (small.position - large.position).normalize_or(Vec3::Y) * 0.25;
-            let share = mb / (ma + mb);
-            small.position += push * (1.0 - share) * 2.0 * (ma / (ma + mb));
-            large.position -= push * share;
+            let total = ma + mb;
+            if total > 0.0 {
+                small.position += push * (ma / total);
+                large.position -= push * (mb / total);
+            }
         }
     }
 }
@@ -441,6 +555,95 @@ mod tests {
         for x in -5..=5 { for y in -9..=-1 { for z in -5..=5 { world.set(center + IVec3::new(x, y, z), AIR); } } }
         for _ in 0..SUPPORT_CHECK_TICKS * 2 { step_fragments(&mut world, 1.0 / 30.0, &[]); }
         assert!(!world.fragments()[0].sleeping || world.fragments()[0].position.y < f.position.y - 0.5);
+    }
+
+    #[test]
+    fn embedded_fragment_lifts_once_then_stays_still_until_local_edit() {
+        let mut world = small_world(160);
+        let (base, mass) = drop_block(&mut world, 20.0, IVec3::splat(3));
+        let base = base.floor().as_ivec3();
+        let rock = world.materials().require("anorthosite").unwrap();
+        // Refill the original footprint below the upper edge of the detached part.
+        for x in 0..3 { for y in -1..=1 { for z in 0..3 {
+            world.set(base + IVec3::new(x,y,z),rock);
+        }}}
+        let f = &mut world.fragments_mut()[0];
+        f.velocity = Vec3::ZERO;
+        f.angular_velocity = Vec3::ZERO;
+        let original = f.position;
+        step_fragments(&mut world, 1.0/30.0, &[]);
+        let f = world.fragments()[0].clone();
+        assert!(f.sleeping && f.position.y > original.y);
+        assert!(!overlaps_grid(&world, &f, &[], Vec3::ZERO));
+        let resting = f.position;
+        let rotation = f.rotation;
+        for _ in 0..SUPPORT_CHECK_TICKS * 3 {
+            step_fragments(&mut world, 1.0/30.0, &[]);
+            let f = &world.fragments()[0];
+            assert!(f.sleeping);
+            assert_eq!(f.position, resting);
+            assert_eq!(f.rotation, rotation);
+            assert_eq!(f.velocity, Vec3::ZERO);
+        }
+        // Placement overlaps the settled body: wake, find a new pose once and sleep again.
+        let added = f.to_world(f.shape.contacts[0]).floor().as_ivec3();
+        assert_eq!(world.get(added), AIR);
+        world.set(added,rock);
+        for _ in 0..SUPPORT_CHECK_TICKS { step_fragments(&mut world,1.0/30.0,&[]); }
+        assert_ne!(world.fragments()[0].position,resting);
+        assert!(world.fragments()[0].sleeping);
+        let edited = world.fragments()[0].position;
+        // Remove both supports and the new obstacle: the body must fall again.
+        for x in 0..3 { for y in -1..=1 { for z in 0..3 {
+            world.set(base + IVec3::new(x,y,z), AIR);
+        }}}
+        world.set(added,AIR);
+        for _ in 0..SUPPORT_CHECK_TICKS*2 { step_fragments(&mut world,1.0/30.0,&[]); }
+        assert!(!world.fragments()[0].sleeping || world.fragments()[0].position.y < edited.y);
+        assert!((cargo_kg(&world)-mass).abs() < 1e-6*mass);
+    }
+
+    #[test]
+    fn trapped_body_does_not_repeat_depenetration_when_clearance_is_unavailable() {
+        let mut world=small_world(160);
+        let (base,mass)=drop_block(&mut world,20.0,IVec3::splat(3));
+        let base=base.floor().as_ivec3();
+        let rock=world.materials().require("anorthosite").unwrap();
+        // A column taller than the clearance limit. The material is never
+        // teleported to a distant surface or converted to additional voxels.
+        for x in -1..=3 { for y in -1..=12 { for z in -1..=3 {
+            world.set(base+IVec3::new(x,y,z),rock);
+        }}}
+        let f=&mut world.fragments_mut()[0];
+        f.angular_velocity=Vec3::ZERO;
+        let pose=(f.position,f.rotation);
+        for _ in 0..SUPPORT_CHECK_TICKS*3 {
+            step_fragments(&mut world,1.0/30.0,&[]);
+            let f=&world.fragments()[0];
+            assert!(f.sleeping);
+            assert_eq!((f.position,f.rotation),pose);
+        }
+        assert!((cargo_kg(&world)-mass).abs() < 1e-6*mass);
+    }
+
+    #[test]
+    fn slow_pair_overlap_does_not_move_a_sleeping_fragment() {
+        let mut world=small_world(160);
+        drop_block(&mut world,20.0,IVec3::splat(3));
+        let mut a=world.fragments()[0].clone();
+        let mut b=a.clone();
+        a.sleeping=true;
+        a.velocity=Vec3::ZERO;
+        a.angular_velocity=Vec3::ZERO;
+        b.id+=1;
+        b.position+=Vec3::X*1.0;
+        b.angular_velocity=Vec3::ZERO;
+        let pose=(a.position,a.rotation);
+        let mut pair=[a,b];
+        collide_pairs(&mut pair,world.body().voxel_m());
+        assert!(pair[0].sleeping);
+        assert_eq!((pair[0].position,pair[0].rotation),pose);
+        assert_ne!(pair[1].position,pose.0+Vec3::X);
     }
 
     #[test]

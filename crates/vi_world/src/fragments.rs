@@ -165,6 +165,9 @@ pub struct Fragment {
     pub angular_velocity: Vec3,
     /// At rest: skipped by the integrator until something wakes it.
     pub sleeping: bool,
+    /// Signature of the terrain and building contacts at the last resting pose.
+    /// Rebuilt after loading a saved fragment; copied by simulation snapshots.
+    pub rest_environment: Option<u64>,
     /// Carried in the player's hands: the integrator and colliders skip it and the carrier sets its pose.
     pub held: bool,
     /// Consecutive slow ticks while in contact, for falling asleep.
@@ -177,7 +180,7 @@ pub struct Fragment {
 
 impl Fragment {
     pub fn new(id: u64, shape: Arc<FragmentShape>, position: Vec3, rotation: Quat, velocity: Vec3, angular_velocity: Vec3) -> Self {
-        Self { id, shape, position, rotation, velocity, angular_velocity, sleeping: false, held: false, still_ticks: 0, age_ticks: 0, previous: (position, rotation) }
+        Self { id, shape, position, rotation, velocity, angular_velocity, sleeping: false, rest_environment: None, held: false, still_ticks: 0, age_ticks: 0, previous: (position, rotation) }
     }
 
     /// Local grid point to world voxels.
@@ -205,6 +208,7 @@ impl Fragment {
 
     pub fn wake(&mut self) {
         self.sleeping = false;
+        self.rest_environment = None;
         self.still_ticks = 0;
     }
 }
@@ -223,6 +227,31 @@ pub struct FragmentSave {
 }
 
 impl VoxelWorld {
+    /// Deterministic fragment state for replay/network checkpoints, excluding
+    /// only drawing interpolation and derived shape properties.
+    pub fn hash_fragments(&self, h: &mut vi_core::determinism::StateHasher) {
+        h.write_u64(self.next_fragment_id);
+        h.write_u64(self.fragments.len() as u64);
+        // The integrator uses list order, including swap-removals, for contacts.
+        for f in &self.fragments {
+            h.write_u64(f.id);
+            for axis in f.shape.size.to_array() { h.write_i32(axis); }
+            h.write_bytes(&f.shape.cells);
+            h.write_u64(f.shape.broken.len() as u64);
+            for &(i,axis) in &f.shape.broken { h.write_u32(i); h.write_u8(axis); }
+            h.write_f32s(&f.position.to_array());
+            h.write_f32s(&f.rotation.to_array());
+            h.write_f32s(&f.velocity.to_array());
+            h.write_f32s(&f.angular_velocity.to_array());
+            h.write_bool(f.sleeping);
+            h.write_bool(f.held);
+            h.write_u32(f.still_ticks as u32);
+            h.write_u32(f.age_ticks);
+            h.write_bool(f.rest_environment.is_some());
+            if let Some(stamp)=f.rest_environment { h.write_u64(stamp); }
+        }
+    }
+
     /// Fragments of rock moving or resting beside the grid.
     pub fn fragments(&self) -> &[Fragment] {
         &self.fragments

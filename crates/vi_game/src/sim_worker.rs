@@ -591,6 +591,9 @@ impl AuthoritativeSim {
             grains.write_u32(m as u32);
             grains.write_u32(n);
         }
+        if rules_version >= 20 {
+            self.world.hash_fragments(&mut grains);
+        }
         let body = serialized(bincode::serialize(&self.world.body().save_state()).unwrap_or_default());
         let mut machines = StateHasher::new();
         machines.write_bytes(&bincode::serialize(&self.machines.save_state()).unwrap_or_default());

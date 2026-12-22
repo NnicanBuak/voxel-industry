@@ -139,6 +139,41 @@
   ],
   "pending_tasks": [
     {
+      "id": "FRAGMENT-REST",
+      "goal": "Stable resting pose for detached voxel fragments; resolve initial burial once, wake on nearby terrain change or actual impacts, no material loss.",
+      "scope_change": "User requested independent main commit; native visual audition/playtest will be done by user.",
+      "status": "implemented",
+      "revision": "ed3e6245a10c7ccb6230266e7a2f4fdfc95e360a",
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "REST",
+          "requirement": "One-time bounded lift or stable pin when clearance unavailable; no repeated jitter.",
+          "status": "passed",
+          "evidence": [
+            "cargo test -j 2 --config profile.dev.package.\"*\".opt-level=0 -p vi_physics --lib fragments::tests -- --nocapture: all 8 tests passed, including 3 new rest/wake/overlap regressions."
+          ]
+        },
+        {
+          "id": "MASS",
+          "requirement": "Preserve mass and wake for real impacts/terrain changes.",
+          "status": "passed",
+          "evidence": [
+            "Hard landing fracture without mass loss, support removal, embedded-fragment placement/removal, and deep trapped mass tests passed."
+          ]
+        },
+        {
+          "id": "NATIVE",
+          "requirement": "Confirm visual behavior in real game.",
+          "status": "pending",
+          "evidence": [
+            "Native visual playtest not performed; user will test."
+          ]
+        }
+      ]
+    },
+    {
       "id": "AUDIO-COMFORT",
       "goal": "Soften existing harsh game sound effects without muting distinctive cues, altering gameplay, or reducing speech intelligibility",
       "status": "implemented",
