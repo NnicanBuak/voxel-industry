@@ -176,3 +176,87 @@ fn shadow_mask_is_stable_under_camera_and_sun_motion() {
         }
     }
 }
+
+/// The exact production stencil, with a synthetic stepped receiver and visibility
+/// oracle. An empty adjacent column must not become a lit tap in a shadowed face.
+#[test]
+#[ignore = "requires Vulkan compute"]
+fn smooth_shadow_preserves_covered_face_across_missing_receivers() {
+    let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let world = include_str!("shaders/world.wgsl");
+    let setup = world.split_once("struct ShadowSetup {").unwrap().1.split_once("fn terrain_sun_uses_shading_normal").unwrap().0;
+    let stencil = world.split_once("fn shadow_stencil_shift(").unwrap().1.split_once("fn world_hit(").unwrap().0;
+    let wgsl = format!(r#"
+        struct Frame {{ params: vec4f }}
+        var<private> frame: Frame;
+        var<private> scenario: u32;
+        struct ShadowSetup {{{setup}
+        fn solid_at(p: vec3i) -> f32 {{
+            // Cases 0/3/4: isolated top face on a step. Case 1: contiguous
+            // receiver plane. Case 2: raised neighbour occupies that face.
+            let base = p.y <= 0 && ((p.x == 0 && p.z == 0) || scenario == 1u || scenario == 2u || scenario >= 5u);
+            let raised = scenario == 2u && p.y == 1 && (p.x != 0 || p.z != 0);
+            return select(0.0, 1.0, base || raised);
+        }}
+        fn sun_shadow_surface_with_sky(surface: vec3f, start: vec3f, t: f32, margin: f32, sky: vec3f) -> f32 {{
+            // The center is occluded; fake rays in neighbouring empty columns
+            // pass above the occluder. On a real flat receiver these are genuine
+            // silhouette samples, so the interpolation must remain partial.
+            if (scenario >= 5u) {{ return select(0.0, 1.0, scenario == 6u); }}
+            return select(0.0, 1.0, frame.params.w < 0.0 || start.x > 1.0 || start.z > 1.0);
+        }}
+        fn shadow_stencil_shift({stencil}
+        @group(0) @binding(0) var<storage, read_write> samples: array<f32>;
+        @compute @workgroup_size(1)
+        fn probe(@builtin(global_invocation_id) id: vec3u) {{
+            scenario = id.x;
+            frame.params.w = select(1.0, select(0.0, -1.0, scenario == 4u), scenario == 3u || scenario == 4u);
+            var s: ShadowSetup;
+            s.needed = true;
+            s.point = vec3f(0.99, 1.0, 0.99);
+            s.surface = s.point + vec3f(0.0, 0.05, 0.0);
+            s.start = vec3f(0.5, 1.05, 0.5);
+            s.face = vec3f(0.0, 1.0, 0.0);
+            samples[id.x] = sun_shadow_setup(s, 1.0);
+        }}"#);
+    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("smooth-shadow receiver regression"), source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("smooth-shadow receiver regression"), layout: None, module: &module, entry_point: Some("probe"),
+        compilation_options: Default::default(), cache: None,
+    });
+    let size = 7 * 4;
+    let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: output.as_entire_binding() }],
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(7, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+    gpu.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    let answers: Vec<f32> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
+    assert_eq!(answers[0], 0.0, "missing lower tread must not leak light");
+    assert!((answers[1] - (1.0 - 0.51 * 0.51)).abs() < 1e-5,
+        "valid flat shadow edge must retain its bilinear blend: {:?}", answers);
+    assert_eq!(answers[2], 0.0, "raised tread must not leak light");
+    assert_eq!(answers[3], 0.0, "hard remains center ray");
+    assert_eq!(answers[4], 1.0, "off bypasses cast shadow");
+    assert_eq!(answers[5], 0.0, "fully covered plane has no interior holes");
+    assert_eq!(answers[6], 1.0, "fully lit plane does not acquire a shadow");
+}

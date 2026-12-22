@@ -200,10 +200,26 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     return s;
 }
 
-// Sun visibility of a hit. Hard: one ray from the face centre. Smooth: the face plane is split into
-// half-voxel cells, one ray per cell centre, blended bilinearly by the hit point's world position
-// (never the screen), so edges soften over about a voxel and move continuously with the sun.
-// Cost: 4 rays instead of 1. No early-out on agreeing corners: it would make the value jump.
+// A neighbouring face is a valid filter receiver only if it exists on the same
+// plane as the current hit. In particular, air above a lower tread is not a
+// receiver: a ray from it can pass an occluder that shadows the actual face.
+fn shadow_stencil_shift(setup: ShadowSetup, shift: vec3f) -> vec3f {
+    if (all(shift == vec3f(0.0))) { return shift; }
+    let cell = vec3i(floor(setup.point - setup.face * 0.02 + shift));
+    if (solid_at(cell) < 0.5
+        || solid_at(cell + vec3i(setup.face)) > 0.5
+        || solid_at(vec3i(floor(setup.start + shift))) > 0.5
+        || solid_at(vec3i(floor(setup.surface + shift))) > 0.5) {
+        return vec3f(0.0);
+    }
+    return shift;
+}
+
+// Sun visibility of a hit. Hard: one ray from the face centre. Smooth: the four
+// nearest coplanar receiver centres, blended bilinearly by world position (never
+// the screen). Missing/buried stair neighbours fall back to the current face
+// instead of introducing a lit tap through empty space. Flat shadow edges still
+// soften over about one voxel. Cost: at most 4 shadow rays instead of 1.
 fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
     let a = abs(setup.face);
     // Tangent axes of the face plane.
@@ -231,12 +247,7 @@ fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
         var shift = vec3f(0.0);
         if (smooth_shadows) {
             let offset = offsets[i];
-            shift = t1 * offset.x + t2 * offset.y;
-            // Shifted rays starting inside a neighbouring solid use the centre ray.
-            if (solid_at(vec3i(floor(setup.start + shift))) > 0.5
-                || solid_at(vec3i(floor(setup.surface + shift))) > 0.5) {
-                shift = vec3f(0.0);
-            }
+            shift = shadow_stencil_shift(setup, t1 * offset.x + t2 * offset.y);
         }
         let surface = setup.surface + shift;
         let sky_surface = select(surface, setup.sky_receiver.xyz, setup.sky_receiver.w > 0.0);
