@@ -233,6 +233,44 @@ mod tests {
     }
 
     #[test]
+    fn network_voxel_cache_rehashes_only_changed_regions() {
+        let mut world=small_world(96);
+        let p=world.center().as_ivec3();
+        let q=p+IVec3::X*CHUNK_SIZE;
+        let material=world.materials().require("regolith").unwrap();
+        for p in [p,q] { world.set(p,if world.get(p)==AIR {material} else {AIR}); }
+        let (initial,n)=world.network_voxel_digest();
+        assert_eq!(n,2);
+        assert_eq!(world.network_voxel_digest(),(initial,0));
+        world.set(q,if world.get(q)==AIR {material} else {AIR});
+        let (changed,n)=world.network_voxel_digest();
+        assert_eq!(n,1); assert_ne!(initial,changed);
+        let mut fork=world.simulation_snapshot();
+        assert_eq!(fork.network_voxel_digest(),(changed,0));
+        fork.import_edits(world.export_edits());
+        assert_eq!(fork.network_voxel_digest(),(changed,2));
+        for (index,_) in world.export_edits() { fork.materialize(index as usize); }
+        assert_eq!(fork.network_voxel_digest(),(changed,0));
+    }
+
+    #[test]
+    fn network_updates_exclude_pristine_prefetch_but_keep_full_region_edits() {
+        let mut world=small_world(96);
+        let p=world.center().as_ivec3();
+        let index=world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
+        world.materialize(index);
+        assert!(world.drain_network_updates().is_empty());
+        let replacement=if world.get(p)==AIR {world.materials().require("regolith").unwrap()} else {AIR};
+        assert!(world.set(p,replacement));
+        world.mark_dirty(index,u64::MAX);
+        let updates=world.drain_network_updates();
+        assert_eq!(updates.len(),1);
+        assert_eq!(updates[0].0,index as u32);
+        assert_eq!(updates[0].1,u64::MAX);
+        assert!(updates[0].3);
+    }
+
+    #[test]
     fn dirty_origin_separates_edits_simulation_and_streaming() {
         let mut sim = small_world(96);
         let mut view = sim.simulation_snapshot();

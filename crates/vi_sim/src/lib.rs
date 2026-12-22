@@ -415,7 +415,10 @@ impl GranularSim {
                 let age = self.tick.saturating_sub(self.activity[&index].last_step) as f64;
                 distance - age * age
             };
-            ordered.sort_by(|a, b| priority(*a).total_cmp(&priority(*b)).then_with(|| a.cmp(b)));
+            let mut ranked: Vec<_> = ordered.iter().map(|&index| (index, priority(index))).collect();
+            ranked.sort_unstable_by(|(a, pa), (b, pb)| pa.total_cmp(pb).then_with(|| a.cmp(b)));
+            ordered.clear();
+            ordered.extend(ranked.into_iter().map(|(index, _)| index));
         }
         let mut groups: [VecDeque<(usize, u32)>; 8] = Default::default();
         for (rank, &index) in ordered.iter().enumerate() {

@@ -16,7 +16,7 @@ pub const SIMULATION_RULES_VERSION: u32 = 20;
 
 /// Shared-world network rules: one canonical tick applies all actors' commands,
 /// including production counters, meteor deposits and hand-tool recovery/ejection.
-pub const NETWORK_SIMULATION_RULES_VERSION: u32 = 23;
+pub const NETWORK_SIMULATION_RULES_VERSION: u32 = 24;
 
 /// Authoritative world and machine rate, ticks per second.
 pub const TICKS_PER_SECOND: u32 = 30;

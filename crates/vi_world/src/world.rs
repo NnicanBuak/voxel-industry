@@ -237,6 +237,8 @@ pub struct VoxelWorld {
     occupied_roots: HashSet<IVec3>,
     archives: HashMap<usize, Archive>,
     modified: HashSet<usize>,
+    network_voxel_cache: Mutex<std::collections::BTreeMap<u32,u64>>,
+    simulation_edited_regions: HashSet<u32>,
     last_seen: HashMap<usize, u64>,
     /// Soft byte budget of resident exact regions; cold regions are evicted only above it.
     cache_budget_bytes: usize,
@@ -346,6 +348,8 @@ impl VoxelWorld {
             occupied_roots: HashSet::new(),
             archives: HashMap::new(),
             modified: HashSet::new(),
+            network_voxel_cache: Mutex::new(std::collections::BTreeMap::new()),
+            simulation_edited_regions: HashSet::new(),
             last_seen: HashMap::new(),
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
             idle_evict_frames: None,
@@ -558,6 +562,8 @@ impl VoxelWorld {
 
     pub fn mark_modified(&mut self, index: usize) {
         self.modified.insert(index);
+        self.simulation_edited_regions.insert(index as u32);
+        self.network_voxel_cache.get_mut().unwrap_or_else(|e| e.into_inner()).remove(&(index as u32));
     }
 
     fn mark_resident(&mut self, index: usize) {
@@ -1269,6 +1275,7 @@ impl VoxelWorld {
 
     /// As [`VoxelWorld::drain_dirty`] with the origin bits ([`DirtyOrigin`]) of each chunk.
     pub fn drain_dirty_tagged(&mut self) -> Vec<(u32, u64, u8)> {
+        self.simulation_edited_regions.clear();
         let list = std::mem::take(&mut self.dirty_list);
         list.into_iter()
             .map(|i| {
@@ -1389,6 +1396,8 @@ impl VoxelWorld {
             occupied_roots: self.occupied_roots.clone(),
             archives: self.archives.clone(),
             modified: self.modified.clone(),
+            network_voxel_cache: Mutex::new(self.network_voxel_cache.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            simulation_edited_regions: HashSet::new(),
             last_seen: self.last_seen.clone(),
             cache_budget_bytes: self.cache_budget_bytes,
             idle_evict_frames: self.idle_evict_frames,
@@ -1429,8 +1438,20 @@ impl VoxelWorld {
     /// Exact changed chunks for another world snapshot. Archived edits are restored here so
     /// collision queries in the receiving world keep the same voxels as the simulation.
     pub fn drain_simulation_updates(&mut self) -> Vec<(u32, u64, Chunk, bool)> {
+        self.drain_simulation_updates_inner(false)
+    }
+
+    /// Network presentation owns its own stream cache. Avoid copying pristine
+    /// prefetched/evicted regions from the simulation worker into every view.
+    pub fn drain_network_updates(&mut self) -> Vec<(u32,u64,Chunk,bool)> {
+        self.drain_simulation_updates_inner(true)
+    }
+
+    fn drain_simulation_updates_inner(&mut self, edits_only: bool) -> Vec<(u32,u64,Chunk,bool)> {
+        let edited=std::mem::take(&mut self.simulation_edited_regions);
         self.drain_dirty()
             .into_iter()
+            .filter(|(index,_)| !edits_only || edited.contains(index))
             .map(|(i, mask)| {
                 let index = i as usize;
                 let chunk = self
@@ -1451,6 +1472,31 @@ impl VoxelWorld {
         (index, u64::MAX, chunk, self.modified.contains(&i))
     }
 
+    /// Two-level deterministic network digest. Only actual voxel writes
+    /// invalidate cached regions; cache residency and restores do not.
+    pub fn network_voxel_digest(&self) -> (u64, usize) {
+        use vi_core::determinism::StateHasher;
+        let mut cache=self.network_voxel_cache.lock().unwrap_or_else(|e|e.into_inner());
+        cache.retain(|i,_|self.modified.contains(&(*i as usize)));
+        let mut recomputed=0;
+        // determinism: ok — independent region digests are combined in sorted BTreeMap order.
+        for &i in &self.modified {
+            cache.entry(i as u32).or_insert_with(|| {
+                let mut h=StateHasher::new();
+                let raw=self.chunk(i).raw_cells().unwrap_or_else(||self.archives.get(&i).map_or_else(|| {
+                    let origin=self.chunk_coord(i)*CHUNK_SIZE;
+                    (0..32*32*32).map(|v|self.generator.voxel(origin+IVec3::new(v%32,v/32%32,v/1024))).collect()
+                }, Archive::to_raw));
+                h.write_bytes(&raw);
+                recomputed+=1;
+                h.finish()
+            });
+        }
+        let mut h=StateHasher::new();
+        for (&index,&digest) in cache.iter() { h.write_u32(index); h.write_u64(digest); }
+        (h.finish(),recomputed)
+    }
+
     pub fn apply_simulation_updates(&mut self, updates: Vec<(u32, u64, Chunk, bool)>) {
         for (i, mask, chunk, modified) in updates {
             let index = i as usize;
@@ -1464,9 +1510,10 @@ impl VoxelWorld {
             };
             self.mark_resident(index);
             if modified {
-                self.modified.insert(index);
+                self.mark_modified(index);
             } else {
                 self.modified.remove(&index);
+                self.network_voxel_cache.get_mut().unwrap_or_else(|e|e.into_inner()).remove(&(index as u32));
             }
             self.mark_dirty_from(index, mask, DirtyOrigin::SIM);
         }
@@ -1523,7 +1570,7 @@ impl VoxelWorld {
             let coarse = restored.coarse_proxy();
             self.chunks.insert(index, Chunk::Coarse(coarse));
             self.archives.insert(index, archive);
-            self.modified.insert(index);
+            self.mark_modified(index);
             self.mark_resident(index);
             self.mark_dirty(index, u64::MAX);
         }
@@ -1544,7 +1591,7 @@ impl VoxelWorld {
                     root,
                 },
             );
-            self.modified.insert(index);
+            self.mark_modified(index);
             self.mark_resident(index);
             self.mark_dirty(index, u64::MAX);
         }

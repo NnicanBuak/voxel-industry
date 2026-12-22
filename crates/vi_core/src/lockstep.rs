@@ -76,6 +76,10 @@ impl<C: PartialEq> Lockstep<C> {
         self.roster.iter().copied().filter(|actor| !inputs.is_some_and(|inputs| inputs.contains_key(actor))).collect()
     }
 
+    /// Inputs already received for a future round are immutable and may be
+    /// used in the local forecast before the complete roster is ready.
+    pub fn inputs_at(&self, tick: TickId) -> Option<&BTreeMap<u32,Input<C>>> { self.pending.get(&tick) }
+
     /// The caller resolves the actor from the authenticated transport identity.
     pub fn submit(&mut self, tick: TickId, actor: u32, input: Input<C>) -> Result<(), Fault> {
         if let Some(fault) = &self.fault {

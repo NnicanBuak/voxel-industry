@@ -169,20 +169,26 @@ impl TickRequest {
     }
 }
 
+/// A checksum is a diagnostic checkpoint, not permission to predict a tick.
+pub(crate) const NETWORK_HASH_INTERVAL: u64 = 8;
+pub(crate) struct NetworkRoundCompletion { pub tick: TickId, pub checkpoint: Option<StateHashes> }
+enum RoundReceipt { Full(Sender<StateHashes>), Peer(Sender<NetworkRoundCompletion>) }
+
 /// Work for the simulation thread.
 enum Job {
     Tick(Box<TickRequest>),
     /// One agreed lockstep world tick including all active actor requests.
     /// Its hash is taken at the exact shared step boundary.
-    NetworkBatch { requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>, reply: Sender<StateHashes>, profile: Option<Arc<NetworkProfile>> },
+    NetworkBatch { requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>, reply: RoundReceipt, profile: Option<Arc<NetworkProfile>> },
     /// A locally captured, immutable action sequence. Never emits a hash or save.
-    Predict { sequence: TickId, actor: u32, active_mask: u8, request: Box<TickRequest> },
+    Predict { sequence: TickId, actor: u32, active_mask: u8, request: Box<TickRequest>, known: Vec<(u32,TickRequest)> },
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
     Save { eye: Vec3, look: Vec3, host_checkpoint: bool, reply: Sender<WorldCapture> },
     /// Hash the authoritative state between ticks.
     Hash { reply: Sender<StateHashes> },
 }
 
+#[derive(Clone)]
 pub struct TickResult {
     /// Tick this result completes.
     pub tick: TickId,
@@ -211,6 +217,7 @@ pub struct TickResult {
     pub(crate) network_actors: Vec<ActorTickResult>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ActorTickResult {
     pub actor: u32,
     pub tools: Toolbelt,
@@ -525,18 +532,15 @@ impl AuthoritativeSim {
         }
         let world_started = Instant::now();
         world.protect_simulation(sim.active_chunks());
-        // One streaming/cache update; request nearby regions for every focus.
-        let mut visible = Vec::new();
-        for &focus in &focuses {
-            let center = focus.floor().as_ivec3().div_euclid(glam::IVec3::splat(vi_world::CHUNK_SIZE));
-            for z in -1..=1 { for y in -1..=1 { for x in -1..=1 {
-                visible.extend(world.chunk_index(center + glam::IVec3::new(x, y, z)).map(|i| i as u32));
-            } } }
+        if stream && (tick.0==1 || tick.0.is_multiple_of(8)) {
+            let mut visible=Vec::new();
+            for &focus in &focuses {
+                let center=focus.floor().as_ivec3().div_euclid(glam::IVec3::splat(vi_world::CHUNK_SIZE));
+                for z in -1..=1 {for y in -1..=1 {for x in -1..=1 {visible.extend(world.chunk_index(center+glam::IVec3::new(x,y,z)).map(|i|i as u32));}}}
+            }
+            visible.sort_unstable();visible.dedup();world.stream_visible(&visible,focuses[0]);
         }
-        visible.sort_unstable();
-        visible.dedup();
-        if stream { world.stream_visible(&visible, focuses[0]); }
-        let updates = world.drain_simulation_updates();
+        let updates=world.drain_network_updates();
         timings.world_updates_ms = world_started.elapsed().as_secs_f32() * 1000.0;
         let snapshot_started = Instant::now();
         let network_actors = requests.iter().map(|(actor, _)| ActorTickResult {
@@ -567,11 +571,15 @@ impl AuthoritativeSim {
     }
 
     fn state_hashes_for(&self, rules_version: u32, hash_production: bool) -> StateHashes {
+        self.state_hashes_with_voxels(rules_version,hash_production,None)
+    }
+
+    fn state_hashes_with_voxels(&self, rules_version:u32, hash_production:bool, cached_voxels:Option<u64>) -> StateHashes {
         let serialized = |bytes: Vec<u8>| { let mut h = StateHasher::new(); h.write_bytes(&bytes); h.finish() };
-        let mut voxels = StateHasher::new();
-        self.world.visit_edits(|index, cells| {
-            voxels.write_u32(index);
-            voxels.write_bytes(&cells);
+        let voxels=cached_voxels.unwrap_or_else(|| {
+            let mut h=StateHasher::new();
+            self.world.visit_edits(|index,cells| {h.write_u32(index);h.write_bytes(&cells);});
+            h.finish()
         });
         let mut granular = StateHasher::new();
         self.sim.hash_state(&mut granular);
@@ -611,7 +619,7 @@ impl AuthoritativeSim {
         let mut tools = StateHasher::new();
         self.tools.hash_state(&mut tools, rules_version >= 10);
         let meteors = serialized(bincode::serialize(&self.meteors).unwrap_or_default());
-        let parts = [voxels.finish(), granular.finish(), grains.finish(), body, machines.finish(), tools.finish(), meteors];
+        let parts = [voxels, granular.finish(), grains.finish(), body, machines.finish(), tools.finish(), meteors];
         let mut total = StateHasher::new();
         total.write_u32(rules_version);
         total.write_u64(self.tick.0);
@@ -634,11 +642,12 @@ struct PredictionBranch {
 
 #[derive(Default)]
 struct NetworkPrediction {
-    pending: VecDeque<(TickId, TickRequest)>,
+    pending: VecDeque<(TickId, TickRequest, Vec<(u32,TickRequest)>)>,
     branch: Option<PredictionBranch>,
     // Most recent authoritative remote poses/controls, with no repeated clicks.
     remote: BTreeMap<u32, TickRequest>,
     touched: BTreeSet<u32>,
+    promotable: Option<(TickId,Vec<u8>,TickResult)>,
 }
 
 fn neutral_remote(request: &TickRequest) -> TickRequest {
@@ -660,13 +669,42 @@ impl NetworkPrediction {
         PredictionBranch { state: state.fork_for_replay(), actors: actors.clone(), positions: positions.clone() }
     }
 
-    fn step(branch: &mut PredictionBranch, remote: &BTreeMap<u32, TickRequest>, actor: u32,
-        mask: u8, local: &TickRequest) -> Result<TickResult> {
-        let mut batch: Vec<_> = remote.iter().filter(|(id, _)| **id != actor && mask & (1 << **id) != 0)
-            .map(|(&id, r)| (id, neutral_remote(r))).collect();
-        batch.push((actor, local.clone()));
-        batch.sort_unstable_by_key(|(id, _)| *id);
-        branch.state.network_round_inner(&batch, &mut branch.actors, &mut branch.positions, 0.0, false)
+    fn guessed_batch(remote:&BTreeMap<u32,TickRequest>,actor:u32,mask:u8,local:&TickRequest,known:&[(u32,TickRequest)]) -> Vec<(u32,TickRequest)> {
+        let mut batch:Vec<_>=remote.iter().filter(|(id,_)|**id!=actor && mask&(1<<**id)!=0).map(|(&id,r)|(id,neutral_remote(r))).collect();
+        for (id,r) in known {
+            if *id==actor || mask&(1<<*id)==0 {continue;}
+            if let Some((_,old))=batch.iter_mut().find(|(candidate,_)|candidate==id) {*old=r.clone();} else {batch.push((*id,r.clone()));}
+        }
+        batch.push((actor,local.clone())); batch.sort_unstable_by_key(|(id,_)|*id); batch
+    }
+
+    fn step(branch:&mut PredictionBranch,batch:&[(u32,TickRequest)]) -> Result<TickResult> {
+        branch.state.network_round_inner(batch,&mut branch.actors,&mut branch.positions,0.0,false)
+    }
+
+    fn signature(batch:&[(u32,TickRequest)]) -> Option<Vec<u8>> {
+        #[cfg(any(debug_assertions,test,vi_eos))]
+        {
+            #[cfg(any(debug_assertions,test))] use crate::recording::format::TickCommand;
+            #[cfg(not(any(debug_assertions,test)))] use crate::network_tick::TickCommand;
+            let records:Vec<_>=batch.iter().map(|(actor,r)|(*actor,TickCommand::from_request(r),&r.network_observations,r.controls.rail_mode)).collect();
+            bincode::serialize(&records).ok()
+        }
+        #[cfg(not(any(debug_assertions,test,vi_eos)))] { let _=batch;None }
+    }
+
+    /// Reuse the existing single speculative world when its normalized inputs
+    /// match exactly. No extra world checkpoint is allocated for this fast path.
+    fn promote_single(&mut self,state:&mut AuthoritativeSim,actors:&mut BTreeMap<u32,Toolbelt>,positions:&mut BTreeMap<u32,Vec3>,sequence:TickId,canonical:&[(u32,TickRequest)]) -> Option<TickResult> {
+        let (tick,signature,_)=self.promotable.as_ref()?;
+        if self.pending.len()!=1 || *tick!=sequence || self.pending.front()?.0!=sequence || Self::signature(canonical).as_ref()!=Some(signature) {return None;}
+        let branch=self.branch.take()?;
+        if branch.state.tick!=sequence {self.branch=Some(branch);return None;}
+        let (_,_,mut result)=self.promotable.take()?;
+        self.pending.pop_front();self.touched.clear();
+        self.remote=canonical.iter().map(|(id,r)|(*id,r.clone())).collect();
+        *state=branch.state;*actors=branch.actors;*positions=branch.positions;
+        result.confirmed=true;result.updates.clear();Some(result)
     }
 
     fn confirmed_effects(result: &mut TickResult, state: &AuthoritativeSim,
@@ -685,15 +723,19 @@ impl NetworkPrediction {
 
     fn predict(&mut self, state: &AuthoritativeSim, actors: &BTreeMap<u32, Toolbelt>,
         positions: &BTreeMap<u32, Vec3>, sequence: TickId, actor: u32, mask: u8,
-        request: TickRequest) -> Result<TickResult> {
+        request: TickRequest) -> Result<TickResult> { self.predict_known(state,actors,positions,sequence,actor,mask,request,Vec::new()) }
+
+    fn predict_known(&mut self,state:&AuthoritativeSim,actors:&BTreeMap<u32,Toolbelt>,positions:&BTreeMap<u32,Vec3>,sequence:TickId,actor:u32,mask:u8,request:TickRequest,known:Vec<(u32,TickRequest)>) -> Result<TickResult> {
         anyhow::ensure!(self.pending.len() < vi_core::prediction::MAX_PREDICTED_ROUNDS,
             "Prediction window is full");
         anyhow::ensure!(sequence.0 == state.tick.0 + self.pending.len() as u64 + 1,
             "Non-consecutive prediction");
         let branch = self.branch.get_or_insert_with(|| Self::fork(state, actors, positions));
-        let mut result = Self::step(branch, &self.remote, actor, mask, &request)?;
+        let batch=Self::guessed_batch(&self.remote,actor,mask,&request,&known);
+        let mut result=Self::step(branch,&batch)?;
+        self.promotable=if self.pending.is_empty() && batch.len()==mask.count_ones() as usize {Self::signature(&batch).map(|sig|(sequence,sig,result.clone()))} else {None};
         self.touched.extend(result.updates.iter().map(|u| u.0));
-        self.pending.push_back((sequence, request));
+        self.pending.push_back((sequence,request,known));
         result.confirmed = false;
         Self::confirmed_effects(&mut result, state, actors, actor, Vec3::ZERO);
         if let Some(view) = result.network_actors.iter_mut().find(|r| r.actor == actor) {
@@ -708,7 +750,7 @@ impl NetworkPrediction {
         positions: &BTreeMap<u32, Vec3>, sequence: TickId, actor: u32,
         canonical: &[(u32, TickRequest)], mut result: TickResult) -> Result<TickResult> {
         anyhow::ensure!(result.tick == sequence, "Incorrect confirmed tick");
-        let Some((head, _)) = self.pending.pop_front() else { anyhow::bail!("Missing local prediction"); };
+        let Some((head, _, _)) = self.pending.pop_front() else { anyhow::bail!("Missing local prediction"); };
         anyhow::ensure!(head == sequence, "Incorrect prediction acknowledgement");
         self.remote = canonical.iter().map(|(id, r)| (*id, r.clone())).collect();
         let mask = canonical.iter().fold(0u8, |mask, (id, _)| mask | (1 << id));
@@ -720,11 +762,13 @@ impl NetworkPrediction {
         // new canonical changes and newly replayed speculative changes.
         let mut replace = std::mem::take(&mut self.touched);
         replace.extend(result.updates.iter().map(|u| u.0));
-        self.branch = None;
+        self.branch = None;self.promotable=None;
         if !self.pending.is_empty() {
             let mut branch = Self::fork(state, actors, positions);
-            for (seq, request) in &self.pending {
-                let replay = Self::step(&mut branch, &self.remote, actor, mask, request)?;
+            for (seq,request,known) in &self.pending {
+                let batch=Self::guessed_batch(&self.remote,actor,mask,request,known);
+                let replay=Self::step(&mut branch,&batch)?;
+                if self.pending.len()==1 && batch.len()==mask.count_ones() as usize {self.promotable=Self::signature(&batch).map(|sig|(*seq,sig,replay.clone()));}
                 anyhow::ensure!(replay.tick == *seq, "Incorrect replay tick");
                 self.touched.extend(replay.updates.iter().map(|u| u.0));
                 result = replay;
@@ -756,7 +800,13 @@ pub struct SimWorker {
 
 fn network_hashes(state: &AuthoritativeSim, actor_tools: &BTreeMap<u32, Toolbelt>,
     actor_positions: &BTreeMap<u32, Vec3>) -> StateHashes {
-    let mut hashes = state.state_hashes();
+    network_hashes_cached(state,actor_tools,actor_positions).0
+}
+
+fn network_hashes_cached(state:&AuthoritativeSim,actor_tools:&BTreeMap<u32,Toolbelt>,actor_positions:&BTreeMap<u32,Vec3>) -> (StateHashes,usize) {
+    if actor_tools.is_empty() { return (state.state_hashes(),0); }
+    let (digest,recomputed)=state.world.network_voxel_digest();
+    let mut hashes=state.state_hashes_with_voxels(SIMULATION_RULES_VERSION,true,Some(digest));
     if !actor_tools.is_empty() {
         let mut h = StateHasher::new();
         for (&actor, tools) in actor_tools {
@@ -773,7 +823,7 @@ fn network_hashes(state: &AuthoritativeSim, actor_tools: &BTreeMap<u32, Toolbelt
             hashes.machines, hashes.tools, hashes.meteors] { total.write_u64(part); }
         hashes.total = total.finish();
     }
-    hashes
+    (hashes,recomputed)
 }
 
 /// Wall-clock telemetry only. Keep the four phases separate to distinguish
@@ -784,6 +834,9 @@ struct NetworkWorkTimings {
     total_ms: [f64; 4],
     max_ms: [f64; 4],
     replayed: usize,
+    local_advances: u32,
+    promoted: usize,
+    recomputed_regions:usize,
 }
 
 impl NetworkWorkTimings {
@@ -809,7 +862,7 @@ impl NetworkWorkTimings {
             let modified_regions=world.modified_region_count();
             let raw_voxel_bytes=modified_regions.saturating_mul((vi_world::CHUNK_SIZE as usize).pow(3)).saturating_mul(std::mem::size_of::<vi_core::MaterialId>());
             let (individual_grains,sand_balls)=world.debris_profile_counts();
-            profile.record(format_args!("worker seconds={seconds:.3} confirmed_tps={:.2} prediction_count={} prediction_mean_ms={:.2} prediction_max_ms={:.2} canonical_count={} canonical_mean_ms={:.2} canonical_max_ms={:.2} replay_count={} reconciliation_count={} reconciliation_mean_ms={:.2} reconciliation_max_ms={:.2} hash_count={} hash_mean_ms={:.2} hash_max_ms={:.2} modified_regions_last_tick={modified_regions} raw_voxel_bytes_last_tick={raw_voxel_bytes} individual_grains_last_tick={individual_grains} sand_balls_last_tick={sand_balls} fragments_last_tick={}", f64::from(self.count[1])/seconds,self.count[0],self.mean(0),self.max_ms[0],self.count[1],self.mean(1),self.max_ms[1],self.replayed,self.count[2],self.mean(2),self.max_ms[2],self.count[3],self.mean(3),self.max_ms[3],world.fragment_count()));
+            profile.record(format_args!("worker seconds={seconds:.3} confirmed_tps={:.2} local_tps={:.2} exact_promotions={} recomputed_regions={} prediction_count={} prediction_mean_ms={:.2} prediction_max_ms={:.2} canonical_count={} canonical_mean_ms={:.2} canonical_max_ms={:.2} replay_count={} reconciliation_count={} reconciliation_mean_ms={:.2} reconciliation_max_ms={:.2} hash_count={} hash_mean_ms={:.2} hash_max_ms={:.2} modified_regions_last_tick={modified_regions} raw_voxel_bytes_last_tick={raw_voxel_bytes} individual_grains_last_tick={individual_grains} sand_balls_last_tick={sand_balls} fragments_last_tick={}", f64::from(self.count[1])/seconds,f64::from(self.local_advances)/seconds,self.promoted,self.recomputed_regions,self.count[0],self.mean(0),self.max_ms[0],self.count[1],self.mean(1),self.max_ms[1],self.replayed,self.count[2],self.mean(2),self.max_ms[2],self.count[3],self.mean(3),self.max_ms[3],world.fragment_count()));
         }
     }
 }
@@ -823,7 +876,7 @@ impl SimWorker {
         meteors: MeteorSystem,
         generator_revision: u64,
     ) -> Result<Self> {
-        let (requests, receiver) = mpsc::sync_channel::<Job>(1);
+        let (requests, receiver) = mpsc::sync_channel::<Job>(6);
         let (sender, results) = mpsc::channel();
         let mut state = AuthoritativeSim::new(world, sim, machines, tools, meteors, generator_revision);
         let thread = thread::Builder::new()
@@ -844,12 +897,13 @@ impl SimWorker {
                                 break;
                             }
                         }
-                        Job::Predict { sequence, actor, active_mask, request } => {
+                        Job::Predict { sequence, actor, active_mask, request, known } => {
                             let started = Instant::now();
                             network_report_since.get_or_insert(started);
-                            match prediction.predict(&state, &actor_tools, &actor_positions, sequence, actor, active_mask, *request) {
+                            match prediction.predict_known(&state,&actor_tools,&actor_positions,sequence,actor,active_mask,*request,known) {
                                 Ok(result) => {
                                     network_timings.record(0, started);
+                                    network_timings.local_advances+=1;
                                     if sender.send(result).is_err() { break; }
                                 }
                                 Err(error) => { log::error!("Prediction failed: {error:#}"); break; }
@@ -858,13 +912,22 @@ impl SimWorker {
                         Job::NetworkBatch { requests, prediction: ack, reply, profile } => {
                             let started = Instant::now();
                             network_report_since.get_or_insert(started);
-                            let result = match state.network_round(&requests, &mut actor_tools, &mut actor_positions,
-                                waited.as_secs_f32() * 1000.0) {
-                                Ok(result) => result,
-                                Err(error) => { log::error!("network round rejected: {error:#}"); break; }
-                            };
-                            network_timings.record(1, started);
-                            let result = if let Some((sequence, actor)) = ack {
+                            let promoted=ack.and_then(|(sequence,_)|prediction.promote_single(&mut state,&mut actor_tools,&mut actor_positions,sequence,&requests));
+                            let was_promoted=promoted.is_some();
+                            let result=match promoted {Some(result)=>result,None=>match state.network_round(&requests,&mut actor_tools,&mut actor_positions,waited.as_secs_f32()*1000.0) {
+                                Ok(result)=>result,Err(error)=>{log::error!("network round rejected: {error:#}");break;}
+                            }};
+                            network_timings.record(1,started);
+                            if ack.is_none(){network_timings.local_advances+=1;}
+                            let result=if was_promoted {
+                                network_timings.promoted+=1;
+                                // Promotion skips authoritative execution, not bounded cache maintenance.
+                                if state.tick.0.is_multiple_of(NETWORK_HASH_INTERVAL) {
+                                    state.world.stream_visible(&[],requests[0].1.focus);
+                                    let _=state.world.drain_network_updates();
+                                }
+                                result
+                            } else if let Some((sequence,actor))=ack {
                                 let started = Instant::now();
                                 network_timings.replayed += prediction.pending.len().saturating_sub(1);
                                 match prediction.reconcile(&state, &actor_tools, &actor_positions, sequence, actor, &requests, result) {
@@ -873,11 +936,12 @@ impl SimWorker {
                                 }
                             } else { result };
                             if sender.send(result).is_err() { break; }
-                            let hashing = Instant::now();
-                            let hashes = network_hashes(&state, &actor_tools, &actor_positions);
-                            log::trace!("network hash at tick {} took {:.2} ms", hashes.tick.0, hashing.elapsed().as_secs_f32() * 1000.0);
-                            network_timings.record(3, hashing);
-                            let _ = reply.send(hashes);
+                            let hash_due=matches!(&reply,RoundReceipt::Full(_))||state.tick.0.is_multiple_of(NETWORK_HASH_INTERVAL);
+                            let checkpoint=if hash_due {
+                                let hashing=Instant::now();let (hashes,recomputed)=network_hashes_cached(&state,&actor_tools,&actor_positions);
+                                network_timings.recomputed_regions+=recomputed;network_timings.record(3,hashing);Some(hashes)
+                            } else {None};
+                            match reply {RoundReceipt::Full(tx)=>{let _=tx.send(checkpoint.expect("full hash requested"));},RoundReceipt::Peer(tx)=>{let _=tx.send(NetworkRoundCompletion{tick:state.tick,checkpoint});}}
                             if let Some(since) = network_report_since {
                                 let elapsed = since.elapsed().as_secs_f64();
                                 if elapsed >= 2.0 {
@@ -934,6 +998,9 @@ impl SimWorker {
         self.pending_results != 0
     }
 
+    pub(crate) fn network_queue_available(&self)->bool {self.pending_results<6}
+    pub(crate) fn prediction_queue_available(&self)->bool {self.pending_results<4}
+
     pub fn submit(&mut self, request: TickRequest) -> Result<()> {
         if self.busy() {
             return Err(anyhow!("simulation tick already in flight"));
@@ -950,33 +1017,26 @@ impl SimWorker {
     /// Enqueue one fully validated canonical actor batch; the reply hashes its
     /// single world tick. Neither side may queue a second round while the
     /// current shared result remains to apply.
-    pub fn submit_network_batch(&mut self, requests: Vec<(u32, TickRequest)>) -> Result<Receiver<StateHashes>> {
-        self.submit_network_batch_inner(requests, None)
+    pub fn submit_network_batch(&mut self,requests:Vec<(u32,TickRequest)>) -> Result<Receiver<StateHashes>> {
+        anyhow::ensure!(!self.busy(),"simulation round already in flight");let (tx,rx)=mpsc::channel();self.submit_network_batch_inner(requests,None,RoundReceipt::Full(tx))?;Ok(rx)
     }
-
-    pub(crate) fn submit_predicted_batch(&mut self, requests: Vec<(u32, TickRequest)>, sequence: TickId, actor: u32) -> Result<Receiver<StateHashes>> {
-        self.submit_network_batch_inner(requests, Some((sequence, actor)))
+    pub(crate) fn submit_predicted_batch(&mut self,requests:Vec<(u32,TickRequest)>,sequence:TickId,actor:u32)->Result<Receiver<StateHashes>> {
+        anyhow::ensure!(!self.busy(),"simulation round already in flight");let(tx,rx)=mpsc::channel();self.submit_network_batch_inner(requests,Some((sequence,actor)),RoundReceipt::Full(tx))?;Ok(rx)
     }
-
-    fn submit_network_batch_inner(&mut self, requests: Vec<(u32, TickRequest)>, prediction: Option<(TickId, u32)>) -> Result<Receiver<StateHashes>> {
-        anyhow::ensure!(!self.busy(), "simulation round already in flight");
-        anyhow::ensure!((1..=vi_core::lockstep::MAX_PLAYERS).contains(&requests.len())
-            && requests.windows(2).all(|pair| pair[0].0 < pair[1].0), "invalid canonical actor batch");
-        let (reply, receiver) = mpsc::channel();
-        self.requests.as_ref().expect("live simulation worker")
-            .send(Job::NetworkBatch { requests, prediction, reply, profile: self.network_profile.clone() })
-            .map_err(|_| anyhow!("simulation worker stopped"))?;
-        self.pending_results = 1;
-        Ok(receiver)
+    pub(crate) fn submit_peer_round(&mut self,requests:Vec<(u32,TickRequest)>,prediction:Option<(TickId,u32)>)->Result<Receiver<NetworkRoundCompletion>> {
+        let(tx,rx)=mpsc::channel();self.submit_network_batch_inner(requests,prediction,RoundReceipt::Peer(tx))?;Ok(rx)
     }
-
-    pub(crate) fn submit_prediction(&mut self, sequence: TickId, actor: u32, active_mask: u8, request: TickRequest) -> Result<()> {
-        anyhow::ensure!(!self.busy(), "simulation work already in flight");
-        self.requests.as_ref().expect("live simulation worker")
-            .send(Job::Predict { sequence, actor, active_mask, request: Box::new(request) })
-            .map_err(|_| anyhow!("simulation worker stopped"))?;
-        self.pending_results = 1;
-        Ok(())
+    fn submit_network_batch_inner(&mut self,requests:Vec<(u32,TickRequest)>,prediction:Option<(TickId,u32)>,reply:RoundReceipt)->Result<()> {
+        anyhow::ensure!(self.network_queue_available(),"simulation network queue full");
+        anyhow::ensure!((1..=vi_core::lockstep::MAX_PLAYERS).contains(&requests.len()) && requests.windows(2).all(|pair|pair[0].0<pair[1].0),"invalid canonical actor batch");
+        self.requests.as_ref().expect("live simulation worker").send(Job::NetworkBatch{requests,prediction,reply,profile:self.network_profile.clone()}).map_err(|_|anyhow!("simulation worker stopped"))?;
+        self.pending_results+=1;Ok(())
+    }
+    pub(crate) fn submit_prediction(&mut self,sequence:TickId,actor:u32,active_mask:u8,request:TickRequest)->Result<()> { self.submit_prediction_known(sequence,actor,active_mask,request,Vec::new()) }
+    pub(crate) fn submit_prediction_known(&mut self,sequence:TickId,actor:u32,active_mask:u8,request:TickRequest,known:Vec<(u32,TickRequest)>)->Result<()> {
+        anyhow::ensure!(self.prediction_queue_available(),"simulation prediction queue full");
+        self.requests.as_ref().expect("live simulation worker").send(Job::Predict{sequence,actor,active_mask,request:Box::new(request),known}).map_err(|_|anyhow!("simulation worker stopped"))?;
+        self.pending_results+=1;Ok(())
     }
 
     /// Asks for the world part of a save, captured after the tick in flight (if any).
@@ -1143,6 +1203,23 @@ pub(crate) mod tests {
         assert!(!actors.contains_key(&99));
         assert!(state.machines.campaign().jetpack < 4);
         assert_eq!(state.machines.credits, initial_credits);
+    }
+
+    #[test]
+    fn exact_single_prediction_is_promoted_without_rerunning_world_step() {
+        let world=small_world(96);
+        let focus=world.center()+Vec3::Y*(world.radius()+16.0);
+        let make_state=|| {let world=world.simulation_snapshot();let sim=GranularSim::new(&world);let machines=MachineSystem::new(world.materials()).unwrap();AuthoritativeSim::new(world,sim,machines,Toolbelt::new(),MeteorSystem::quiet(),0)};
+        let(mut state,mut reference)=(make_state(),make_state());
+        let(mut actors,mut positions,mut reference_actors,mut reference_positions)=(BTreeMap::new(),BTreeMap::new(),BTreeMap::new(),BTreeMap::new());
+        let request=request(focus,false);let mut prediction=NetworkPrediction::default();
+        prediction.predict(&state,&actors,&positions,TickId(1),0,1,request.clone()).unwrap();
+        let mut conflicting=request.clone();conflicting.focus+=Vec3::X;
+        assert!(prediction.promote_single(&mut state,&mut actors,&mut positions,TickId(1),&[(0,conflicting)]).is_none());
+        let batch=[(0,request)];let result=prediction.promote_single(&mut state,&mut actors,&mut positions,TickId(1),&batch).unwrap();
+        reference.network_round(&batch,&mut reference_actors,&mut reference_positions,0.0).unwrap();
+        assert!(result.confirmed);assert!(result.updates.is_empty());assert!(prediction.pending.is_empty());
+        assert_eq!(network_hashes(&state,&actors,&positions),network_hashes(&reference,&reference_actors,&reference_positions));
     }
 
     #[test]

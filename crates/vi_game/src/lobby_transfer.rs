@@ -231,6 +231,15 @@ mod tests {
     }
 
     #[test]
+    fn local_proposal_does_not_require_checkpoint_worker_reply() {
+        let manifest=Manifest::from_bytes(88,b"world",[0;32]).unwrap();
+        let snapshot=crate::eos::LobbySnapshot{local_id:"guest".into(),owner_id:"host".into(),members:vec!["host".into(),"guest".into()],member_names:vec!["Host".into(),"Guest".into()],member_shaders:[2;4],save_name:None,save_revision:None,ready_ids:Vec::new(),running:true};
+        let(mut guest,_)=GameSession::new(manifest,&snapshot).unwrap();
+        let(_tx,rx)=mpsc::channel();guest.hash=Some(123);guest.round_replies.push_back(rx);assert!(guest.can_submit());
+        guest.next_local_proposal=TickId(MAX_PREDICTED_ROUNDS as u64+1);assert!(!guest.can_submit());guest.confirmed_tick=TickId(1);assert!(guest.can_submit());
+    }
+
+    #[test]
     fn actual_sessions_pipeline_local_actions_and_verified_grants_before_round_trip() {
         use crate::sim_worker::tests::{finish, request};
         use crate::tools::{InventoryAction, Toolbelt};
@@ -392,7 +401,7 @@ mod tests {
         let input = input_fixture();
         // Old JSON included the protocol version on every command.
         let mut old = serde_json::to_value(&input).unwrap();
-        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire6", "wire5"));
+        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire7", "wire6"));
         let json = serde_json::to_vec(&old).unwrap();
         let encoded = input.encode().unwrap();
         let decoded = GameInput::decode(&encoded).unwrap();
@@ -618,7 +627,7 @@ use vi_core::determinism::{TickId, NETWORK_SIMULATION_RULES_VERSION};
 use vi_core::lockstep::{Input, Lockstep};
 use vi_core::prediction::MAX_PREDICTED_ROUNDS;
 use glam::Vec3;
-use crate::sim_worker::{SimWorker, StateHashes, TickRequest};
+use crate::sim_worker::{SimWorker, StateHashes, TickRequest, NetworkRoundCompletion, NETWORK_HASH_INTERVAL};
 use crate::peer_pose::{self, PoseTrack, VisualPose};
 use crate::voice::{self, Frame as VoiceFrame};
 use crate::network_profile::{NetworkProfile, PeerProbe, probe_packet, decode_probe};
@@ -627,8 +636,8 @@ use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
-const GAME_PREFIX: &[u8; 3] = b"VG4";
-const GRANT_PREFIX: &[u8; 3] = b"VR4";
+const GAME_PREFIX: &[u8; 3] = b"VG5";
+const GRANT_PREFIX: &[u8; 3] = b"VR5";
 // Text is session-scoped, but never part of deterministic simulation input.
 const CHAT_PREFIX: &[u8; 3] = b"VC1";
 const CHAT_HEADER: usize = 3 + 8;
@@ -772,7 +781,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire6");
+pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire7");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -834,7 +843,7 @@ impl PeerPose {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GameInput {
-    // The VG4/VR4 packet prefixes and EOS bucket already identify wire6;
+    // The VG5/VR5 packet prefixes and EOS bucket identify wire7;
     // no repeated version string is needed inside every input.
     /// Latest fully applied canonical checkpoint, independent of proposal sequence.
     confirmed_tick: u64,
@@ -1197,7 +1206,11 @@ pub(crate) struct GameSession {
     partial: BTreeMap<(u64, u32), PendingPacket>,
     // Immutable serialized proposals; one sequence per world round, bounded.
     local_pending: VecDeque<(TickId, Vec<u8>, bool)>,
-    hash_reply: Option<Receiver<StateHashes>>,
+    next_local_proposal: TickId,
+    initial_hash_reply: Option<Receiver<StateHashes>>,
+    round_replies: VecDeque<Receiver<NetworkRoundCompletion>>,
+    checkpoint_tick: TickId,
+    deferred_hashes: BTreeMap<(TickId,u32),u64>,
     hash: Option<u64>,
     confirmed_tick: TickId,
     confirmed_hashes: BTreeMap<TickId, u64>,
@@ -1280,7 +1293,7 @@ impl GameSession {
             peer_pose_at: BTreeMap::new(),
             outgoing, incoming, chat_outgoing, chat_incoming, chat_rates: BTreeMap::new(), local_chat: VecDeque::new(),
             partial: BTreeMap::new(), local_pending: VecDeque::new(),
-            hash_reply: None, hash: None, confirmed_tick: TickId::ZERO, confirmed_hashes: BTreeMap::new(), wait_since: Instant::now(),
+            next_local_proposal:TickId(1), initial_hash_reply:None, round_replies:VecDeque::new(), checkpoint_tick:TickId::ZERO, deferred_hashes:BTreeMap::new(), hash: None, confirmed_tick: TickId::ZERO, confirmed_hashes: BTreeMap::new(), wait_since: Instant::now(),
             report_since: Instant::now(), report_rounds: 0, report_ticks: 0, report_wait_ms: 0.0,
             profile, last_service: Instant::now(), stall_kind: 0, stall_ms: [0.0;5], stall_report_since: Instant::now(),
         };
@@ -1524,7 +1537,10 @@ impl GameSession {
         if entry.bytes.len() == size {
             let entry = self.partial.remove(&(round, actor)).unwrap();
             let wire = GameInput::decode(&entry.bytes)?;
-            self.check_reported_hash(actor, TickId(round), TickId(wire.confirmed_tick), entry.hash)?;
+            let checkpoint=TickId(wire.confirmed_tick);let sequence=TickId(round);
+            ensure!(checkpoint<sequence && sequence.0-checkpoint.0<=MAX_PREDICTED_ROUNDS as u64+NETWORK_HASH_INTERVAL-1,"Invalid proposal checkpoint");
+            if self.confirmed_hashes.contains_key(&checkpoint) {self.check_reported_hash(actor,sequence,checkpoint,entry.hash)?;}
+            else if checkpoint>=self.checkpoint_tick {if let Some(old)=self.deferred_hashes.insert((checkpoint,actor),entry.hash){ensure!(old==entry.hash,"Peer changed checkpoint hash");}}
             Self::checked_command(wire)?;
             // This proposal can be several steps ahead of the checkpoint.
             // The hash was checked against its precise confirmed tick above.
@@ -1535,7 +1551,7 @@ impl GameSession {
     }
 
     fn check_reported_hash(&self, actor: u32, sequence: TickId, checkpoint: TickId, hash: u64) -> Result<()> {
-        ensure!(checkpoint < sequence && sequence.0 - checkpoint.0 <= MAX_PREDICTED_ROUNDS as u64,
+        ensure!(checkpoint < sequence && sequence.0 - checkpoint.0 <= MAX_PREDICTED_ROUNDS as u64 + NETWORK_HASH_INTERVAL - 1,
             "Invalid proposal checkpoint");
         let expected = self.confirmed_hashes.get(&checkpoint).context("Unknown confirmed checkpoint")?;
         ensure!(*expected == hash, "Desync isolated at checkpoint {}: actor {actor}, host={expected:016x}, peer={hash:016x}", checkpoint.0);
@@ -1653,28 +1669,33 @@ impl GameSession {
         Ok(!worker.busy())
     }
 
-    fn collect_confirmed_hash(&mut self, worker: &mut SimWorker) -> Result<bool> {
-        if self.hash_reply.is_none() && self.hash.is_none() {
-            self.hash_reply = Some(worker.request_state_hashes()?);
+    fn accept_checkpoint(&mut self,hashes:StateHashes) {
+        self.hash=Some(hashes.total);self.checkpoint_tick=hashes.tick;self.confirmed_hashes.insert(hashes.tick,hashes.total);
+        let reports:Vec<_>=self.deferred_hashes.range(..=(hashes.tick,u32::MAX)).map(|(&key,&hash)|(key,hash)).collect();
+        for ((tick,actor),remote) in reports {
+            self.deferred_hashes.remove(&(tick,actor));
+            if self.confirmed_hashes.get(&tick).is_some_and(|&local|local!=remote) {log::warn!("Retiring actor {actor}: divergent checkpoint {}",tick.0);self.retire(actor);}
         }
-        if let Some(reply) = self.hash_reply.as_ref() {
-            let hashes = match reply.try_recv() {
-                Ok(hashes) => hashes,
-                Err(TryRecvError::Empty) => return Ok(false),
-                Err(TryRecvError::Disconnected) => return Err(anyhow!("Simulation hash worker stopped")),
-            };
-            self.hash = Some(hashes.total);
-            self.confirmed_tick = hashes.tick;
-            self.confirmed_hashes.insert(hashes.tick, hashes.total);
-            // At most eight unconfirmed actions; retain extra history for
-            // packets queued during a local simulation step.
-            self.confirmed_hashes.retain(|tick, _| tick.0.saturating_add(2 * MAX_PREDICTED_ROUNDS as u64) >= hashes.tick.0);
-            self.hash_reply = None;
+        self.confirmed_hashes.retain(|tick,_|tick.0.saturating_add(120)>=hashes.tick.0);
+    }
+    fn collect_confirmed_hash(&mut self,worker:&mut SimWorker)->Result<bool> {
+        if self.hash.is_none() {
+            if self.initial_hash_reply.is_none(){self.initial_hash_reply=Some(worker.request_state_hashes()?);}
+            let hashes=match self.initial_hash_reply.as_ref().unwrap().try_recv(){Ok(v)=>v,Err(TryRecvError::Empty)=>return Ok(false),Err(TryRecvError::Disconnected)=>return Err(anyhow!("Simulation hash worker stopped"))};
+            self.confirmed_tick=hashes.tick;self.accept_checkpoint(hashes);self.initial_hash_reply=None;
         }
-        Ok(self.hash.is_some())
+        while let Some(reply)=self.round_replies.front(){
+            let completed=match reply.try_recv(){Ok(v)=>v,Err(TryRecvError::Empty)=>break,Err(TryRecvError::Disconnected)=>return Err(anyhow!("Simulation worker stopped"))};
+            self.confirmed_tick=completed.tick;if let Some(hashes)=completed.checkpoint{self.accept_checkpoint(hashes);} self.round_replies.pop_front();
+        }
+        Ok(true)
     }
 
     pub fn service(&mut self, worker: &mut SimWorker) -> Result<()> {
+        self.poll_transport(worker)?;self.service_ready(worker)
+    }
+
+    pub(crate) fn poll_transport(&mut self, worker: &mut SimWorker) -> Result<()> {
         let now = Instant::now();
         self.stall_ms[self.stall_kind] += now.saturating_duration_since(self.last_service).as_secs_f64()*1000.0;
         self.last_service = now;
@@ -1684,10 +1705,10 @@ impl GameSession {
             self.stall_ms=[0.0;5]; self.stall_report_since=now;
         }
         worker.set_network_profile(self.profile.clone());
-        // A guest may already report the hash of the current in-flight host
-        // grant. Drain transport only once the real worker hash is available.
+        // Collect available checkpoint receipts without blocking local prediction.
+        // Future peer reports are held until their checkpoint arrives.
         if self.closing { return Ok(()); }
-        if worker.busy() { self.stall_kind=1; return Ok(()); }
+        if self.hash.is_none() && self.initial_hash_reply.is_none() && worker.busy() {self.stall_kind=1;return Ok(());}
         if !self.collect_confirmed_hash(worker)? { self.stall_kind=2; return Ok(()); }
         for _ in 0..256 {
             match self.incoming.try_recv() {
@@ -1696,74 +1717,87 @@ impl GameSession {
                 Err(TryRecvError::Disconnected) => return Err(anyhow!("Сетевая сессия завершена")),
             }
         }
-        if self.local_pending.is_empty() { return Ok(()); }
-        let round = self.barrier.next_tick();
-        let hash = self.hash.unwrap();
-        let batch = if self.local_actor == 0 { self.host_batch(hash)? } else { self.guest_batch(hash)? };
-        if let Some(batch) = batch {
-            let (sequence, proposal, predicted) = self.local_pending.pop_front().context("Missing local proposal")?;
-            ensure!(sequence == round, "Invalid local proposal acknowledgement");
-            let accepted_local = batch.get(&self.local_actor).context("Local actor is no longer active")?;
-            if accepted_local.commands.as_slice() != [proposal] {
-                log::debug!("Host corrected local proposal {}", sequence.0);
+        Ok(())
+    }
+
+    pub(crate) fn service_ready(&mut self,worker:&mut SimWorker)->Result<()> {
+        if self.closing || self.hash.is_none(){return Ok(());}
+        // Keep the established confirmed grant order while local prediction
+        // is independent. Up to three canonical jobs per frame, gated only at
+        // a periodic hash boundary, not on each individual worker reply.
+        for _ in 0..3 {
+            if self.local_pending.is_empty(){break;}
+            if !worker.network_queue_available(){self.stall_kind=1;break;}
+            let round=self.barrier.next_tick();
+            let required=TickId((round.0-1)/NETWORK_HASH_INTERVAL*NETWORK_HASH_INTERVAL);
+            if self.checkpoint_tick!=required{self.stall_kind=2;break;}
+            let hash=self.hash.unwrap();
+            let batch = if self.local_actor == 0 { self.host_batch(hash)? } else { self.guest_batch(hash)? };
+            if let Some(batch) = batch {
+                let (sequence, proposal, predicted) = self.local_pending.pop_front().context("Missing local proposal")?;
+                ensure!(sequence == round, "Invalid local proposal acknowledgement");
+                let accepted_local = batch.get(&self.local_actor).context("Local actor is no longer active")?;
+                if accepted_local.commands.as_slice() != [proposal] {
+                    log::debug!("Host corrected local proposal {}", sequence.0);
+                }
+                self.report_rounds += 1;
+                self.report_ticks += 1;
+                self.report_wait_ms += self.wait_since.elapsed().as_secs_f64() * 1000.0;
+                let report_elapsed = self.report_since.elapsed().as_secs_f64();
+                if report_elapsed >= 2.0 {
+                    log::info!("multiplayer grants: {:.1} shared world ticks/s, {:.1}ms mean wait, {} active actors, {} pending local",
+                        self.report_ticks as f64 / report_elapsed,
+                        self.report_wait_ms / self.report_rounds as f64, self.player_count(), self.local_pending.len());
+                    self.profile.record(format_args!("grants seconds={report_elapsed:.3} rounds={} grant_rate={:.2} elapsed_round_mean_ms={:.2} active={} pending_local={}",self.report_rounds, self.report_ticks as f64/report_elapsed,self.report_wait_ms/self.report_rounds as f64,self.player_count(),self.local_pending.len()));
+                    self.report_since = Instant::now();
+                    self.report_rounds = 0;
+                    self.report_ticks = 0;
+                    self.report_wait_ms = 0.0;
+                }
+                let mut requests = Vec::with_capacity(batch.len());
+                for (actor, input) in batch {
+                    ensure!(input.commands.len() == 1, "Invalid network command batch");
+                    let (pose, request) = Self::checked_input(&input.commands[0])?;
+                    self.poses.insert(actor, pose);
+                    #[cfg(any(debug_assertions, test))]
+                    self.peer_pose_at.insert(actor, Instant::now());
+                    requests.push((actor, request));
+                }
+                self.round_replies.push_back(worker.submit_peer_round(requests,predicted.then_some((sequence,self.local_actor)))?);
+                self.wait_since = Instant::now();
+            } else if self.local_actor != 0 {
+                self.stall_kind=4;
+                let timeout = if round == TickId(1) { SESSION_TIMEOUT } else { ROUND_TIMEOUT };
+                ensure!(self.wait_since.elapsed() < timeout, "Хост не ответил: сетевая сессия остановлена");
+                break;
             }
-            self.report_rounds += 1;
-            self.report_ticks += 1;
-            self.report_wait_ms += self.wait_since.elapsed().as_secs_f64() * 1000.0;
-            let report_elapsed = self.report_since.elapsed().as_secs_f64();
-            if report_elapsed >= 2.0 {
-                log::info!("multiplayer grants: {:.1} shared world ticks/s, {:.1}ms mean wait, {} active actors, {} pending local",
-                    self.report_ticks as f64 / report_elapsed,
-                    self.report_wait_ms / self.report_rounds as f64, self.player_count(), self.local_pending.len());
-                self.profile.record(format_args!("grants seconds={report_elapsed:.3} rounds={} grant_rate={:.2} elapsed_round_mean_ms={:.2} active={} pending_local={}",self.report_rounds, self.report_ticks as f64/report_elapsed,self.report_wait_ms/self.report_rounds as f64,self.player_count(),self.local_pending.len()));
-                self.report_since = Instant::now();
-                self.report_rounds = 0;
-                self.report_ticks = 0;
-                self.report_wait_ms = 0.0;
-            }
-            let mut requests = Vec::with_capacity(batch.len());
-            for (actor, input) in batch {
-                ensure!(input.commands.len() == 1, "Invalid network command batch");
-                let (pose, request) = Self::checked_input(&input.commands[0])?;
-                self.poses.insert(actor, pose);
-                #[cfg(any(debug_assertions, test))]
-                self.peer_pose_at.insert(actor, Instant::now());
-                requests.push((actor, request));
-            }
-            self.hash_reply = Some(if predicted {
-                worker.submit_predicted_batch(requests, sequence, self.local_actor)?
-            } else {
-                worker.submit_network_batch(requests)?
-            });
-            self.wait_since = Instant::now();
-        } else if self.local_actor != 0 {
-            self.stall_kind=4;
-            let timeout = if round == TickId(1) { SESSION_TIMEOUT } else { ROUND_TIMEOUT };
-            ensure!(self.wait_since.elapsed() < timeout, "Хост не ответил: сетевая сессия остановлена");
+            else {self.stall_kind=3;break;}
         }
-        else { self.stall_kind=3; }
         Ok(())
     }
 
     pub fn can_submit(&self) -> bool {
-        !self.closing && self.hash.is_some() && self.hash_reply.is_none()
-            && self.local_pending.len() < MAX_PREDICTED_ROUNDS
+        !self.closing && self.hash.is_some() && self.local_pending.len()<MAX_PREDICTED_ROUNDS
+            && self.next_local_proposal.0<=self.confirmed_tick.0.saturating_add(MAX_PREDICTED_ROUNDS as u64)
     }
 
     pub fn submit(&mut self, worker: &mut SimWorker, request: &TickRequest, pose: PeerPose,
         observations: Vec<crate::sim_worker::ObservedTarget>) -> Result<()> {
         ensure!(self.can_submit(), "Prediction window is full");
-        let round = self.local_pending.back().map_or_else(|| self.confirmed_tick.next(), |(seq, _, _)| seq.next());
+        let round=self.next_local_proposal;
         let hash = self.hash.unwrap();
-        let bytes = GameInput { confirmed_tick: self.confirmed_tick.0, observations, rail_mode: request.controls.rail_mode,
+        let bytes = GameInput { confirmed_tick: self.checkpoint_tick.0, observations, rail_mode: request.controls.rail_mode,
             command: TickCommand::from_request(request), pose }.encode()?;
         // Predict the EXACT normalized command sent to the host, not a local
         // Toolbelt with extra unsynchronized inventory or debug state.
         let (_, normalized) = Self::checked_input(&bytes)?;
         // A solo host can commit without a round trip; do not simulate its
         // world twice. Existing predictions must still be reconciled first.
-        let predicted = self.local_actor != 0 || self.player_count() > 1 || !self.local_pending.is_empty();
-        if predicted { worker.submit_prediction(round, self.local_actor, self.active_mask, normalized)?; }
+        let predicted = self.local_actor != 0 || self.player_count() > 1 || self.local_pending.iter().any(|(_,_,predicted)|*predicted);
+        if predicted {
+            let known=self.barrier.inputs_at(round).into_iter().flat_map(|batch|batch.iter()).filter(|(id,_)|**id!=self.local_actor).map(|(&id,input)|Self::checked_input(&input.commands[0]).map(|(_,r)|(id,r))).collect::<Result<Vec<_>>>()?;
+            worker.submit_prediction_known(round,self.local_actor,self.active_mask,normalized,known)?;
+        }
         if self.local_actor != 0 {
             let host = self.roster[0].clone();
             for (index, chunk) in bytes.chunks(GAME_CHUNK).enumerate() {
@@ -1783,6 +1817,7 @@ impl GameSession {
                 .map_err(|error| anyhow!("Local input rejected: {error:?}"))?;
         }
         if self.local_pending.is_empty() { self.wait_since = Instant::now(); }
+        self.next_local_proposal=round.next();
         self.local_pending.push_back((round, bytes, predicted));
         Ok(())
     }

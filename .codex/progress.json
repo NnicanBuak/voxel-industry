@@ -9,16 +9,53 @@
     "snapshot": null,
     "blocker": null,
     "criteria": [
-      {"id": "SOFT-EDGE", "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.", "status": "pending", "evidence": ["Fresh main e5ebaad production world WGSL parsed and validated with Naga 30.0.1. Native stepped shadow GPU regression still unrun."]},
-      {"id": "TRACK", "requirement": "Continuous curved rail edges including joints", "status": "passed", "evidence": ["Full profile seam test passed for both turn directions and straight joints. No in-game capture."]},
-      {"id": "SPAWN", "requirement": "No initial ship; preserve later trading", "status": "passed", "evidence": ["Sales tutorial passed including absence of decorative transporter."]},
-      {"id": "DEPOT", "requirement": "One depot per supported non-container building", "status": "passed", "evidence": ["Single drill and compressor depot and warehouse no-depot tests passed."]},
-      {"id": "WAREHOUSE", "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow", "status": "passed", "evidence": ["Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."]},
+      {
+        "id": "SOFT-EDGE",
+        "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.",
+        "status": "pending",
+        "evidence": [
+          "Fresh main e5ebaad production world WGSL parsed and validated with Naga 30.0.1. Native stepped shadow GPU regression still unrun."
+        ]
+      },
+      {
+        "id": "TRACK",
+        "requirement": "Continuous curved rail edges including joints",
+        "status": "passed",
+        "evidence": [
+          "Full profile seam test passed for both turn directions and straight joints. No in-game capture."
+        ]
+      },
+      {
+        "id": "SPAWN",
+        "requirement": "No initial ship; preserve later trading",
+        "status": "passed",
+        "evidence": [
+          "Sales tutorial passed including absence of decorative transporter."
+        ]
+      },
+      {
+        "id": "DEPOT",
+        "requirement": "One depot per supported non-container building",
+        "status": "passed",
+        "evidence": [
+          "Single drill and compressor depot and warehouse no-depot tests passed."
+        ]
+      },
+      {
+        "id": "WAREHOUSE",
+        "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow",
+        "status": "passed",
+        "evidence": [
+          "Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."
+        ]
+      },
       {
         "id": "NEW-WORLD-SIZE",
         "requirement": "Let players select a new world radius in the release menu, default and minimum 2048, maximum 16384 voxels. Pass the selected radius and matching heightmap to creation without changing saved worlds.",
         "status": "passed",
-        "evidence": ["cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."]
+        "evidence": [
+          "cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."
+        ]
       },
       {
         "id": "MULE",
@@ -28,7 +65,14 @@
           "First unlock, filters, full and distant returns and overflow tests passed in vi_game before the reported stall. User observed one collected unit then no progress; full game recheck remains pending after fix."
         ]
       },
-      {"id": "MULE-PILE", "requirement": "Repeated pickup from a multi-voxel pile with no manual target, release blocked target, no wall penetration or excess cargo.", "status": "passed", "evidence": ["Isolated harness importing the actual drone.rs and vi_world/vi_machines/vi_core at rebased main: 6 drone tests passed, including repeated pile collection and blocked-target recovery. Rust 1.97.1; native game build and playtest not performed."]},
+      {
+        "id": "MULE-PILE",
+        "requirement": "Repeated pickup from a multi-voxel pile with no manual target, release blocked target, no wall penetration or excess cargo.",
+        "status": "passed",
+        "evidence": [
+          "Isolated harness importing the actual drone.rs and vi_world/vi_machines/vi_core at rebased main: 6 drone tests passed, including repeated pile collection and blocked-target recovery. Rust 1.97.1; native game build and playtest not performed."
+        ]
+      },
       {
         "id": "INPUT",
         "requirement": "E opens Mule inventory, LMB does not.",
@@ -139,41 +183,6 @@
   ],
   "pending_tasks": [
     {
-      "id": "FRAGMENT-REST",
-      "goal": "Stable resting pose for detached voxel fragments; resolve initial burial once, wake on nearby terrain change or actual impacts, no material loss.",
-      "scope_change": "User requested independent main commit; native visual audition/playtest will be done by user.",
-      "status": "implemented",
-      "revision": "ed3e6245a10c7ccb6230266e7a2f4fdfc95e360a",
-      "snapshot": null,
-      "blocker": null,
-      "criteria": [
-        {
-          "id": "REST",
-          "requirement": "One-time bounded lift or stable pin when clearance unavailable; no repeated jitter.",
-          "status": "passed",
-          "evidence": [
-            "cargo test -j 2 --config profile.dev.package.\"*\".opt-level=0 -p vi_physics --lib fragments::tests -- --nocapture: all 8 tests passed, including 3 new rest/wake/overlap regressions."
-          ]
-        },
-        {
-          "id": "MASS",
-          "requirement": "Preserve mass and wake for real impacts/terrain changes.",
-          "status": "passed",
-          "evidence": [
-            "Hard landing fracture without mass loss, support removal, embedded-fragment placement/removal, and deep trapped mass tests passed."
-          ]
-        },
-        {
-          "id": "NATIVE",
-          "requirement": "Confirm visual behavior in real game.",
-          "status": "pending",
-          "evidence": [
-            "Native visual playtest not performed; user will test."
-          ]
-        }
-      ]
-    },
-    {
       "id": "AUDIO-COMFORT",
       "goal": "Soften existing harsh game sound effects without muting distinctive cues, altering gameplay, or reducing speech intelligibility",
       "status": "implemented",
@@ -224,9 +233,30 @@
       "snapshot": null,
       "blocker": "Full native game/EOS connection test is not verified in the cloud environment.",
       "criteria": [
-        {"id": "CORRELATION", "requirement": "Shared manifest session ID, stable actor index and current host/guest role prefix all structured telemetry records in the existing game log; create no extra files.", "status": "passed", "evidence": ["Focused Rust module tests passed for a shared session ID with distinct host and guest prefixes; source path has no file-open or writer logic."]},
-        {"id": "METRICS", "requirement": "Record periodic packet counts and bytes, send errors, queue peaks, application RTT/jitter/missed probes, frame-sampled wait reasons, worker phase times and hashed region/debris counts.", "status": "pending", "evidence": ["Code review and source index check passed; no live multiplayer session executed."]},
-        {"id": "REGRESSION", "requirement": "No per-packet normal-path logging; measurement does not change deterministic state or require new protocol versions.", "status": "pending", "evidence": ["Optional lightweight visual-channel probes; legacy peers ignore them. Game-level integration and performance not measured."]}
+        {
+          "id": "CORRELATION",
+          "requirement": "Shared manifest session ID, stable actor index and current host/guest role prefix all structured telemetry records in the existing game log; create no extra files.",
+          "status": "passed",
+          "evidence": [
+            "Focused Rust module tests passed for a shared session ID with distinct host and guest prefixes; source path has no file-open or writer logic."
+          ]
+        },
+        {
+          "id": "METRICS",
+          "requirement": "Record periodic packet counts and bytes, send errors, queue peaks, application RTT/jitter/missed probes, frame-sampled wait reasons, worker phase times and hashed region/debris counts.",
+          "status": "pending",
+          "evidence": [
+            "Code review and source index check passed; no live multiplayer session executed."
+          ]
+        },
+        {
+          "id": "REGRESSION",
+          "requirement": "No per-packet normal-path logging; measurement does not change deterministic state or require new protocol versions.",
+          "status": "pending",
+          "evidence": [
+            "Optional lightweight visual-channel probes; legacy peers ignore them. Game-level integration and performance not measured."
+          ]
+        }
       ]
     },
     {
@@ -237,9 +267,30 @@
       "snapshot": null,
       "blocker": null,
       "criteria": [
-        {"id": "OPT-IN", "requirement": "Interactive builds ask (y/N) before prompting for a destination. Enter or a negative answer skips upload.", "status": "pending", "evidence": ["Working tree: test_drive_folder_selection passed."]},
-        {"id": "DEFAULT", "requirement": "After accepting, Enter reuses the most recent validated destination. A new validated destination replaces it.", "status": "pending", "evidence": ["Working tree: test_first_drive_prompt_is_remembered_even_if_build_fails passed."]},
-        {"id": "FLAGS", "requirement": "Preserve explicit CLI overrides and non-interactive behavior.", "status": "pending", "evidence": ["Working tree: test_saved_drive_override_skip_and_forget passed. Packaging suite passed all 59 tests."]}
+        {
+          "id": "OPT-IN",
+          "requirement": "Interactive builds ask (y/N) before prompting for a destination. Enter or a negative answer skips upload.",
+          "status": "pending",
+          "evidence": [
+            "Working tree: test_drive_folder_selection passed."
+          ]
+        },
+        {
+          "id": "DEFAULT",
+          "requirement": "After accepting, Enter reuses the most recent validated destination. A new validated destination replaces it.",
+          "status": "pending",
+          "evidence": [
+            "Working tree: test_first_drive_prompt_is_remembered_even_if_build_fails passed."
+          ]
+        },
+        {
+          "id": "FLAGS",
+          "requirement": "Preserve explicit CLI overrides and non-interactive behavior.",
+          "status": "pending",
+          "evidence": [
+            "Working tree: test_saved_drive_override_skip_and_forget passed. Packaging suite passed all 59 tests."
+          ]
+        }
       ]
     },
     {
@@ -1466,8 +1517,24 @@
       "snapshot": null,
       "blocker": "Physical GPU moving-camera verification of the residual resident patches remains pending.",
       "criteria": [
-        {"id": "ORBITAL-AMBIENT-ALIASING", "requirement": "Reduce subpixel LOD face noise in orbital sky ambient while retaining crater relief and preserving lighting for nearby, edited and covered surfaces.", "status": "pending", "evidence": ["Vulkan compute on Arc B580: far top/side ambience follows the same inclined heightfield normal for projected and proven outward shell hits. Near, covered, edited and exact cases retain their original normals.", "Matched Vulkan DDA captures at radius 16384 voxels, High, 960x540, 80 warm-up frames: the final Sky Ambient disk retains crater relief and loses the fine dark stipple. In the central 190-pixel-radius mask luminance residuals below -8 after a one-pixel Gaussian local average dropped from 6942 to 0. This is a static frame comparison; the original save and moving-camera playback remain unverified.", "vi_render library: 202 passed, 62 ignored, plus the focused Vulkan compute check. Debug game binary built and captured the final image."]},
-        {"id": "VOXEL-DETAIL-DEFAULT", "requirement": "Remove the player-facing Voxel Detail selector and use the standard High factor with old preferences and presets; preserve Voxel Distance and explicit developer overrides.", "status": "pending", "evidence": ["41 graphics and 20 quality tests passed. Old Voxel Detail preferences are ignored, presets use the standard factor, Voxel Distance remains adjustable, explicit diagnostic overrides remain available. No matched FPS benchmark."]},
+        {
+          "id": "ORBITAL-AMBIENT-ALIASING",
+          "requirement": "Reduce subpixel LOD face noise in orbital sky ambient while retaining crater relief and preserving lighting for nearby, edited and covered surfaces.",
+          "status": "pending",
+          "evidence": [
+            "Vulkan compute on Arc B580: far top/side ambience follows the same inclined heightfield normal for projected and proven outward shell hits. Near, covered, edited and exact cases retain their original normals.",
+            "Matched Vulkan DDA captures at radius 16384 voxels, High, 960x540, 80 warm-up frames: the final Sky Ambient disk retains crater relief and loses the fine dark stipple. In the central 190-pixel-radius mask luminance residuals below -8 after a one-pixel Gaussian local average dropped from 6942 to 0. This is a static frame comparison; the original save and moving-camera playback remain unverified.",
+            "vi_render library: 202 passed, 62 ignored, plus the focused Vulkan compute check. Debug game binary built and captured the final image."
+          ]
+        },
+        {
+          "id": "VOXEL-DETAIL-DEFAULT",
+          "requirement": "Remove the player-facing Voxel Detail selector and use the standard High factor with old preferences and presets; preserve Voxel Distance and explicit developer overrides.",
+          "status": "pending",
+          "evidence": [
+            "41 graphics and 20 quality tests passed. Old Voxel Detail preferences are ignored, presets use the standard factor, Voxel Distance remains adjustable, explicit diagnostic overrides remain available. No matched FPS benchmark."
+          ]
+        },
         {
           "id": "PROVENANCE",
           "requirement": "Use a bounded projected sky receiver only for a proven generated LOD shell (procedural or pristine resident); preserve exact, edited, cave and cast-shadow geometry.",
@@ -1917,6 +1984,100 @@
           "evidence": [
             "Both direct rclone and synced folder tests assert archives only; checksums remain local and invalid checksum rejects upload. GitHub release code unchanged. 78 Python tests passed."
           ]
+        }
+      ]
+    },
+    {
+      "id": "PEER-REGIONAL-SIM",
+      "goal": "Four-player P2P simulation at 30 TPS; prediction first, then peer-owned regions and causal conflict-only rollback; late join/rejoin into running world and migrated lobby owner.",
+      "scope_change": "User explicitly requested prediction-first development, source review, separate main commits and native test on their own hardware.",
+      "status": "in_progress",
+      "revision": "ef9dd18f92cbb06a16ea850ec2a48615fb43ef51",
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "PRED-FIRST",
+          "requirement": "Local predicted steps run independently of network checkpoint reply, bounded work queue, exact matched forecasts not re-executed.",
+          "status": "pending",
+          "evidence": [
+            "Restored prediction-first source changes: bounded FIFO, local submit before confirmed work, immutable proposal counter, known remote inputs and exact single-round promotion; focused source regression added. Exact candidate build pending.",
+            "Exact combined prediction-first source: Linux cargo check --locked -p vi_game --bin voxel-industry --tests passed using VI_EOS_OFFLINE=1; separate type-check with vi_eos cfg forced on the Rust game crate passed (no native SDK link). Original targeted tests are compiled but not run on current candidate."
+          ]
+        },
+        {
+          "id": "HASH",
+          "requirement": "Incremental modified-region digest and periodic checkpoint hashes instead of scanning world every tick.",
+          "status": "pending",
+          "evidence": [
+            "Prior implementation of incremental voxel cache and streaming exclusion passed three targeted world tests in previous environment; restored same source logic, current candidate build pending.",
+            "Combined cargo check passed with 30 shader modules/199 SPIR-V stages. Previous workspace targeted cache and streaming tests passed; current candidate has source regressions, runtime verification still pending."
+          ]
+        },
+        {
+          "id": "PEER",
+          "requirement": "All peers exchange commands without perpetual host approval; independent regions advance without global lockstep.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "ROLLBACK",
+          "requirement": "Only conflicting 8^3 chunks and causally dependent operations are corrected.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "JOIN",
+          "requirement": "Late join/rejoin active match without restarting healthy peers, preserve actor inventory.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "TPS",
+          "requirement": "Actual prediction and confirmed rate measured separately with four active players; target 30 each.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "PACKETS",
+          "requirement": "Keep gameplay packets minimal: lossless changed-field deltas/neutral runs, no full world snapshot on ordinary ticks, periodic keyframes, measured bytes/packet counts/encode cost; recover baseline after packet gaps/rejoin.",
+          "status": "pending",
+          "evidence": [
+            "User explicitly reiterated packet load must always be minimal. Current wire7 retains binary compact commands; delta coding is a subsequent stage."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FRAGMENT-REST",
+      "goal": "Stable resting pose for detached voxel fragments; resolve initial burial once, wake on nearby terrain change or actual impacts, no material loss.",
+      "scope_change": "Separate main commit 715c6a9 delivered; user will test native visuals.",
+      "status": "implemented",
+      "revision": "715c6a9967b05dc440a6d3c2144aa18b817d78b2",
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "REST",
+          "requirement": "Stable resting pose and bounded lift or pin; wake on changes.",
+          "status": "passed",
+          "evidence": [
+            "8 fragment tests plus deterministic fracture test passed on original scoped candidate."
+          ]
+        },
+        {
+          "id": "MASS",
+          "requirement": "Preserve material and fracture behavior.",
+          "status": "passed",
+          "evidence": [
+            "Hard landing and deep trapped mass checks passed."
+          ]
+        },
+        {
+          "id": "NATIVE",
+          "requirement": "Visual playtest on real hardware.",
+          "status": "pending",
+          "evidence": []
         }
       ]
     }

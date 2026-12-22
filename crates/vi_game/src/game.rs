@@ -1788,7 +1788,7 @@ impl Game {
         let dt = dt.min(0.1);
         let locked_input = FrameInput::default();
         let input = if self.tutorial.step == crate::tutorial::Step::Descent { &locked_input } else { input };
-        let rig_action = self.rig_input(input);
+        let mut rig_action = self.rig_input(input);
         let input = if self.operator.is_some() { &locked_input } else { input };
         if let Some((id, bounds, elapsed)) = self.remove_zone {
             let aimed = self.structure_hit().and_then(|hit| self.machines.target_machine(hit.cell)).map(|(id, _)| id);
@@ -1913,17 +1913,18 @@ impl Game {
         let (aim_eye, aim_look) = self.aim_eye_look();
         if let Some(worker) = &mut self.worker {
             #[cfg(vi_eos)]
-            if let Some(session) = &mut self.network { session.service(worker)?; }
-            #[cfg(vi_eos)]
-            let (round_dt, can_submit) = self.network.as_ref().map_or((sim_dt, true), |session| {
-                // Every active player contributes to the same fixed world tick.
-                (sim_dt, session.can_submit())
-            });
-            #[cfg(not(vi_eos))]
-            let (round_dt, can_submit) = (sim_dt, true);
-            if self.sim_acc >= round_dt && !worker.busy() && can_submit {
-                let player_capsule = self.player.collider(&self.world);
-                if !self.paused { self.inventory_actions_pending.extend(rig_action); }
+            if let Some(session)=&mut self.network {session.poll_transport(worker)?;}
+            let round_dt=sim_dt;
+            #[cfg(vi_eos)] let networked=self.network.is_some();
+            #[cfg(not(vi_eos))] let networked=false;
+            let mut scheduled=0;
+            while self.sim_acc>=round_dt && scheduled<MAX_SIM_TICKS_PER_FRAME {
+                #[cfg(vi_eos)] let ready=self.network.as_ref().map_or(!worker.busy(),|session|session.can_submit()&&worker.prediction_queue_available());
+                #[cfg(not(vi_eos))] let ready=!worker.busy();
+                if !ready {break;}
+                scheduled+=1;
+                let player_capsule=self.player.collider(&self.world);
+                if !self.paused {self.inventory_actions_pending.extend(rig_action.take());}
                 let request = TickRequest {
                     controls: self.tools.clone(),
                     input: ToolInput {
@@ -1979,9 +1980,11 @@ impl Game {
                 self.remove_latched = None;
                 self.sim_acc -= round_dt;
             }
+            #[cfg(vi_eos)]
+            if let Some(session)=&mut self.network {session.service_ready(worker)?;}
             // Keep bounded pending input and preserve unsampled action latches.
             // Never create a large catch-up queue after a stall.
-            self.sim_acc = self.sim_acc.min(round_dt);
+            self.sim_acc=self.sim_acc.min(if networked {round_dt*MAX_SIM_TICKS_PER_FRAME as f32}else{round_dt});
             return Ok(());
         }
         let mut ticks = 0;
@@ -2042,7 +2045,7 @@ impl Game {
     fn poll_simulation(&mut self) -> Result<()> {
         // Apply the shared-world result or a disposable local prediction.
         // Only confirmed results contribute to the global TPS.
-        for _ in 0..vi_core::lockstep::MAX_PLAYERS {
+        for _ in 0..6 {
             let Some(result) = self
             .worker
             .as_mut()
