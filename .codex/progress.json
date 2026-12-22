@@ -9,15 +9,45 @@
     "snapshot": null,
     "blocker": null,
     "criteria": [
-      {"id": "TRACK", "requirement": "Continuous curved rail edges including joints", "status": "passed", "evidence": ["Full profile seam test passed for both turn directions and straight joints. No in-game capture."]},
-      {"id": "SPAWN", "requirement": "No initial ship; preserve later trading", "status": "passed", "evidence": ["Sales tutorial passed including absence of decorative transporter."]},
-      {"id": "DEPOT", "requirement": "One depot per supported non-container building", "status": "passed", "evidence": ["Single drill and compressor depot and warehouse no-depot tests passed."]},
-      {"id": "WAREHOUSE", "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow", "status": "passed", "evidence": ["Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."]},
+      {
+        "id": "TRACK",
+        "requirement": "Continuous curved rail edges including joints",
+        "status": "passed",
+        "evidence": [
+          "Full profile seam test passed for both turn directions and straight joints. No in-game capture."
+        ]
+      },
+      {
+        "id": "SPAWN",
+        "requirement": "No initial ship; preserve later trading",
+        "status": "passed",
+        "evidence": [
+          "Sales tutorial passed including absence of decorative transporter."
+        ]
+      },
+      {
+        "id": "DEPOT",
+        "requirement": "One depot per supported non-container building",
+        "status": "passed",
+        "evidence": [
+          "Single drill and compressor depot and warehouse no-depot tests passed."
+        ]
+      },
+      {
+        "id": "WAREHOUSE",
+        "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow",
+        "status": "passed",
+        "evidence": [
+          "Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."
+        ]
+      },
       {
         "id": "NEW-WORLD-SIZE",
         "requirement": "Let players select a new world radius in the release menu, default and minimum 2048, maximum 16384 voxels. Pass the selected radius and matching heightmap to creation without changing saved worlds.",
         "status": "passed",
-        "evidence": ["cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."]
+        "evidence": [
+          "cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."
+        ]
       },
       {
         "id": "MULE",
@@ -139,22 +169,26 @@
     {
       "id": "SOFT-SHADOW-RECEIVER",
       "goal": "Keep smooth cast shadow interiors solid on stepped voxel terrain; soften only valid receiver edges.",
-      "status": "in_progress",
+      "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": null,
+      "blocker": "Native Vulkan visual and GPU regression execution not yet verified (no Vulkan ICD in cloud environment).",
       "criteria": [
         {
           "id": "RECEIVER",
           "requirement": "Reject interpolation taps not backed by a same-plane exposed voxel face; retain the central sample instead.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Standalone Naga 30.0.1 validator (Rust 1.97.1, cargo run --offline): production inline world WGSL and extracted regression compute WGSL both validated. Source index and git diff --check passed; GPU test not executed."
+          ]
         },
         {
           "id": "EDGE",
           "requirement": "Keep valid planar penumbra interpolation and Hard/Off behavior unchanged; verify shader paths.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Standalone Naga 30.0.1 validator (Rust 1.97.1, cargo run --offline): production inline world WGSL and extracted regression compute WGSL both validated. Source index and git diff --check passed; GPU test not executed."
+          ]
         },
         {
           "id": "VISUAL",
@@ -172,9 +206,30 @@
       "snapshot": null,
       "blocker": null,
       "criteria": [
-        {"id": "OPT-IN", "requirement": "Interactive builds ask (y/N) before prompting for a destination. Enter or a negative answer skips upload.", "status": "pending", "evidence": ["Working tree: test_drive_folder_selection passed."]},
-        {"id": "DEFAULT", "requirement": "After accepting, Enter reuses the most recent validated destination. A new validated destination replaces it.", "status": "pending", "evidence": ["Working tree: test_first_drive_prompt_is_remembered_even_if_build_fails passed."]},
-        {"id": "FLAGS", "requirement": "Preserve explicit CLI overrides and non-interactive behavior.", "status": "pending", "evidence": ["Working tree: test_saved_drive_override_skip_and_forget passed. Packaging suite passed all 59 tests."]}
+        {
+          "id": "OPT-IN",
+          "requirement": "Interactive builds ask (y/N) before prompting for a destination. Enter or a negative answer skips upload.",
+          "status": "pending",
+          "evidence": [
+            "Working tree: test_drive_folder_selection passed."
+          ]
+        },
+        {
+          "id": "DEFAULT",
+          "requirement": "After accepting, Enter reuses the most recent validated destination. A new validated destination replaces it.",
+          "status": "pending",
+          "evidence": [
+            "Working tree: test_first_drive_prompt_is_remembered_even_if_build_fails passed."
+          ]
+        },
+        {
+          "id": "FLAGS",
+          "requirement": "Preserve explicit CLI overrides and non-interactive behavior.",
+          "status": "pending",
+          "evidence": [
+            "Working tree: test_saved_drive_override_skip_and_forget passed. Packaging suite passed all 59 tests."
+          ]
+        }
       ]
     },
     {
@@ -1401,8 +1456,24 @@
       "snapshot": null,
       "blocker": "Physical GPU moving-camera verification of the residual resident patches remains pending.",
       "criteria": [
-        {"id": "ORBITAL-AMBIENT-ALIASING", "requirement": "Reduce subpixel LOD face noise in orbital sky ambient while retaining crater relief and preserving lighting for nearby, edited and covered surfaces.", "status": "pending", "evidence": ["Vulkan compute on Arc B580: far top/side ambience follows the same inclined heightfield normal for projected and proven outward shell hits. Near, covered, edited and exact cases retain their original normals.", "Matched Vulkan DDA captures at radius 16384 voxels, High, 960x540, 80 warm-up frames: the final Sky Ambient disk retains crater relief and loses the fine dark stipple. In the central 190-pixel-radius mask luminance residuals below -8 after a one-pixel Gaussian local average dropped from 6942 to 0. This is a static frame comparison; the original save and moving-camera playback remain unverified.", "vi_render library: 202 passed, 62 ignored, plus the focused Vulkan compute check. Debug game binary built and captured the final image."]},
-        {"id": "VOXEL-DETAIL-DEFAULT", "requirement": "Remove the player-facing Voxel Detail selector and use the standard High factor with old preferences and presets; preserve Voxel Distance and explicit developer overrides.", "status": "pending", "evidence": ["41 graphics and 20 quality tests passed. Old Voxel Detail preferences are ignored, presets use the standard factor, Voxel Distance remains adjustable, explicit diagnostic overrides remain available. No matched FPS benchmark."]},
+        {
+          "id": "ORBITAL-AMBIENT-ALIASING",
+          "requirement": "Reduce subpixel LOD face noise in orbital sky ambient while retaining crater relief and preserving lighting for nearby, edited and covered surfaces.",
+          "status": "pending",
+          "evidence": [
+            "Vulkan compute on Arc B580: far top/side ambience follows the same inclined heightfield normal for projected and proven outward shell hits. Near, covered, edited and exact cases retain their original normals.",
+            "Matched Vulkan DDA captures at radius 16384 voxels, High, 960x540, 80 warm-up frames: the final Sky Ambient disk retains crater relief and loses the fine dark stipple. In the central 190-pixel-radius mask luminance residuals below -8 after a one-pixel Gaussian local average dropped from 6942 to 0. This is a static frame comparison; the original save and moving-camera playback remain unverified.",
+            "vi_render library: 202 passed, 62 ignored, plus the focused Vulkan compute check. Debug game binary built and captured the final image."
+          ]
+        },
+        {
+          "id": "VOXEL-DETAIL-DEFAULT",
+          "requirement": "Remove the player-facing Voxel Detail selector and use the standard High factor with old preferences and presets; preserve Voxel Distance and explicit developer overrides.",
+          "status": "pending",
+          "evidence": [
+            "41 graphics and 20 quality tests passed. Old Voxel Detail preferences are ignored, presets use the standard factor, Voxel Distance remains adjustable, explicit diagnostic overrides remain available. No matched FPS benchmark."
+          ]
+        },
         {
           "id": "PROVENANCE",
           "requirement": "Use a bounded projected sky receiver only for a proven generated LOD shell (procedural or pristine resident); preserve exact, edited, cave and cast-shadow geometry.",
