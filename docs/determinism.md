@@ -6,7 +6,7 @@ Prediction-first wire7 milestone: local speculative world steps do not wait for 
 
 ### Player flight activation
 
-Replay rules 25 and network rules 29 allow an unarmed, airborne jetpack request above 2 m of clearance along local gravity: Space lifts without a synthetic jump, Shift with movement dashes, and Ctrl descends. Held flight inputs can arm while falling from a ledge; a real jump retains the separate-press latch, even under weak gravity. A bounded terrain ray and the actual model box/cylinder colliders determine clearance. Heat/cooldown and the ground jump behavior remain unchanged.
+Replay rules 29 and network rules 33 allow an unarmed, airborne jetpack request above 2 m of clearance along local gravity: Space lifts without a synthetic jump, Shift with movement dashes, and Ctrl descends. Held flight inputs can arm while falling from a ledge; a real jump retains the separate-press latch, even under weak gravity. A bounded terrain ray and the actual model box/cylinder colliders determine clearance. Heat/cooldown and the ground jump behavior remain unchanged.
 
 ### Production progress
 
