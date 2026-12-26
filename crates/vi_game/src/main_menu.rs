@@ -1354,12 +1354,14 @@ mod tests {
         let lines = VecDeque::new();
         let mut draw = |events| {
             let mut action = None;
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 action = MainMenu::draw_lobby_chat(ui, "immutable-scope", &mut input, &lines);
             });
+            // No renderer is attached to this UI-only test.
+            output.textures_delta.clear();
             (output, action)
         };
-        draw(vec![]).0.textures_delta.clear();
+        draw(vec![]);
         let (output, action) = draw(vec![]);
         assert!(action.is_none());
         let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
