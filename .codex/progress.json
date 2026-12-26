@@ -1,63 +1,45 @@
 {
   "schema": 1,
   "active": {
-    "id": "MP-FAULT-MATRIX",
-    "goal": "Add automated 1–4 player network fault coverage, prevent ordinary transient EOS send/snapshot failures and duplicate reliable frames from ending a healthy lobby/session, preserve lobby identity across owner migration.",
-    "scope_change": "User asks for realistic failure and reconnect tests, particularly pre-game lobby resilience. No claim that seamless running-world host migration/rejoin or 30 TPS on real hardware is completed. Preserve packet wire format and deterministic world state. User explicitly authorized merge and push on 2026-12-26 17:19 Moscow after disclosure that live EOS owner migration, running-world rejoin and 30 TPS are unverified. Keep these pending criteria open.",
-    "status": "implemented",
+    "id": "JETPACK-FALL-ACTIVATION",
+    "goal": "Space and Shift activate jetpack flight on falling without prior jump when player feet are more than 2 metres above ground/support, including nonstandard gravity orientations.",
+    "scope_change": "User requested separate jetpack activation bug fix. Preserve normal jump/sprint near ground, existing fuel/cooldowns and controls. Independent of repo tasks in progress.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "MATRIX",
-        "requirement": "Exercise actual GameSession and worker with 1–4 participants, delayed/repeated commands, disconnection/retirement and healthy survivors; preserve exact world hash.",
-        "status": "passed",
-        "evidence": [
-          "Actual 1/2/3/4 GameSession+SimWorker matrix, 16 ticks each, reverse peer arrival, exact duplicate input/grant packets, active inventory action, simulated ordinary timeout retires fourth actor at tick 5, remaining workers converge at every confirmed tick. First-round grace 30 s vs 8 s, bad/retired actors isolated."
-        ]
-      },
-      {
-        "id": "SEND",
-        "requirement": "Transient failed reliable send retains bounded per-peer queue and retries in order; one failed peer must not prevent other peers receiving; no duplicate applied commands.",
-        "status": "passed",
-        "evidence": [
-          "Bounded 4 MiB per recipient ordered retry only for rejected sends; 50 ms retry delay, no head-of-line blocking healthy peers, departed retry memory discarded, exact duplicated packet fragments and save chunks idempotent, conflicting bytes rejected. Main log records retry_packets/retry_bytes. Transport/helper tests passed; live EOS transport remains LIVE."
-        ]
-      },
-      {
-        "id": "LOBBY",
-        "requirement": "Ordinary transient lobby refresh failure preserves existing lobby; owner migration does not destroy healthy EOS lobby; new owner must choose/confirm world; no stale old grants/ready revision.",
+        "id": "DROP",
+        "requirement": "Space lift and Shift+movement dash activate immediately during a no-jump fall more than 2 m above support; Ctrl descent also works without changing mappings.",
         "status": "pending",
-        "evidence": [
-          "EOS SDK header confirms bDisableHostMigration semantics; native option now false. Ordinary refresh error does not reset platform, poisoned platform still resets. Owner-change and orphaned running-flag state tests pass; former active world is stopped, not replayed with invalid actor zero. Actual EOS owner election and same-lobby behavior need real participants."
-        ]
+        "evidence": []
       },
       {
-        "id": "REJOIN",
-        "requirement": "Reconnect exact immutable lobby ID after migration; running session rejoin and host checkpoint migration explicitly tracked as remaining work.",
+        "id": "NEAR",
+        "requirement": "Normal jump/sprint, near-ground gating, fuel, cooldown and landing behave as before.",
         "status": "pending",
-        "evidence": [
-          "Both guest and owner persist exact lobby ID/bucket; native reconnect does not reject a migrated owner solely by ID change; stale ticket and refreshed owner tests pass. Interrupted guest returns to same lobby, explicit leave clears ticket; native live rejoin/guest inventory/host checkpoint migration still not implemented."
-        ]
+        "evidence": []
+      },
+      {
+        "id": "GROUND",
+        "requirement": "Use actual terrain/building support and local gravity; bounded query with no large per-frame work.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Native tests, including malformed inputs and first/ordinary timeout; validation and compile; preserve user changes.",
-        "status": "passed",
-        "evidence": [
-          "Native Windows EOS cargo check and final locked/offline native game test build passed; 95 distinct tests passed: 21 transport, 3 lobby fault, 17 main menu, 18 sim-worker, 9 input, 22 quality, 5 preflight. Code map and diff-check pass. docs/multiplayer-resilience.md documents reproduction and live criteria. User Cargo.toml/Cargo.lock separate 0.6.9 edits untouched."
-        ]
+        "requirement": "Regression tests for drop, 2 m boundary, both keys and relevant gravity/support cases pass; native gameplay compile and deterministic versioning.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "LIVE",
-        "requirement": "Real 1–4 clients on mixed hardware, late join/reconnect, sudden owner exit and live GPU failures, 30 TPS; native EOS service verification remains pending until playtest.",
+        "id": "VISUAL",
+        "requirement": "Live gameplay verification remains pending if user is playing.",
         "status": "pending",
-        "evidence": [
-          "No real 1–4 EOS clients or mixed hardware during this coding task; no live TPS/RTX performance claims. Test exact same build, inspect main logs shared session ID, roles, local/confirmed TPS, hashes and retry sizes, and test actual GPU and owner migration."
-        ]
+        "evidence": []
       }
-    ],
-    "revision": "6d325b1b4ad914bf75cc21ee0b96f9eb781a3f81",
-    "snapshot": "244f78cf877b5704540517a78a95a76b10e0c032f91db3c7ddd3ae19053ef08e",
-    "blocker": "Live EOS owner election, reconnect and hardware test unavailable on one computer. Current fixed host-grant protocol deliberately stops the old simulation on owner migration; surviving lobby is retained, readiness reset and a fresh world selection required. Guest live world rejoin/checkpoint migration and 30 TPS still outstanding. Integration authorized despite outstanding live verification."
+    ]
   },
   "backlog": [
     {
@@ -3170,6 +3152,65 @@
       "revision": "8e1edb680820e0a46f6c1d011a4282dafd2c2182",
       "snapshot": "86fbab01e19ba249998981d06e5ce210f273bcd3cc6a24f6a176f5f05a651011",
       "blocker": "Live reproduction on remote RTX 4070 Ti SUPER Windows Vulkan 3840x2160 not available; the initial 9 s scheduler hash-wait is not proof of actual hash duration. The existing eight-tick prediction window/host grants remain. User main version edit 0.6.9 untouched. Integration authorized despite outstanding live verification."
+    },
+    {
+      "id": "MP-FAULT-MATRIX",
+      "goal": "Add automated 1–4 player network fault coverage, prevent ordinary transient EOS send/snapshot failures and duplicate reliable frames from ending a healthy lobby/session, preserve lobby identity across owner migration.",
+      "scope_change": "User asks for realistic failure and reconnect tests, particularly pre-game lobby resilience. No claim that seamless running-world host migration/rejoin or 30 TPS on real hardware is completed. Preserve packet wire format and deterministic world state. User explicitly authorized merge and push on 2026-12-26 17:19 Moscow after disclosure that live EOS owner migration, running-world rejoin and 30 TPS are unverified. Keep these pending criteria open.",
+      "status": "implemented",
+      "criteria": [
+        {
+          "id": "MATRIX",
+          "requirement": "Exercise actual GameSession and worker with 1–4 participants, delayed/repeated commands, disconnection/retirement and healthy survivors; preserve exact world hash.",
+          "status": "passed",
+          "evidence": [
+            "Actual 1/2/3/4 GameSession+SimWorker matrix, 16 ticks each, reverse peer arrival, exact duplicate input/grant packets, active inventory action, simulated ordinary timeout retires fourth actor at tick 5, remaining workers converge at every confirmed tick. First-round grace 30 s vs 8 s, bad/retired actors isolated."
+          ]
+        },
+        {
+          "id": "SEND",
+          "requirement": "Transient failed reliable send retains bounded per-peer queue and retries in order; one failed peer must not prevent other peers receiving; no duplicate applied commands.",
+          "status": "passed",
+          "evidence": [
+            "Bounded 4 MiB per recipient ordered retry only for rejected sends; 50 ms retry delay, no head-of-line blocking healthy peers, departed retry memory discarded, exact duplicated packet fragments and save chunks idempotent, conflicting bytes rejected. Main log records retry_packets/retry_bytes. Transport/helper tests passed; live EOS transport remains LIVE."
+          ]
+        },
+        {
+          "id": "LOBBY",
+          "requirement": "Ordinary transient lobby refresh failure preserves existing lobby; owner migration does not destroy healthy EOS lobby; new owner must choose/confirm world; no stale old grants/ready revision.",
+          "status": "pending",
+          "evidence": [
+            "EOS SDK header confirms bDisableHostMigration semantics; native option now false. Ordinary refresh error does not reset platform, poisoned platform still resets. Owner-change and orphaned running-flag state tests pass; former active world is stopped, not replayed with invalid actor zero. Actual EOS owner election and same-lobby behavior need real participants."
+          ]
+        },
+        {
+          "id": "REJOIN",
+          "requirement": "Reconnect exact immutable lobby ID after migration; running session rejoin and host checkpoint migration explicitly tracked as remaining work.",
+          "status": "pending",
+          "evidence": [
+            "Both guest and owner persist exact lobby ID/bucket; native reconnect does not reject a migrated owner solely by ID change; stale ticket and refreshed owner tests pass. Interrupted guest returns to same lobby, explicit leave clears ticket; native live rejoin/guest inventory/host checkpoint migration still not implemented."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native tests, including malformed inputs and first/ordinary timeout; validation and compile; preserve user changes.",
+          "status": "passed",
+          "evidence": [
+            "Native Windows EOS cargo check and final locked/offline native game test build passed; 95 distinct tests passed: 21 transport, 3 lobby fault, 17 main menu, 18 sim-worker, 9 input, 22 quality, 5 preflight. Code map and diff-check pass. docs/multiplayer-resilience.md documents reproduction and live criteria. User Cargo.toml/Cargo.lock separate 0.6.9 edits untouched."
+          ]
+        },
+        {
+          "id": "LIVE",
+          "requirement": "Real 1–4 clients on mixed hardware, late join/reconnect, sudden owner exit and live GPU failures, 30 TPS; native EOS service verification remains pending until playtest.",
+          "status": "pending",
+          "evidence": [
+            "No real 1–4 EOS clients or mixed hardware during this coding task; no live TPS/RTX performance claims. Test exact same build, inspect main logs shared session ID, roles, local/confirmed TPS, hashes and retry sizes, and test actual GPU and owner migration."
+          ]
+        }
+      ],
+      "revision": "6d325b1b4ad914bf75cc21ee0b96f9eb781a3f81",
+      "snapshot": "244f78cf877b5704540517a78a95a76b10e0c032f91db3c7ddd3ae19053ef08e",
+      "blocker": "Live EOS owner election, reconnect and hardware test unavailable on one computer. Current fixed host-grant protocol deliberately stops the old simulation on owner migration; surviving lobby is retained, readiness reset and a fresh world selection required. Guest live world rejoin/checkpoint migration and 30 TPS still outstanding. Integration authorized despite outstanding live verification."
     }
   ]
 }
