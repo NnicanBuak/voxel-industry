@@ -1,62 +1,49 @@
 {
   "schema": 1,
   "active": {
-    "id": "DEPOT-CART-SLOT",
-    "goal": "Manage the seven-cart line through a depot slot: add a cart directly to either depot and take an existing empty cart from that depot, with visible total/limit and wagon icon only when line is nonempty.",
-    "scope_change": "User requested this independent depot interface and simulation task while separate container rail/preview candidate was awaiting authorization. No automatic changes to cart costs/ownership or unrelated tasks. User explicitly authorized merging and pushing into main on 2026-12-26 15:52 Moscow after disclosure that live in-game verification is pending. Preserve the pending VISUAL criterion.",
-    "status": "implemented",
-    "revision": "76e8067a2536387b0c8a55aa39172e269d059be8",
-    "snapshot": "6eaf37025690e5e0a946aa69a07576cfdc0109a45b02891cdb569201e204fe64",
-    "blocker": "Live gameplay click verification remains pending; user explicitly authorized integration before that verification.",
+    "id": "EXCAVATOR-SMOOTH-CONTACT",
+    "goal": "Smooth rendered excavator turret, reach, arm height and wheel phase. Control real swept scoop contacts: hard or unremoved terrain slows or stops teeth rather than clipping through, while respecting the selected local depth band and cargo constraints.",
+    "scope_change": "User requested contact-aware wheel rotation and smooth turns/lift after previous full-depth fix. Previous verified depth behavior remains a requirement, with gradual physical clearing allowed instead of impossible instant penetration. Separate from depot work.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "SLOT",
-        "requirement": "Stable depot slot presents cart model only for nonzero total line count and displays count and limit, plus direct add/take controls.",
-        "status": "passed",
-        "evidence": [
-          "Fixed 88×88 depot slot; count at lower left and /7 upper right, authored cart atlas tile only if nonzero line count even with zero waiting. Buttons plus put, minus take, secondary/primary slot clicks. Native egui test verifies icon and count for 0,3,7,0."
-        ]
+        "id": "MOTION",
+        "requirement": "Render interpolation of actual tick poses for turret, radius, depth and wheel phase, including angle wrap and stopped state without overshoot; physics remains authoritative.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "ADD",
-        "requirement": "Add a parked empty cart at either appropriate terminal of a complete line, respecting global seven-cart and reservation limits without opposing traffic.",
-        "status": "passed",
-        "evidence": [
-          "Authoritative add obtains actual complete route, terminal arrival lane and free parked slot. Existing rail-tool cap uses the same LINE_CART_CAPACITY=7. Both terminal adds reach seven, eighth refused; incomplete line refused. Existing traffic logic handles departures."
-        ]
+        "id": "CONTACT",
+        "requirement": "Swept actual scoop geometry does not rotate or translate through unremoved material; slow or hold until cleared, including hard/unmineable rock and full bucket.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "TAKE",
-        "requirement": "Take only an empty cart actually in the selected depot; never delete loaded cargo or a different line/cart.",
-        "status": "passed",
-        "evidence": [
-          "Take identifies a specific empty waiting/parked cart at selected terminal; wrong endpoint, moving cart, repeated stale ID and loaded cart refused. Mass stays conserved through 900 ticks and saved/restored cart cargo."
-        ]
+        "id": "MIXED",
+        "requirement": "Mixed material contacts use deterministic meaningful resistance, respect hardness tiers and never delete excess material. Preserve bucket fill and actual discharge.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "SYNC",
-        "requirement": "Actions go through authoritative tick and network observation guards; saves restore carts, count and cargo. Existing cart tool shares same cap.",
-        "status": "passed",
-        "evidence": [
-          "New inventory commands are applied only in normal tick path; add uses observed endpoint signature and take observed exact cart with authoritative depot/cargo validation. Rail save encoding unchanged; replay rules 25/network 29. Existing guarded stale-removal, shared-world round and binary command regression tests passed; not a native multiplayer playtest."
-        ]
+        "id": "DEPTH",
+        "requirement": "Reach core-contact depth on local surfaces through gradual material clearing, preserve top-down slab order and real solid collider; avoid oscillation and deadlock.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "TEST",
-        "requirement": "Native machine, game UI and command tests, compilation and index check pass.",
-        "status": "passed",
-        "evidence": [
-          "Rebased on a85fe0f. Native Windows 30 rail/machine tests, 1 depot slot paint, 2 network worker, 2 binary command, 10 rail building and 1 catalog UI test = 46 distinct passed. Game test target compiled 30 shader modules/200 SPIR-V stages. Code map and diff-check passed.",
-          "After a related collector fixture exposed the intentional socket height difference, use Auto graded track in that fixture (no production change). Full native vi_machines suite 156 passed, 1 existing ignored; with 16 non-overlapping native game tests = 172 distinct. Collector-to-container delivery test passes."
-        ]
+        "id": "PERF",
+        "requirement": "Bound collision/harvest work and maintain deterministic replay, save and network rules. Test CPU and render pose paths; no claimed native TPS win without measurement.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "VISUAL",
-        "requirement": "Live depot use verified on newly built game, or clearly pending.",
+        "requirement": "Live visual verification in game remains pending if user is playing.",
         "status": "pending",
-        "evidence": [
-          "Actual live depot menu clicks not exercised; native UI test paints all count states, controls queue explicit actions in source."
-        ]
+        "evidence": []
       }
     ]
   },
@@ -2871,6 +2858,66 @@
           "status": "pending",
           "evidence": [
             "Actual native game UI and rail placement were not launched while user played. Rendered asset composite inspected and native paint, model and aiming tests passed. Existing rail routes intentionally keep their saved anchors and require reconnection for the new height."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "DEPOT-CART-SLOT",
+      "goal": "Manage the seven-cart line through a depot slot: add a cart directly to either depot and take an existing empty cart from that depot, with visible total/limit and wagon icon only when line is nonempty.",
+      "scope_change": "User requested this independent depot interface and simulation task while separate container rail/preview candidate was awaiting authorization. No automatic changes to cart costs/ownership or unrelated tasks. User explicitly authorized merging and pushing into main on 2026-12-26 15:52 Moscow after disclosure that live in-game verification is pending. Preserve the pending VISUAL criterion.",
+      "status": "implemented",
+      "revision": "76e8067a2536387b0c8a55aa39172e269d059be8",
+      "snapshot": "6eaf37025690e5e0a946aa69a07576cfdc0109a45b02891cdb569201e204fe64",
+      "blocker": "Live gameplay click verification remains pending; user explicitly authorized integration before that verification.",
+      "criteria": [
+        {
+          "id": "SLOT",
+          "requirement": "Stable depot slot presents cart model only for nonzero total line count and displays count and limit, plus direct add/take controls.",
+          "status": "passed",
+          "evidence": [
+            "Fixed 88×88 depot slot; count at lower left and /7 upper right, authored cart atlas tile only if nonzero line count even with zero waiting. Buttons plus put, minus take, secondary/primary slot clicks. Native egui test verifies icon and count for 0,3,7,0."
+          ]
+        },
+        {
+          "id": "ADD",
+          "requirement": "Add a parked empty cart at either appropriate terminal of a complete line, respecting global seven-cart and reservation limits without opposing traffic.",
+          "status": "passed",
+          "evidence": [
+            "Authoritative add obtains actual complete route, terminal arrival lane and free parked slot. Existing rail-tool cap uses the same LINE_CART_CAPACITY=7. Both terminal adds reach seven, eighth refused; incomplete line refused. Existing traffic logic handles departures."
+          ]
+        },
+        {
+          "id": "TAKE",
+          "requirement": "Take only an empty cart actually in the selected depot; never delete loaded cargo or a different line/cart.",
+          "status": "passed",
+          "evidence": [
+            "Take identifies a specific empty waiting/parked cart at selected terminal; wrong endpoint, moving cart, repeated stale ID and loaded cart refused. Mass stays conserved through 900 ticks and saved/restored cart cargo."
+          ]
+        },
+        {
+          "id": "SYNC",
+          "requirement": "Actions go through authoritative tick and network observation guards; saves restore carts, count and cargo. Existing cart tool shares same cap.",
+          "status": "passed",
+          "evidence": [
+            "New inventory commands are applied only in normal tick path; add uses observed endpoint signature and take observed exact cart with authoritative depot/cargo validation. Rail save encoding unchanged; replay rules 25/network 29. Existing guarded stale-removal, shared-world round and binary command regression tests passed; not a native multiplayer playtest."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native machine, game UI and command tests, compilation and index check pass.",
+          "status": "passed",
+          "evidence": [
+            "Rebased on a85fe0f. Native Windows 30 rail/machine tests, 1 depot slot paint, 2 network worker, 2 binary command, 10 rail building and 1 catalog UI test = 46 distinct passed. Game test target compiled 30 shader modules/200 SPIR-V stages. Code map and diff-check passed.",
+            "After a related collector fixture exposed the intentional socket height difference, use Auto graded track in that fixture (no production change). Full native vi_machines suite 156 passed, 1 existing ignored; with 16 non-overlapping native game tests = 172 distinct. Collector-to-container delivery test passes."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Live depot use verified on newly built game, or clearly pending.",
+          "status": "pending",
+          "evidence": [
+            "Actual live depot menu clicks not exercised; native UI test paints all count states, controls queue explicit actions in source."
           ]
         }
       ]
