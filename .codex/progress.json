@@ -3,11 +3,11 @@
   "active": {
     "id": "F3-SKY-VISIBILITY",
     "goal": "Restore current Alt+F3 debug label and fix remaining LOD Sky Visibility dark surface artifacts, retaining real cave occlusion and stable F3 layout.",
-    "scope_change": "User requested both independent corrections in the same message; combine already separate source commits for one integration. Preserve all earlier pending checks.",
+    "scope_change": "User requested both independent corrections in the same message; combine already separate source commits for one integration. Preserve all earlier pending checks. User explicitly authorized merging and pushing into main on 2026-12-26 16:17 Moscow after disclosure that actual orbital GPU and in-game verification are pending; preserve pending SKY and VISUAL criteria.",
     "status": "implemented",
     "revision": "cbc96a5e7a9ae34730cd2e3e4e8756d924dae80f",
     "snapshot": "d583acd208d841878b31c4a4f55f9c9afaf7c6db9114477130f453d6317ea743",
-    "blocker": "Live Sky Visibility reproduction/verification (including distant orbital view), actual cave darkness and Alt+F3 game navigation are pending; no GPU workload during active game.",
+    "blocker": "Live Sky Visibility reproduction/verification (including distant orbital view), actual cave darkness and Alt+F3 game navigation are pending; user explicitly authorized integration before that verification.",
     "criteria": [
       {
         "id": "LABEL",
