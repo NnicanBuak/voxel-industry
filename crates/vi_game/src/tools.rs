@@ -180,10 +180,15 @@ const SURFACE_PROBE: i32 = 7;
 /// Loose grains count as open: the tool mouth may sit in a pile it is about to take.
 fn open_path(world: &VoxelWorld, from: Vec3, to: Vec3) -> bool {
     let steps = ((to - from).length() * 2.0).ceil().max(1.0) as i32;
-    (0..=steps).all(|i| {
-        let m = world.get(from.lerp(to, i as f32 / steps as f32).floor().as_ivec3());
-        m == AIR || world.materials().is_granular(m)
-    })
+    let mut previous = None;
+    for i in 0..=steps {
+        let cell = from.lerp(to, i as f32 / steps as f32).floor().as_ivec3();
+        if previous == Some(cell) { continue; }
+        let m = world.get(cell);
+        if m != AIR && !world.materials().is_granular(m) { return false; }
+        previous = Some(cell);
+    }
+    true
 }
 
 /// Smooth plane through the ground around `hit`, ignoring the voxel staircase: the plane's
@@ -2188,92 +2193,102 @@ impl Toolbelt {
     /// beam's path blocks it. Each voxel leaves the grid at once but only reaches the tool when
     /// it has flown there; a sample of them is drawn as flying cubes.
     fn collect(&mut self, world: &mut VoxelWorld, beam: Beam, to_shovel: bool) {
-        let origin = self.muzzle.0;
-        // Only the marked zone works, so matter between the tool and the zone is left alone.
-        let Some((aim, distance)) = self.aim.filter(|&(_, distance)| distance <= beam.reach) else {
-            return;
-        };
+        let (origin, muzzle_look) = self.muzzle;
+        let surface = self.aim.filter(|&(_, distance)| distance <= beam.reach);
+        // A shovel still only cuts its marked surface. The vacuum can also
+        // gather genuinely free airborne material without a terrain hit.
+        if to_shovel && surface.is_none() { return; }
         self.vacuum_carry += beam.per_tick;
         let budget = self.vacuum_carry as usize;
-        if budget == 0 {
-            return;
-        }
-
-        // Same radius as the dig marker, so the ring shows exactly what is taken.
-        let radius = beam.nozzle + beam.spread * distance + 0.5;
-        // The zone is a column along the line of sight: the ring on the surface, `radius` above
-        // it and one pile depth below, so a pile is eaten from the top down.
-        let look = (aim - origin).normalize_or_zero();
-        if look == Vec3::ZERO {
-            return;
-        }
-        // Prefer the centre of the narrower tier-IV cut before widening it.
-        let deep_cut = to_shovel && self.campaign.shovel >= 4;
-        let depth = if deep_cut { 1.5 / self.voxel_m } else { self.sizes.vacuum_pile_depth };
-        let radial_weight = if deep_cut { 3.0 } else { 1.5 };
-        let reach = radius.max(depth).ceil() as i32;
-        let centre = aim.floor().as_ivec3();
-
-        // (score, cell, material): lower scores are taken first.
-        let mut candidates: Vec<(f32, IVec3, MaterialId)> = Vec::new();
+        if budget == 0 { return; }
         let mut full = false;
-        for dx in -reach..=reach {
-            for dy in -reach..=reach {
-                for dz in -reach..=reach {
-                    let cell = centre + IVec3::new(dx, dy, dz);
-                    let to_aim = cell.as_vec3() + Vec3::splat(0.5) - aim;
-                    let along = to_aim.dot(look);
-                    let perp = (to_aim - look * along).length();
-                    if perp > radius || along < -radius || along > depth {
-                        continue;
-                    }
-                    let m = world.get(cell);
-                    if world.materials().is_granular(m) {
-                        // A material that is full does not use up the budget of the others.
-                        if self.has_room(m, to_shovel) {
-                            candidates.push((along + radial_weight * perp, cell, m));
-                        } else {
-                            full = true;
+        let axis = muzzle_look.normalize_or_zero();
+        let mut captured = if !to_shovel && axis != Vec3::ZERO {
+            world.catch_airborne_intake(budget, |world, position| {
+                let offset = position - origin;
+                let along = offset.dot(axis);
+                if along < 0.0 || along > beam.reach { return false; }
+                let radius = beam.nozzle + beam.spread * along + 0.5;
+                (offset - axis * along).length_squared() <= radius * radius && open_path(world, origin, position)
+            }, |material| {
+                let ok = self.reserve(material, false);
+                full |= !ok;
+                ok
+            })
+        } else { Vec::new() };
+        let remaining = budget.saturating_sub(captured.len());
+        let mut surface_look = axis;
+        if remaining > 0 {
+            if let Some((aim,distance)) = surface {
+                // Same radius as the dig marker, so the ring shows exactly what is taken.
+                let radius = beam.nozzle + beam.spread * distance + 0.5;
+                // The surface zone is a column along the line of sight: the ring
+                // and one pile depth below, so a pile is eaten from the top down.
+                let look = (aim - origin).normalize_or_zero();
+                surface_look = look;
+                if look != Vec3::ZERO {
+                    // Prefer the centre of the narrower tier-IV cut before widening it.
+                    let deep_cut = to_shovel && self.campaign.shovel >= 4;
+                    let depth = if deep_cut { 1.5 / self.voxel_m } else { self.sizes.vacuum_pile_depth };
+                    let radial_weight = if deep_cut { 3.0 } else { 1.5 };
+                    let reach = radius.max(depth).ceil() as i32;
+                    let centre = aim.floor().as_ivec3();
+                    // (score, cell, material): lower scores are taken first.
+                    let mut candidates: Vec<(f32, IVec3, MaterialId)> = Vec::new();
+                    for dx in -reach..=reach {
+                        for dy in -reach..=reach {
+                            for dz in -reach..=reach {
+                                let cell = centre + IVec3::new(dx, dy, dz);
+                                let to_aim = cell.as_vec3() + Vec3::splat(0.5) - aim;
+                                let along = to_aim.dot(look);
+                                let perp = (to_aim - look * along).length();
+                                if perp > radius || along < -radius || along > depth { continue; }
+                                let m = world.get(cell);
+                                if world.materials().is_granular(m) {
+                                    // A material that is full does not use up the budget of the others.
+                                    if self.has_room(m, to_shovel) { candidates.push((along + radial_weight * perp, cell, m)); }
+                                    else { full = true; }
+                                }
+                            }
                         }
+                    }
+                    let by_score = |x: &(f32, IVec3, MaterialId), y: &(f32, IVec3, MaterialId)| {
+                        x.0.total_cmp(&y.0).then_with(|| (x.1.x, x.1.y, x.1.z).cmp(&(y.1.x, y.1.y, y.1.z)))
+                    };
+                    // A slice edge can list a cell twice only through float noise; sort by cell to drop repeats.
+                    candidates.sort_by_key(|c| (c.1.x, c.1.y, c.1.z));
+                    candidates.dedup_by_key(|c| c.1);
+                    if candidates.len() > remaining {
+                        candidates.select_nth_unstable_by(remaining, by_score);
+                        candidates.truncate(remaining);
+                    }
+                    candidates.sort_by(by_score);
+                    for (_, cell, material) in candidates {
+                        if !self.reserve(material, to_shovel) { full = true; continue; }
+                        world.set(cell, AIR);
+                        captured.push((cell.as_vec3() + Vec3::splat(0.5), material));
                     }
                 }
             }
         }
-        let by_score = |x: &(f32, IVec3, MaterialId), y: &(f32, IVec3, MaterialId)| {
-            x.0.total_cmp(&y.0).then_with(|| (x.1.x, x.1.y, x.1.z).cmp(&(y.1.x, y.1.y, y.1.z)))
-        };
-        // A slice edge can list a cell twice only through float noise; sort by cell to drop repeats.
-        candidates.sort_by_key(|c| (c.1.x, c.1.y, c.1.z));
-        candidates.dedup_by_key(|c| c.1);
-        if candidates.len() > budget {
-            candidates.select_nth_unstable_by(budget, by_score);
-            candidates.truncate(budget);
-        }
-        candidates.sort_by(by_score);
-
-        let flight_stride = candidates.len().div_ceil(VACUUM_PARTICLES_PER_TICK).max(1);
-        let mut taken = 0;
-        let mut last_taken: Option<(Vec3, MaterialId)> = None;
-        for (i, (_, cell, m)) in candidates.into_iter().enumerate() {
-            if !self.reserve(m, to_shovel) {
-                full = true;
-                continue;
-            }
-            world.set(cell, AIR);
-            let from = cell.as_vec3() + Vec3::splat(0.5);
+        // Existing intake rate and visual budget are shared by all captured
+        // loose material: transferring real airborne grains does not spawn
+        // another unbounded shower of cosmetic cubes.
+        let taken = captured.len();
+        let flight_stride = taken.div_ceil(VACUUM_PARTICLES_PER_TICK).max(1);
+        let last_taken = captured.last().copied();
+        for (i,(from, material)) in captured.into_iter().enumerate() {
             let duration = ((origin - from).length() / self.sizes.vacuum_grain_speed).ceil().clamp(2.0, 24.0) as u16;
-            self.pending.push(Pending { material: m, age: 0, duration, to_shovel });
+            self.pending.push(Pending { material, age: 0, duration, to_shovel });
             if i % flight_stride == 0 {
-                world.fly_intake(from - Vec3::splat(0.5), origin - Vec3::splat(0.5), m, duration);
+                world.fly_intake(from - Vec3::splat(0.5), origin - Vec3::splat(0.5), material, duration);
             }
-            taken += 1;
-            last_taken = Some((from, m));
         }
         if to_shovel && taken > 0 {
             self.tool_contact_count += 1;
             self.tool_contact_kind = Tool::Shovel;
             if let Some((point, material)) = last_taken {
-                self.last_tool_contact = Some(ToolContact { point, normal: -look, material });
+                self.last_tool_contact = Some(ToolContact { point, normal: -surface_look, material });
             }
         }
         if full && taken == 0 {
@@ -3289,6 +3304,62 @@ mod tests {
         assert!(radii.windows(2).all(|w| w[1] >= w[0]) && radii[3] > radii[0], "the voxelized head must not shrink: {radii:?}");
         assert!(powers.windows(2).all(|w| w[1] > w[0]), "blows must carry more energy with the level");
         assert_eq!(radii[3], (PICKAXE_RADIUS_M / tools.voxel_m).round() as i32, "level IV keeps today's head");
+    }
+
+    #[test]
+    fn vacuum_captures_visible_airborne_loose_matter_without_surface_aim() {
+        let mut world=vi_world::test_util::small_world(96);
+        let sand=world.materials().require("regolith").unwrap();
+        let rubble=world.materials().require("anorthosite_sand").unwrap();
+        let rock=world.materials().require("breccia").unwrap();
+        let eye=(world.center()+Vec3::Y*(world.generator().surface_radius(Vec3::Y)+40.0)).floor()+Vec3::splat(0.5);
+        let mut machines=MachineSystem::new(world.materials()).unwrap();
+        let visible=[eye+Vec3::X*10.0,eye+Vec3::X*12.0,eye+Vec3::X*14.0,eye+Vec3::X*16.0];
+        let rejected=[eye+Vec3::X*35.0,eye+Vec3::X*20.0+Vec3::Z*40.0,eye+Vec3::X*100.0,eye-Vec3::X*5.0];
+        let all:Vec<_>=visible.into_iter().chain(rejected).map(|p|(p,Vec3::Y,sand)).collect();
+        world.import_grains(&all);
+        let wall=(eye+Vec3::X*25.0).floor().as_ivec3();assert!(world.set(wall,rock));
+        let ball=eye+Vec3::X*18.0+Vec3::Z*3.0;
+        assert!(world.launch_sand_ball(ball,rubble,8,Vec3::ZERO));
+        let mut tools=full_kit();tools.tool=Tool::Vacuum;tools.sizes.backpack=4;
+        tools.backpack.insert(sand,1);
+        let before=world.grain_count();
+        tools.apply(&mut world,&mut machines,None,eye,Vec3::X,blow(true,false),1.0/SIM_HZ);
+        assert_eq!(tools.pending.len(),7,"four coherent units and three independent grains fit");
+        assert_eq!(tools.reserved.get(&sand),Some(&3));assert_eq!(tools.reserved.get(&rubble),Some(&4));
+        assert_eq!(tools.backpack_total(),1,"no credit before actual intake arrival");
+        assert_eq!(world.grain_count()+tools.pending.len(),before);
+        assert_eq!(world.export_sand_balls()[0].3,4);
+        let remaining=world.export_individual_grains();
+        assert!(remaining.iter().any(|g|g.0==visible[3]));
+        for p in rejected {assert!(remaining.iter().any(|g|g.0==p),"blocked/outside/rear/out-of-range grain removed: {p:?}");}
+        assert!((1..=VACUUM_PARTICLES_PER_TICK).contains(&world.flights().iter().filter(|f| f.tag==vi_world::FLIGHT_TAG_INTAKE).count()));
+        for _ in 0..30 {tools.advance_pending();}
+        assert_eq!(tools.backpack.get(&sand),Some(&4));assert_eq!(tools.backpack.get(&rubble),Some(&4));
+        assert!(tools.pending.is_empty()&&tools.reserved.is_empty());
+        assert_eq!(world.grain_count()+tools.backpack_total() as usize,before+1);
+    }
+
+    #[test]
+    fn airborne_and_surface_intake_share_one_budget_and_shovel_stays_surface_only() {
+        let mut world=vi_world::test_util::small_world(96);
+        let sand=world.materials().require("regolith").unwrap();
+        let eye=(world.center()+Vec3::Y*(world.generator().surface_radius(Vec3::Y)+40.0)).floor()+Vec3::splat(0.5);
+        let cells=[(eye+Vec3::X*20.0).floor().as_ivec3(),(eye+Vec3::X*21.0).floor().as_ivec3(),(eye+Vec3::X*22.0).floor().as_ivec3()];
+        for c in cells {world.set(c,sand);}
+        world.import_grains(&[(eye+Vec3::X*10.0,Vec3::ZERO,sand),(eye+Vec3::X*11.0,Vec3::ZERO,sand)]);
+        let mut tools=full_kit();tools.tool=Tool::Vacuum;tools.muzzle=(eye,Vec3::X);tools.aim=Some((cells[0].as_vec3()+Vec3::splat(0.5),20.0));
+        let mut beam=tools.sizes.vacuum;beam.per_tick=3.0;
+        tools.collect(&mut world,beam,false);
+        assert_eq!(tools.pending.len(),3);assert_eq!(world.grain_count(),0);
+        assert_eq!(cells.iter().filter(|&&c|world.get(c)==AIR).count(),1);
+        world.import_grains(&[(eye+Vec3::X*10.0,Vec3::ZERO,sand)]);
+        tools.tool=Tool::Shovel;tools.aim=None;tools.collect(&mut world,beam,true);
+        assert_eq!(world.grain_count(),1);
+        tools.tool=Tool::DrillVacuum;tools.campaign.drill_vacuum=true;
+        let mut machines=MachineSystem::new(world.materials()).unwrap();
+        tools.apply(&mut world,&mut machines,None,eye,Vec3::X,blow(true,false),1.0/SIM_HZ);
+        assert_eq!(world.grain_count(),0,"combined drill's loose-air fallback must capture too");
     }
 
     #[test]

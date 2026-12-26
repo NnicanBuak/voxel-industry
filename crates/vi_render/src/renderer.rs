@@ -531,6 +531,47 @@ struct GpuFlight {
     duration: f32,
 }
 
+/// A flight's shader payload and size batch are immutable until the next
+/// simulation flight version. Packing/size sorting once per tick avoids
+/// repeating this work every displayed frame during a large debris burst.
+fn pack_flight(f: Flight) -> GpuFlight {
+    GpuFlight {
+        from: f.from.to_array(), material: f.material as u32, to: f.to.to_array(),
+        age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius),
+        normal_and_tag: flight_normal_and_tag(f.source_normal, f.tag), duration: f.duration.max(1) as f32,
+    }
+}
+
+fn prepare_flight_candidates(out: &mut Vec<GpuFlight>, flights: &[Flight]) {
+    out.clear();
+    out.reserve(flights.len());
+    // Equivalent to the previous stable size sort: cubes keep their source
+    // order, and equal-size balls do too. Only the usually tiny ball suffix
+    // needs sorting, not tens of thousands of identical-key cubes.
+    out.extend(flights.iter().filter(|f| f.radius <= 0.0).copied().map(pack_flight));
+    let cubes = out.len();
+    out.extend(flights.iter().filter(|f| f.radius > 0.0).copied().map(pack_flight));
+    out[cubes..].sort_by_key(|f| f.vertices);
+}
+
+fn select_particle_instances(candidates: &[GpuFlight], view: &ParticleView, alpha: f32,
+    instances: &mut Vec<GpuFlight>, ball_draws: &mut Vec<(u32,std::ops::Range<u32>)>) -> u32 {
+    instances.clear();
+    ball_draws.clear();
+    let mut cubes = 0;
+    for &f in candidates.iter().filter(|f| view.visible_gpu(f, alpha)) {
+        let index = instances.len() as u32;
+        if f.radius == 0.0 { cubes += 1; }
+        else if let Some((_,range)) = ball_draws.last_mut().filter(|(v,_)| *v == f.vertices) {
+            range.end = index + 1;
+        } else {
+            ball_draws.push((f.vertices,index..index+1));
+        }
+        instances.push(f);
+    }
+    cubes
+}
+
 fn flight_normal_and_tag(normal: Vec3, tag: u8) -> u32 {
     let [x, y, z] = normal.to_array().map(|n| (n.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
     u32::from_le_bytes([x, y, z, tag])
@@ -555,13 +596,23 @@ impl ParticleView {
         Self { position: camera.position, forward: camera.forward.normalize_or_zero(),
             focal: height.max(1) as f32 / (2.0 * (camera.fov_y * 0.5).tan()) }
     }
+    #[cfg(test)]
     fn visible(&self, f: &Flight, alpha: f32) -> bool {
-        let size = if f.radius > 0.0 { 2.0 * f.radius } else { 1.0 };
-        let radius = (if f.radius > 0.0 { f.radius + 0.5 * 3.0_f32.sqrt() } else { 0.5 * 3.0_f32.sqrt() })
-            + if f.tag == vi_world::FLIGHT_TAG_ROCKET { 1.5 } else { 0.0 };
-        let t = ((f.age as f32 + alpha.clamp(0.0, 1.0)) / f.duration.max(1) as f32).clamp(0.0, 1.0);
-        let progress = if f.tag == vi_world::FLIGHT_TAG_ROCKET { t * t } else { t };
-        let center = f.from.lerp(f.to, progress) + Vec3::splat(size * 0.5);
+        self.visible_parts(f.from,f.to,f.radius,f.age as f32,f.duration.max(1) as f32,f.tag,alpha)
+    }
+    fn visible_gpu(&self, f: &GpuFlight, alpha: f32) -> bool {
+        // Packing preserves every field used by CPU visibility exactly; no
+        // duplicate Flight representation is needed for the draw cache.
+        self.visible_parts(Vec3::from_array(f.from),Vec3::from_array(f.to),f.radius,f.age,f.duration,
+            (f.normal_and_tag >> 24) as u8,alpha)
+    }
+    fn visible_parts(&self, from: Vec3, to: Vec3, flight_radius: f32, age: f32, duration: f32, tag: u8, alpha: f32) -> bool {
+        let size = if flight_radius > 0.0 { 2.0 * flight_radius } else { 1.0 };
+        let radius = (if flight_radius > 0.0 { flight_radius + 0.5 * 3.0_f32.sqrt() } else { 0.5 * 3.0_f32.sqrt() })
+            + if tag == vi_world::FLIGHT_TAG_ROCKET { 1.5 } else { 0.0 };
+        let t = ((age + alpha.clamp(0.0, 1.0)) / duration).clamp(0.0, 1.0);
+        let progress = if tag == vi_world::FLIGHT_TAG_ROCKET { t * t } else { t };
+        let center = from.lerp(to, progress) + Vec3::splat(size * 0.5);
         let depth = (center - self.position).dot(self.forward);
         if depth + radius <= NEAR { return false; }
         2.0 * radius * self.focal >= MIN_PARTICLE_PIXELS * (depth - radius).max(NEAR)
@@ -1405,8 +1456,9 @@ pub struct VoxelRenderer {
     particle_count: u32,
     particle_cubes: u32,
     particle_ball_draws: Vec<(u32, std::ops::Range<u32>)>,
-    flight_candidates: Vec<Flight>,
+    flight_candidates: Vec<GpuFlight>,
     drawn_flights: Vec<GpuFlight>,
+    particle_scratch: Vec<GpuFlight>,
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
@@ -2229,6 +2281,7 @@ impl VoxelRenderer {
             particle_ball_draws: Vec::new(),
             flight_candidates: Vec::new(),
             drawn_flights: Vec::new(),
+            particle_scratch: Vec::new(),
         }
     }
 
@@ -3458,45 +3511,31 @@ impl VoxelRenderer {
             return;
         }
         self.flight_version = world.flights_version();
-        let flights: Vec<_> = world.flights().iter()
-            .take(MAX_PARTICLES).copied().collect();
-
-        self.flight_candidates = flights.clone();
-        // Moves beyond the drawn flights are not animated and stay visible in the grid.
+        let flights = &world.flights()[..world.flights().len().min(MAX_PARTICLES)];
+        // Hidden-grid and dust consumers retain the original flight order and
+        // cap; only the draw candidates cache their static size order.
         self.gpu_world.set_hidden(
             flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()),
         );
         if self.dust {
-            emit_dust(&mut self.dust_puffs, &flights, world.materials(), -1.0);
+            emit_dust(&mut self.dust_puffs, flights, world.materials(), -1.0);
         }
+        prepare_flight_candidates(&mut self.flight_candidates,flights);
     }
 
     /// CPU selection precedes the instance upload and vertex processing, every frame.
     fn prepare_particles(&mut self, queue: &wgpu::Queue, camera: &Camera, height: u32, alpha: f32) {
         let view = ParticleView::new(camera, height);
-        let mut selected: Vec<_> = self.flight_candidates.iter().filter(|f| view.visible(f, alpha)).collect();
-        selected.sort_by_key(|f| if f.radius > 0.0 { sand_ball_vertices(f.radius) } else { 0 });
-        self.particle_cubes = selected.iter().take_while(|f| f.radius == 0.0).count() as u32;
-        self.particle_ball_draws.clear();
-        for (i, f) in selected.iter().enumerate().skip(self.particle_cubes as usize) {
-            let vertices = sand_ball_vertices(f.radius);
-            if let Some((_, range)) = self.particle_ball_draws.last_mut().filter(|(v, _)| *v == vertices) {
-                range.end = i as u32 + 1;
-            } else {
-                self.particle_ball_draws.push((vertices, i as u32..i as u32 + 1));
+        self.particle_cubes = select_particle_instances(&self.flight_candidates,&view,alpha,
+            &mut self.particle_scratch,&mut self.particle_ball_draws);
+        if bytemuck::cast_slice::<_,u8>(&self.particle_scratch) != bytemuck::cast_slice::<_,u8>(&self.drawn_flights) {
+            if !self.particle_scratch.is_empty() {
+                queue.write_buffer(&self.particles,0,bytemuck::cast_slice(&self.particle_scratch));
+                note_upload(std::mem::size_of_val(self.particle_scratch.as_slice()));
             }
-        }
-        let instances: Vec<GpuFlight> = selected.into_iter().map(|f| GpuFlight {
-            from: f.from.to_array(), material: f.material as u32, to: f.to.to_array(),
-            age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius),
-            normal_and_tag: flight_normal_and_tag(f.source_normal, f.tag), duration: f.duration.max(1) as f32,
-        }).collect();
-        if bytemuck::cast_slice::<_, u8>(&instances) != bytemuck::cast_slice::<_, u8>(&self.drawn_flights) {
-            if !instances.is_empty() {
-                queue.write_buffer(&self.particles, 0, bytemuck::cast_slice(&instances));
-                note_upload(std::mem::size_of_val(instances.as_slice()));
-            }
-            self.drawn_flights = instances;
+            // Both buffers retain their allocations between frames. The byte
+            // comparison still avoids uploads when the drawn subset agrees.
+            std::mem::swap(&mut self.drawn_flights,&mut self.particle_scratch);
         }
         self.particle_count = self.drawn_flights.len() as u32;
     }
@@ -5693,6 +5732,40 @@ mod tests {
         for size in [2, 4, 64, 2048] {
             assert!(!faces_misaligned_in_one_write(size), "size {size}");
         }
+    }
+
+    #[test]
+    fn cached_particle_payload_matches_old_draw_order_bytes_and_visibility() {
+        let flights:Vec<_>=(0..24_000).map(|i| {
+            let pos=Vec3::new((i%31) as f32-15.0,(i%19) as f32-9.0,if i%17==0{-20.0}else if i%23==0{10_000.0}else{(i%130) as f32+8.0});
+            Flight {from:pos,to:pos+Vec3::new(0.25,0.5,0.75),material:(i%11) as u8,
+                age:(i%4) as u16,duration:1+(i%7) as u16,hides_destination:false,
+                tag:if i%11==0{vi_world::FLIGHT_TAG_ROCKET}else{0},radius:if i%79==0{1.5+(i%9) as f32}else{0.0},source_normal:Vec3::new(0.2,-0.6,0.3)}
+        }).collect();
+        let reference=|view:&ParticleView,alpha:f32| {
+            let mut selected:Vec<_>=flights.iter().filter(|f|view.visible(f,alpha)).collect();
+            selected.sort_by_key(|f|if f.radius>0.0{sand_ball_vertices(f.radius)}else{0});
+            let cubes=selected.iter().take_while(|f|f.radius==0.0).count() as u32;
+            let mut ranges:Vec<(u32,std::ops::Range<u32>)>=Vec::new();
+            for (i,f) in selected.iter().enumerate().skip(cubes as usize) {
+                let vertices=sand_ball_vertices(f.radius);
+                if let Some((_,range))=ranges.last_mut().filter(|(v,_)|*v==vertices){range.end=i as u32+1;}
+                else{ranges.push((vertices,i as u32..i as u32+1));}
+            }
+            (selected.into_iter().map(|f|pack_flight(*f)).collect::<Vec<_>>(),cubes,ranges)
+        };
+        let start=std::time::Instant::now();let mut cached=Vec::new();prepare_flight_candidates(&mut cached,&flights);let prep_ms=start.elapsed().as_secs_f64()*1000.0;
+        let mut instances=Vec::new();let mut ranges=Vec::new();let mut old_times=Vec::new();let mut new_times=Vec::new();
+        for i in 0..16 {
+            let camera=Camera {position:Vec3::new(i as f32*0.1,0.0,i as f32*0.2),forward:Vec3::new(0.02*i as f32,0.0,1.0),up:Vec3::Y,fov_y:70f32.to_radians()};
+            let view=ParticleView::new(&camera,1080);let alpha=i as f32/15.0;
+            let start=std::time::Instant::now();let (old,cubes,old_ranges)=reference(&view,alpha);old_times.push(start.elapsed().as_secs_f64()*1000.0);
+            let start=std::time::Instant::now();let new_cubes=select_particle_instances(&cached,&view,alpha,&mut instances,&mut ranges);new_times.push(start.elapsed().as_secs_f64()*1000.0);
+            assert_eq!(new_cubes,cubes);assert_eq!(ranges,old_ranges);
+            assert_eq!(bytemuck::cast_slice::<_,u8>(&old),bytemuck::cast_slice::<_,u8>(&instances));
+        }
+        old_times.sort_by(f64::total_cmp);new_times.sort_by(f64::total_cmp);
+        eprintln!("24000 mixed flight candidates, 16 CPU-only frames: old p50 {:.3}ms p95 {:.3}ms; cached p50 {:.3}ms p95 {:.3}ms + {:.3}ms once per flight version; all instance bytes/order identical",old_times[8],old_times[15],new_times[8],new_times[15],prep_ms);
     }
 
     #[test]

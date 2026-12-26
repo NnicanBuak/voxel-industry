@@ -182,6 +182,7 @@ impl VoxelWorld {
     }
 
     /// Records the motion of airborne matter over this tick as one-tick flights.
+    #[cfg(test)]
     pub(crate) fn record_flights(&mut self, flights: impl Iterator<Item = (Vec3, Vec3, MaterialId, Vec3)>) {
         let before = self.flights.len();
         for (from, to, material, source_normal) in flights {

@@ -64,7 +64,7 @@ impl SandBall {
     }
 
     /// Recomputes the drawn ball after the portion lost voxels.
-    fn retarget(&mut self) { self.d2 = portion_d2(self.count); }
+    pub(crate) fn retarget(&mut self) { self.d2 = portion_d2(self.count); }
 }
 
 fn isqrt(v: i64) -> i64 {
@@ -241,15 +241,9 @@ impl VoxelWorld {
     /// Breaks the body into independently integrated voxels, each starting where the renderer
     /// drew it. `normal` points from the touched surface to the portion.
     fn fragment_ball(&mut self, ball: SandBall, normal: Vec3, dt: f32) {
-        let fragments: Vec<_> = ball.lattice().into_iter().map(|offset| {
-            let pos = ball.pos + offset.as_vec3();
-            let velocity = fragment_velocity(ball.vel, normal, offset);
-            let corner = pos - Vec3::splat(0.5);
-            (corner, corner + velocity * dt, pos, velocity)
-        }).collect();
-        self.record_flights(fragments.iter().map(|(from, to, _, _)| (*from, *to, ball.material, Vec3::ZERO)));
-        let grains: Vec<_> = fragments.into_iter().map(|(_, _, pos, velocity)| (pos, velocity, ball.material)).collect();
-        self.import_grains(&grains);
+        self.import_grain_burst(ball.material, ball.count as usize, dt, ball.lattice().into_iter().map(|offset| {
+            (ball.pos + offset.as_vec3(), fragment_velocity(ball.vel, normal, offset))
+        }));
     }
 
     fn ball_mass(&self, ball: &SandBall) -> f64 {
@@ -334,6 +328,51 @@ mod tests {
         let after = world.debris_cargo().iter().map(|c| c.mass_kg).sum::<f64>()
             + world.debris_stats().landed as f64 * kg_per_voxel;
         assert!((after - mass).abs() < 1e-6);
+    }
+
+    #[test]
+    fn burst_streams_exact_lattice_and_flights_without_intermediate_particle_arrays() {
+        let mut actual=small_world(96);
+        let mut reference=actual.simulation_snapshot();
+        let material=actual.materials().require("regolith").unwrap();
+        let pos=actual.center()+Vec3::Y*(actual.radius()+30.0);
+        let count=8192u32;let dt=1.0/30.0;let normal=Vec3::Y;
+        let ball=SandBall::new(pos,Vec3::new(40.0,-160.0,7.0),material,count);
+        let begin=std::time::Instant::now();
+        let fragments:Vec<_>=ball.lattice().into_iter().map(|offset| {
+            let pos=ball.pos+offset.as_vec3();let velocity=fragment_velocity(ball.vel,normal,offset);let corner=pos-Vec3::splat(0.5);
+            (corner,corner+velocity*dt,pos,velocity)
+        }).collect();
+        reference.record_flights(fragments.iter().map(|(from,to,_,_)|(*from,*to,material,Vec3::ZERO)));
+        let old_tuple_bytes=std::mem::size_of_val(fragments.as_slice());
+        let grains:Vec<_>=fragments.into_iter().map(|(_,_,p,v)|(p,v,material)).collect();
+        let legacy_temp_bytes=old_tuple_bytes+std::mem::size_of_val(grains.as_slice());
+        reference.import_grains(&grains);
+        let old_ms=begin.elapsed().as_secs_f64()*1000.0;
+        let begin=std::time::Instant::now();actual.fragment_ball(ball,normal,dt);let new_ms=begin.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(actual.export_individual_grains(),reference.export_individual_grains());
+        assert_eq!(actual.grain_count(),count as usize);assert_eq!(actual.flights().len(),count as usize);
+        assert_eq!(actual.flights_version(),reference.flights_version());
+        for (a,b) in actual.flights().iter().zip(reference.flights()) {
+            assert_eq!((a.from,a.to,a.material,a.age,a.duration,a.hides_destination,a.tag,a.radius,a.source_normal),
+                (b.from,b.to,b.material,b.age,b.duration,b.hides_destination,b.tag,b.radius,b.source_normal));
+        }
+        assert_eq!(actual.debris_kinetics(),reference.debris_kinetics());
+        eprintln!("{count} grain burst: eliminated {legacy_temp_bytes} bytes of intermediate tuples (lattice, final grains and flights unchanged); {old_ms:.2}->{new_ms:.2} ms isolated");
+    }
+
+    #[test]
+    fn airborne_intake_shrinks_a_large_portion_by_reserved_count_once() {
+        let mut world=small_world(96);
+        let material=world.materials().require("regolith").unwrap();
+        let pos=world.center()+Vec3::Y*(world.radius()+30.0);
+        world.import_sand_balls(&[(pos,Vec3::ZERO,material,100_000)]);
+        let mut visibility=0;let mut reserved=0;
+        let caught=world.catch_airborne_intake(20,|_,p|{visibility+=1;assert_eq!(p,pos);true},|m|{assert_eq!(m,material);if reserved==7{false}else{reserved+=1;true}});
+        assert_eq!(visibility,1);assert_eq!(caught,vec![(pos,material);7]);
+        assert_eq!(world.export_sand_balls()[0].3,99_993);assert_eq!(world.grain_count(),99_993);
+        assert!(world.catch_airborne_intake(20,|_,_|false,|_|panic!("occluded material reserved")).is_empty());
+        assert_eq!(world.grain_count(),99_993);
     }
 
     #[test]
