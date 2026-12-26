@@ -60,6 +60,7 @@ const ARM_PIVOT_Z: f64 = -0.158_976;
 const WHEEL_TICKS: u64 = 6 * vi_core::determinism::TICKS_PER_SECOND as u64;
 const WHEEL_SUBTICKS: u32 = 1024;
 const REVOLUTION_SUBTICKS: i128 = WHEEL_TICKS as i128 * WHEEL_SUBTICKS as i128;
+const EXCAVATION_PLAN_GEOMETRY: u8 = 2;
 const SCAN_BRICK_LIMIT: u32 = 1024;
 const SCAN_REGION_BRICKS_PER_TICK: u32 = 32;
 const MOVE_INTERVAL: u8 = 3;
@@ -127,6 +128,10 @@ struct Excavation {
     highest: Option<(i32, IVec3)>,
     had_target: bool,
     scan_pause: u8,
+    // Remember a lateral obstacle until the combined motion clears it.
+    // Otherwise an independent descent can undo the lift on the next tick.
+    #[serde(default)]
+    clearing_step: bool,
     bucket: BTreeMap<MaterialId, u32>,
     /// Presentation only: source material before conversion to fracture output.
     #[serde(default)]
@@ -484,6 +489,7 @@ impl Excavation {
         self.highest = None;
         self.had_target = false;
         self.scan_pause = 0;
+        self.clearing_step = false;
     }
 
     /// Scan the work volume once to find the highest reachable voxel, then
@@ -491,10 +497,11 @@ impl Excavation {
     /// after a save. Uniform air is skipped and exact reads are bounded by
     /// the geometric-brick budget, irrespective of GPU/streaming residency.
     fn locate(&mut self, world: &VoxelWorld, occupied: &Occupancy, x: Xform, voxel: f32, scale: f32) -> Option<IVec3> {
-        if self.plan_geometry != 1 { self.reset_plan(); self.plan_geometry = 1; }
+        if self.plan_geometry != EXCAVATION_PLAN_GEOMETRY { self.reset_plan(); self.plan_geometry = EXCAVATION_PLAN_GEOMETRY; }
         if let Some(cell) = self.target {
             if !occupied.contains_key(&cell) && diggable(world.materials(), world.get(cell), scale) { return Some(cell); }
             self.target = None;
+            self.clearing_step = false;
         }
         if self.scan_pause > 0 { self.scan_pause -= 1; return None; }
         let min_y = wheel_center_height(scale)-wheel_radius(scale)-(EXCAVATOR_DEPTH_M*scale-voxel);
@@ -553,7 +560,6 @@ impl Excavation {
                 let c = base + IVec3::new((i%8) as i32,(i/8%8) as i32,(i/64) as i32);
                 let local=x.to_local(c.as_vec3()+Vec3::splat(0.5));
                 let Some(layer) = eligible_layer(local,voxel,scale) else { continue };
-                if self.layer.is_some_and(|top| !reachable_at_slab(local,top,voxel,scale)) { continue; }
                 if self.layer.is_some_and(|l| layer>l || layer<slab_bottom(l,voxel,scale)) || self.highest.is_some_and(|(l,_)| l>layer) { continue; }
                 let id = match &view {
                     vi_world::BrickView::Uniform(id) => *id,
@@ -676,6 +682,8 @@ impl Rig {
         let raise_limit = -EXCAVATOR_RAISE_M * scale;
         let mut horizontal = (previous.0, previous.1);
         let mut target_layer = None;
+        let mut target_depth = None;
+        let mut target_cell = None;
         let mut contact_hardness = 0.5_f32;
         let requested = if let Some(cmd) = input {
             self.excavation.reset_plan();
@@ -692,7 +700,13 @@ impl Rig {
             let p=x.to_local(cell.as_vec3()+Vec3::splat(0.5));
             let layer=self.excavation.layer.expect("target has a height band");
             target_layer=Some(layer);
-            let depth=layer_depth(layer,voxel,scale).clamp(raise_limit,max_depth-voxel);
+            target_cell=Some(cell);
+            // A slab controls the order of removal, not a rigid wheel height.
+            // Its highest voxel may be meters away from this target. Lower
+            // to the local target's surface, but never mine below the slab.
+            let local_layer = (p.y / voxel).floor() as i32;
+            let depth = layer_depth(local_layer, voxel, scale).clamp(raise_limit, max_depth - voxel);
+            target_depth = Some(depth);
             let radius=Vec2::new(p.x,p.z).length().clamp(inner,outer);
             let target=(-p.x).atan2(-p.z).rem_euclid(std::f32::consts::TAU);
             let delta=(target-self.yaw+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
@@ -731,18 +745,25 @@ impl Rig {
         };
         let blocked = !can_move(requested);
         let chosen = if !blocked {
+            self.excavation.clearing_step = false;
             requested
         } else if target_layer.is_some() {
-            // Follow the surface rather than reverting all three axes and
-            // freezing. First slide horizontally without lowering, then try
-            // lifting while moving, and finally lift in place to clear a step.
-            // Each candidate is bounded by the normal per-tick actuator rates.
+            // A combined turn/reach/descent can hit a lateral obstacle even
+            // though the vertical path is clear. Try independent descent
+            // before scraping the lip at the old, higher pose. If that path
+            // is blocked too, slide or lift to follow the terrain. Each move
+            // is bounded by the normal per-tick actuator rates.
             let raised = if previous.2 <= raise_limit { previous.2 } else { (previous.2 - 0.05).max(raise_limit) };
             let hold_height = (horizontal.0, horizontal.1, previous.2);
             let over_step = (horizontal.0, horizontal.1, raised);
             let lift = (previous.0, previous.1, raised);
+            let lower_only = (previous.0, previous.1, requested.2);
             let mut chosen = previous;
+            if !self.excavation.clearing_step && requested.2 > previous.2 && can_move(lower_only) {
+                chosen = lower_only;
+            }
             for candidate in [hold_height, over_step, lift] {
+                if chosen != previous { break; }
                 // A zero horizontal step can be a valid blocked descent at the
                 // target; don't suppress a necessary lift when recovering a
                 // deliberately lowered manual pose.
@@ -753,6 +774,7 @@ impl Rig {
                     break;
                 }
             }
+            if chosen.2 < previous.2 { self.excavation.clearing_step = true; }
             chosen
         } else {
             previous
@@ -774,11 +796,31 @@ impl Rig {
         // Lower to the core-contact depth before starting to remove the slab.
         // A genuine obstacle may stop descent sooner; the teeth can then
         // cut at the physical contact pose rather than deadlocking.
-        let still_lowering = target_layer.is_some_and(|layer| {
-            let intended=layer_depth(layer,voxel,scale).clamp(raise_limit,max_depth-voxel);
-            intended > chosen.2 + 1e-4 && !blocked
+        let still_lowering = target_depth.is_some_and(|intended| {
+            if intended <= chosen.2 + 1e-4 { return false; }
+            // If one axis was blocked but descent succeeded, do not cut at
+            // an intermediate height. Only start early at a real core stop.
+            !blocked || chosen.2 > previous.2 + 1e-4
         });
-        if still_lowering { self.advance_wheel(0.5,self.working,scale); return; }
+        // Traveling to a remote higher patch can otherwise graze a lower
+        // surface with the outer lip before the wheel ever reaches the target.
+        // Physical contact during a blocked movement is the sole exception:
+        // the teeth need to be able to clear a real obstacle on the way.
+        let still_approaching = !blocked && target_cell.is_some_and(|cell| {
+            !wheel_cut_contains(x.to_local(cell.as_vec3() + Vec3::splat(0.5))-centre,scale)
+        });
+        if still_lowering || still_approaching {
+            // Numerical edge cases at the mechanical reach limit must not
+            // pin the planner on an unreachable target forever.
+            if still_approaching && !moving {
+                self.excavation.target = None;
+                self.excavation.clearing_step = false;
+                self.excavation.cursor = self.excavation.cursor.saturating_add(1);
+                self.excavation.had_target = true;
+            }
+            self.advance_wheel(0.5,self.working,scale);
+            return;
+        }
         // Cut the entire scoop-depth slab at the actual contact pose, then
         // verify it is exhausted before advancing to a lower slab. Manual
         // control still cuts the whole physical rim.
@@ -817,6 +859,7 @@ impl Rig {
         // verification pass retries it before any descent is allowed.
         if target_layer.is_some() && blocked && !moving && budget==initial_budget {
             self.excavation.target=None;
+            self.excavation.clearing_step=false;
             self.excavation.cursor=self.excavation.cursor.saturating_add(1);
             self.excavation.had_target=true;
         }

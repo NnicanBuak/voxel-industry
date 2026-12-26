@@ -191,7 +191,7 @@ fn auto_excavator_lowers_to_core_contact_before_cutting_a_scoop_depth() {
         let sand=world.materials().require("regolith").unwrap();
         for c in [top,lower,outside] { assert!(world.set(c,sand)); }
         let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
-        r.excavation.plan_geometry=1; r.excavation.layer=Some(layer); r.excavation.target=Some(top);
+        r.excavation.plan_geometry=EXCAVATION_PLAN_GEOMETRY; r.excavation.layer=Some(layer); r.excavation.target=Some(top);
         let intended=layer_depth(layer,voxel,scale);
         assert!(intended>0.15);
         machines.tick(&mut world);
@@ -211,6 +211,149 @@ fn auto_excavator_lowers_to_core_contact_before_cutting_a_scoop_depth() {
 }
 
 #[test]
+fn excavator_lowers_to_local_surface_inside_a_partly_cleared_slab() {
+    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+        let (mut world, mut machines, origin, id) = scene(kind);
+        let scale = kind.excavator_scale();
+        let voxel = machines.rates.voxel_m;
+        let radius = machines.rig_pose(id).unwrap().radius_m;
+        let x = Xform::new(&Placement::new(kind, origin, Quat::IDENTITY), voxel);
+        let y = wheel_center_height(scale) - wheel_core_radius(scale) - 0.6;
+        let cell = (origin + Vec3::new(0.0, y, -radius) / voxel).floor().as_ivec3();
+        let local_layer = (x.to_local(cell.as_vec3() + Vec3::splat(0.5)).y / voxel).floor() as i32;
+        // The global slab was selected from a higher patch elsewhere and is
+        // now only partially cleared. The local surface is still in that band.
+        let slab_top = local_layer + slab_layers(voxel, scale) - 2;
+        let lower_band_cell = cell - IVec3::Y * 2;
+        let sand = world.materials().require("regolith").unwrap();
+        assert!(world.set(cell, sand));
+        assert!(world.set(lower_band_cell, sand));
+        let State::Rig(r) = &mut machines.machines[0].state else { unreachable!() };
+        r.excavation.plan_geometry = EXCAVATION_PLAN_GEOMETRY;
+        r.excavation.layer = Some(slab_top);
+        r.excavation.target = Some(cell);
+        let intended = layer_depth(local_layer, voxel, scale);
+        for _ in 0..30 {
+            machines.tick(&mut world);
+            if world.get(cell) == AIR {
+                let pose = machines.rig_pose(id).unwrap();
+                assert!(pose.depth_m >= intended - 1e-4,
+                    "{kind:?}: scraped shallow at {}m instead of local core contact {intended}m", pose.depth_m);
+                assert_eq!(world.get(lower_band_cell), sand, "must preserve the next slab");
+                break;
+            }
+        }
+        assert_eq!(world.get(cell), AIR, "{kind:?}: head never excavated the local surface");
+        assert_eq!(carried(&machines, id, sand), 1);
+    }
+}
+
+#[test]
+fn excavator_finds_and_follows_two_surface_heights_in_one_slab() {
+    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+        let (mut world, mut machines, origin, id) = scene(kind);
+        let scale = kind.excavator_scale(); let voxel = machines.rates.voxel_m;
+        let radius = machines.rig_pose(id).unwrap().radius_m - 0.2;
+        let x = Xform::new(&Placement::new(kind, origin, Quat::IDENTITY), voxel);
+        let y = wheel_center_height(scale)-wheel_core_radius(scale)-0.6;
+        let low = (origin + Vec3::new(0.0,y,-radius)/voxel).floor().as_ivec3();
+        let high = (origin + Quat::from_rotation_y(0.25)*Vec3::new(0.0,y+(slab_layers(voxel,scale)-2) as f32 * voxel,-radius)/voxel).floor().as_ivec3();
+        let sand = world.materials().require("regolith").unwrap();
+        for cell in [high,low] { assert!(world.set(cell,sand)); }
+        let local_layer = (x.to_local(low.as_vec3()+Vec3::splat(0.5)).y/voxel).floor() as i32;
+        let intended = layer_depth(local_layer,voxel,scale);
+        for _ in 0..2400 {
+            machines.tick(&mut world);
+            if world.get(low)==AIR {
+                let pose=machines.rig_pose(id).unwrap();
+                assert_eq!(world.get(high),AIR,"{kind:?}: lower surface removed before reaching higher patch");
+                assert!(pose.depth_m>=intended-1e-4,"{kind:?}: grazed low patch at {} instead of {}",pose.depth_m,intended);
+                break;
+            }
+        }
+        assert_eq!(world.get(low),AIR,"{kind:?}: planner failed to reach low patch");
+        assert_eq!(carried(&machines,id,sand),2);
+    }
+}
+
+#[test]
+fn excavator_cuts_a_dense_patch_to_full_scoop_depth() {
+    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+        let (mut world, mut machines, origin, id) = scene(kind);
+        let scale = kind.excavator_scale(); let voxel = machines.rates.voxel_m;
+        let radius = machines.rig_pose(id).unwrap().radius_m - 0.4;
+        let x = Xform::new(&Placement::new(kind, origin, Quat::IDENTITY), voxel);
+        let y = wheel_center_height(scale)-wheel_core_radius(scale)-0.6;
+        let top = (origin+Vec3::new(0.0,y,-radius)/voxel).floor().as_ivec3();
+        let sand=world.materials().require("regolith").unwrap();
+        let width=if kind==MachineKind::Excavator {3} else {1};
+        let levels=slab_layers(voxel,scale);
+        let mut cells=Vec::new();
+        for dx in -width..=width { for dz in -2..=2 { for dy in 0..levels {
+            let cell=top+IVec3::new(dx,-dy,dz);
+            assert!(world.set(cell,sand)); cells.push(cell);
+        } } }
+        let local_layer = (x.to_local(top.as_vec3()+Vec3::splat(0.5)).y/voxel).floor() as i32;
+        let intended = layer_depth(local_layer,voxel,scale);
+        let mut seen_contact=false;
+        for _ in 0..2400 {
+            machines.tick(&mut world);
+            let pose=machines.rig_pose(id).unwrap();
+            if cells.iter().any(|&cell|world.get(cell)==AIR) && !seen_contact {
+                assert!(pose.depth_m>=intended-0.05-1e-4,"{kind:?}: first cut at {} instead of {}",pose.depth_m,intended);
+                seen_contact=true;
+            }
+            if cells.iter().all(|&cell|world.get(cell)==AIR) {break;}
+        }
+        let remaining=cells.iter().filter(|&&c|world.get(c)!=AIR).count();
+        assert_eq!(remaining,0,"{kind:?}: dense patch retained {remaining}/{} cells",cells.len());
+        assert_eq!(carried(&machines,id,sand),cells.len() as u32);
+    }
+}
+
+#[test]
+fn excavator_lowers_independently_when_the_combined_sweep_is_blocked() {
+    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+        let (mut world, mut machines, origin, id) = scene(kind);
+        let scale = kind.excavator_scale(); let voxel = machines.rates.voxel_m;
+        let radius = machines.rig_pose(id).unwrap().radius_m;
+        let placement = Placement::new(kind, origin, Quat::IDENTITY);
+        let x = Xform::new(&placement, voxel);
+        let target = (origin + Quat::from_rotation_y(0.25) * Vec3::new(0.0,
+            wheel_center_height(scale)-wheel_core_radius(scale)-0.6, -radius) / voxel).floor().as_ivec3();
+        let local = x.to_local(target.as_vec3()+Vec3::splat(0.5));
+        let target_radius = Vec2::new(local.x, local.z).length().clamp(INNER*scale, OUTER*scale);
+        let next_radius = target_radius.clamp(radius-0.05, radius+0.05);
+        let next_x = Xform { rotation: Quat::from_rotation_y(EXCAVATOR_TURN_STEP), ..x };
+        let old_centre = Vec3::new(0.0,wheel_center_height(scale),-radius);
+        let hcentre = Vec3::new(0.0,wheel_center_height(scale),-next_radius);
+        let next_centre = hcentre-Vec3::Y*0.05;
+        let extents = Vec3::new(wheel_hub_half_width(scale),wheel_core_radius(scale),wheel_core_radius(scale));
+        let obstacle = iter_obb_cells(&next_x.obb(next_centre-extents,next_centre+extents)).find(|&c| {
+            let p = c.as_vec3()+Vec3::splat(0.5);
+            let old = x.to_local(p)-old_centre;
+            let horizontal = next_x.to_local(p)-hcentre;
+            let combined = next_x.to_local(p)-next_centre;
+            wheel_core_contains(combined,scale) && wheel_core_contains(horizontal,scale)
+                && !wheel_core_contains(old,scale) && !wheel_core_contains(old+Vec3::Y*0.05,scale)
+        }).expect("lateral blocker outside the independent descending cylinder");
+        let layer = (local.y/voxel).floor() as i32;
+        let rock = world.materials().require("breccia").unwrap();
+        let sand = world.materials().require("regolith").unwrap();
+        assert!(world.set(obstacle,rock)); assert!(world.set(target,sand));
+        let State::Rig(r) = &mut machines.machines[0].state else { unreachable!() };
+        r.excavation.plan_geometry = EXCAVATION_PLAN_GEOMETRY;
+        r.excavation.layer=Some(layer); r.excavation.target=Some(target);
+        machines.tick(&mut world);
+        let pose = machines.rig_pose(id).unwrap();
+        assert!((pose.depth_m-0.05).abs()<1e-5, "{kind:?}: lateral obstacle blocked safe descent: {pose:?}");
+        assert_eq!(pose.yaw,0.0);
+        assert_eq!(world.get(obstacle),rock);
+        assert_eq!(world.get(target),sand);
+    }
+}
+
+#[test]
 fn excavators_automatically_lift_to_clear_a_new_rock_step() {
     for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
         let (mut world, mut machines, origin, id) = scene(kind);
@@ -226,7 +369,7 @@ fn excavators_automatically_lift_to_clear_a_new_rock_step() {
         assert!(world.set(target,rock));
         let State::Rig(rig)=&mut machines.machines[0].state else {unreachable!()};
         rig.depth_m=depth;
-        rig.excavation.plan_geometry=1;
+        rig.excavation.plan_geometry=EXCAVATION_PLAN_GEOMETRY;
         rig.excavation.layer=Some(-1);
         rig.excavation.target=Some(target);
         // A step appeared after the current level was selected. Raise to
@@ -236,15 +379,26 @@ fn excavators_automatically_lift_to_clear_a_new_rock_step() {
             assert!(world.set(obstacle+IVec3::new(dx,dy,dz),rock));
         }}}
         let mut highest=depth;
+        let mut restored_while_lifting = false;
         for _ in 0..160 {
             let before=machines.rig_pose(id).unwrap();
             machines.tick(&mut world);
             let after=machines.rig_pose(id).unwrap();
             highest=highest.min(after.depth_m);
+            if !restored_while_lifting && after.depth_m < before.depth_m-1e-4 {
+                let State::Rig(r) = &machines.machines[0].state else { unreachable!() };
+                assert!(r.excavation.clearing_step);
+                let saved = machines.save_state();
+                machines.restore_state(&mut world,saved);
+                let State::Rig(r) = &machines.machines[0].state else { unreachable!() };
+                assert!(r.excavation.clearing_step,"lift recovery must survive save/load");
+                restored_while_lifting = true;
+            }
             assert!((after.depth_m-before.depth_m).abs()<=0.05+1e-5);
             assert!((after.radius_m-before.radius_m).abs()<=0.05+1e-5);
             if world.get(target)==AIR {break;}
         }
+        assert!(restored_while_lifting);
         assert!(highest<depth-0.04,"{kind:?}: no lift, start={depth} highest={highest}");
         assert_eq!(world.get(target),AIR,"{kind:?}: never resumed excavation");
     }
