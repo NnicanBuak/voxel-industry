@@ -1895,7 +1895,14 @@ fn perf_window(ctx:&egui::Context,hud:&mut HudState,frametimes_ms:&VecDeque<crat
             ui.set_clip_rect(inner.intersect(local_screen));
             ui.visuals_mut().override_text_color=Some(Color32::WHITE);
             ui.spacing_mut().item_spacing=egui::vec2(6.0,2.0);
-            perf_line(ui,"Voxel Industry · Performance",Color32::WHITE,19.0);
+            // The scene diagnostic view is independent of the timing page.
+            // Paint both header fields in the existing fixed row so cycling
+            // Alt+F3 cannot change the panel or push any timing rows down.
+            let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 23.0), egui::Sense::hover());
+            let painter = ui.painter().with_clip_rect(header);
+            painter.text(header.left_center(), Align2::LEFT_CENTER, "Voxel Industry · Performance", egui::FontId::proportional(19.0), Color32::WHITE);
+            let render_view = if cfg!(any(debug_assertions, test)) { format!("View: {}  |  Alt+F3", hud.debug_view) } else { format!("View: {}", hud.debug_view) };
+            painter.text(header.right_center(), Align2::RIGHT_CENTER, render_view, egui::FontId::proportional(13.0), Color32::from_rgb(255,194,100));
             perf_line(ui,&format!("{}  |  Shift+F4: next timing page   F4: system   F3: close",hud.perf_page.title()),PERF_DIM,12.0);
             let hardware=&hud.hardware;
             let cpu=hardware.cpu_game.map_or_else(||"—".to_owned(),|v|format!("{v:.1}"));
@@ -2805,7 +2812,9 @@ mod perf_panel_tests {
             let ctx=egui::Context::default(); let mut hud=HudState::new(); let history=VecDeque::new();
             let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height));
             let mut reference=None;
+            let debug_views = ["default", "Light: Sky Visibility", "Ray Traversal Cost", "Active Chunks", "Light: Cast Shadow", "Wireframe", "Light: Sun Diffuse", "Light: Sky Ambient", "Normals", "Traversal Tree"];
             for i in 0..10 {
+                hud.debug_view=debug_views[i];
                 hud.perf=if i<2 {Default::default()}else{crate::profiling::PerfSnapshot::demo()};
                 if i==3 { hud.perf.sim_ticks=0; hud.perf.gpu.latest=None; hud.hardware.gpu_memory_bytes=Some(4_000_000_000_000); }
                 if i==4 { hud.perf.gpu.latest=Some(vi_render::PassTimes{rt_trace:400.0,rt_shadow:20.0,frame:900.0,..Default::default()}); hud.perf.cpu.gpu_upload_prep_ms=2000.0; }
@@ -2824,6 +2833,11 @@ mod perf_panel_tests {
                     PerfPage::UploadCounters=>vec!["Upload & streaming counters • last sync"],
                 };
                 for label in visible {assert_visible(&output,panel,screen,label);}
+                let label=format!("View: {}  |  Alt+F3", hud.debug_view);
+                assert_visible(&output,panel,screen,&label);
+                let title=output.shapes.iter().find(|item| matches!(&item.shape,egui::Shape::Text(t) if t.galley.text()=="Voxel Industry · Performance")).unwrap().shape.visual_bounding_rect();
+                let view=output.shapes.iter().find(|item| matches!(&item.shape,egui::Shape::Text(t) if t.galley.text()==label)).unwrap().shape.visual_bounding_rect();
+                assert!(title.right()<view.left(),"header text overlapped: {label}");
             }
         }
     }
