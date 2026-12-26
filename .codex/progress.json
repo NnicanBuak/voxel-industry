@@ -11,31 +11,41 @@
         "id": "CONTACT",
         "requirement": "Derive wheel dimensions from model, keep collision within solid model; engage terrain down to actual core contact, cut full reachable bucket depth with no distant one-voxel strip.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Interim integrated aacadbc: GLB authored mesh measured radii/widths, inscribed core/hub and reduced scoop envelope; Windows tests verified full 8/4 voxel depth slices, core contact before cutting, actual model centre and axle alignment. Final candidate rerun pending latest texture clarification."
+        ]
       },
       {
         "id": "PLAYER",
         "requirement": "Solid rotating wheel body collides with player movement while ignoring other building obstacles.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Interim aacadbc Win native game target: both moving wheel cylinder profiles support player, resolve overlap, follow live wheel pose without becoming other machine obstacles; core and physics suites passed."
+        ]
       },
       {
         "id": "CARGO",
         "requirement": "Visual cargo grows in the active bottom scoop and retains the actual last excavated source material texture for that physical slot until it reaches the articulated chute; preserve actual output, mass and save compatibility.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Interim aacadbc: 16 slots and articulated fixed-point chute crossings, RON legacy migration, full-output retention and cargo mass tests passed. Actual GLB cavity parity check: 79,841 interior points across 33 axial slices with zero intersections; final last-source texture update pending."
+        ]
       },
       {
         "id": "ORDER",
         "requirement": "Retain top-down traversal, hardness caps, building protection, deterministic bounded work and save compatibility. Wheel angular speed is normal for sand and decreases proportionally for harder rock during actual excavation.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Interim aacadbc: 147 machine tests passed (1 ignored), top-down slab scans, both hardness limits and ownership; 067a630: exact angular speed regression passes all five supported hardness values."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Focused regressions, combined build, deterministic rule versions and source map.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Interim aacadbc: 41 core + 147 machines + 42 physics + 10 models + 1 live pose game test = 241 passed, 1 intentionally ignored; 067a630 additional speed test passed; source map and git diff check passed. Last-source texture final combined candidate tests pending."
+        ]
       },
       {
         "id": "VISUAL",
