@@ -215,6 +215,17 @@ fn edit_rects(
     view_proj: Mat4,
     internal: (u32, u32),
 ) -> Vec<[u32; 4]> {
+    if edits.is_empty() { return Vec::new(); }
+    // Reject a box only when all eight corners lie outside a common side
+    // plane. In particular a distant edit straddling the eye plane does
+    // not invalidate every cached pixel just because its projection diverges.
+    let rows = view_proj.transpose();
+    let planes = [rows.w_axis + rows.x_axis, rows.w_axis - rows.x_axis,
+                  rows.w_axis + rows.y_axis, rows.w_axis - rows.y_axis];
+    let outside = |center: Vec3, half: f32| planes.iter().any(|plane| {
+        let normal = plane.truncate();
+        normal.dot(center) + plane.w + normal.abs().element_sum() * half < -0.01
+    });
     let (w, h) = internal;
     let full = vec![[0, 0, w, h]];
     let (tw, th) = (w.div_ceil(EDIT_TILE), h.div_ceil(EDIT_TILE));
@@ -224,6 +235,8 @@ fn edit_rects(
     for &(region, mask) in edits {
         let r = region as i32;
         let origin = IVec3::new(r % n, r / n % n, r / (n * n)) * CHUNK_SIZE;
+        let region_half = CHUNK_SIZE as f32 * 0.5;
+        if outside(origin.as_vec3() - camera + region_half, region_half + 1.0) { continue; }
         for b in (0..64).filter(|b| mask >> b & 1 != 0) {
             let min = (origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * 8).as_vec3() - 1.0 - camera;
             let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
@@ -242,7 +255,8 @@ fn edit_rects(
             match behind {
                 0 => {}
                 8 => continue,
-                // Straddles the camera plane: the projection is unbounded.
+                _ if outside(min + 5.0, 5.0) => continue,
+                // Still potentially visible across the eye plane.
                 _ => return full,
             }
             if hi.x < -1.0 || hi.y < -1.0 || lo.x > 1.0 || lo.y > 1.0 {
@@ -5894,6 +5908,12 @@ mod tests {
         // Behind the camera: nothing to retrace.
         let behind = Vec3::new(4.0, 4.0, -64.0);
         assert!(edit_rects(&[(0, 1)], dims, behind, view_proj, internal).is_empty());
+        // Same depth as the eye, but fully off to its right. Check both
+        // a distant region and a single chunk within the camera's region.
+        let eye = Vec3::splat(4.0);
+        assert!(edit_rects(&[(3, u64::MAX)], dims, eye, view_proj, internal).is_empty());
+        assert!(edit_rects(&[(0, 1 << 3)], dims, eye, view_proj, internal).is_empty());
+        assert_eq!(edit_rects(&[(12, 1), (0, 1)], dims, camera, view_proj, internal), rects);
         // Camera inside the chunk: the whole screen.
         let inside = edit_rects(&[(0, 1)], dims, Vec3::splat(4.0), view_proj, internal);
         assert_eq!(inside, vec![[0, 0, internal.0, internal.1]]);
