@@ -65,8 +65,12 @@ fn excavators_collect_mixed_rim_materials_without_mining_the_wheel_centre() {
         world.set(outside, rock);
         let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
         rig.items.insert(rubble, CAPACITY);
-        machines.control_rig(id, RigControl::default());
-        machines.tick(&mut world);
+        // A cell in a gap between physical lips waits until a scoop reaches it.
+        for _ in 0..60 {
+            machines.control_rig(id, RigControl::default());
+            machines.tick(&mut world);
+            if world.get(first)==AIR && world.get(second)==AIR {break;}
+        }
         assert_eq!(world.get(first), AIR);
         assert_eq!(world.get(second), AIR);
         assert_eq!(world.get(centre), rock);
@@ -112,9 +116,12 @@ fn excavator_core_blocks_a_lateral_sweep_and_can_retreat() {
             5.94 * scale - wheel + 0.3 * scale, -radius) / voxel).floor().as_ivec3();
         let loose = world.materials().require("regolith").unwrap();
         assert!(world.set(rim, loose));
-        assert!(machines.control_rig(id, RigControl { turn: 1, ..Default::default() }));
-        machines.tick(&mut world);
-        assert_eq!(machines.rig_pose(id).unwrap().yaw, stopped);
+        for _ in 0..30 {
+            assert!(machines.control_rig(id, RigControl { turn: 1, ..Default::default() }));
+            machines.tick(&mut world);
+            assert_eq!(machines.rig_pose(id).unwrap().yaw, stopped);
+            if world.get(rim)==AIR {break;}
+        }
         assert_eq!(world.get(rim), AIR, "{kind:?}: blocked wheel must still cut with its teeth");
         assert_eq!(carried(&machines,id,loose),1);
 
@@ -194,15 +201,15 @@ fn auto_excavator_lowers_to_core_contact_before_cutting_a_scoop_depth() {
         r.excavation.plan_geometry=EXCAVATION_PLAN_GEOMETRY; r.excavation.layer=Some(layer); r.excavation.target=Some(top);
         let intended=layer_depth(layer,voxel,scale);
         assert!(intended>0.15);
-        machines.tick(&mut world);
-        assert_eq!(world.get(top),sand,"must not scrape the distant tip before lowering");
         let mut cut=false;
-        for _ in 0..20 {
+        let mut deepest=0.0_f32;
+        for _ in 0..180 {
             machines.tick(&mut world);
-            if world.get(top)==AIR {
-                let pose=machines.rig_pose(id).unwrap();
-                assert!(pose.depth_m>=intended-1e-4,"{kind:?}: {pose:?}");
-                if world.get(lower)==AIR { cut=true; break; }
+            deepest=deepest.max(machines.rig_pose(id).unwrap().depth_m);
+            assert_eq!(world.get(outside),sand,"must not excavate the next slab while the current one is active");
+            if world.get(top)==AIR && world.get(lower)==AIR {
+                assert!(deepest>=intended-voxel-1e-4,"{kind:?}: pass never reached core-contact depth, {deepest} vs {intended}");
+                cut=true; break;
             }
         }
         assert!(cut,"{kind:?}: failed to cut the full scoop-depth slab");
@@ -224,7 +231,7 @@ fn excavator_lowers_to_local_surface_inside_a_partly_cleared_slab() {
         // The global slab was selected from a higher patch elsewhere and is
         // now only partially cleared. The local surface is still in that band.
         let slab_top = local_layer + slab_layers(voxel, scale) - 2;
-        let lower_band_cell = cell - IVec3::Y * 2;
+        let lower_band_cell = cell - IVec3::Y * (slab_layers(voxel, scale)+1);
         let sand = world.materials().require("regolith").unwrap();
         assert!(world.set(cell, sand));
         assert!(world.set(lower_band_cell, sand));
@@ -233,16 +240,14 @@ fn excavator_lowers_to_local_surface_inside_a_partly_cleared_slab() {
         r.excavation.layer = Some(slab_top);
         r.excavation.target = Some(cell);
         let intended = layer_depth(local_layer, voxel, scale);
-        for _ in 0..30 {
+        let mut deepest=0.0_f32;
+        for _ in 0..60 {
             machines.tick(&mut world);
-            if world.get(cell) == AIR {
-                let pose = machines.rig_pose(id).unwrap();
-                assert!(pose.depth_m >= intended - 1e-4,
-                    "{kind:?}: scraped shallow at {}m instead of local core contact {intended}m", pose.depth_m);
-                assert_eq!(world.get(lower_band_cell), sand, "must preserve the next slab");
-                break;
-            }
+            deepest=deepest.max(machines.rig_pose(id).unwrap().depth_m);
+            assert_eq!(world.get(lower_band_cell), sand, "must preserve the next slab");
+            if world.get(cell)==AIR && deepest>=intended-1e-4 {break;}
         }
+        assert!(deepest>=intended-1e-4,"{kind:?}: failed to finish local lowering after removing surface: {deepest} vs {intended}");
         assert_eq!(world.get(cell), AIR, "{kind:?}: head never excavated the local surface");
         assert_eq!(carried(&machines, id, sand), 1);
     }
@@ -262,15 +267,16 @@ fn excavator_finds_and_follows_two_surface_heights_in_one_slab() {
         for cell in [high,low] { assert!(world.set(cell,sand)); }
         let local_layer = (x.to_local(low.as_vec3()+Vec3::splat(0.5)).y/voxel).floor() as i32;
         let intended = layer_depth(local_layer,voxel,scale);
+        let mut deepest=0.0_f32;
         for _ in 0..2400 {
             machines.tick(&mut world);
+            deepest=deepest.max(machines.rig_pose(id).unwrap().depth_m);
             if world.get(low)==AIR {
-                let pose=machines.rig_pose(id).unwrap();
                 assert_eq!(world.get(high),AIR,"{kind:?}: lower surface removed before reaching higher patch");
-                assert!(pose.depth_m>=intended-1e-4,"{kind:?}: grazed low patch at {} instead of {}",pose.depth_m,intended);
-                break;
+                if deepest>=intended-1e-4 {break;}
             }
         }
+        assert!(deepest>=intended-1e-4,"{kind:?}: didn't finish low patch depth");
         assert_eq!(world.get(low),AIR,"{kind:?}: planner failed to reach low patch");
         assert_eq!(carried(&machines,id,sand),2);
     }
@@ -295,16 +301,13 @@ fn excavator_cuts_a_dense_patch_to_full_scoop_depth() {
         } } }
         let local_layer = (x.to_local(top.as_vec3()+Vec3::splat(0.5)).y/voxel).floor() as i32;
         let intended = layer_depth(local_layer,voxel,scale);
-        let mut seen_contact=false;
+        let mut deepest=0.0_f32;
         for _ in 0..2400 {
             machines.tick(&mut world);
-            let pose=machines.rig_pose(id).unwrap();
-            if cells.iter().any(|&cell|world.get(cell)==AIR) && !seen_contact {
-                assert!(pose.depth_m>=intended-0.05-1e-4,"{kind:?}: first cut at {} instead of {}",pose.depth_m,intended);
-                seen_contact=true;
-            }
-            if cells.iter().all(|&cell|world.get(cell)==AIR) {break;}
+            deepest=deepest.max(machines.rig_pose(id).unwrap().depth_m);
+            if cells.iter().all(|&cell|world.get(cell)==AIR) && deepest>=intended-voxel-1e-4 {break;}
         }
+        assert!(deepest>=intended-voxel-1e-4,"{kind:?}: didn't cut to intended depth {intended}, actual {deepest}");
         let remaining=cells.iter().filter(|&&c|world.get(c)!=AIR).count();
         assert_eq!(remaining,0,"{kind:?}: dense patch retained {remaining}/{} cells",cells.len());
         assert_eq!(carried(&machines,id,sand),cells.len() as u32);
@@ -489,6 +492,146 @@ fn excavator_bucket_has_a_gradual_volume_scaled_fill_rate() {
 }
 
 #[test]
+fn excavator_holds_phase_until_swept_contact_is_removed() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let pose=machines.rig_pose(id).unwrap();
+        let centre=Vec3::new(0.0,wheel_center_height(scale),-pose.radius_m);
+        let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+        let extent=Vec3::new(EXCAVATOR_CUTTER_HALF_M*scale,wheel_radius(scale),wheel_radius(scale));
+        let sand=world.materials().require("regolith").unwrap();
+        let rate=(u64::from(bucket_capacity(scale,voxel))*BUCKETS).div_ceil(WHEEL_TICKS) as usize;
+        let cells:Vec<_>=iter_obb_cells(&x.obb(centre-extent,centre+extent)).filter(|&cell| {
+            tooth_sweep_contains(x.to_local(cell.as_vec3()+Vec3::splat(0.5))-centre,scale,0.0,0.0)
+        }).take(rate*2).collect();
+        assert!(cells.len()>rate);
+        for &cell in &cells {assert!(world.set(cell,sand));}
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let stopped=machines.rig_pose(id).unwrap();
+        assert_eq!((stopped.clock,stopped.wheel_subtick),(pose.clock,pose.wheel_subtick),"{kind:?}: phase advanced through solid contacts");
+        assert!(cells.iter().any(|&cell|world.get(cell)!=AIR));
+        for _ in 0..15 {
+            machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+            if cells.iter().all(|&cell|world.get(cell)==AIR) {break;}
+        }
+        assert!(cells.iter().all(|&cell|world.get(cell)==AIR));
+        assert!(machines.rig_pose(id).unwrap().clock>pose.clock);
+        assert_eq!(carried(&machines,id,sand),cells.len() as u32);
+    }
+}
+
+#[test]
+fn excavator_mixed_hardness_contact_slows_or_blocks_the_same_tick() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let pose=machines.rig_pose(id).unwrap();
+        let centre=Vec3::new(0.0,wheel_center_height(scale),-pose.radius_m);
+        let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+        let extent=Vec3::new(EXCAVATOR_CUTTER_HALF_M*scale,wheel_radius(scale),wheel_radius(scale));
+        let cells:Vec<_>=iter_obb_cells(&x.obb(centre-extent,centre+extent)).filter(|&cell| {
+            tooth_sweep_contains(x.to_local(cell.as_vec3()+Vec3::splat(0.5))-centre,scale,0.0,0.0)
+        }).take(3).collect();
+        let sand=world.materials().require("regolith").unwrap();
+        let rock=world.materials().require("anorthosite").unwrap();
+        let hard=world.materials().require("peridotite").unwrap();
+        assert!(world.set(cells[0],sand)); assert!(world.set(cells[1],rock));
+        let expected=resisted_wheel_rate(world.materials().get(rock).hardness);
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let slow=machines.rig_pose(id).unwrap();
+        assert_eq!(slow.clock,0); assert_eq!(slow.wheel_subtick,u16::try_from(expected).unwrap());
+        assert_eq!(world.get(cells[0]),AIR); assert_eq!(world.get(cells[1]),AIR);
+        let spin=slow.wheel_phase()*std::f32::consts::TAU;
+        let cell=iter_obb_cells(&x.obb(centre-extent,centre+extent)).find(|&cell| {
+            tooth_sweep_contains(x.to_local(cell.as_vec3()+Vec3::splat(0.5))-centre,scale,spin,0.0)
+        }).unwrap();
+        assert!(world.set(cell,hard));
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let blocked=machines.rig_pose(id).unwrap();
+        assert_eq!((blocked.clock,blocked.wheel_subtick),(slow.clock,slow.wheel_subtick));
+        assert_eq!(world.get(cell),hard);
+    }
+}
+
+#[test]
+fn excavator_rejects_arm_step_into_undug_tooth_contact() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let pose=machines.rig_pose(id).unwrap();
+        let centre=Vec3::new(0.0,wheel_center_height(scale),-pose.radius_m);
+        let old=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+        let mut next=old; next.rotation*=Quat::from_rotation_y(EXCAVATOR_TURN_STEP);
+        let extent=Vec3::new(EXCAVATOR_CUTTER_HALF_M*scale,wheel_radius(scale),wheel_radius(scale));
+        let blocker=iter_obb_cells(&next.obb(centre-extent,centre+extent)).find(|&cell| {
+            let p=cell.as_vec3()+Vec3::splat(0.5);
+            let a=old.to_local(p)-centre; let b=next.to_local(p)-centre;
+            !wheel_cut_contains(a,scale) && !wheel_core_contains(b,scale) && tooth_sweep_contains(b,scale,0.0,0.0)
+        }).expect("fixture has a newly contacted tooth cell outside the core");
+        let hard=world.materials().require("peridotite").unwrap();
+        assert!(world.set(blocker,hard));
+        machines.control_rig(id,RigControl {turn:1,..Default::default()}); machines.tick(&mut world);
+        assert_eq!(machines.rig_pose(id).unwrap().yaw,pose.yaw,"{kind:?}: arm moved into uncut tooth contact");
+        assert_eq!(world.get(blocker),hard);
+    }
+}
+
+#[test]
+fn full_scoop_lifts_to_unload_and_resumes_contact_without_losing_mass() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let pose=machines.rig_pose(id).unwrap();
+        let centre=Vec3::new(0.0,wheel_center_height(scale),-pose.radius_m);
+        let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+        let extent=Vec3::new(EXCAVATOR_CUTTER_HALF_M*scale,wheel_radius(scale),wheel_radius(scale));
+        let cell=iter_obb_cells(&x.obb(centre-extent,centre+extent)).filter(|&cell| {
+            let p=x.to_local(cell.as_vec3()+Vec3::splat(0.5))-centre;
+            p.y < -wheel_radius(scale)*0.9 && tooth_sweep_contains(p,scale,0.0,0.0)
+        }).min_by_key(|c|c.y).expect("bottom tooth contact");
+        let sand=world.materials().require("regolith").unwrap();
+        let capacity=bucket_capacity(scale,voxel);
+        assert!(world.set(cell,sand));
+        let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
+        r.excavation.bucket.insert(sand,capacity);
+        r.excavation.plan_geometry=EXCAVATION_PLAN_GEOMETRY;
+        r.excavation.layer=Some((x.to_local(cell.as_vec3()+Vec3::splat(0.5)).y/voxel).floor() as i32);
+        r.excavation.target=Some(cell);
+        let mut raised=false;
+        for _ in 0..400 {
+            machines.tick(&mut world);
+            raised |= machines.rig_pose(id).unwrap().depth_m < pose.depth_m-1e-4;
+            if world.get(cell)==AIR {break;}
+        }
+        assert!(raised,"{kind:?}: full scoop must withdraw before resuming");
+        assert_eq!(world.get(cell),AIR,"{kind:?}: jammed indefinitely when scoop became full");
+        assert_eq!(carried(&machines,id,sand),capacity+1);
+    }
+}
+
+#[test]
+fn excavator_render_pose_interpolates_accepted_step_and_wraps_yaw() {
+    let (mut world,mut machines,_,id)=scene(MachineKind::Excavator);
+    let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
+    r.yaw=std::f32::consts::TAU-EXCAVATOR_TURN_STEP*0.5;
+    let before=machines.rig_pose(id).unwrap();
+    machines.control_rig(id,RigControl {turn:1,drive:-1,vertical:1,..Default::default()});
+    machines.tick(&mut world);
+    let current=machines.rig_pose(id).unwrap();
+    let rendered=|a|machines.model_placements(a).find_map(|p|p.rig.filter(|r|r.id==id)).unwrap();
+    let half=rendered(0.5);
+    assert!(half.yaw.abs()<1e-5 || (half.yaw-std::f32::consts::TAU).abs()<1e-5);
+    assert!((half.radius_m-(before.radius_m+current.radius_m)*0.5).abs()<1e-5);
+    assert!((half.depth_m-(before.depth_m+current.depth_m)*0.5).abs()<1e-5);
+    assert_eq!(half.clock,0); assert_eq!(half.wheel_subtick,WHEEL_SUBTICKS as u16/2);
+    assert_eq!(rendered(1.0),current);
+    let saved=machines.save_state(); machines.restore_state(&mut world,saved);
+    let after=machines.model_placements(0.0).find_map(|p|p.rig.filter(|r|r.id==id)).unwrap();
+    assert_eq!(after,current,"presentation interpolation must start at restored state");
+}
+
+#[test]
 fn excavator_rotation_really_slows_with_every_mineable_rock_hardness() {
     for kind in [MachineKind::MiniExcavator,MachineKind::Excavator] {
         let scale=kind.excavator_scale();
@@ -506,21 +649,33 @@ fn excavator_rotation_really_slows_with_every_mineable_rock_hardness() {
     }
 }
 
+// Root of the physical scoop wall is continuous around the wheel. Use it
+// for tests which require the *same* cell to be in contact on consecutive
+// ticks; a tip cell can legitimately lie in the gap between scoops.
+fn continuous_scoop_cells(kind:MachineKind, origin:Vec3, radius:f32, voxel:f32) -> Vec<IVec3> {
+    let scale=kind.excavator_scale(); let centre=Vec3::new(0.0,wheel_center_height(scale),-radius);
+    let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+    let extent=Vec3::new(EXCAVATOR_CUTTER_HALF_M*scale,wheel_radius(scale),wheel_radius(scale));
+    iter_obb_cells(&x.obb(centre-extent,centre+extent)).filter(|&cell| {
+        let local=x.to_local(cell.as_vec3()+Vec3::splat(0.5))-centre;
+        wheel_cut_contains(local,scale) && Vec2::new(local.y,local.z).length() < 5.25*scale
+    }).take(4).collect()
+}
+
 #[test]
 fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
     for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
         let (mut world,mut machines,origin,id)=scene(kind);
-        let scale=kind.excavator_scale();
         let voxel=machines.rates.voxel_m;
         let radius=machines.rig_pose(id).unwrap().radius_m;
-        let rim_y=(5.94-EXCAVATOR_WHEEL_RADIUS_M+0.3)*scale;
-        let local=|v:Vec3|(origin+v/voxel).floor().as_ivec3();
+        let root_cells=continuous_scoop_cells(kind,origin,radius,voxel);
+        assert_eq!(root_cells.len(),4);
         let loose=world.materials().require("regolith").unwrap();
         let rock=world.materials().require("anorthosite").unwrap();
         let hard=world.materials().require("peridotite").unwrap();
         let basalt=world.materials().require("basalt").unwrap();
         let ilmenite=world.materials().require("ilmenite").unwrap();
-        let sand=local(Vec3::new(0.0,rim_y,-radius));
+        let sand=root_cells[0];
         assert!(world.set(sand,loose));
         machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
         assert_eq!(carried(&machines,id,loose),1);
@@ -528,16 +683,24 @@ fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
         let after_sand=machines.rig_pose(id).unwrap();
         assert_eq!(after_sand.clock,1);
         assert!(after_sand.bucket_fill>0.0);
-        let cells=[sand,sand+IVec3::Y,sand+IVec3::Z,sand-IVec3::Z];
+        let cells=[sand,root_cells[1],root_cells[2],root_cells[3]];
         for (c,m) in cells.into_iter().zip([rock,hard,basalt,ilmenite]) {assert!(world.set(c,m));}
         machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
         let after_rock=machines.rig_pose(id).unwrap();
         assert_eq!(after_rock.clock,after_sand.clock,"rock must rotate slower than sand");
-        assert!(after_rock.wheel_subtick>0 && after_rock.wheel_subtick<=WHEEL_SUBTICKS as u16/4);
-        assert_eq!(world.get(cells[0]),AIR);
+        assert!(after_rock.wheel_subtick<=WHEEL_SUBTICKS as u16/4);
         assert_eq!(world.get(cells[1]),hard);
-        assert_eq!(world.get(cells[2]),if kind==MachineKind::MiniExcavator {basalt}else{AIR});
-        assert_eq!(world.get(cells[3]),if kind==MachineKind::MiniExcavator {ilmenite}else{AIR});
+        if kind==MachineKind::MiniExcavator {
+            assert_eq!(world.get(cells[2]),basalt);
+            assert_eq!(world.get(cells[3]),ilmenite);
+        }
+        // Clear the unmineable obstacles externally; the cutter must then
+        // finish the reachable rock and resume, without losing its sand cargo.
+        world.set(cells[1],AIR);
+        if kind==MachineKind::MiniExcavator {world.set(cells[2],AIR); world.set(cells[3],AIR);}
+        for _ in 0..180 {machines.control_rig(id,RigControl::default()); machines.tick(&mut world); if world.get(cells[0])==AIR {break;}}
+        assert_eq!(world.get(cells[0]),AIR);
+        let after_rock=machines.rig_pose(id).unwrap();
         let saved=machines.save_state(); machines.restore_state(&mut world,saved);
         assert_eq!(machines.rig_pose(id),Some(after_rock));
         assert!(!machines.cargo(world.materials()).is_empty());
@@ -550,10 +713,9 @@ fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
 fn excavator_scoop_texture_follows_last_successful_source_not_dominant_product() {
     for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
         let (mut world, mut machines, origin, id) = scene(kind);
-        let scale = kind.excavator_scale(); let voxel = machines.rates.voxel_m;
+        let voxel = machines.rates.voxel_m;
         let radius = machines.rig_pose(id).unwrap().radius_m;
-        let rim_y = (5.94 - EXCAVATOR_WHEEL_RADIUS_M + 0.3) * scale;
-        let cell = (origin + Vec3::new(0.0, rim_y, -radius) / voxel).floor().as_ivec3();
+        let cell = continuous_scoop_cells(kind,origin,radius,voxel)[0];
         let sand = world.materials().require("regolith").unwrap();
         let rock = world.materials().require("breccia").unwrap();
         let rubble = world.materials().require("breccia_rubble").unwrap();

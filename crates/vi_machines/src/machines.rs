@@ -1246,7 +1246,7 @@ impl MachineSystem {
     /// fraction of the current tick elapsed, so a flying rocket glides between ticks.
     pub fn model_placements(&self, alpha: f32) -> impl Iterator<Item = MachineModelPlacement> + '_ {
         self.machines.iter().map(move |m| MachineModelPlacement {
-            rig: m.rig_pose(),
+            rig: if m.last_served == self.tick { m.interpolated_rig_pose(alpha) } else { m.rig_pose() },
             placement: m.placement,
             drill: match &m.state {
                 State::Drill { front, .. } => Some(DrillModelPose {
