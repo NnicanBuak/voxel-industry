@@ -4,22 +4,28 @@
     "id": "SKY-VISIBILITY-STREAM",
     "goal": "Remove transient black Sky Visibility patches on open terrain during camera movement without lighting edited roofs or caves.",
     "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "b0a2d80261b5d87cde90f1ff7f09edb479d3d552",
+    "snapshot": "b9ca425727f0c0ed15774fb7f8b70a169dadd0cab98ddd886620a064dbec37c1",
+    "blocker": "Native gameplay motion capture is still pending. The main and concurrent shader optimization worktree were left unchanged to prevent overlapping changes.",
     "criteria": [
       {
         "id": "PROVENANCE",
         "requirement": "A pristine generated region preserves sky visibility across procedural, exact resident, and coarse pointer transitions; edited roof and missing provenance remain conservative.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Source: voxel_buffers.rs update_chunk writes world.is_modified(index) to the LOD table header for both coarse/exact pointers; common.wgsl preserves this distinction and keeps detail requests conservative.",
+          "Native projection guard passed 27 scenarios including pristine coarse, LOD-0 fallback, procedural/coarse transitions, edited coarse roof and buried edited receiver."
+        ]
       },
       {
         "id": "GPU",
         "requirement": "Run regression on actual WGSL for light windows settled and pending, including coarse proxy fallback and roof guards.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Windows Intel Arc B580 Vulkan, cargo test --locked --offline -p vi_render --lib procedural_shell_projection_guard_shader -- --ignored --nocapture: 1 passed, 27 controlled scenarios, 0 failed.",
+          "cargo test --locked --offline -p vi_render --lib far_shading: 5 passed. Build-time Naga prepared 30 shader modules and 199 portable SPIR-V stages; python scripts/generate_code_map.py --check passed."
+        ]
       },
       {
         "id": "VISUAL",
