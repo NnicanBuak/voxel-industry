@@ -12,6 +12,146 @@ mod windows;
 #[cfg(windows)]
 pub(crate) fn cpu_name() -> String { windows::cpu_name() }
 
+// A single atomic stamp contains both phase and progress sequence. The
+// gameplay threads do not lock, allocate, format strings, or write a log on
+// hot paths. Sampling the sequence distinguishes repeated short phases from
+// one call that never returned, even when the phase name itself is identical.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum StallStage {
+    Idle = 0, WindowEvent, Background, Lobby, GpuPoll, GraphicsSettings,
+    SurfaceAcquire, GameUpdate, AudioVoice, GpuUploads, Models, RenderEncode,
+    Ui, GpuSubmit, GpuPresent, Autosave, Shutdown, WorkerTick, Prediction,
+    Canonical, Reconciliation, Hash, Checkpoint, Publish, ScenePrepare,
+}
+impl StallStage {
+    fn name(stamp: u64) -> &'static str {
+        match (stamp & 255) as u8 {
+            0 => "idle", 1 => "window_event", 2 => "background", 3 => "lobby",
+            4 => "gpu_poll", 5 => "graphics_settings", 6 => "surface_acquire",
+            7 => "game_update", 8 => "audio_voice", 9 => "gpu_uploads", 10 => "models",
+            11 => "render_encode", 12 => "ui", 13 => "gpu_submit", 14 => "gpu_present",
+            15 => "autosave", 16 => "shutdown", 17 => "worker_tick", 18 => "prediction",
+            19 => "canonical", 20 => "reconciliation", 21 => "hash", 22 => "checkpoint",
+            23 => "publish", 24 => "scene_prepare", _ => "unknown",
+        }
+    }
+}
+static MAIN_STAGE: AtomicU64 = AtomicU64::new(0);
+static SIM_STAGE: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn mark_stage(slot: &AtomicU64, stage: StallStage) {
+    if !WATCHDOG_ACTIVE.load(Ordering::Relaxed) { return; }
+    let mut previous = slot.load(Ordering::Relaxed);
+    loop {
+        let next = (previous & !255).wrapping_add(256) | stage as u64;
+        match slot.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(value) => previous = value,
+        }
+    }
+}
+pub(crate) fn main_stage(stage: StallStage) { mark_stage(&MAIN_STAGE, stage); }
+pub(crate) fn sim_stage(stage: StallStage) { mark_stage(&SIM_STAGE, stage); }
+pub(crate) struct StallScope(&'static AtomicU64);
+impl Drop for StallScope {
+    fn drop(&mut self) { mark_stage(self.0, StallStage::Idle); }
+}
+pub(crate) fn main_scope(stage: StallStage) -> StallScope {
+    main_stage(stage); StallScope(&MAIN_STAGE)
+}
+pub(crate) fn sim_scope(stage: StallStage) -> StallScope {
+    sim_stage(stage); StallScope(&SIM_STAGE)
+}
+
+const STALL_WARN_MS: u64 = 1500;
+const STALL_REPEAT_MS: u64 = 5000;
+#[derive(Default)]
+struct StallProbe { stamp: u64, since: u64, last_report: Option<u64> }
+#[derive(Debug, PartialEq, Eq)]
+enum StallNotice { Stalled(u64, u64), Recovered(u64, u64) }
+impl StallProbe {
+    fn observe(&mut self, stamp: u64, now: u64) -> Option<StallNotice> {
+        if stamp != self.stamp {
+            let notice = self.last_report.map(|_| StallNotice::Recovered(self.stamp, now.saturating_sub(self.since)));
+            self.stamp = stamp;
+            self.since = now;
+            self.last_report = None;
+            return notice;
+        }
+        if stamp & 255 == 0 { return None; } // Idle is intentional, including minimized windows.
+        let elapsed = now.saturating_sub(self.since);
+        if elapsed >= STALL_WARN_MS && self.last_report.is_none_or(|last| now.saturating_sub(last) >= STALL_REPEAT_MS) {
+            self.last_report = Some(now);
+            return Some(StallNotice::Stalled(stamp, elapsed));
+        }
+        None
+    }
+}
+pub(crate) struct FrameWatchdog { thread: std::thread::JoinHandle<()> }
+impl Drop for FrameWatchdog {
+    fn drop(&mut self) {
+        WATCHDOG_ACTIVE.store(false, Ordering::Release);
+        self.thread.thread().unpark();
+        // Never join the diagnostic writer from the gameplay thread. A broken
+        // logging sink must not block normal application shutdown.
+    }
+}
+pub(crate) fn start_frame_watchdog() -> Option<FrameWatchdog> {
+    MAIN_STAGE.store(0, Ordering::Relaxed);
+    SIM_STAGE.store(0, Ordering::Relaxed);
+    WATCHDOG_ACTIVE.store(true, Ordering::Release);
+    let thread = std::thread::Builder::new().name("frame-watchdog".into()).spawn(|| {
+        let origin = Instant::now();
+        let (mut main, mut sim) = (StallProbe::default(), StallProbe::default());
+        while WATCHDOG_ACTIVE.load(Ordering::Acquire) {
+            let now = origin.elapsed().as_millis() as u64;
+            let a = MAIN_STAGE.load(Ordering::Relaxed);
+            let b = SIM_STAGE.load(Ordering::Relaxed);
+            for (name, notice) in [("main", main.observe(a, now)), ("simulation", sim.observe(b, now))] {
+                match notice {
+                    Some(StallNotice::Stalled(stamp, ms)) => log::warn!("stall watchdog: thread={name} stage={} observed_ms={ms} main_stage={} simulation_stage={}", StallStage::name(stamp), StallStage::name(a), StallStage::name(b)),
+                    Some(StallNotice::Recovered(stamp, ms)) => log::info!("stall watchdog: thread={name} recovered_from={} observed_ms={ms}", StallStage::name(stamp)),
+                    None => {},
+                }
+            }
+            std::thread::park_timeout(Duration::from_millis(250));
+        }
+    });
+    match thread {
+        Ok(thread) => Some(FrameWatchdog { thread }),
+        Err(error) => { WATCHDOG_ACTIVE.store(false, Ordering::Release); log::warn!("stall watchdog unavailable: {error}"); None }
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    fn stamp(sequence: u64, stage: StallStage) -> u64 { sequence * 256 | stage as u64 }
+    #[test]
+    fn stall_detection_and_bounded_reporting() {
+        let mut p = StallProbe::default();
+        let busy = stamp(1, StallStage::SurfaceAcquire);
+        assert_eq!(p.observe(busy, 100), None);
+        assert_eq!(p.observe(busy, 1599), None);
+        assert_eq!(p.observe(busy, 1600), Some(StallNotice::Stalled(busy, 1500)));
+        assert_eq!(p.observe(busy, 6599), None);
+        assert_eq!(p.observe(busy, 6600), Some(StallNotice::Stalled(busy, 6500)));
+        assert_eq!(p.observe(stamp(2, StallStage::Idle), 6700), Some(StallNotice::Recovered(busy, 6600)));
+        assert_eq!(p.observe(stamp(2, StallStage::Idle), 80000), None);
+    }
+    #[test]
+    fn different_sequence_in_same_stage_is_progress_not_a_stall() {
+        let mut p = StallProbe::default();
+        for i in 1..100 { assert_eq!(p.observe(stamp(i, StallStage::GpuPoll), i * 1000), None); }
+        assert_eq!(StallStage::name(stamp(99, StallStage::GpuPoll)), "gpu_poll");
+    }
+}
+
 const DEFAULT_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static BUILD_ID: OnceLock<String> = OnceLock::new();

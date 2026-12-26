@@ -129,6 +129,20 @@ pub struct PerfSnapshot {
 }
 
 impl PerfSnapshot {
+    /// Reuse the already-collected F3 interval data for persistent support logs.
+    /// A GPU time of -1 means no timestamp sample was available, not zero work.
+    pub(crate) fn log_sample(&self, tick: u64, fps: f32, tps: f32) {
+        if !self.valid { return; }
+        let gpu = self.gpu.latest;
+        let cpu = self.cpu;
+        let sim = self.sim;
+        log::info!("performance sample: tick={tick} fps={fps:.2} tps={tps:.2} frame_p50_ms={:.2} frame_p95_ms={:.2} frame_p99_ms={:.2} frame_max_ms={:.2} cpu_p95_ms={:.2} game_ms={:.2} apply_ms={:.2} gpu_upload_ms={:.2} model_ms={:.2} encode_ms={:.2} ui_ms={:.2} gpu_frame_ms={:.2} gpu_world_ms={:.2} gpu_rt_trace_ms={:.2} gpu_gi_ms={:.2} gpu_samples={} sim_samples={} sim_tick_ms={:.2} granular_ms={:.2} machines_ms={:.2} debris_ms={:.2} world_updates_ms={:.2} tools_ms={:.2} snapshot_ms={:.2} sim_wait_ms={:.2} upload_bytes_mean={:.0}",
+            self.frame_ms.p50, self.frame_ms.p95, self.frame_ms.p99, self.frame_ms.max, self.critical_path_ms.p95,
+            cpu.game_update_ms, cpu.world_apply_ms, cpu.gpu_upload_prep_ms, cpu.model_prepare_ms, cpu.render_encode_ms, cpu.ui_ms,
+            gpu.map_or(-1.0, |p| p.budget_ms()), gpu.map_or(-1.0, |p| p.world), gpu.map_or(-1.0, |p| p.rt_trace), gpu.map_or(-1.0, |p| p.gi), self.gpu.measured,
+            self.sim_ticks, sim.tick_ms, sim.granular_ms, sim.machines_ms, sim.debris_ms, sim.world_updates_ms, sim.tools_ms, sim.snapshot_ms, sim.wait_ms, self.upload_bytes);
+    }
+
     /// Fixed numbers for layout captures; not a measurement.
     #[cfg(any(debug_assertions, test))]
     pub fn demo() -> Self {

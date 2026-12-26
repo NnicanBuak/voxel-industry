@@ -257,6 +257,7 @@ fn run_with(
         profiling: ProfilingMode::Off,
         perf: PerfCollector::default(),
         publish_perf: false,
+        last_perf_log: Instant::now(),
         calibration: None,
         adaptive: Default::default(),
         save_graphics_soon: false,
@@ -300,7 +301,9 @@ fn run_with(
         menu_paused: false,
         quit_requested: false,
     };
+    let _frame_watchdog = crate::diagnostics::start_frame_watchdog();
     event_loop.run_app(&mut app)?;
+    let _shutdown_stage = crate::diagnostics::main_scope(crate::diagnostics::StallStage::Shutdown);
     // Closing saves already; a restart for the graphics API or a fatal error still has to.
     // Cancellation from the startup window is before gameplay and must not autosave.
     if !(app.quit_requested && app.gfx.is_none()) { app.save_on_exit(); }
@@ -576,6 +579,7 @@ struct App {
     perf: PerfCollector,
     /// The FPS window closed this frame: publish a fresh snapshot to the F3 screen.
     publish_perf: bool,
+    last_perf_log: Instant,
     /// Running GPU measurement for the automatic quality preset, if one is needed.
     calibration: Option<crate::quality::Calibration>,
     adaptive: crate::quality::AdaptiveScale,
@@ -3388,6 +3392,7 @@ impl App {
             return;
         }
         let Some(autosave) = &mut self.autosave else { return };
+        crate::diagnostics::main_stage(crate::diagnostics::StallStage::Autosave);
         if self.game.take_multiplayer_roster_changed() { autosave.checkpoint_soon(); }
         if let Some(error) = autosave.update(&mut self.game) {
             self.hud.notify(format!("Autosave failed: {error}"), self.game.time);
@@ -3466,6 +3471,7 @@ impl App {
         let menu_open = self.game.menu_open() || self.console_open();
         let input = self.sample_frame_input(now, menu_open);
         let dt = self.multiplayer_update_dt(now);
+        crate::diagnostics::main_stage(crate::diagnostics::StallStage::GameUpdate);
         self.game.update(dt, &input)
     }
 
@@ -3479,6 +3485,7 @@ impl App {
             self.error = Some(anyhow::anyhow!("GPU device lost; recovery unavailable or already attempted"));
             return false;
         }
+        crate::diagnostics::main_stage(crate::diagnostics::StallStage::GraphicsSettings);
         self.gpu_recovery_attempted = true;
         log::warn!("runtime GPU recovery: creating fresh software-tracing device; retaining world and multiplayer session");
         self.set_grab(false);
@@ -3507,6 +3514,8 @@ impl App {
     }
 
     fn frame(&mut self) {
+        use crate::diagnostics::{main_stage, StallStage};
+        let _frame_stage = crate::diagnostics::main_scope(StallStage::Lobby);
         #[cfg(vi_eos)]
         self.poll_lobby();
         self.sync_quality();
@@ -3514,16 +3523,19 @@ impl App {
         let recordings_open = self.recordings_open();
         let Some(gfx) = &mut self.gfx else { return };
         if !gfx.can_present(Instant::now()) { return; }
+        crate::diagnostics::main_stage(crate::diagnostics::StallStage::GpuPoll);
         match gfx.frame_ready() {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => { self.error = Some(error); return; }
         }
+        main_stage(StallStage::GraphicsSettings);
         match gfx.apply_graphics(&self.game.graphics) {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => { self.error = Some(error); return; }
         }
+        main_stage(StallStage::SurfaceAcquire);
         // Acquire before sampling input: the swapchain may wait for presentation/vsync.
         let frame = match gfx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -3588,6 +3600,7 @@ impl App {
         // A recording needs the F3 measurements even while the screen is off.
         let timing = self.profiling.gpu_timers() || self.recording_active() || self.replaying();
         let mut frame_cpu = FrameCpu::default();
+        main_stage(StallStage::GameUpdate);
         let started = timing.then(Instant::now);
         #[cfg(any(debug_assertions, test))]
         if let Some(replay) = &mut self.replay {
@@ -3619,6 +3632,7 @@ impl App {
             }
         }
 
+        main_stage(StallStage::AudioVoice);
         let replaying = self.replaying();
         if let Some(audio) = &mut self.audio {
             let active = self.focused && !self.game.paused && !self.stand_in && self.handover.is_none() && !replaying;
@@ -3652,6 +3666,7 @@ impl App {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        main_stage(StallStage::ScenePrepare);
         let camera = self.game.render_camera();
         let mut scene = self.game.scene_params_for_camera(self.debug_view == DebugView::ActiveChunks, &camera);
         let sky_level = gfx.renderer.as_ref().and_then(|renderer| renderer.sky_level_at(camera.position));
@@ -3670,6 +3685,7 @@ impl App {
             renderer.track_frame_time = adaptive || large_rt_entry;
             renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);
+            main_stage(StallStage::GpuUploads);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
             self.game.graphics.apply_to_renderer(renderer);
             self.game.world.set_cache_budget_bytes(self.game.graphics.world_ram_bytes());
@@ -3702,6 +3718,7 @@ impl App {
                     self.game.active_sim_chunks().iter().copied(),
                 );
             }
+            main_stage(StallStage::Models);
             renderer.set_objects(
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
@@ -3746,6 +3763,7 @@ impl App {
             #[cfg(any(debug_assertions, test))]
             self.game.configure_scenario_renderer(renderer);
             let lap = timing.then(Instant::now);
+            main_stage(StallStage::RenderEncode);
             renderer.render(
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
@@ -3791,6 +3809,7 @@ impl App {
                 center: self.game.world.center(),
                 radius: self.game.world.radius(),
             });
+            main_stage(StallStage::RenderEncode);
             gfx.preview.render(
                 &gfx.gpu.queue,
                 &mut encoder,
@@ -3803,6 +3822,7 @@ impl App {
             );
         }
 
+        main_stage(StallStage::Ui);
         // UI pass.
         if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
             self.hud.hardware = sample;
@@ -3980,6 +4000,14 @@ impl App {
                 let gpu = gfx.renderer.as_ref().map(VoxelRenderer::gpu_timings).unwrap_or_default();
                 self.perf.publish(gpu, render_stats);
                 self.hud.perf = self.perf.snapshot.clone();
+                // Reuse already-enabled F3 samples; never enable GPU timers or
+                // add queries merely for logging. A bounded two-second report
+                // correlates FPS, machine cost and GPU uploads with EOS logs.
+                if !self.stand_in && self.profiling.gpu_timers() && !replaying
+                    && now.saturating_duration_since(self.last_perf_log) >= std::time::Duration::from_secs(2) {
+                    self.last_perf_log = now;
+                    self.hud.perf.log_sample(self.game.completed_ticks(), self.hud.fps, self.hud.tps);
+                }
             }
         } else {
             self.publish_perf = false;
@@ -4053,13 +4081,16 @@ impl App {
             self.frametimes_ms.pop_front();
         }
         self.frametimes_ms.push_back(sample);
+        main_stage(StallStage::GpuSubmit);
         gfx.frame_done.store(false, Ordering::Release);
         gfx.gpu
             .queue
             .submit(extra.into_iter().chain([encoder.finish()]));
         let frame_done = Arc::clone(&gfx.frame_done);
         gfx.gpu.queue.on_submitted_work_done(move || frame_done.store(true, Ordering::Release));
+        main_stage(StallStage::GpuPresent);
         gfx.gpu.queue.present(frame);
+        main_stage(StallStage::WindowEvent);
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             log::info!("first frame presented {:.0} ms after the window loop started", self.started.elapsed().as_secs_f32() * 1000.0);
@@ -4214,6 +4245,7 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _event_stage = crate::diagnostics::main_scope(crate::diagnostics::StallStage::WindowEvent);
         if self.gfx.as_ref().is_some_and(|gfx| gfx.window.id() != id) { return; }
         if let WindowEvent::KeyboardInput { event: key, is_synthetic, .. } = &event {
             // Menus can consume the release after a gameplay push-to-talk press.
@@ -4410,6 +4442,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let _background_stage = crate::diagnostics::main_scope(crate::diagnostics::StallStage::Background);
         self.recover_multiplayer_gpu(event_loop);
         if self.error.is_some() || self.restart || self.quit_requested {
             event_loop.exit();
@@ -4433,6 +4466,7 @@ impl ApplicationHandler for App {
                 if !self.stand_in && self.handover.is_none() && !self.replaying() {
                     let dt = if self.game.is_multiplayer() { self.multiplayer_update_dt(now) }
                         else { BACKGROUND_SIMULATION_INTERVAL.as_secs_f32() };
+                    crate::diagnostics::main_stage(crate::diagnostics::StallStage::GameUpdate);
                     if let Err(error) = self.game.update(
                         dt,
                         &FrameInput::default(),
@@ -4461,6 +4495,7 @@ impl ApplicationHandler for App {
             return;
         }
         let Some(gfx) = &self.gfx else { return };
+        crate::diagnostics::main_stage(crate::diagnostics::StallStage::GpuPoll);
         match gfx.frame_ready() {
             Ok(true) => {}
             Ok(false) => {

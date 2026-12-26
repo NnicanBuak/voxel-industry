@@ -1035,7 +1035,9 @@ impl SimWorker {
                 let mut prediction = NetworkPrediction::default();
                 let mut network_timings = NetworkWorkTimings::default();
                 let mut network_report_since = None::<Instant>;
+                use crate::diagnostics::{sim_scope, sim_stage, StallStage};
                 while let Ok(job) = receiver.recv() {
+                    let _job_stage = sim_scope(StallStage::WorkerTick);
                     let waited = idle_since.elapsed();
                     match job {
                         Job::Tick(request,use_gpu_grains) => {
@@ -1057,23 +1059,25 @@ impl SimWorker {
                             }
                             let accelerator=if use_gpu_grains {gpu_grains.as_mut().map(|a|a as &mut dyn vi_world::debris::GrainFlightAccelerator)} else {None};
                             let result=state.tick_with_grain_backend(&request,waited.as_secs_f32()*1000.0,accelerator);
-                            if sender.send(result).is_err() {
+                            sim_stage(StallStage::Publish); if sender.send(result).is_err() {
                                 break;
                             }
                         }
                         Job::Predict { sequence, actor, active_mask, request, known } => {
+                            sim_stage(StallStage::Prediction);
                             let started = Instant::now();
                             network_report_since.get_or_insert(started);
                             match prediction.predict_known(&state,&actor_tools,&actor_positions,sequence,actor,active_mask,*request,known) {
                                 Ok(result) => {
                                     network_timings.record(0, started);
                                     network_timings.local_advances+=1;
-                                    if sender.send(result).is_err() { break; }
+                                    sim_stage(StallStage::Publish); if sender.send(result).is_err() { break; }
                                 }
                                 Err(error) => { log::error!("Prediction failed: {error:#}"); break; }
                             }
                         }
                         Job::NetworkBatch { requests, prediction: ack, reply, profile } => {
+                            sim_stage(StallStage::Canonical);
                             let started = Instant::now();
                             network_report_since.get_or_insert(started);
                             let promoted=ack.and_then(|(sequence,_)|prediction.promote_single(&mut state,&mut actor_tools,&mut actor_positions,sequence,&requests));
@@ -1093,6 +1097,7 @@ impl SimWorker {
                                 result
                             } else if let Some((sequence,actor))=ack {
                                 let started = Instant::now();
+                                sim_stage(StallStage::Reconciliation);
                                 match prediction.reconcile(&state, &actor_tools, &actor_positions, sequence, actor, &requests, result) {
                                     Ok(outcome) => {
                                         network_timings.replayed += outcome.replayed;
@@ -1111,7 +1116,8 @@ impl SimWorker {
                                     Err(error) => { log::error!("Reconciliation failed: {error:#}"); break; }
                                 }
                             } else { result };
-                            if sender.send(result).is_err() { break; }
+                            sim_stage(StallStage::Publish); if sender.send(result).is_err() { break; }
+                            sim_stage(StallStage::Hash);
                             let hash_due=matches!(&reply,RoundReceipt::Full(_))||state.tick.0.is_multiple_of(NETWORK_HASH_INTERVAL);
                             let checkpoint=if hash_due {
                                 let hashing=Instant::now();let (hashes,recomputed)=network_hashes_cached(&state,&actor_tools,&actor_positions);
@@ -1128,6 +1134,7 @@ impl SimWorker {
                             }
                         }
                         Job::Save { eye, look, host_checkpoint, reply } => {
+                            sim_stage(StallStage::Checkpoint);
                             let AuthoritativeSim { world, machines, tools, meteors, .. } = &mut state;
                             if host_checkpoint {
                                 // The base inventory is stale once actor 0 has stepped.
@@ -1141,6 +1148,7 @@ impl SimWorker {
                             }
                         }
                         Job::Hash { reply } => {
+                            sim_stage(StallStage::Hash);
                             let started = Instant::now();
                             let hashes = network_hashes(&state, &actor_tools, &actor_positions);
                             log::info!("state hash worker: tick={} elapsed_ms={:.2} edited_regions={}",
