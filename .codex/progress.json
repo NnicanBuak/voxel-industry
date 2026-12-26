@@ -3,11 +3,11 @@
   "active": {
     "id": "JETPACK-FALL-ACTIVATION",
     "goal": "Space and Shift activate jetpack flight on falling without prior jump when player feet are more than 2 metres above ground/support, including nonstandard gravity orientations.",
-    "scope_change": "User requested separate jetpack activation bug fix. Preserve normal jump/sprint near ground, existing fuel/cooldowns and controls. Independent of repo tasks in progress.",
+    "scope_change": "User requested separate jetpack activation bug fix. Preserve normal jump/sprint near ground, existing fuel/cooldowns and controls. Independent of repo tasks in progress. User explicitly authorized merging and pushing all remaining fixes on 2026-12-26 17:23 Moscow after being informed of the separate jetpack branch; cave generation compatibility was separately approved. Keep live criterion pending.",
     "status": "implemented",
-    "revision": "4489b77c00654ab4585db62c1bcdc6e1f9aa0703",
-    "snapshot": "1bb56b2683e16084ca450ada97e877658f1bee8f344ab792d0b6505a7eee0ea0",
-    "blocker": "Live gameplay observation remains pending. Native Windows physics tests and game compile passed after rebasing onto the depot integration.",
+    "revision": "fbeba31874642ab89e522e6d93e4051bcb05969b",
+    "snapshot": "46cf059b670546e7e2ad27404fddf8d56efa5d0e1a376a6d46940d64098de17a",
+    "blocker": "Live gameplay observation remains pending. Rebased onto current 0.6.9 main and user authorized integration. Native Windows 51 physics tests and game check passed.",
     "criteria": [
       {
         "id": "DROP",
@@ -38,7 +38,8 @@
         "requirement": "Regression tests for drop, 2 m boundary, both keys and relevant gravity/support cases pass; native gameplay compile and deterministic versioning.",
         "status": "passed",
         "evidence": [
-          "47/47 vi_physics tests passed (5 new, 42 prior) on combined branch; Windows game cargo check succeeded, code map and diff-check passed, replay/network versions 26/30. No live multiplayer or playable GPU run."
+          "47/47 vi_physics tests passed (5 new, 42 prior) on combined branch; Windows game cargo check succeeded, code map and diff-check passed, replay/network versions 26/30. No live multiplayer or playable GPU run.",
+          "After rebase on 27a2ab8: 51/51 vi_physics tests passed including all fragment and 5 flight regressions; native Windows EOS cargo check vi_game 0.6.9 succeeded; source map and diff-check passed, replay/network versions 29/33."
         ]
       },
       {
