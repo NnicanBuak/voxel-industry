@@ -105,10 +105,7 @@ impl Incoming {
 
     /// Ordered packets must complete a contiguous image with the announced hash.
     pub fn append(&mut self, offset: usize, data: &[u8]) -> Result<bool, &'static str> {
-        if offset != self.bytes.len() || data.len() > self.manifest.size - offset {
-            return Err("Invalid save image offset or size");
-        }
-        self.bytes.extend_from_slice(data);
+        append_ordered(&mut self.bytes, self.manifest.size, offset, data)?;
         if self.bytes.len() < self.manifest.size {
             return Ok(false);
         }
@@ -122,6 +119,22 @@ impl Incoming {
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
+}
+
+/// Reliable delivery may be retried after a local send failure. Accept exact
+/// duplicate/overlapping bytes without appending them twice. EOS guarantees
+/// ordered delivery within the reliable channel; a genuine hole is invalid.
+fn append_ordered(bytes: &mut Vec<u8>, size: usize, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+    let end = offset.checked_add(data.len()).ok_or("Invalid packet offset")?;
+    if data.is_empty() || offset > bytes.len() || end > size {
+        return Err("Invalid packet offset or size");
+    }
+    let overlap = (bytes.len() - offset).min(data.len());
+    if bytes[offset..offset+overlap] != data[..overlap] {
+        return Err("Conflicting duplicate packet bytes");
+    }
+    bytes.extend_from_slice(&data[overlap..]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -357,6 +370,191 @@ mod tests {
         assert!(host.check_reported_hash(1, TickId(3), TickId::ZERO, initial_hash ^ 1).is_err());
     }
 
+    #[test]
+    fn reliable_retry_keeps_order_and_isolates_failed_recipients() {
+        let mut retry = ReliableRetry::default();
+        let fail_a = std::cell::Cell::new(true);
+        let start = Instant::now();
+        let a_attempts = std::cell::Cell::new(0);
+        let received = std::cell::RefCell::new(Vec::new());
+        let mut send = |peer: &str, data: &[u8]| {
+            if peer == "a" { a_attempts.set(a_attempts.get()+1); if fail_a.get() { return false; } }
+            received.borrow_mut().push((peer.to_owned(), data.to_vec()));
+            true
+        };
+        retry.enqueue("a", b"1", start, &mut send).unwrap();
+        retry.enqueue("b", b"1", start, &mut send).unwrap();
+        retry.enqueue("a", b"2", start, &mut send).unwrap();
+        retry.enqueue("b", b"2", start, &mut send).unwrap();
+        retry.flush(|_| true, 96, start + Duration::from_millis(25), &mut send);
+        assert_eq!(a_attempts.get(), 1, "do not hammer a failing recipient on every EOS poll");
+        assert_eq!(*received.borrow(), [("b".into(), b"1".to_vec()), ("b".into(), b"2".to_vec())]);
+        assert_eq!(retry.peers["a"].bytes, 2);
+        fail_a.set(false);
+        retry.flush(|_| true, 96, start + RELIABLE_RETRY_INTERVAL, &mut send);
+        retry.flush(|_| true, 96, start + RELIABLE_RETRY_INTERVAL, &mut send);
+        assert!(retry.peers.is_empty());
+        assert_eq!(&received.borrow()[2..], &[("a".into(), b"1".to_vec()), ("a".into(), b"2".to_vec())]);
+        fail_a.set(true);
+        retry.enqueue("a", b"3", start + RELIABLE_RETRY_INTERVAL, &mut send).unwrap();
+        retry.flush(|_| false, 96, start + RELIABLE_RETRY_INTERVAL, &mut send); // departed member releases memory
+        assert!(retry.peers.is_empty());
+    }
+
+    #[test]
+    fn ordered_save_and_round_fragments_tolerate_exact_retries_not_conflicts() {
+        let bytes = b"abcdefghij";
+        let manifest = Manifest::from_bytes(123, bytes, [0; 32]).unwrap();
+        let mut image = Incoming::new(manifest);
+        assert_eq!(image.append(0, b"abcd"), Ok(false));
+        assert_eq!(image.append(0, b"abcd"), Ok(false));
+        assert!(image.append(2, b"X").is_err());
+        assert!(image.append(7, b"h").is_err());
+        assert_eq!(image.append(2, b"cdef"), Ok(false));
+        assert_eq!(image.append(6, b"ghij"), Ok(true));
+        assert_eq!(image.into_bytes(), bytes);
+        let mut partial = Vec::new();
+        append_ordered(&mut partial, 8, 0, b"1234").unwrap();
+        append_ordered(&mut partial, 8, 0, b"1234").unwrap();
+        assert!(append_ordered(&mut partial, 8, 1, b"X").is_err());
+        assert_eq!(partial, b"1234");
+    }
+
+    fn fault_snapshot(ids: &[&str], local: &str, owner: &str) -> crate::eos::LobbySnapshot {
+        crate::eos::LobbySnapshot { local_id: local.into(), owner_id: owner.into(),
+            members: ids.iter().map(|id| (*id).into()).collect(),
+            member_names: ids.iter().map(|id| (*id).into()).collect(), member_shaders: [2; 4],
+            save_name: None, save_revision: None, ready_ids: Vec::new(), running: true }
+    }
+
+    #[test]
+    fn start_rejects_duplicate_oversized_or_missing_owner_roster() {
+        let manifest = Manifest::from_bytes(92, b"world", [0;32]).unwrap();
+        for (ids, local, owner) in [
+            (vec!["host", "host"], "host", "host"),
+            (vec!["host", "a", "b", "c", "d"], "host", "host"),
+            (vec!["a", "b"], "a", "host"), (vec!["host", "a"], "b", "host"),
+        ] { assert!(GameSession::new(manifest, &fault_snapshot(&ids, local, owner)).is_err()); }
+    }
+
+    // Exercise the production session/worker through in-memory transports, not
+    // a mocked simulation. EOS-specific network/driver failures require real
+    // clients; this matrix controls delivery and the exact clock of timeouts.
+    #[test]
+    fn fault_matrix_one_to_four_players_duplicate_commands_and_timeout_survivors_converge() {
+        use crate::sim_worker::tests::{finish, request};
+        use crate::tools::{InventoryAction, Toolbelt};
+        use crate::meteors::MeteorSystem;
+        use vi_world::test_util::small_world;
+
+        for count in [1usize, 2, 3, 4] {
+            let ids = & ["host", "a", "b", "c"][..count];
+            let manifest = Manifest::from_bytes(200 + count as u64, b"world", [0;32]).unwrap();
+            let world = small_world(96);
+            let focus = world.center() + Vec3::Y * (world.radius() + 16.0);
+            let material = world.materials().require("regolith").unwrap();
+            let mut sessions = Vec::new();
+            let mut bridges = Vec::new();
+            let mut workers = Vec::new();
+            for id in ids {
+                let (session, bridge) = GameSession::new(manifest, &fault_snapshot(ids, id, "host")).unwrap();
+                let world = world.simulation_snapshot();
+                let sim = vi_sim::GranularSim::new(&world);
+                let machines = vi_machines::MachineSystem::new(world.materials()).unwrap();
+                let mut tools = Toolbelt::new();
+                tools.backpack.insert(material, 8);
+                workers.push(SimWorker::new(world, sim, machines, tools, MeteorSystem::quiet(), 0).unwrap());
+                sessions.push(session); bridges.push(bridge);
+            }
+            let start = Instant::now();
+            for (session, worker) in sessions.iter_mut().zip(&mut workers) {
+                while !session.can_submit() {
+                    session.service(worker).unwrap();
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            let pose = PeerPose { feet: focus, heading: Vec3::Z, pitch: 0.0, grounded: false };
+            let mut neutral = request(focus, false);
+            neutral.player_capsule.center = focus;
+            let mut survivors = count;
+            for tick in 1..=16u64 {
+                let silent = count == 4 && tick == 5;
+                if silent { survivors = 3; }
+                for actor in 0..survivors {
+                    let mut proposal = neutral.clone();
+                    if tick == 1 { proposal.inventory_actions.push(InventoryAction::Analyze { material }); }
+                    let worker = &mut workers[actor];
+                    sessions[actor].submit(worker, &proposal, pose.clone(), Vec::new()).unwrap();
+                    if worker.busy() { assert!(!finish(worker).confirmed); }
+                }
+                // Reverse peer arrival order, keep EOS per-peer order and inject
+                // repeats before host processing. No different command order.
+                for actor in (1..survivors).rev() {
+                    while let Ok((peers, packet)) = bridges[actor].outgoing.try_recv() {
+                        assert_eq!(peers, ["host".to_owned()]);
+                        bridges[0].incoming.send((ids[actor].into(), packet.clone())).unwrap();
+                        bridges[0].incoming.send((ids[actor].into(), packet)).unwrap();
+                    }
+                }
+                if silent {
+                    sessions[0].service(&mut workers[0]).unwrap();
+                    assert_eq!(sessions[0].player_count(), 4, "a brief delay must not retire a peer");
+                    assert!(!workers[0].busy());
+                    sessions[0].wait_since = Instant::now() - HOST_ROUND_TIMEOUT - Duration::from_millis(1);
+                }
+                let start = Instant::now();
+                while sessions[0].confirmed_tick.0 < tick {
+                    sessions[0].service(&mut workers[0]).unwrap();
+                    if workers[0].busy() { assert!(finish(&mut workers[0]).confirmed); }
+                    assert!(start.elapsed() < Duration::from_secs(5), "host tick {tick}, {count} players");
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                while let Ok((peers, packet)) = bridges[0].outgoing.try_recv() {
+                    for actor in 1..survivors {
+                        if peers.iter().any(|id| id == ids[actor]) {
+                            bridges[actor].incoming.send(("host".into(), packet.clone())).unwrap();
+                            bridges[actor].incoming.send(("host".into(), packet.clone())).unwrap();
+                        }
+                    }
+                }
+                for actor in 1..survivors {
+                    let start = Instant::now();
+                    while sessions[actor].confirmed_tick.0 < tick {
+                        sessions[actor].service(&mut workers[actor]).unwrap();
+                        if workers[actor].busy() { assert!(finish(&mut workers[actor]).confirmed); }
+                        assert!(start.elapsed() < Duration::from_secs(5), "guest {actor}, tick {tick}");
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                }
+                assert_eq!(sessions[0].player_count(), survivors);
+                if silent {
+                    bridges[0].update_presence(&ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+                    sessions[0].receive("c".into(), vec![1, 2, 3]).unwrap();
+                    assert!(!sessions[0].actor_active(3), "an old identity cannot silently enter the old game");
+                }
+                let hash = workers[0].request_state_hashes().unwrap().recv().unwrap();
+                for worker in &mut workers[1..survivors] {
+                    assert_eq!(worker.request_state_hashes().unwrap().recv().unwrap(), hash, "tick {tick}, {count} players");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_round_has_longer_startup_grace_then_retires_only_missing_actor() {
+        let manifest = Manifest::from_bytes(71,b"world",[0;32]).unwrap();
+        let ids = ["host", "a", "b", "c"];
+        let (mut host, _bridge) = GameSession::new(manifest, &fault_snapshot(&ids,"host","host")).unwrap();
+        for actor in [0,1,2] { host.barrier.submit(TickId(1),actor,Input {previous_hash:0,commands:vec![vec![actor as u8]]}).unwrap(); }
+        host.wait_since = Instant::now() - HOST_ROUND_TIMEOUT - Duration::from_millis(1);
+        assert!(host.host_batch(10).unwrap().is_none());
+        assert_eq!(host.player_count(),4);
+        host.wait_since = Instant::now() - HOST_FIRST_ROUND_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(host.host_batch(10).unwrap().unwrap().len(),3);
+        assert_eq!(host.player_count(),3);
+    }
+
     fn input_fixture() -> GameInput {
         let focus = Vec3::new(1_234.125, -985.25, 99.0625);
         let mut request = crate::replay_tests::command(3, focus, None);
@@ -496,6 +694,11 @@ mod tests {
         assert!(packets.len() >= 2 && packets.iter().all(|p| p.len() <= MAX_PACKET));
         let (mut malformed, _) = GameSession::new(manifest, &snapshot("host")).unwrap();
         assert!(malformed.receive_input(1, &packets[1]).is_err()); // missing first fragment
+        for packet in &packets {
+            host.receive_input(1, packet).unwrap();
+            host.receive_input(1, packet).unwrap();
+        }
+        // Retry the entire assembled proposal again, including its nonzero offsets.
         for packet in &packets { host.receive_input(1, packet).unwrap(); }
         assert!(host.partial.is_empty());
         host.barrier.submit(TickId(1), 0, Input { previous_hash: 0, commands: vec![bytes.clone()] }).unwrap();
@@ -504,6 +707,7 @@ mod tests {
         while let Ok((recipients, packet)) = bridge.outgoing.try_recv() {
             assert_eq!(recipients, vec!["guest".to_owned()]);
             assert!(packet.len() <= MAX_PACKET);
+            guest.receive_grant(&packet).unwrap();
             guest.receive_grant(&packet).unwrap();
             fragments += 1;
         }
@@ -930,6 +1134,47 @@ impl GameInput {
 type PoseOutbox = Arc<Mutex<Option<Vec<u8>>>>;
 type PoseInbox = Arc<Mutex<BTreeMap<String, (u64, VisualPose)>>>;
 type GameplayWire = (Vec<String>, Vec<u8>);
+
+// Four peers, eight outstanding ticks, and bounded grants: cap pending bytes
+// independently per peer including packet framing. Normal delivery allocates
+// no retry copies. Only a rejected SDK send is queued.
+const MAX_RETRY_BYTES: usize = 4 * 1024 * 1024;
+const RELIABLE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+#[derive(Default)]
+struct RetryPeer { packets: VecDeque<Vec<u8>>, bytes: usize, blocked_until: Option<Instant> }
+#[derive(Default)]
+struct ReliableRetry { peers: BTreeMap<String, RetryPeer> }
+impl ReliableRetry {
+    fn enqueue(&mut self, peer: &str, packet: &[u8], now: Instant,
+        send: &mut impl FnMut(&str, &[u8]) -> bool) -> Result<()> {
+        if !self.peers.contains_key(peer) && send(peer, packet) { return Ok(()); }
+        let pending = self.peers.entry(peer.to_owned()).or_default();
+        if pending.packets.is_empty() { pending.blocked_until = Some(now + RELIABLE_RETRY_INTERVAL); }
+        ensure!(pending.bytes.saturating_add(packet.len()) <= MAX_RETRY_BYTES, "Reliable retry queue exceeded bound");
+        pending.bytes += packet.len();
+        pending.packets.push_back(packet.to_vec());
+        Ok(())
+    }
+
+    fn flush(&mut self, reachable: impl Fn(&str) -> bool, mut budget: usize, now: Instant,
+        send: &mut impl FnMut(&str, &[u8]) -> bool) {
+        self.peers.retain(|peer, pending| {
+            if !reachable(peer) { return false; }
+            if pending.blocked_until.is_some_and(|until| now < until) { return true; }
+            pending.blocked_until = None;
+            for _ in 0..32 {
+                if budget == 0 { break; }
+                let Some(packet) = pending.packets.front() else { break; };
+                budget -= 1;
+                if !send(peer, packet) { pending.blocked_until = Some(now + RELIABLE_RETRY_INTERVAL); break; }
+                pending.bytes -= packet.len();
+                pending.packets.pop_front();
+            }
+            !pending.packets.is_empty()
+        });
+    }
+}
+
 type Membership = Arc<Mutex<u8>>;
 
 const VOICE_QUEUE: usize = 24;
@@ -951,7 +1196,7 @@ impl GameplayTraffic {
     fn new() -> Self {
         Self { since: Instant::now(), sent_bytes: 0, sent_packets: 0, received_bytes: 0, received_packets: 0, failed_sends: 0, send_limit_hits: 0, receive_limit_hits: 0 }
     }
-    fn report_if_due(&mut self, profile: &NetworkProfile) -> bool {
+    fn report_if_due(&mut self, profile: &NetworkProfile, retry_packets: usize, retry_bytes: usize) -> bool {
         let seconds = self.since.elapsed().as_secs_f64();
         if seconds < 2.0 { return false; }
         if self.sent_packets + self.received_packets > 0 {
@@ -961,7 +1206,7 @@ impl GameplayTraffic {
         }
         let (incoming, incoming_peak) = profile.incoming.sample();
         let (outgoing, outgoing_peak) = profile.outgoing.sample();
-        profile.record(format_args!("traffic seconds={seconds:.3} sent_bytes={} sent_packets={} received_bytes={} received_packets={} failed_sends={} send_limit_hits={} receive_limit_hits={} incoming_queue={incoming} incoming_peak={incoming_peak} outgoing_queue={outgoing} outgoing_peak={outgoing_peak}", self.sent_bytes,self.sent_packets,self.received_bytes,self.received_packets,self.failed_sends,self.send_limit_hits,self.receive_limit_hits));
+        profile.record(format_args!("traffic seconds={seconds:.3} sent_bytes={} sent_packets={} received_bytes={} received_packets={} failed_sends={} send_limit_hits={} receive_limit_hits={} incoming_queue={incoming} incoming_peak={incoming_peak} outgoing_queue={outgoing} outgoing_peak={outgoing_peak} retry_packets={retry_packets} retry_bytes={retry_bytes}", self.sent_bytes,self.sent_packets,self.received_bytes,self.received_packets,self.failed_sends,self.send_limit_hits,self.receive_limit_hits));
         *self = Self::new();
         true
     }
@@ -987,10 +1232,13 @@ pub(crate) struct SessionBridge {
     voice_incoming: SyncSender<VoiceInbox>,
     voice_rates: Mutex<[(Instant, f32); 4]>,
     gameplay_traffic: Mutex<GameplayTraffic>,
+    reliable_retry: Mutex<ReliableRetry>,
     profile: Arc<NetworkProfile>,
     probes: Mutex<([PeerProbe;4], Instant, u64)>,
 }
 impl SessionBridge {
+    pub(crate) fn is_host(&self) -> bool { self.roster.first() == Some(&self.local_id) }
+
     // The EOS roster describes transport reachability, not simulation
     // membership. A returning player does not re-enter an old lockstep.
     pub fn update_presence(&self, members: &[String]) {
@@ -1008,24 +1256,37 @@ impl SessionBridge {
 
     pub fn pump(&self, client: &mut crate::eos::LobbyClient) -> Result<()> {
         let mut traffic = self.gameplay_traffic.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retry = self.reliable_retry.lock().unwrap_or_else(|e| e.into_inner());
+        let host = self.roster.first() == Some(&self.local_id);
+        let active = *self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let present = *self.present.lock().unwrap_or_else(|e| e.into_inner());
+        let reachable = |peer: &str| self.roster.iter().position(|id| id == peer)
+            .is_some_and(|i| (active & present) & (1 << i) != 0);
+        // Retry only before new packets, in exactly the original order per recipient.
+        // A failed send to one member must never block the other members.
+        let mut send = |peer: &str, packet: &[u8]| match client.send(peer, packet) {
+            Ok(()) => { traffic.sent_bytes += packet.len(); traffic.sent_packets += 1; true }
+            Err(error) => { traffic.failed_sends += 1; log::debug!("Gameplay send deferred to {peer}: {error:#}"); false }
+        };
+        let retry_now = Instant::now();
+        retry.flush(reachable, 96, retry_now, &mut send);
+        let mut queue_limit = false;
         for i in 0..96 {
             match self.outgoing.try_recv() {
                 Ok((peers, packet)) => {
                     self.profile.outgoing.pop();
-                    if i == 95 { traffic.send_limit_hits += 1; }
-                    let host = self.roster.first() == Some(&self.local_id);
+                    if i == 95 { queue_limit = true; }
                     for peer in peers {
                         if peer == self.local_id { continue; }
-                        if let Err(error) = client.send(&peer, &packet) {
-                            traffic.failed_sends += 1;
-                            if !host { self.profile.record(format_args!("gameplay_send_failed")); }
+                        if let Err(error) = retry.enqueue(&peer, &packet, retry_now, &mut send) {
                             if !host { return Err(error); }
-                            // The host retires failed/missing peers at the next
-                            // barrier instead of ending every healthy player's game.
-                            log::warn!("Gameplay send to {peer} failed: {error:#}");
-                        } else {
-                            traffic.sent_bytes += packet.len();
-                            traffic.sent_packets += 1;
+                            // Normal eight-tick prediction limits keep this far below
+                            // the bound. A wedged member cannot exhaust host memory.
+                            log::warn!("Retiring peer {peer}: {error:#}");
+                            retry.peers.remove(&peer);
+                            if let Some(actor) = self.roster.iter().position(|id| id == &peer) {
+                                *self.present.lock().unwrap_or_else(|e| e.into_inner()) &= !(1 << actor);
+                            }
                         }
                     }
                 }
@@ -1033,6 +1294,12 @@ impl SessionBridge {
                 Err(TryRecvError::Disconnected) => return Err(anyhow!("Game session ended")),
             }
         }
+        drop(send);
+        if queue_limit { traffic.send_limit_hits += 1; }
+        let retry_packets = retry.peers.values().map(|peer| peer.packets.len()).sum();
+        let retry_bytes = retry.peers.values().map(|peer| peer.bytes).sum();
+        drop(retry);
+        anyhow::ensure!(!client.needs_reset(), "EOS platform expired");
         let active = *self.active.lock().unwrap_or_else(|e| e.into_inner());
         let present = *self.present.lock().unwrap_or_else(|e| e.into_inner());
         let reachable = |id: &String| self.roster.iter().position(|peer| peer == id)
@@ -1071,7 +1338,14 @@ impl SessionBridge {
             }
         }
         for i in 0..96 {
-            let Some((sender, packet)) = client.receive()? else { break };
+            let (sender, packet) = match client.receive() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(error) if !client.needs_reset() => {
+                    log::debug!("Transient gameplay receive failure: {error:#}"); break;
+                }
+                Err(error) => return Err(error),
+            };
             if i == 95 { traffic.receive_limit_hits += 1; }
             if !reachable(&sender) || sender == self.local_id { continue; }
             if packet.starts_with(GAME_PREFIX) || packet.starts_with(GRANT_PREFIX) {
@@ -1092,7 +1366,7 @@ impl SessionBridge {
                 }
             }
         }
-        let report = traffic.report_if_due(&self.profile);
+        let report = traffic.report_if_due(&self.profile, retry_packets, retry_bytes);
         drop(traffic);
         let mut probe_state = self.probes.lock().unwrap_or_else(|e| e.into_inner());
         let (probes, next_probe, sequence) = &mut *probe_state;
@@ -1229,6 +1503,8 @@ impl GameSession {
     pub fn new(manifest: Manifest, snapshot: &crate::eos::LobbySnapshot) -> Result<(Self, SessionBridge)> {
         let mut roster = snapshot.members.clone();
         roster.sort_unstable();
+        ensure!((1..=4).contains(&roster.len()) && roster.windows(2).all(|pair| pair[0] != pair[1]),
+            "Invalid multiplayer roster: expected one to four unique members");
         let owner = roster.iter().position(|id| id == &snapshot.owner_id).context("Lobby owner missing")?;
         roster.remove(owner);
         roster.insert(0, snapshot.owner_id.clone());
@@ -1263,6 +1539,7 @@ impl GameSession {
             voice_outgoing: voice_bridge_rx, voice_incoming: voice_bridge_tx,
             voice_rates: Mutex::new([(Instant::now(), 8.0); 4]),
             gameplay_traffic: Mutex::new(GameplayTraffic::new()),
+            reliable_retry: Mutex::new(ReliableRetry::default()),
             profile: profile.clone(), probes: Mutex::new((std::array::from_fn(|_| PeerProbe::default()), Instant::now(), 0)),
         };
         let names = roster.iter().enumerate().map(|(index, id)| {
@@ -1531,9 +1808,24 @@ impl GameSession {
         ensure!(round < next.saturating_add(MAX_PREDICTED_ROUNDS as u64), "Peer advanced beyond the input window");
         ensure!((1..=MAX_INPUT).contains(&size) && offset < size && data.len() > INPUT_HEADER
             && data.len() - INPUT_HEADER <= size - offset && data.len() <= MAX_PACKET, "Invalid game input size");
+        // A complete proposal can already be waiting in the barrier. A retry of
+        // any fragment must compare with that immutable command, not reopen it.
+        if let Some(input) = self.barrier.inputs_at(TickId(round)).and_then(|batch| batch.get(&actor)) {
+            let command = &input.commands[0];
+            ensure!(command.len() == size && command[offset..offset + data.len() - INPUT_HEADER] == data[INPUT_HEADER..],
+                "Conflicting repeated game input");
+            let wire = GameInput::decode(command)?;
+            let checkpoint = TickId(wire.confirmed_tick);
+            if self.confirmed_hashes.contains_key(&checkpoint) {
+                self.check_reported_hash(actor, TickId(round), checkpoint, hash)?;
+            } else if let Some(previous) = self.deferred_hashes.get(&(checkpoint, actor)) {
+                ensure!(*previous == hash, "Conflicting repeated proposal checkpoint");
+            }
+            return Ok(());
+        }
         let entry = self.partial.entry((round, actor)).or_insert_with(|| PendingPacket { hash, size, bytes: Vec::new() });
-        ensure!(entry.hash == hash && entry.size == size && entry.bytes.len() == offset, "Invalid ordered game input");
-        entry.bytes.extend_from_slice(&data[INPUT_HEADER..]);
+        ensure!(entry.hash == hash && entry.size == size, "Invalid game input metadata");
+        append_ordered(&mut entry.bytes, size, offset, &data[INPUT_HEADER..]).map_err(anyhow::Error::msg)?;
         if entry.bytes.len() == size {
             let entry = self.partial.remove(&(round, actor)).unwrap();
             let wire = GameInput::decode(&entry.bytes)?;
@@ -1579,9 +1871,9 @@ impl GameSession {
         ensure!((1..=MAX_ROUND).contains(&size) && offset < size && data.len() <= MAX_PACKET
             && data.len() - GRANT_HEADER <= size - offset, "Invalid grant size");
         let grant = self.grants.entry(round).or_insert_with(|| PendingGrant { round, hash, mask, size, bytes: Vec::new() });
-        ensure!(grant.round == round && grant.hash == hash && grant.mask == mask && grant.size == size &&
-            grant.bytes.len() == offset, "Invalid ordered host grant");
-        grant.bytes.extend_from_slice(&data[GRANT_HEADER..]);
+        ensure!(grant.round == round && grant.hash == hash && grant.mask == mask && grant.size == size,
+            "Invalid host grant metadata");
+        append_ordered(&mut grant.bytes, size, offset, &data[GRANT_HEADER..]).map_err(anyhow::Error::msg)?;
         Ok(())
     }
 

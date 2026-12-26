@@ -515,17 +515,15 @@ impl MainMenu {
         }
         if let Some(view) = &lobby {
             self.reconnect_confirmed = None;
-            if view.local_id == view.owner_id {
-                if self.reconnect_ticket.is_some() { self.forget_reconnect(); }
-            } else {
-                let ticket = ReconnectTicket {
-                    code: view.code.clone(), lobby_id: view.lobby_id.clone(), owner_id: view.owner_id.clone(),
-                };
-                if ticket.valid() && self.reconnect_ticket.as_ref() != Some(&ticket) {
-                    if let Err(error) = ticket.write(&self.root) { log::warn!("Could not persist reconnect ticket: {error:#}"); }
-                    self.reconnect_ticket = Some(ticket);
-                    self.reconnect_probe_pending = false;
-                }
+            // The former owner may reconnect after EOS migrates a surviving
+            // lobby. Intentional Leave still clears this ticket explicitly.
+            let ticket = ReconnectTicket {
+                code: view.code.clone(), lobby_id: view.lobby_id.clone(), owner_id: view.owner_id.clone(),
+            };
+            if ticket.valid() && self.reconnect_ticket.as_ref() != Some(&ticket) {
+                if let Err(error) = ticket.write(&self.root) { log::warn!("Could not persist reconnect ticket: {error:#}"); }
+                self.reconnect_ticket = Some(ticket);
+                self.reconnect_probe_pending = false;
             }
         } else if self.lobby.is_some() {
             self.reconnect_confirmed = None;
@@ -1166,6 +1164,30 @@ mod tests {
         std::fs::write(root.join(RECONNECT_FILE), vec![b'x'; 1025]).unwrap();
         assert!(ReconnectTicket::read(&root).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(vi_eos)]
+    #[test]
+    fn former_owner_keeps_reconnect_ticket_and_refreshes_migrated_owner() {
+        let root = std::env::temp_dir().join(format!("vi-migration-ticket-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let original = reconnect_ticket();
+        let successor = "abcdef0123456789abcdef0123456789".to_owned();
+        let mut menu = MainMenu::new(root.clone(), WorldConfig::default());
+        let view = |owner: String| LobbyView { code: original.code.clone(), lobby_id: original.lobby_id.clone(),
+            running: false, local_id: original.owner_id.clone(), owner_id: owner, save_name: None,
+            selected_save_path: None, save_verified: false, members: vec![] };
+        menu.update_lobby(Some(view(original.owner_id.clone())));
+        assert_eq!(ReconnectTicket::read(&root), Some(original.clone()));
+        menu.update_lobby(None);
+        assert_eq!(ReconnectTicket::read(&root), Some(original.clone()));
+        menu.update_lobby(Some(view(successor.clone())));
+        let migrated = ReconnectTicket::read(&root).unwrap();
+        assert_eq!(migrated.lobby_id, original.lobby_id);
+        assert_eq!(migrated.owner_id, successor);
+        menu.forget_reconnect();
+        assert!(ReconnectTicket::read(&root).is_none());
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

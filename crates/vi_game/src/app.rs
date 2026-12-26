@@ -294,6 +294,8 @@ fn run_with(
         lobby_worker: None,
         #[cfg(vi_eos)]
         eos_worker_failed: false,
+        #[cfg(vi_eos)]
+        lobby_poll_error_visible: false,
         menu_job: None,
         menu_paused: false,
         quit_requested: false,
@@ -551,6 +553,8 @@ struct App {
     lobby_worker: Option<LobbyWorker>,
     #[cfg(vi_eos)]
     eos_worker_failed: bool,
+    #[cfg(vi_eos)]
+    lobby_poll_error_visible: bool,
     menu_job: Option<MenuJob>,
     menu_paused: bool,
     quit_requested: bool,
@@ -1912,8 +1916,12 @@ impl LobbySaveTransfer {
                 Some(Frame::Begin(manifest))
                     if !is_owner && sender == lobby.owner_id && manifest.context == context =>
                 {
-                    self.incoming = Some(Incoming::new(manifest));
-                    self.verified = false;
+                    if self.ready_manifest == Some(manifest) && self.prepared_game.is_some() {
+                        self.pending_ack = Some((sender, manifest));
+                    } else if self.incoming.as_ref().is_none_or(|incoming| incoming.manifest != manifest) {
+                        self.incoming = Some(Incoming::new(manifest));
+                        self.verified = false;
+                    }
                 }
                 Some(Frame::Chunk { id, offset, data }) if !is_owner && sender == lobby.owner_id => {
                     let Some(incoming) = &mut self.incoming else { continue };
@@ -1930,12 +1938,18 @@ impl LobbySaveTransfer {
         if let Some(host) = self.host.as_mut().filter(|_| self.prepared_game.is_some()) {
             for (peer, (offset, _)) in &mut host.peers {
                 if offset.is_none() {
-                    client.send(peer, &host.manifest.begin())?;
+                    if let Err(error) = client.send(peer, &host.manifest.begin()) {
+                        log::debug!("Lobby manifest send to {peer} deferred: {error:#}");
+                        continue;
+                    }
                     *offset = Some(0);
                 }
                 for _ in 0..32 {
                     let Some((packet, next)) = host.manifest.chunk(&host.image, offset.unwrap()) else { break };
-                    client.send(peer, &packet)?;
+                    if let Err(error) = client.send(peer, &packet) {
+                        log::debug!("Lobby image send to {peer} deferred: {error:#}");
+                        break;
+                    }
                     *offset = Some(next);
                 }
             }
@@ -1947,10 +1961,95 @@ impl LobbySaveTransfer {
 }
 
 #[cfg(vi_eos)]
+#[derive(Default)]
+struct LobbyOwnerState { owner: Option<String>, reset_pending: bool }
+#[cfg(vi_eos)]
+impl LobbyOwnerState {
+    fn observe(&mut self, snapshot: &crate::eos::LobbySnapshot) -> bool {
+        let changed = self.owner.replace(snapshot.owner_id.clone()).is_some_and(|old| old != snapshot.owner_id);
+        if changed { self.reset_pending = snapshot.local_id == snapshot.owner_id; }
+        if snapshot.local_id != snapshot.owner_id { self.reset_pending = false; }
+        // Called only outside a running GameSession. A reconnecting owner may
+        // see an orphaned running flag even without a previous owner observation.
+        else if snapshot.running { self.reset_pending = true; }
+        changed
+    }
+}
+
+// A reason is published before dropping the network bridge. All nonzero
+// variants keep the EOS lobby, not the obsolete locked gameplay roster.
+#[cfg(vi_eos)]
+const RETURN_TO_LOBBY: u8 = 1;
+#[cfg(vi_eos)]
+const OWNER_MIGRATED: u8 = 2;
+#[cfg(vi_eos)]
+const GUEST_GAME_INTERRUPTED: u8 = 3;
+
+/// A transient read/action error must not implicitly call EOS LeaveLobby.
+#[cfg(vi_eos)]
+fn reset_lobby_platform(poisoned: bool, connect_requested: bool, client_present: bool, failed: bool) -> bool {
+    poisoned || (connect_requested && !client_present && failed)
+}
+
+#[cfg(all(test, vi_eos))]
+mod lobby_fault_tests {
+    use super::*;
+    fn snapshot(local: &str, owner: &str) -> crate::eos::LobbySnapshot {
+        crate::eos::LobbySnapshot { local_id: local.into(), owner_id: owner.into(),
+            members: vec!["a".into(),"b".into(),"c".into()], member_names: vec![],
+            member_shaders: [2;4], save_name: Some("old world".into()),
+            save_revision: Some("old revision".into()), ready_ids: vec![], running: true }
+    }
+    #[test]
+    fn ordinary_lobby_refresh_errors_never_force_a_platform_reset() {
+        assert!(!reset_lobby_platform(false, false, true, true));
+        assert!(!reset_lobby_platform(false, true, true, true));
+        assert!(!reset_lobby_platform(false, false, false, false));
+        assert!(reset_lobby_platform(true, false, true, true));
+        assert!(reset_lobby_platform(false, true, false, true));
+    }
+
+    #[test]
+    fn reconnecting_owner_repairs_orphaned_running_lobby_without_local_game() {
+        let mut owner = LobbyOwnerState::default();
+        assert!(!owner.observe(&snapshot("b","b")));
+        assert!(owner.reset_pending);
+        let mut reset = snapshot("b","b");
+        reset.running = false;
+        assert!(!owner.observe(&reset));
+        assert!(owner.reset_pending, "selection update still needs acknowledgment");
+        owner.reset_pending = false;
+        assert!(!owner.observe(&reset));
+        assert!(!owner.reset_pending);
+    }
+
+    #[test]
+    fn lobby_migration_requires_only_successor_to_reset_old_readiness() {
+        let mut successor = LobbyOwnerState::default();
+        let mut other = LobbyOwnerState::default();
+        assert!(!successor.observe(&snapshot("b","a")));
+        assert!(!other.observe(&snapshot("c","a")));
+        assert!(successor.observe(&snapshot("b","b")));
+        assert!(other.observe(&snapshot("c","b")));
+        assert!(successor.reset_pending);
+        assert!(!other.reset_pending);
+        assert!(!successor.observe(&snapshot("b","b")));
+        assert!(successor.reset_pending, "retry reset until EOS acknowledged it");
+        successor.reset_pending = false;
+        let mut reset = snapshot("b","b");
+        reset.running = false;
+        assert!(!successor.observe(&reset));
+        assert!(!successor.reset_pending);
+        assert!(successor.observe(&snapshot("b","c")));
+        assert!(!successor.reset_pending);
+    }
+}
+
+#[cfg(vi_eos)]
 struct LobbyWorker {
     requests: Option<std::sync::mpsc::Sender<crate::main_menu::Action>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    returning_to_lobby: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    returning_to_lobby: std::sync::Arc<std::sync::atomic::AtomicU8>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
     probes: std::sync::mpsc::Receiver<(crate::main_menu::ReconnectTicket, Instant, anyhow::Result<bool>)>,
     shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -1990,7 +2089,7 @@ impl LobbyWorker {
         let (starts_tx, starts) = std::sync::mpsc::channel();
         let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let local_shaders = shaders.clone();
-        let returning_to_lobby = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let returning_to_lobby = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let returning = returning_to_lobby.clone();
         let thread = std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
             use crate::main_menu::{Action, LobbyMember, LobbyShaders, LobbyView};
@@ -2007,6 +2106,7 @@ impl LobbyWorker {
             let mut session: Option<crate::lobby_transfer::SessionBridge> = None;
             let mut next_roster_check = Instant::now();
             let mut observed_running = false;
+            let mut owner_state = LobbyOwnerState::default();
             // One background recovery attempt per failed session. A later explicit
             // create/join can always retry, without replaying a possibly completed request.
             let mut reconnect_at: Option<Instant> = None;
@@ -2023,7 +2123,7 @@ impl LobbyWorker {
                 };
                 if let Some(bridge) = &session {
                     let requested_leave = matches!(&request, Some(Action::LeaveLobby));
-                    let mut return_ready = false;
+                    let mut return_reason = 0u8;
                     let result = (|| -> anyhow::Result<()> {
                         if requested_leave { anyhow::bail!("Game session ended"); }
                         let client = client.as_mut().context("EOS session missing")?;
@@ -2033,12 +2133,28 @@ impl LobbyWorker {
                             client.select_save(name)?;
                             client.set_running(false)?;
                             transfer = LobbySaveTransfer { selected: Some(path.clone()), resume_host_checkpoint: true, ..Default::default() };
-                            return_ready = true;
+                            return_reason = RETURN_TO_LOBBY;
                             return Ok(());
                         }
                         if Instant::now() >= next_roster_check {
-                            let snapshot = client.snapshot()?.context("Lobby ended")?;
-                            anyhow::ensure!(bridge.roster.first() == Some(&snapshot.owner_id), "Host left the game");
+                            let snapshot = match client.snapshot() {
+                                Ok(Some(snapshot)) => snapshot,
+                                Ok(None) => anyhow::bail!("Lobby ended"),
+                                Err(error) if !client.needs_reset() => {
+                                    log::warn!("Transient roster refresh failure: {error:#}");
+                                    next_roster_check = Instant::now() + Duration::from_millis(250);
+                                    return bridge.pump(client);
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if bridge.roster.first() != Some(&snapshot.owner_id) {
+                                // A new EOS owner cannot issue grants for the old
+                                // world. Keep the same lobby; reset its launch
+                                // selection in the next idle iteration.
+                                transfer = LobbySaveTransfer::default();
+                                return_reason = OWNER_MIGRATED;
+                                return Ok(());
+                            }
                             // Transport reachability may change mid-match. Only the
                             // host's next grant can retire an actor; new lobby
                             // arrivals wait and cannot join this lockstep.
@@ -2046,23 +2162,34 @@ impl LobbyWorker {
                             if snapshot.running { observed_running = true; }
                             if snapshot.local_id != snapshot.owner_id && observed_running && !snapshot.running {
                                 transfer = LobbySaveTransfer::default();
-                                return_ready = true;
+                                return_reason = RETURN_TO_LOBBY;
                                 return Ok(());
                             }
                             next_roster_check = Instant::now() + Duration::from_secs(2);
                         }
                         bridge.pump(client)
                     })();
-                    if return_ready {
+                    if return_reason != 0 {
                         bridge.record_end_reason(requested_leave, true);
                         // Set the reason before dropping the bridge so the app
                         // returns to this lobby rather than issuing LeaveLobby.
-                        returning.store(true, Ordering::Release);
+                        returning.store(return_reason, Ordering::Release);
                         session = None;
                         observed_running = false;
                         continue;
                     }
                     if let Err(error) = result {
+                        let guest = !bridge.is_host();
+                        if !requested_leave && guest && client.as_ref().is_some_and(|client|
+                            !client.needs_reset() && client.current_lobby_id().is_ok()) {
+                            log::warn!("Guest gameplay interrupted; retaining EOS lobby: {error:#}");
+                            bridge.record_end_reason(false, true);
+                            returning.store(GUEST_GAME_INTERRUPTED, Ordering::Release);
+                            session = None;
+                            transfer = LobbySaveTransfer::default();
+                            observed_running = false;
+                            continue;
+                        }
                         bridge.record_end_reason(requested_leave, false);
                         log::warn!("Multiplayer session ended: {error:#}");
                         // Drop the bridge first so the game observes disconnection. Never
@@ -2071,6 +2198,7 @@ impl LobbyWorker {
                         if let Some(mut old) = client.take() { let _ = old.leave(); }
                         transfer = LobbySaveTransfer::default();
                         code.clear();
+                        owner_state = LobbyOwnerState::default();
                         published_shaders = 0;
                         reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                         let lobby = if requested_leave { Ok(None) } else { Err(error) };
@@ -2118,7 +2246,6 @@ impl LobbyWorker {
                 let connect_requested = matches!(&request, Some(Action::CreateLobby(_) | Action::JoinLobby(_, _) | Action::ReconnectLobby(_, _)));
                 let start_requested = matches!(&request, Some(Action::StartLobbyGame));
                 let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_) | Action::SelectLobbyNewWorld));
-                let mut session_reset = false;
                 let result = (|| {
                     if let Some(request) = request {
                         if client.is_none() {
@@ -2145,6 +2272,7 @@ impl LobbyWorker {
                                 published_shaders = 0;
                                 shader_retry_at = Instant::now();
                                 code = new_code;
+                                owner_state = LobbyOwnerState::default();
                                 transfer = LobbySaveTransfer::default();
                                 client.select_new_world()?;
                                 if !name.is_empty() { client.set_name(&name)?; }
@@ -2154,6 +2282,8 @@ impl LobbyWorker {
                                 published_shaders = 0;
                                 shader_retry_at = Instant::now();
                                 code = new_code;
+                                owner_state = LobbyOwnerState::default();
+                                transfer = LobbySaveTransfer::default();
                                 if !name.is_empty() { client.set_name(&name)?; }
                             }
                             Action::ReconnectLobby(ticket, name) => {
@@ -2162,6 +2292,7 @@ impl LobbyWorker {
                                 published_shaders = 0;
                                 shader_retry_at = Instant::now();
                                 code = ticket.code;
+                                owner_state = LobbyOwnerState::default();
                                 transfer = LobbySaveTransfer::default();
                                 if !name.is_empty() { client.set_name(&name)?; }
                                 client.ready(false)?;
@@ -2170,6 +2301,7 @@ impl LobbyWorker {
                             Action::SetLobbyName(name) => client.set_name(&name)?,
                             Action::LeaveLobby => {
                                 client.leave()?;
+                                owner_state = LobbyOwnerState::default();
                                 transfer = LobbySaveTransfer::default();
                             }
                             Action::KickLobbyMember(id) => client.kick(&id)?,
@@ -2182,15 +2314,38 @@ impl LobbyWorker {
                                 client.select_save(&entry.name)?;
                                 transfer = LobbySaveTransfer { selected: Some(entry.path), ..Default::default() };
                             }
-                            _ => unreachable!("only lobby actions are sent to the lobby worker"),
+                            // A queued action may outlive the gameplay session. It
+                            // must never panic and kill the reusable EOS worker.
+                            _ => anyhow::bail!("Lobby action is no longer applicable; retry from the current lobby"),
                         }
                     }
                     let Some(client) = client.as_mut() else { return Ok(None) };
-                    let snapshot = client.snapshot().inspect_err(|_| session_reset = true)?;
-                    let Some(snapshot) = snapshot else {
+                    // A read error is not proof of leaving the lobby. The
+                    // platform is reset only if EOS reports it is poisoned.
+                    let snapshot = client.snapshot()?;
+                    let Some(mut snapshot) = snapshot else {
+                        owner_state = LobbyOwnerState::default();
                         transfer = LobbySaveTransfer::default();
                         return Ok(None);
                     };
+                    if owner_state.observe(&snapshot) {
+                        log::info!("EOS lobby owner migrated; invalidating old world preparation");
+                        transfer = LobbySaveTransfer::default();
+                    }
+                    if owner_state.reset_pending {
+                        // The previous owner's on-disk save is not accessible to
+                        // the successor. Retain the lobby, explicitly clear its
+                        // launch readiness, and do not start a replacement world.
+                        client.set_running(false)?;
+                        client.select_new_world()?;
+                        owner_state.reset_pending = false;
+                        snapshot.running = false;
+                        snapshot.save_name = None;
+                        snapshot.save_revision = None;
+                        snapshot.ready_ids.clear();
+                        transfer = LobbySaveTransfer::default();
+                        anyhow::ensure!(!start_requested, "Lobby owner changed; select a world and ready again");
+                    }
                     let local_status = local_shaders.load(Ordering::Relaxed);
                     if !completed_request && local_status != published_shaders && Instant::now() >= shader_retry_at {
                         match client.set_shaders(local_status) {
@@ -2227,7 +2382,7 @@ impl LobbyWorker {
                         let frozen = transfer.start_roster.as_ref().context("Подготовленный состав игроков недоступен")?;
                         let (game_session, bridge) = crate::lobby_transfer::GameSession::new(manifest, frozen)?;
                         game.start_multiplayer(game_session, transfer.resume_host_checkpoint)?;
-                        returning.store(false, Ordering::Release);
+                        returning.store(0, Ordering::Release);
                         observed_running = snapshot.running || snapshot.local_id == snapshot.owner_id;
                         starts_tx.send(game).map_err(|_| anyhow::anyhow!("Поток игры завершился"))?;
                         session = Some(bridge);
@@ -2261,12 +2416,12 @@ impl LobbyWorker {
                 // Timeout can occur in any native call, including an otherwise
                 // handled shader update. Never reuse that platform or its callbacks.
                 let poisoned = client.as_ref().is_some_and(|client| client.needs_reset());
-                let failed_start = connect_requested && client.is_none() && result.is_err();
-                if session_reset || poisoned || failed_start {
-                    session_reset = true;
+                let session_reset = reset_lobby_platform(poisoned, connect_requested, client.is_some(), result.is_err());
+                if session_reset {
                     if let Some(mut old) = client.take() { let _ = old.leave(); }
                     transfer = LobbySaveTransfer::default();
                     code.clear();
+                    owner_state = LobbyOwnerState::default();
                     published_shaders = 0;
                     reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                 }
@@ -2289,7 +2444,7 @@ impl App {
             if let Some(menu) = &mut self.main_menu { menu.forget_reconnect(); }
         }
         if self.game.is_multiplayer() {
-            if matches!(&action, crate::main_menu::Action::LeaveLobby) { self.end_multiplayer("Вы вышли из сетевой игры".into()); }
+            if matches!(&action, crate::main_menu::Action::LeaveLobby) { self.end_multiplayer_with_intent("Вы вышли из сетевой игры".into(), true); }
             else if matches!(&action, crate::main_menu::Action::ReturnToLobby) { self.return_world_to_lobby(); }
             else if let Some(menu) = &mut self.main_menu { menu.error = Some("Сначала выйдите из текущей сетевой игры".into()); }
             return;
@@ -2354,7 +2509,7 @@ impl App {
             return;
         }
         if self.game.is_multiplayer() && self.lobby_worker.as_ref().is_some_and(|worker|
-            worker.returning_to_lobby.load(std::sync::atomic::Ordering::Acquire)) {
+            worker.returning_to_lobby.load(std::sync::atomic::Ordering::Acquire) != 0) {
             self.end_multiplayer("Хост вернул мир в лобби".into());
         }
         if self.game.is_multiplayer() || self.handover.is_some() { return; }
@@ -2388,8 +2543,15 @@ impl App {
                 menu.update_lobby(None);
             }
             match update.lobby {
-                Ok(lobby) => menu.update_lobby(lobby),
-                Err(error) => menu.error = Some(format!("Ошибка лобби: {error}")),
+                Ok(lobby) => {
+                    if self.lobby_poll_error_visible { menu.error = None; }
+                    self.lobby_poll_error_visible = false;
+                    menu.update_lobby(lobby);
+                }
+                Err(error) => {
+                    self.lobby_poll_error_visible = !update.completed_request && !update.session_reset;
+                    menu.error = Some(format!("Ошибка лобби: {error}"));
+                }
             }
         }
     }
@@ -3163,15 +3325,24 @@ impl App {
         }
     }
 
-    fn end_multiplayer(&mut self, mut reason: String) {
+    fn end_multiplayer(&mut self, reason: String) { self.end_multiplayer_with_intent(reason, false); }
+
+    fn end_multiplayer_with_intent(&mut self, mut reason: String, intentional: bool) {
         #[cfg(vi_eos)]
-        let returning = self.lobby_worker.as_ref().is_some_and(|worker|
-            worker.returning_to_lobby.swap(false, std::sync::atomic::Ordering::AcqRel));
+        let returning = self.lobby_worker.as_ref().map_or(0, |worker|
+            worker.returning_to_lobby.swap(0, std::sync::atomic::Ordering::AcqRel));
         #[cfg(not(vi_eos))]
-        let returning = false;
+        let returning = 0u8;
+        let preserve_lobby = !intentional && (returning != 0 || !self.game.is_multiplayer_host());
+        #[cfg(vi_eos)]
+        match returning {
+            OWNER_MIGRATED => { reason = "Владелец лобби сменился. Текущий мир остановлен; лобби сохранено.".into(); }
+            GUEST_GAME_INTERRUPTED => { reason = "Связь с миром прервалась. Лобби сохранено.".into(); }
+            _ => {}
+        }
         // Do this while the canonical actor inventory and accepted round are
         // still accessible, even if the network bridge has already failed.
-        if self.game.is_multiplayer_host() && !returning {
+        if self.game.is_multiplayer_host() && returning == 0 {
             if let Some(autosave) = &mut self.autosave {
                 match autosave.save_multiplayer_now(&mut self.game) {
                     Ok(path) => {
@@ -3189,7 +3360,7 @@ impl App {
         self.console.reset_session();
         #[cfg(vi_eos)]
         {
-            if let Some(worker) = self.lobby_worker.as_ref().filter(|_| !returning) {
+            if let Some(worker) = self.lobby_worker.as_ref().filter(|_| !preserve_lobby) {
                 // Keep the worker alive across gameplay disconnects. Its leave is
                 // idempotent if the session has already been torn down.
                 while worker.updates.try_recv().is_ok() {}
@@ -3198,7 +3369,7 @@ impl App {
         }
         self.stand_in = true;
         if let Some(menu) = &mut self.main_menu {
-            if returning { menu.open_multiplayer_lobby(); }
+            if preserve_lobby { menu.open_multiplayer_lobby(); }
             else { menu.open(); }
             menu.in_game = false; menu.loading = None;
             menu.network_host = false;

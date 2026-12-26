@@ -426,7 +426,9 @@ const char *vi_eos_create(LobbyClient *client, const char *bucket) {
     options.MaxLobbyMembers = 4;
     options.PermissionLevel = EOS_LPL_PUBLICADVERTISED;
     options.BucketId = bucket;
-    options.bDisableHostMigration = EOS_TRUE;
+    // Keep the EOS lobby alive when its owner leaves; the Rust game session
+    // separately decides whether canonical gameplay can continue.
+    options.bDisableHostMigration = EOS_FALSE;
     options.bRejoinAfterKickRequiresInvite = EOS_TRUE;
     EOS_Lobby_CreateLobby(client->lobby, &options, client, created);
     return wait_result(client);
@@ -536,6 +538,9 @@ const char *vi_eos_current_lobby_id(const LobbyClient *client) {
 const char *vi_eos_reconnect(LobbyClient *client, const char *bucket,
     const char *exact_id, const char *expected_owner, int32_t join, int32_t *active) {
     *active = VI_FALSE;
+    // Owner identity can change after EOS host migration. The exact immutable
+    // lobby ID and bucket still prevent joining a different lobby with the same code.
+    (void)expected_owner;
     EOS_HLobbyDetails details = NULL;
     const char *failure = find_lobby(client, bucket, exact_id, &details);
     if (failure != NULL || details == NULL) return failure;
@@ -548,7 +553,7 @@ const char *vi_eos_reconnect(LobbyClient *client, const char *bucket,
         result = write_id(info->LobbyOwnerUserId, owner);
         if (result == EOS_Success && info->LobbyId != NULL && info->BucketId != NULL &&
             strcmp(info->LobbyId, exact_id) == 0 && strcmp(info->BucketId, bucket) == 0 &&
-            strcmp(owner, expected_owner) == 0) {
+            owner[0] != '\0') {
             *active = VI_TRUE;
             if (join) failure = join_details(client, details);
         }

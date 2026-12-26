@@ -8,6 +8,7 @@ Only AGENTS.md is global agent policy. Use code and tests for implementation fac
 | Current direction | [goals](goals.md) |
 | Development / verification | [workflow and completion gate](workflow.md), [agent defaults](../.codex/config.toml), [active task](../.codex/progress.json), [performance rules](perf-rules.md) |
 | Authoritative simulation | [determinism](determinism.md), [saves](SAVES.md), [recordings](recordings.md) |
+| Multiplayer reliability | [fault matrix and live release checks](multiplayer-resilience.md) |
 | Factory requirements | [factory design](FACTORY_DESIGN.md) |
 | Sandbox ECS / commands | [current architecture goals](bevy-migration/PLAN.md), [editor](bevy-migration/editor.md) |
 | Rendering | [rendering contracts](RENDERING.md), [lighting invariants](LIGHTING_INVARIANTS.md) |
