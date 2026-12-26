@@ -199,7 +199,7 @@ fn auto_excavator_lowers_to_core_contact_before_cutting_a_scoop_depth() {
             machines.tick(&mut world);
             if world.get(top)==AIR {
                 let pose=machines.rig_pose(id).unwrap();
-                assert!(pose.depth_m>=intended-0.051,"{kind:?}: {pose:?}");
+                assert!(pose.depth_m>=intended-1e-4,"{kind:?}: {pose:?}");
                 if world.get(lower)==AIR { cut=true; break; }
             }
         }

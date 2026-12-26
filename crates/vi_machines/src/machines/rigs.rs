@@ -674,7 +674,7 @@ impl Rig {
         // cut at the physical contact pose rather than deadlocking.
         let still_lowering = target_layer.is_some_and(|layer| {
             let intended=layer_depth(layer,voxel,scale).clamp(raise_limit,max_depth-voxel);
-            intended > chosen.2 + 0.05 && !blocked
+            intended > chosen.2 + 1e-4 && !blocked
         });
         if still_lowering { self.advance_wheel(0.5,self.working); return; }
         // Cut the entire scoop-depth slab at the actual contact pose, then
