@@ -161,6 +161,8 @@ fn excavators_ignore_owned_model_space_and_machine_voxels() {
 
 #[test]
 fn wheel_core_and_scoop_use_the_authored_axial_profile() {
+    assert_eq!(slab_layers(0.1,0.5),8);
+    assert_eq!(slab_layers(0.1,0.25),4);
     for scale in [0.25,0.5] {
         let at=|x,y|Vec3::new(x*scale,y*scale,0.0);
         assert!(wheel_core_contains(at(1.40,5.0),scale));

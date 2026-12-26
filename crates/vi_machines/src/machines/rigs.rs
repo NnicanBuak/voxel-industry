@@ -392,7 +392,9 @@ fn layer_depth(layer: i32, voxel: f32, scale: f32) -> f32 {
     wheel_center_height(scale) - wheel_core_radius(scale) - (layer+1) as f32 * voxel
 }
 fn slab_layers(voxel: f32, scale: f32) -> i32 {
-    (EXCAVATOR_BUCKET_DEPTH_M * scale / voxel).floor().max(1.0) as i32
+    // 1.6 m authored depth is exactly eight/four 0.1 m voxels at the current scales.
+    // Absorb float representation noise at an integral slab boundary.
+    (EXCAVATOR_BUCKET_DEPTH_M * scale / voxel + 1e-5).floor().max(1.0) as i32
 }
 fn slab_bottom(layer:i32, voxel:f32, scale:f32) -> i32 { layer - slab_layers(voxel,scale) + 1 }
 pub(super) fn wheel_chord(scale:f32) -> f32 {
