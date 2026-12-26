@@ -3,47 +3,65 @@
   "active": {
     "id": "EXCAVATOR-SURFACE-FOLLOW",
     "goal": "Excavator and mini-excavator automatic bucket wheels follow uneven terrain without getting stuck on their core and pass through buildings without harvesting them.",
-    "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact. User clarified: lift only to avoid physical core contact, mine top-down over the entire reachable area and descend only after the current height is exhausted; bucket filling/unloading and hardness-dependent wheel speed; Mini Excavator limit 2 (Breccia/Anorthosite), Excavator limit 5 (also Basalt/Ilmenite basalt).",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact. User clarified: lift only to avoid physical core contact, mine top-down over the entire reachable area and descend only after the current height is exhausted; bucket filling/unloading and hardness-dependent wheel speed; Mini Excavator limit 2 (Breccia/Anorthosite), Excavator limit 5 (also Basalt/Ilmenite basalt). Resource-name correction was implemented independently in task/resource-english, then replayed as a separate code commit 9f83f5a; only material names use the English registry display_name.",
+    "status": "implemented",
+    "revision": "1c0b0f6a63cd357f36781dbe37075c3eb5c03e90",
+    "snapshot": "3225771ac0194a62ca7b4491aca5c406d0fbee84abecbd84d33720935ce16abc",
+    "blocker": "Live gameplay observation on a real uneven moon is not yet verified. The integrated candidate is rebased onto b117cb1; main is unchanged until user authorizes integration after this disclosure.",
     "criteria": [
       {
         "id": "TERRAIN",
         "requirement": "Terrain-only core collision, automatic bounded lift, manual retreat and continued rim harvesting; machine structures remain intact.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Windows full vi_machines suite: 141 passed, 1 intentionally ignored. Both sizes lift around a new rock step, retain core/retreat, mine with blocked movement, preserve ownership/model hulls."
+        ]
       },
       {
         "id": "TOPDOWN",
         "requirement": "Scan entire reachable annulus using bounded deterministic work, locate highest eligible material, exhaust/verify that layer before descending; no skipped reachable rock.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "vi_machines::machines::rigs::tests::excavators_complete_all_high_points_before_cutting_a_lower_band passed for big, mini and rotated mini; scan_progress_is_independent_of_region_residency passed. Scanner slices use fixed geometric budgets (32 inspected bricks/1,024 candidates per tick), no clock."
+        ]
       },
       {
         "id": "BUCKETS",
         "requirement": "Material fills finite buckets over ticks and is delivered after rotation; preserve cargo mass and saved/replayed work.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel and excavator_bucket_has_a_gradual_volume_scaled_fill_rate passed, including finite capacity, delayed output, mass cargo accounting and pose restoration. 9 machine model tests passed."
+        ]
       },
       {
         "id": "HARDNESS",
         "requirement": "Mini limit 2 and large limit 5; normal sand spin, proportionally slower harder rock; harder materials not mined.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Mini max 2, full max 5, tested Anorthosite/Basalt/Ilmenite basalt/Peridotite; sand maintains one clock tick per simulation tick, rock advances fractional wheel ticks."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Regression tests for both sizes, terrain, structures, top-down and mass; machine suite, determinism and game compilation.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Final Windows cargo test --locked --offline -p vi_machines --lib: 141 passed, 1 ignored, 0 failed. cargo test --locked --offline -p vi_core --lib: 40 passed including determinism lint. vi_game Windows test executable compiled after Astra integration and metered buckets; 9 machine_models, 23 HUD, 4 worldgen passed. Source map and diff-check passed. Prior rotated-container test failed identically on e44cd8d before change; separate 881d076 now asserts actual model collider, occupancy, raycast and demolition rather than obsolete voxel hull."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Verify actual wheel movement, bucket fill and top-down operation in a live uneven terrain scene.",
         "status": "pending",
         "evidence": []
+      },
+      {
+        "id": "RESOURCE-NAMES",
+        "requirement": "Only resource/material names use canonical English display_name consistently, retain other Russian UI texts.",
+        "status": "passed",
+        "evidence": [
+          "Independent resource branch ea3e4f1 ran 25 focused tests; combined final 40 core, 23 HUD, 4 worldgen passed. Exact material registry names in objective/research/stock/worldgen UI."
+        ]
       }
     ]
   },
