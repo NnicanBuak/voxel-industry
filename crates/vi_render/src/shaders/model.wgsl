@@ -134,26 +134,32 @@ fn beacon_resin(local_position: vec3f, offset: vec3f, view_ray: vec3f, normal: v
     let texel = model_texel_sample(v.world, dp1, dp2);
     let offset = texel.screen_offset;
     let base_uv = model_uv(v, material.uv.x);
+    // Map presence is uniform per draw. Avoid sampling placeholder textures.
     let has_base_map = (material.switches.x & 1u) != 0u;
-    let base_texel = sample_model_map(base_map, base_sampler, base_uv, offset);
-    let mr_texel = sample_model_map(mr_map, mr_sampler, model_uv(v, material.uv.y), offset);
-    let normal_texel = sample_model_map(normal_map, normal_sampler, model_uv(v, material.uv.z), offset);
-    let ao_texel = sample_model_map(ao_map, ao_sampler, model_uv(v, material.uv.w), offset);
-    let emission_texel = sample_model_map(emission_map, emission_sampler, model_uv(v, u32(material.flags.x)), offset);
+    var base_texel = vec4f(1.0);
+    if (has_base_map) { base_texel = sample_model_map(base_map, base_sampler, base_uv, offset); }
+    var mr_texel = vec4f(1.0);
+    if ((material.switches.x & 2u) != 0u) { mr_texel = sample_model_map(mr_map, mr_sampler, model_uv(v, material.uv.y), offset); }
+    var normal_texel = vec4f(1.0);
+    if (material.switches.z != 0u && (material.switches.x & 4u) != 0u) { normal_texel = sample_model_map(normal_map, normal_sampler, model_uv(v, material.uv.z), offset); }
+    var ao_texel = vec4f(1.0);
+    if ((material.switches.x & 8u) != 0u) { ao_texel = sample_model_map(ao_map, ao_sampler, model_uv(v, material.uv.w), offset); }
+    var emission_texel = vec4f(1.0);
+    if ((material.switches.x & 16u) != 0u) { emission_texel = sample_model_map(emission_map, emission_sampler, model_uv(v, u32(material.flags.x)), offset); }
     var vertex_rgb = v.color.rgb;
     if (model_texels_enabled()) {
         vertex_rgb = clamp(vertex_rgb + dpdx(v.color.rgb) * offset.x + dpdy(v.color.rgb) * offset.y,
             vec3f(0.0), vec3f(1.0));
     }
-    var base = select(vec4f(1.0), base_texel, has_base_map) * material.base * vec4f(vertex_rgb, v.color.a);
+    var base = base_texel * material.base * vec4f(vertex_rgb, v.color.a);
     if (material.flags.y > 0.5 && has_base_map && model_texels_enabled()) {
         // Cutouts and blended materials keep the same coverage as the mesh's
         // ordinary PBR and shadow draws.
         base.a = textureSample(base_map, base_sampler, base_uv).a * material.base.a * v.color.a;
     }
-    let mr = select(vec4f(1.0),mr_texel, (material.switches.x & 2u) != 0u);
+    let mr = mr_texel;
     let nm = select(vec3f(0.0,0.0,1.0),normal_texel.xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
-    let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
+    let occlusion = ao_texel.r;
     var emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
     let is_front = front == (v.handedness > 0.0);
     let side = select(-1.0, 1.0, is_front);

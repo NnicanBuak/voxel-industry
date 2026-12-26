@@ -379,9 +379,13 @@ impl ModelRenderer {
             }),
             multisample: Default::default(), cache,
         });
+        let (opaque, blended) = crate::shader_cache::startup_join(
+            || pipeline(false, false),
+            || pipeline(true, false),
+        );
         ModelPipelines {
-            opaque: pipeline(false, false),
-            blended: pipeline(true, false),
+            opaque,
+            blended,
             wire: pipeline(true, true),
             shadow,
             material_layout,

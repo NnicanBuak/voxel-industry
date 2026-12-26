@@ -236,6 +236,17 @@ fn edit_rects(
     view_proj: Mat4,
     internal: (u32, u32),
 ) -> Vec<[u32; 4]> {
+    if edits.is_empty() { return Vec::new(); }
+    // Reject a box only when all eight corners lie outside a common side
+    // plane. In particular a distant edit straddling the eye plane does
+    // not invalidate every cached pixel just because its projection diverges.
+    let rows = view_proj.transpose();
+    let planes = [rows.w_axis + rows.x_axis, rows.w_axis - rows.x_axis,
+                  rows.w_axis + rows.y_axis, rows.w_axis - rows.y_axis];
+    let outside = |center: Vec3, half: f32| planes.iter().any(|plane| {
+        let normal = plane.truncate();
+        normal.dot(center) + plane.w + normal.abs().element_sum() * half < -0.01
+    });
     let (w, h) = internal;
     let full = vec![[0, 0, w, h]];
     let (tw, th) = (w.div_ceil(EDIT_TILE), h.div_ceil(EDIT_TILE));
@@ -245,6 +256,8 @@ fn edit_rects(
     for &(region, mask) in edits {
         let r = region as i32;
         let origin = IVec3::new(r % n, r / n % n, r / (n * n)) * CHUNK_SIZE;
+        let region_half = CHUNK_SIZE as f32 * 0.5;
+        if outside(origin.as_vec3() - camera + region_half, region_half + 1.0) { continue; }
         for b in (0..64).filter(|b| mask >> b & 1 != 0) {
             let min = (origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * 8).as_vec3() - 1.0 - camera;
             let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
@@ -263,7 +276,8 @@ fn edit_rects(
             match behind {
                 0 => {}
                 8 => continue,
-                // Straddles the camera plane: the projection is unbounded.
+                _ if outside(min + 5.0, 5.0) => continue,
+                // Still potentially visible across the eye plane.
                 _ => return full,
             }
             if hi.x < -1.0 || hi.y < -1.0 || lo.x > 1.0 || lo.y > 1.0 {
@@ -1796,50 +1810,35 @@ impl VoxelRenderer {
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
-        let sky_pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
-            multiview_mask: None,
-            label: Some("sky background"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState {
-                module: &world_shader,
-                entry_point: Some("vs_fullscreen"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &world_shader,
-                entry_point: Some("fs_sky"),
-                targets: &hdr_target,
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: depth_state(wgpu::CompareFunction::Always),
-            multisample: Default::default(),
-            cache: cache_ref,
-        });
-
+        let compile_background = |label: &'static str, entry: &'static str| {
+            device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
+                multiview_mask: None,
+                label: Some(label),
+                layout: Some(&scene_layout),
+                vertex: wgpu::VertexState {
+                    module: &world_shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &world_shader,
+                    entry_point: Some(entry),
+                    targets: &hdr_target,
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: depth_state(wgpu::CompareFunction::Always),
+                multisample: Default::default(),
+                cache: cache_ref,
+            })
+        };
+        use crate::shader_cache::startup_join;
         let world_pipeline_started = std::time::Instant::now();
-        let world_pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
-            multiview_mask: None,
-            label: Some("world pass"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState {
-                module: &world_shader,
-                entry_point: Some("vs_fullscreen"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &world_shader,
-                entry_point: Some("fs_world_fast"),
-                targets: &hdr_target,
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: depth_state(wgpu::CompareFunction::Always),
-            multisample: wgpu::MultisampleState::default(),
-            cache: cache_ref,
-        });
+        let (sky_pipeline, world_pipeline) = startup_join(
+            || compile_background("sky background", "fs_sky"),
+            || compile_background("world pass", "fs_world_fast"),
+        );
         log::info!(
             "renderer startup: base world pipeline ready in {:.2}s",
             world_pipeline_started.elapsed().as_secs_f32()
@@ -1871,10 +1870,12 @@ impl VoxelRenderer {
             immediate_size: 0,
         });
 
-        let object_inside_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
-            "vs_object_inside", "fs_object_fast", None, cache_ref);
-        let object_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
-            "vs_object", "fs_object_fast", Some(wgpu::Face::Back), cache_ref);
+        let (object_inside_pipeline, object_pipeline) = startup_join(
+            || make_object_pipeline(device, &object_shader, &scene_layout,
+                "vs_object_inside", "fs_object_fast", None, cache_ref),
+            || make_object_pipeline(device, &object_shader, &scene_layout,
+                "vs_object", "fs_object_fast", Some(wgpu::Face::Back), cache_ref),
+        );
         let debris_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
             "vs_debris", "fs_debris_fast", None, cache_ref);
         let debris_resolve = {
@@ -1900,8 +1901,10 @@ impl VoxelRenderer {
                     "vs_debris", "fs_debris_resolve", None, cache_ref),
             }
         };
-        let marker_visible_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_visible", None, cache_ref);
-        let marker_occluded_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_occluded", None, cache_ref);
+        let (marker_visible_pipeline, marker_occluded_pipeline) = startup_join(
+            || make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_visible", None, cache_ref),
+            || make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_occluded", None, cache_ref),
+        );
         let particle_pipeline = make_particle_pipeline(device, &particle_shader, &scene_layout, "fs_particle_fast", cache_ref);
         let scene_object_shader = object_shader;
         let scene_particle_shader = particle_shader;
@@ -1937,9 +1940,11 @@ impl VoxelRenderer {
         );
 
         stage_done(3);
-        let clipmap_pipeline = Clipmaps::compile(device, &source_layout, cache_ref);
+        let (clipmap_pipeline, normal_pipelines) = startup_join(
+            || Clipmaps::compile(device, &source_layout, cache_ref),
+            || crate::voxel_normals::VoxelNormalCache::compile(device, &source_layout, cache_ref),
+        );
         stage_done(4);
-        let normal_pipelines = crate::voxel_normals::VoxelNormalCache::compile(device, &source_layout, cache_ref);
         BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, debris_resolve, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
     }
 
@@ -2342,7 +2347,7 @@ impl VoxelRenderer {
 
     /// Exhaustive pipeline warmup used by explicit profiling/cache generation.
     pub(crate) fn precompile_scene_variants(
-        device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines, step: &dyn Fn(),
+        device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines, step: &(dyn Fn() + Sync),
     ) {
         Self::precompile_scene_variants_impl(device, registry, base, true, true, true, true, true, step);
     }
@@ -2351,40 +2356,50 @@ impl VoxelRenderer {
     /// Keep five progress groups to match ShaderCache's stage totals.
     pub(crate) fn precompile_selected_scene_variants(
         device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines,
-        standard: bool, dust: bool, taa: bool, bloom: bool, step: &dyn Fn(),
+        standard: bool, dust: bool, taa: bool, bloom: bool, step: &(dyn Fn() + Sync),
     ) {
         Self::precompile_scene_variants_impl(device, registry, base, standard, dust, taa, bloom, false, step);
     }
 
     fn precompile_scene_variants_impl(
         device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines,
-        standard: bool, dust: bool, taa: bool, bloom: bool, exhaustive: bool, step: &dyn Fn(),
+        standard: bool, dust: bool, taa: bool, bloom: bool, exhaustive: bool, step: &(dyn Fn() + Sync),
     ) {
         let cache = registry.pipeline.as_ref();
-        if standard && crate::rt::DdaFrame::capable(device) {
-            registry.full_world.get_or_init(|| Self::compile_full_world(device, &base.layout, cache));
-        }
-        if dust {
-            registry.smoke.get_or_init(|| Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache));
-        }
-        step();
-        if exhaustive {
-            registry.wireframe.get_or_init(|| Self::compile_wireframe(
+        let world = || {
+            if standard && crate::rt::DdaFrame::capable(device) {
+                registry.full_world.get_or_init(|| Self::compile_full_world(device, &base.layout, cache));
+            }
+        };
+        let smoke = || {
+            if dust {
+                registry.smoke.get_or_init(|| Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache));
+            }
+            step();
+        };
+        let objects = || {
+            if exhaustive {
+                registry.wireframe.get_or_init(|| Self::compile_wireframe(
+                    device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
+            }
+            step();
+            registry.shadowed_scene.get_or_init(|| Self::compile_shadowed_scene(
                 device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
-        }
-        step();
-        registry.shadowed_scene.get_or_init(|| Self::compile_shadowed_scene(
-            device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
-        step();
-        if taa {
-            registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
-        }
-        if bloom {
-            registry.bloom.get_or_init(|| crate::bloom::BloomPipelines::compile(device, cache));
-        }
-        step();
-        if exhaustive { drop(crate::vortex::VortexRenderer::new(device, Some(registry))); }
-        step();
+            step();
+        };
+        let effects = || {
+            if taa {
+                registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
+            }
+            if bloom {
+                registry.bloom.get_or_init(|| crate::bloom::BloomPipelines::compile(device, cache));
+            }
+            step();
+            if exhaustive { drop(crate::vortex::VortexRenderer::new(device, Some(registry))); }
+            step();
+        };
+        use crate::shader_cache::startup_join;
+        startup_join(|| startup_join(world, smoke), || startup_join(objects, effects));
         registry.save();
     }
 
@@ -5943,6 +5958,12 @@ mod tests {
         // Behind the camera: nothing to retrace.
         let behind = Vec3::new(4.0, 4.0, -64.0);
         assert!(edit_rects(&[(0, 1)], dims, behind, view_proj, internal).is_empty());
+        // Same depth as the eye, but fully off to its right. Check both
+        // a distant region and a single chunk within the camera's region.
+        let eye = Vec3::splat(4.0);
+        assert!(edit_rects(&[(3, u64::MAX)], dims, eye, view_proj, internal).is_empty());
+        assert!(edit_rects(&[(0, 1 << 3)], dims, eye, view_proj, internal).is_empty());
+        assert_eq!(edit_rects(&[(12, 1), (0, 1)], dims, camera, view_proj, internal), rects);
         // Camera inside the chunk: the whole screen.
         let inside = edit_rects(&[(0, 1)], dims, Vec3::splat(4.0), view_proj, internal);
         assert_eq!(inside, vec![[0, 0, internal.0, internal.1]]);

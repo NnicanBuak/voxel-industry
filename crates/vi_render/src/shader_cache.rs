@@ -53,19 +53,42 @@ thread_local! {
 }
 
 /// Only the startup worker's calls are attributed to its report, not unrelated GPU work.
-struct ReportScope;
+struct ReportScope(Option<Arc<PrecompileProgress>>);
 impl ReportScope {
     fn enter(report: Arc<PrecompileProgress>) -> Self {
-        ACTIVE_REPORT.with(|slot| *slot.borrow_mut() = Some(report));
-        Self
+        Self(ACTIVE_REPORT.with(|slot| slot.replace(Some(report))))
     }
 }
 impl Drop for ReportScope {
-    fn drop(&mut self) { ACTIVE_REPORT.with(|slot| *slot.borrow_mut() = None); }
+    fn drop(&mut self) { ACTIVE_REPORT.with(|slot| *slot.borrow_mut() = self.0.take()); }
 }
 
 fn active_report() -> Option<Arc<PrecompileProgress>> {
     ACTIVE_REPORT.with(|slot| slot.borrow().clone())
+}
+
+/// Keep the process-local registry and progress shared across a bounded set
+/// of workers. A join always drains both branches before propagating a panic.
+pub(crate) fn startup_join<A: Send, B: Send>(
+    left: impl FnOnce() -> A + Send, right: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    let Some(report) = active_report().filter(|_| !crate::serial_pipelines()) else {
+        return (left(), right());
+    };
+    static WORKERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = WORKERS.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        log::info!("shader startup: preparing independent pipelines on {count} workers");
+        rayon::ThreadPoolBuilder::new().num_threads(count)
+            .thread_name(|i| format!("precompile-pipelines-{i}"))
+            .build().map_err(|error| log::warn!("shader pool unavailable: {error}")).ok()
+    });
+    let Some(pool) = pool else { return (left(), right()) };
+    let other = report.clone();
+    pool.join(
+        move || { let _scope = ReportScope::enter(report); left() },
+        move || { let _scope = ReportScope::enter(other); right() },
+    )
 }
 
 pub(crate) fn report_registry_reuse(name: &str) {
@@ -91,6 +114,7 @@ fn report_warning(message: String) {
 enum RecoveryMode {
     #[default]
     Normal,
+    ParallelRetry,
     Serial,
     IsolatedCache,
     NoCache,
@@ -101,17 +125,26 @@ enum RecoveryMode {
 impl RecoveryMode {
     fn after_interruption(self, _active: &BTreeMap<u64, String>) -> Self {
         match self {
-            Self::Normal => Self::Serial,
+            Self::Normal => Self::ParallelRetry,
+            Self::ParallelRetry => Self::Serial,
             Self::Serial => Self::IsolatedCache,
             Self::IsolatedCache => Self::NoCache,
             Self::NoCache | Self::FastWorld | Self::Exhausted => Self::Exhausted,
         }
     }
-    fn serial(self) -> bool { self != Self::Normal }
+    fn with_failures(self, failures: u64) -> Self {
+        match (self, failures) {
+            (Self::Normal, 1) => Self::ParallelRetry,
+            (Self::Normal | Self::ParallelRetry, 2..) => Self::Serial,
+            _ => self,
+        }
+    }
+    fn serial(self) -> bool { !matches!(self, Self::Normal | Self::ParallelRetry) }
     fn no_cache(self) -> bool { matches!(self, Self::NoCache | Self::FastWorld | Self::Exhausted) }
     fn description(self) -> &'static str {
         match self {
             Self::Normal => "normal compilation",
+            Self::ParallelRetry => "second parallel compilation attempt",
             Self::Serial => "serialized pipeline compilation",
             Self::IsolatedCache => "serialized compilation with a separate driver cache",
             Self::NoCache => "serialized compilation without a wgpu pipeline cache",
@@ -162,6 +195,7 @@ impl RecoveryJournal {
             log::warn!("shader recovery: interrupted driver call(s): {:?}; {:?} -> {:?}",
                 state.last_interrupted, previous, state.mode);
         }
+        state.mode = state.mode.with_failures(PREFLIGHT_FAILURES.load(Ordering::Acquire));
         let journal = Self { path, _lock: lock, state: Mutex::new(state), sequence: AtomicU64::new(0) };
         {
             let state = journal.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,6 +226,12 @@ impl RecoveryJournal {
         token
     }
 
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.clear();
+        if let Err(error) = self.persist(&state) { log::warn!("shader cancellation journal write failed: {error}"); }
+    }
+
     fn finish(&self, token: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.remove(&token);
@@ -203,6 +243,22 @@ static ACTIVE_RECOVERY: Mutex<Option<Arc<RecoveryJournal>>> = Mutex::new(None);
 static PREVIOUS_COMPILER_CRASH: OnceLock<(String, RecoveryMode)> = OnceLock::new();
 static RECOVERY_SCOPE: Mutex<Option<String>> = Mutex::new(None);
 static PREFLIGHT_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+// A timeout or ordinary worker failure can leave no open driver call.
+static PREFLIGHT_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// The parent explicitly cancelled this isolated process. Hold the registry
+/// until exit to prevent workers from starting another journaled call.
+pub fn exit_cancelled_preflight() -> ! {
+    let active = ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(journal) = active.as_ref() { journal.cancel(); }
+    std::process::exit(2)
+}
+
+/// Set before device creation, including in the game after a successful retry.
+pub fn set_shader_preflight_failures(failures: usize) {
+    PREFLIGHT_FAILURES.store(failures as u64, Ordering::Release);
+}
 
 /// Select a distinct startup recovery journal for the requested render configuration.
 /// Call before creating the GPU, in both the preflight child and the game.
@@ -227,14 +283,15 @@ pub fn seed_previous_shader_crash(log: &str) {
     if !compiler || !exception.lines().any(|line| line.contains("(precompile-pipelines)")) { return; }
     let Some(gpu) = log.lines().rev().find_map(|line| line.split_once("GPU details: ").map(|(_, details)| details.to_owned())) else { return };
     let serial = log.lines().rev().find_map(|line| line.split_once("pipeline creation serialized across threads: ").map(|(_, value)| value.trim() == "true")).unwrap_or(false);
-    let mode = if serial { RecoveryMode::IsolatedCache } else { RecoveryMode::Serial };
+    let mode = if serial { RecoveryMode::IsolatedCache } else { RecoveryMode::ParallelRetry };
     let _ = PREVIOUS_COMPILER_CRASH.set((gpu, mode));
 }
 
 struct RecoveryAttempt { journal: Arc<RecoveryJournal>, token: u64 }
 impl RecoveryAttempt {
     fn begin(label: &str) -> Option<Self> {
-        let journal = ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let active = ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = active.clone()?;
         let token = journal.begin(label);
         Some(Self { journal, token })
     }
@@ -247,7 +304,9 @@ struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: b
 
 fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) -> RecoveryPlan {
     *ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let normal = RecoveryPlan { mode: RecoveryMode::Normal, fingerprint: String::new(), fresh_isolated: false };
+    let baseline = RecoveryMode::Normal.with_failures(PREFLIGHT_FAILURES.load(Ordering::Acquire));
+    if baseline.serial() { crate::enable_pipeline_recovery_serial(); }
+    let normal = RecoveryPlan { mode: baseline, fingerprint: String::new(), fresh_isolated: false };
     if !cfg!(target_os = "windows") || cfg!(test) || info.backend != wgpu::Backend::Vulkan || CACHE_PROFILE.get().is_some() {
         return normal;
     }
@@ -293,10 +352,10 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
             // A second game process may be compiling. It must not interpret a live marker
             // as a crash or overwrite the first process's journal.
             log::warn!("shader recovery journal unavailable (another process or file error): {error}");
-            (RecoveryJournal::read(&journal_path).mode, false)
+            (RecoveryJournal::read(&journal_path).mode.with_failures(PREFLIGHT_FAILURES.load(Ordering::Acquire)), false)
         }
     };
-    if mode.serial() { crate::enable_pipeline_recovery_serial(); }
+    if mode.serial() && !crate::serial_pipelines() { crate::enable_pipeline_recovery_serial(); }
     log::info!("shader recovery: {}", mode.description());
     RecoveryPlan { mode, fingerprint, fresh_isolated }
 }
@@ -400,8 +459,7 @@ impl PrecompileProgress {
     fn checkpoint_due(&self, elapsed_ms: u64) -> bool {
         let last = self.checkpoint_ms.load(Ordering::Relaxed);
         if elapsed_ms.saturating_sub(last) < 3000 { return false; }
-        self.checkpoint_ms.store(elapsed_ms, Ordering::Relaxed);
-        true
+        self.checkpoint_ms.compare_exchange(last, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     }
 
     /// Progress fixture for UI tests.
@@ -757,17 +815,20 @@ impl ShaderCache {
             let _scope = ReportScope::enter(report.clone());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut stages = STAGES.to_vec();
+            // The order of completion is unknown once independent groups run.
+            // Report a shared phase and the actual in-flight pipeline names.
             if cached { stages.push("Cached geometry"); }
             if cached_gi { stages.push("Cached GI / HVIC"); }
             if rt { stages.push("Hardware RT"); }
             if rt_gi { stages.push("Hardware RT GI"); }
+            if !crate::serial_pipelines() { stages[5..].fill("Independent pipelines"); }
             if rt { stages.push("RT self-test"); }
             let set_stage = |done: u32| {
                 report.stage(stages.get(done as usize).copied().unwrap_or("Saving driver cache"));
             };
             let step = || {
-                let done = report.done.fetch_add(1, Ordering::AcqRel) + 1;
-                set_stage(done);
+                report.done.fetch_add(1, Ordering::AcqRel);
+                if crate::serial_pipelines() { set_stage(report.done.load(Ordering::Acquire)); }
             };
             set_stage(0);
             let started = Instant::now();
@@ -777,47 +838,61 @@ impl ShaderCache {
             });
             report.done.fetch_max(5, Ordering::AcqRel);
             set_stage(5);
-            if let Some(s) = selection {
-                VoxelRenderer::precompile_selected_scene_variants(&device, &cache, &base,
-                    standard, s.dust, s.taa && standard, s.bloom, &step);
-            } else {
-                VoxelRenderer::precompile_scene_variants(&device, &cache, &base, &step);
-            }
-            let scene_shadows = crate::scene_shadows::SceneShadows::new(&device);
-            if cache.models.get().is_some() { report_registry_reuse("glTF models"); }
-            crate::model_gpu::ModelRenderer::precompile(&device, &base.layout, &scene_shadows.layout, &cache);
-            step();
-            if cached {
-                cache.cached_started.store(true, Ordering::Release);
-                let pipelines = cache.compile_cached_once(&device, &base.layout).clone();
+            let scene = || {
+                if let Some(s) = selection {
+                    VoxelRenderer::precompile_selected_scene_variants(&device, &cache, &base,
+                        standard, s.dust, s.taa && standard, s.bloom, &step);
+                } else {
+                    VoxelRenderer::precompile_scene_variants(&device, &cache, &base, &step);
+                }
+            };
+            let models = || {
+                let scene_shadows = crate::scene_shadows::SceneShadows::new(&device);
+                if cache.models.get().is_some() { report_registry_reuse("glTF models"); }
+                crate::model_gpu::ModelRenderer::precompile(&device, &base.layout, &scene_shadows.layout, &cache);
                 step();
-                if cached_gi {
-                    let mut renderer = crate::cached::CachedRenderer::new(
-                        &device, (64, 64), &base.layout, Some(cache.clone()), pipelines);
-                    if let Some(s) = selection {
-                        renderer.precompile_selected_indirect(&device, s.hvic);
-                    } else {
-                        renderer.precompile_optional(&device);
+            };
+            let geometry = || {
+                if cached {
+                    cache.cached_started.store(true, Ordering::Release);
+                    let pipelines = cache.compile_cached_once(&device, &base.layout).clone();
+                    step();
+                    if cached_gi {
+                        let mut renderer = crate::cached::CachedRenderer::new(
+                            &device, (64, 64), &base.layout, Some(cache.clone()), pipelines);
+                        if let Some(s) = selection {
+                            renderer.precompile_selected_indirect(&device, s.hvic);
+                        } else {
+                            renderer.precompile_optional(&device);
+                        }
+                        cache.save();
+                        step();
                     }
-                    cache.save();
-                    step();
                 }
-            }
+            };
+            let ray_tracing = || {
+                if rt {
+                    cache.rt_started.store(true, Ordering::Release);
+                    let trace_layout = cache.compile_rt_once(&device, &base.layout).trace_layout().clone();
+                    step();
+                    if rt_gi {
+                        cache.rt_gi_pipelines(&device, &base.layout, &trace_layout);
+                        cache.save();
+                        step();
+                    }
+                }
+            };
+            startup_join(|| startup_join(scene, models), || startup_join(geometry, ray_tracing));
+            // All startup workers have joined before the RT probe and the final save.
+            set_stage(report.done.load(Ordering::Acquire));
             if rt {
-                cache.rt_started.store(true, Ordering::Release);
-                let trace_layout = cache.compile_rt_once(&device, &base.layout).trace_layout().clone();
-                step();
-                if rt_gi {
-                    cache.rt_gi_pipelines(&device, &base.layout, &trace_layout);
-                    cache.save();
-                    step();
-                }
                 crate::wait_for_other_pipeline_jobs(std::time::Duration::from_secs(120));
                 crate::rt::caps::run_self_test_once(&cache, &device, &queue);
                 if let Some(Err(error)) = cache.rt_self_test.get() {
                     report_warning(format!("RT self-test failed: {error}"));
                 }
                 step();
+                set_stage(report.done.load(Ordering::Acquire));
             }
             cache.flush_cache();
             log::info!("shader precompilation finished in {:.1}s ({} pipelines)",
@@ -967,9 +1042,9 @@ impl ShaderCache {
         let pipeline_count = crate::cache_pipelines_completed();
         if saved.pipeline_count == Some(pipeline_count) { return; }
         let extract_started = Instant::now();
-        // On Intel, serialize extraction against creation and release the gate before hashing.
+        // All vendors share the same exclusion boundary for cache extraction.
         let data = {
-            let _gate = crate::pipeline_gate();
+            let _gate = crate::exclusive_pipeline_gate();
             let extract = Instant::now();
             let _recovery = RecoveryAttempt::begin("driver pipeline cache extraction");
             let data = pipeline.get_data();
@@ -1087,12 +1162,63 @@ mod tests {
     }
 
     #[test]
+    fn preflight_without_a_driver_marker_retries_parallel_then_serial() {
+        use super::RecoveryMode::*;
+        assert_eq!([0, 1, 2].map(|n| Normal.with_failures(n).serial()), [false, false, true]);
+        assert_eq!(ParallelRetry.with_failures(2), Serial);
+        for mode in [Serial, IsolatedCache, NoCache, Exhausted] {
+            for failures in 0..=4 { assert_eq!(mode.with_failures(failures), mode); }
+        }
+    }
+
+    #[test]
+    fn startup_workers_overlap_and_share_diagnostics_until_join() {
+        use super::*;
+        if crate::serial_pipelines() { return; }
+        let report = Arc::new(PrecompileProgress::default());
+        let _scope = ReportScope::enter(report.clone());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        let (first, second) = startup_join(
+            move || {
+                let other = receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                report_registry_reuse("first branch");
+                (std::thread::current().id(), other)
+            },
+            move || {
+                let id = std::thread::current().id();
+                sender.send(id).unwrap();
+                report_registry_reuse("second branch");
+                id
+            },
+        );
+        assert_ne!(first.0, second);
+        assert_eq!(first.1, second);
+        assert_eq!(report.details().pipelines.len(), 2);
+        assert!(Arc::ptr_eq(&active_report().unwrap(), &report));
+    }
+
+    #[test]
+    fn cancelled_parallel_calls_do_not_advance_recovery() {
+        use super::*;
+        let path = std::env::temp_dir().join(format!("vi-cancel-test-{}.json", std::process::id()));
+        for reset in [true, false, false] {
+            let (journal, _) = RecoveryJournal::open(path.clone(), reset, None).unwrap();
+            assert_eq!(journal.state.lock().unwrap().mode, RecoveryMode::Normal);
+            journal.begin("world");
+            journal.begin("models");
+            journal.cancel();
+        }
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn recovery_modes_advance_only_after_an_unfinished_driver_call() {
         use super::*;
         let path = std::env::temp_dir().join(format!("vi-recovery-test-{}-{}.json", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let mut expected = RecoveryMode::Normal;
-        for next in [RecoveryMode::Serial, RecoveryMode::IsolatedCache, RecoveryMode::NoCache, RecoveryMode::Exhausted] {
+        for next in [RecoveryMode::ParallelRetry, RecoveryMode::Serial, RecoveryMode::IsolatedCache, RecoveryMode::NoCache, RecoveryMode::Exhausted] {
             let (journal, _) = RecoveryJournal::open(path.clone(), false, None).unwrap();
             assert_eq!(journal.state.lock().unwrap().mode, expected);
             // Dropping the journal without finishing this token simulates a native process

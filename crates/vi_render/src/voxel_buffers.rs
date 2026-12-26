@@ -483,15 +483,7 @@ fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->Mater
     let fresh = cache.is_empty();
     cache.resize(LOD_CELLS,LodCell::default());
     let mask = if fresh { u64::MAX } else { mask };
-    let mut dirty = vec![false;4096];
-    for b in 0..64 {
-        if mask & (1u64<<b)==0 { continue; }
-        let origin = IVec3::new(b%4,b/4%4,b/16)*4;
-        for z in 0..4 { for y in 0..4 { for x in 0..4 {
-            let q = origin+IVec3::new(x,y,z);
-            dirty[(q.x+q.y*16+q.z*256) as usize]=true;
-        } } }
-    }
+    if mask == 0 { return Vec::new(); }
     // One registry lookup per material id, not per sample: a fresh region reads 230k samples.
     let mut opaque = [false; 256];
     let mut colors = [Vec3::ZERO; 256];
@@ -510,57 +502,75 @@ fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->Mater
         let uniform = (0..10).all(|z| (0..10).all(|y| (0..10).all(|x| sample(origin+IVec3::new(x,y,z))==first)));
         if uniform { flat[b as usize] = first as u16; }
     }
-    let mut changed = Vec::new();
-    for i in 0..4096 {
-        if !dirty[i] { continue; }
-        let mut cell = LodCell::default();
-        let flat_material = flat[lod_l1::locate(i).0];
-        if flat_material != FLAT_NONE {
-            let m = flat_material as MaterialId;
-            if opaque[m as usize] {
-                for _ in 0..8 { cell.color+=colors[m as usize]; }
-                cell.count=8; cell.material=m as u32;
-            }
-            cache[i]=cell; changed.push(i);
-            continue;
-        }
-        let origin = IVec3::new(i as i32%16,i as i32/16%16,i as i32/256)*2;
-        for z in 0..2 { for y in 0..2 { for x in 0..2 {
-            let p = origin+IVec3::new(x,y,z);
-            let m = sample(p);
-            if !opaque[m as usize] { continue; }
-            cell.count+=1; cell.material=m as u32;
-            cell.color+=colors[m as usize];
-            for d in [IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
-                let neighbor=sample(p+d);
-                if !opaque[neighbor as usize] {
-                    cell.normal+=d.as_vec3(); cell.area+=1;
+    // Each dirty chunk covers 64 leaves, eight parents and one grandparent.
+    let mut changed = Vec::with_capacity(mask.count_ones() as usize * 73 + 9);
+    for b in 0..64 {
+        if mask & (1u64 << b) == 0 { continue; }
+        for local in 0..64 {
+            let i = lod_l1::cell_of(b, local);
+            let mut cell = LodCell::default();
+            let flat_material = flat[b];
+            if flat_material != FLAT_NONE {
+                let m = flat_material as MaterialId;
+                if opaque[m as usize] {
+                    for _ in 0..8 { cell.color+=colors[m as usize]; }
+                    cell.count=8; cell.material=m as u32;
                 }
+                cache[i]=cell; changed.push(i);
+                continue;
             }
-        } } }
-        cache[i]=cell; changed.push(i);
-    }
-    let mut offset=0;
-    let mut side=16;
-    while side>1 {
-        let n=side/2;
-        let next_offset=offset+side*side*side;
-        let mut next_dirty=vec![false;n*n*n];
-        for z in 0..n { for y in 0..n { for x in 0..n {
-            let i=x+y*n+z*n*n;
-            let mut cell=LodCell::default();
-            let mut largest=0;
-            for dz in 0..2 { for dy in 0..2 { for dx in 0..2 {
-                let j=(2*x+dx)+(2*y+dy)*side+(2*z+dz)*side*side;
-                next_dirty[i] |= dirty[j];
-                let child=cache[offset+j];
-                cell.count+=child.count; cell.color+=child.color;
-                cell.normal+=child.normal; cell.area+=child.area;
-                if child.count>largest { largest=child.count; cell.material=child.material; }
+            let origin = IVec3::new(i as i32%16,i as i32/16%16,i as i32/256)*2;
+            for z in 0..2 { for y in 0..2 { for x in 0..2 {
+                let p = origin+IVec3::new(x,y,z);
+                let m = sample(p);
+                if !opaque[m as usize] { continue; }
+                cell.count+=1; cell.material=m as u32;
+                cell.color+=colors[m as usize];
+                for d in [IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
+                    let neighbor=sample(p+d);
+                    if !opaque[neighbor as usize] {
+                        cell.normal+=d.as_vec3(); cell.area+=1;
+                    }
+                }
             } } }
-            if next_dirty[i] { cache[next_offset+i]=cell; changed.push(next_offset+i); }
-        } } }
-        offset=next_offset; side=n; dirty=next_dirty;
+            cache[i]=cell; changed.push(i);
+        }
+    }
+    // The 4³ level has one bit per chunk. Collapse those bits onto the eight
+    // octants for the 2³ level, then always update the root of a nonempty edit.
+    let mut octants = 0u64;
+    let mut remaining = mask;
+    while remaining != 0 {
+        let b = remaining.trailing_zeros();
+        remaining &= remaining - 1;
+        octants |= 1 << ((b >> 1 & 1) + (b >> 2 & 2) + (b >> 3 & 4));
+    }
+    let mut offset = 0;
+    for (side, dirty) in [(16usize, mask), (8, mask), (4, octants), (2, 1)] {
+        let n = side / 2;
+        let next_offset = offset + side * side * side;
+        for i in 0..n*n*n {
+            let x = i % n;
+            let y = i / n % n;
+            let z = i / (n*n);
+            // At side 8 each chunk covers a 2³ block, then one cell per bit.
+            let bit = if n == 8 { (x / 2) + (y / 2) * 4 + (z / 2) * 16 } else { i };
+            if dirty & (1u64 << bit) == 0 { continue; }
+            let mut cell = LodCell::default();
+            let mut largest = 0;
+            for dz in 0..2 { for dy in 0..2 { for dx in 0..2 {
+                let j = (2*x+dx) + (2*y+dy)*side + (2*z+dz)*side*side;
+                let child = cache[offset+j];
+                cell.count += child.count;
+                cell.color += child.color;
+                cell.normal += child.normal;
+                cell.area += child.area;
+                if child.count > largest { largest = child.count; cell.material = child.material; }
+            } } }
+            cache[next_offset + i] = cell;
+            changed.push(next_offset + i);
+        }
+        offset = next_offset;
     }
     changed
 }
@@ -1354,35 +1364,21 @@ impl GpuWorld {
         let neighbours = Instant::now();
         // Only dirty chunks and face-adjacent chunks can change the surface sums.
         let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
-        let n=world.dims();
-        for (index,mask) in dirty {
-            let region=IVec3::new(index as i32%n,index as i32/n%n,index as i32/(n*n));
-            // Whole-region replacement: the region itself is refreshed in full, so only chunks
-            // on its faces can affect neighbouring regions.
-            let whole = mask == u64::MAX;
-            if whole { *self.lod_pending.entry(index).or_default() |= u64::MAX; }
-            for b in 0..64 {
-                if mask & (1u64<<b)==0 { continue; }
-                if whole && [b%4, b/4%4, b/16].iter().all(|c| (1..=2).contains(c)) { continue; }
-                let q=region*4+IVec3::new(b%4,b/4%4,b/16);
-                for d in [IVec3::ZERO,IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
-                    let p=q+d;
-                    if p.cmplt(IVec3::ZERO).any() || p.cmpge(IVec3::splat(n*4)).any() { continue; }
-                    let r=p/4;
-                    let i=(r.x+r.y*n+r.z*n*n) as usize;
-                    if whole && i==index { continue; }
-                    let l=p & IVec3::splat(3);
-                    if i!=index && self.pyramid_jobs.contains_key(&i) {
-                        // The snapshot predates this change: refreshed after the commit.
-                        *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
-                        continue;
-                    }
-                    if i!=index && !self.chunk_slot.contains_key(&i) { continue; }
-                    if mask != u64::MAX { edit_set.insert(i); }
-                    *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
-                    self.pending.entry(i).or_insert(0);
-                    self.note_reason(i, WorkReason::FaceNeighbour);
+        for (index, mask) in dirty {
+            let region = self.region_coords(index);
+            for (offset, affected) in lod_neighbour_masks(mask) {
+                if affected == 0 { continue; }
+                let Some(i) = world.chunk_index(region + offset) else { continue };
+                if i != index && self.pyramid_jobs.contains_key(&i) {
+                    // The snapshot predates this change: refreshed after the commit.
+                    *self.lod_pending.entry(i).or_default() |= affected;
+                    continue;
                 }
+                if i != index && !self.chunk_slot.contains_key(&i) { continue; }
+                if mask != u64::MAX { edit_set.insert(i); }
+                *self.lod_pending.entry(i).or_default() |= affected;
+                self.pending.entry(i).or_insert(0);
+                if i != index || mask != u64::MAX { self.note_reason(i, WorkReason::FaceNeighbour); }
             }
         }
         self.stats.neighbours_ms = ms(neighbours);
@@ -2100,8 +2096,29 @@ impl GpuWorld {
 }
 const PAD: usize = CHUNK_SIZE as usize + 2;
 
-/// Index of region-local `l` (each axis in -1..=32) in a [`region_block`].
-#[inline]
+/// Expand a dirty 4x4x4 chunk mask by one face step. Keep each region's bits together
+/// so even a full replacement only visits each neighbour's residency and work queues once.
+fn lod_neighbour_masks(mask: u64) -> [(IVec3, u64); 7] {
+    // Chunk bit index is x + 4*y + 16*z. Border bits wrap onto the opposite
+    // face of the adjacent region, never onto the next row of this region.
+    const X: u64 = 0x1111_1111_1111_1111;
+    const Y: u64 = 0x000f_000f_000f_000f;
+    const Z: u64 = 0x0000_0000_0000_ffff;
+    let local = mask
+        | ((mask & !X) >> 1) | ((mask & !(X << 3)) << 1)
+        | ((mask & !Y) >> 4) | ((mask & !(Y << 12)) << 4)
+        | ((mask & !Z) >> 16) | ((mask & !(Z << 48)) << 16);
+    [
+        (IVec3::ZERO, local),
+        (IVec3::X, (mask >> 3) & X),
+        (IVec3::Y, (mask >> 12) & Y),
+        (IVec3::Z, (mask >> 48) & Z),
+        (IVec3::NEG_X, (mask & X) << 3),
+        (IVec3::NEG_Y, (mask & Y) << 12),
+        (IVec3::NEG_Z, (mask & Z) << 48),
+    ]
+}
+
 /// Whether a face neighbour of region `index` is in `regions`.
 fn face_neighbour_of(world: &VoxelWorld, index: usize, regions: &HashSet<usize>) -> bool {
     if regions.is_empty() { return false; }
@@ -2112,6 +2129,8 @@ fn face_neighbour_of(world: &VoxelWorld, index: usize, regions: &HashSet<usize>)
         .any(|i| regions.contains(&i))
 }
 
+/// Index of region-local `l` (each axis in -1..=32) in a [`region_block`].
+#[inline]
 fn pad_index(l: IVec3) -> usize {
     (l.x + 1) as usize + (l.y + 1) as usize * PAD + (l.z + 1) as usize * PAD * PAD
 }
@@ -2144,16 +2163,10 @@ fn hide_own(block: &mut [MaterialId], hidden: &[(u8, u16)]) {
 /// reads a region-local voxel and is called only for a procedural interior.
 fn fill_interior(block: &mut [MaterialId], interior: &Chunk, mask: u64, procedural: impl Fn(IVec3) -> MaterialId) {
     let brick = |b: i32| IVec3::new(b % 4, b / 4 % 4, b / 16);
-    let mut needed = mask;
-    for b in 0..64 {
-        if mask & (1u64 << b) == 0 { continue; }
-        for d in [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {
-            let q = brick(b) + d;
-            if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(4)).all() { needed |= 1u64 << (q.x + q.y * 4 + q.z * 16); }
-        }
-    }
-    for b in 0..64 {
-        if needed & (1u64 << b) == 0 { continue; }
+    let mut needed = lod_neighbour_masks(mask)[0].1;
+    while needed != 0 {
+        let b = needed.trailing_zeros() as i32;
+        needed &= needed - 1;
         let o = brick(b) * 8;
         // Uniform chunks fill whole rows; air is already there. Caves are mostly such chunks.
         let uniform = match interior {
@@ -2171,18 +2184,22 @@ fn fill_interior(block: &mut [MaterialId], interior: &Chunk, mask: u64, procedur
             }
             continue;
         }
-        for z in o.z..o.z + 8 { for y in o.y..o.y + 8 { for x in o.x..o.x + 8 {
-            let m = match interior {
-                Chunk::Bricked(b) => match &b[brick_index(x, y, z)] {
-                    Brick::Uniform(m) => *m,
-                    Brick::Dense(d) => d[voxel_index(x, y, z)],
-                },
-                Chunk::Coarse(b) => b[brick_index(x, y, z)],
-                Chunk::Uniform(m) => *m,
-                Chunk::Procedural => procedural(IVec3::new(x, y, z)),
-            };
-            block[pad_index(IVec3::new(x, y, z))] = m;
-        } } }
+        // A dense chunk and the padded volume both store contiguous X rows.
+        // Resolve its representation once instead of looking it up per voxel.
+        if let Chunk::Bricked(chunks) = interior {
+            let Brick::Dense(data) = &chunks[b as usize] else { unreachable!() };
+            for z in 0..8 { for y in 0..8 {
+                let src = voxel_index(0, y, z);
+                let dst = pad_index(o + IVec3::new(0, y, z));
+                block[dst..dst + 8].copy_from_slice(&data[src..src + 8]);
+            } }
+        } else {
+            debug_assert!(matches!(interior, Chunk::Procedural));
+            for z in o.z..o.z + 8 { for y in o.y..o.y + 8 { for x in o.x..o.x + 8 {
+                let local = IVec3::new(x, y, z);
+                block[pad_index(local)] = procedural(local);
+            } } }
+        }
     }
 }
 
@@ -2360,6 +2377,26 @@ fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lod_neighbour_masks_match_chunk_face_walk() {
+        let steps = [IVec3::ZERO, IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z];
+        for mask in (0..64).map(|b| 1u64 << b).chain([0, u64::MAX, 0x1020_8001_0300_f0aa]) {
+            let mut expected = HashMap::<IVec3, u64>::new();
+            for b in 0..64 {
+                if mask & (1u64 << b) == 0 { continue; }
+                let chunk = IVec3::new(b % 4, b / 4 % 4, b / 16);
+                for step in steps {
+                    // Start in the centre region to keep the reference coordinates positive.
+                    let p = IVec3::splat(4) + chunk + step;
+                    let local = p & IVec3::splat(3);
+                    *expected.entry(p / 4 - IVec3::ONE).or_default() |= 1u64 << (local.x + 4 * local.y + 16 * local.z);
+                }
+            }
+            let actual: HashMap<_, _> = lod_neighbour_masks(mask).into_iter().filter(|&(_, m)| m != 0).collect();
+            assert_eq!(actual, expected, "dirty mask {mask:#018x}");
+        }
+    }
 
     #[test]
     fn stream_budget_defaults_without_warmup_and_never_drops_below_it() {
@@ -2541,6 +2578,23 @@ mod tests {
         }
         assert!(count.get()<16*32768,"bounded work for four touched chunks");
         eprintln!("16 incremental edits + full-reference comparisons: {:?}; incremental sample calls: {}",start.elapsed(),count.get());
+    }
+
+    #[test]
+    fn single_chunk_lod_refresh_visits_only_its_ancestors() {
+        let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let rock = registry.require("basalt").unwrap();
+        let mut cache = Vec::new();
+        update_lod(&mut cache, u64::MAX, |_| AIR, &registry);
+        for b in 0..64 {
+            let origin = IVec3::new(b % 4, b / 4 % 4, b / 16) * 8;
+            let changed = update_lod(&mut cache, 1u64 << b, |p| {
+                if p == origin + IVec3::splat(3) { rock } else { AIR }
+            }, &registry);
+            assert_eq!(changed.len(), 64 + 8 + 1 + 1 + 1);
+            assert_eq!(cache[LOD_CELLS - 1].count, b as u32 + 1);
+            assert_eq!(cache[LOD_CELLS - 1].area, (b as u32 + 1) * 6);
+        }
     }
 
     #[test]

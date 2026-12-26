@@ -161,16 +161,11 @@ impl CachedRenderer {
             })
         })
         .to_vec();
-        let render = render_pipeline(
-            device,
-            &pipeline_layout,
-            &m,
-            "fs_cached",
-            false,
-            cache,
+        let (render, smooth) = crate::shader_cache::startup_join(
+            || render_pipeline(device, &pipeline_layout, &m, "fs_cached", false, cache),
+            || render_pipeline(device, &pipeline_layout, &m, "fs_cached_smooth", false, cache),
         );
         let hits = overlay_pipeline(device, &pipeline_layout, &m, "fs_cached_hits", true, false, cache);
-        let smooth = render_pipeline(device, &pipeline_layout, &m, "fs_cached_smooth", false, cache);
         CachedPipelines { layout, empty_layout, source, compute, render, hits, smooth }
     }
 

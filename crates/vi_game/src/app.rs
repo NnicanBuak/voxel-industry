@@ -668,6 +668,8 @@ fn precompile_startup(gpu: &Gpu, format: wgpu::TextureFormat, settings: &Graphic
 // Transmit the shader-selection flags explicitly, so the helper compiles the same mode.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ShaderPreflightRequest {
+    #[serde(default)]
+    failures: usize,
     graphics: GraphicsSettings,
     tracer: vi_render::RenderMode,
     progressive: u32,
@@ -676,7 +678,7 @@ struct ShaderPreflightRequest {
 
 impl ShaderPreflightRequest {
     fn new(graphics: GraphicsSettings) -> Self {
-        Self { graphics, tracer: graphics.tracer, progressive: graphics.progressive, hvic: graphics.hvic }
+        Self { failures: 0, graphics, tracer: graphics.tracer, progressive: graphics.progressive, hvic: graphics.hvic }
     }
 
     fn settings(&self) -> GraphicsSettings {
@@ -753,7 +755,9 @@ impl ShaderPreflightFallback {
 }
 
 static SHADER_PREFLIGHT_FALLBACK: std::sync::OnceLock<ShaderPreflightFallback> = std::sync::OnceLock::new();
-const SHADER_PREFLIGHT_ATTEMPTS: usize = if cfg!(windows) { 5 } else { 1 };
+// Two parallel attempts, serial with the same cache, then journal recovery
+// with an isolated cache and finally no cache on Vulkan/Windows.
+const SHADER_PREFLIGHT_ATTEMPTS: usize = if cfg!(windows) { 5 } else { 3 };
 const SHADER_PREFLIGHT_CHILD: &str = "--shader-preflight-child";
 
 fn startup_gpu(instance: wgpu::Instance, surface: &wgpu::Surface<'_>, settings: &GraphicsSettings)
@@ -814,6 +818,7 @@ fn shader_stage_label(stage: &str) -> &str {
         "Composition and history" => "Композиция и история",
         "Terrain clipmaps" => "Данные ландшафта",
         "Voxel normal cache" => "Кэш нормалей вокселей",
+        "Independent pipelines" => "Параллельная компиляция",
         "World and smoke variants" => "Мир и дым",
         "Wireframe" => "Каркасная геометрия",
         "Scene shadows" => "Тени сцены",
@@ -1242,11 +1247,15 @@ pub(crate) fn shader_preflight_child(path: &std::path::Path, request: &str) -> R
     // owns the writer of this private stdin pipe until the attempt is reaped.
     std::thread::Builder::new().name("shader-compiler-parent-watch".into()).spawn(|| {
         use std::io::Read;
-        let _ = std::io::stdin().lock().read(&mut [0u8; 1]);
+        let mut command = [0u8];
+        if matches!(std::io::stdin().lock().read(&mut command), Ok(1)) && command == [b'C'] {
+            vi_render::exit_cancelled_preflight();
+        }
         std::process::exit(2);
     })?;
     let request: ShaderPreflightRequest = serde_json::from_str(request)?;
     vi_render::set_shader_recovery_scope(&request.scope());
+    vi_render::set_shader_preflight_failures(request.failures);
     let event_loop = EventLoop::new()?;
     let mut handler = ShaderPreflightApp {
         settings: request.settings(),
@@ -1270,8 +1279,8 @@ enum ShaderPreflightOutcome {
     Cancelled,
 }
 
-/// Native exceptions/signal exits justify trying the next journal strategy;
-/// an ordinary Rust error (e.g. no compatible adapter) does not.
+/// Only native exceptions or signals can justify continuing through
+/// isolated-cache recovery after the serial attempt.
 fn preflight_interrupted(status: std::process::ExitStatus) -> bool {
     if cfg!(windows) {
         status.code().is_some_and(|code| (code as u32 & 0x8000_0000) != 0)
@@ -1306,7 +1315,14 @@ fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool, splas
             match splash.alive() {
                 Ok(true) => {}
                 outcome => {
-                    let _ = child.kill();
+                    // Give the watchdog a chance to clear unfinished driver calls.
+                    use std::io::Write;
+                    if let Some(input) = child.stdin.as_mut() { let _ = input.write_all(b"C"); }
+                    let until = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if !matches!(child.try_wait(), Ok(Some(_))) { let _ = child.kill(); }
                     child.wait().context("reaping cancelled shader compiler")?;
                     return match outcome {
                         Ok(false) => Ok(ShaderPreflightOutcome::Cancelled),
@@ -1380,8 +1396,9 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
     let mut requests = vec![initial];
     if requests[0].scope() != safe.scope() { requests.push(safe); }
     let mut last_error = "no shader preflight attempted".to_owned();
-    for (candidate, request) in requests.iter().enumerate() {
+    for (candidate, request) in requests.iter_mut().enumerate() {
         for attempt in 0..SHADER_PREFLIGHT_ATTEMPTS {
+            request.failures = attempt;
             let phase = if candidate == 0 {
                 format!("Компиляция шейдеров — попытка {}/{}", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS)
             } else {
@@ -1404,6 +1421,7 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
                     }
                     *settings = request.settings();
                     vi_render::set_shader_recovery_scope(&request.scope());
+                    vi_render::set_shader_preflight_failures(attempt);
                     vi_render::mark_shader_preflight_complete();
                     let _ = SHADER_PREFLIGHT_RECEIPT.set(receipt);
                     if !splash.alive()? { return Ok(false); }
@@ -1419,7 +1437,10 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
                 ShaderPreflightOutcome::Failed(message) => {
                     last_error = message;
                     log::error!("{last_error}");
-                    break;
+                    // No native marker is required to retry a timeout or a
+                    // failed compiler/self-test at the original selection.
+                    if attempt >= 2 { break; }
+                    splash.update("Повторная компиляция", ShaderCompilerStatus::phase("Подготовка следующей попытки"), false);
                 }
                 ShaderPreflightOutcome::Cancelled => {
                     log::info!("shader startup cancelled by user");
@@ -1469,9 +1490,12 @@ mod shader_preflight_tests {
             taa: true,
             ..Default::default()
         };
-        let request = ShaderPreflightRequest::new(settings);
+        let mut request = ShaderPreflightRequest::new(settings);
+        let original_scope = request.scope();
+        request.failures = 2;
         let decoded: ShaderPreflightRequest = serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
-        assert_eq!(request.scope(), decoded.scope());
+        assert_eq!(original_scope, decoded.scope());
+        assert_eq!(decoded.failures, 2);
         let restored = decoded.settings();
         assert_eq!(restored.tracer, settings.tracer);
         assert_eq!(restored.progressive, settings.progressive);
