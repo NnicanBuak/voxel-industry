@@ -242,6 +242,7 @@ struct DebrisOut {
     // 1 when the camera is inside (or within a hair of) the box: back faces are then the ones shaded.
     @location(6) @interpolate(flat) camera_inside: u32,
     @location(7) bary: vec3f,
+    @location(8) @interpolate(flat) owner: u32,
 };
 
 fn debris_vertex(vi: u32, inst: Instance) -> DebrisOut {
@@ -261,8 +262,10 @@ fn debris_vertex(vi: u32, inst: Instance) -> DebrisOut {
 }
 
 @vertex
-fn vs_debris(@builtin(vertex_index) vi: u32, inst: Instance) -> DebrisOut {
-    return debris_vertex(vi, inst);
+fn vs_debris(@builtin(vertex_index) vi: u32, inst: Instance, @builtin(instance_index) index: u32) -> DebrisOut {
+    var out = debris_vertex(vi, inst);
+    out.owner = index;
+    return out;
 }
 
 @vertex
@@ -449,7 +452,7 @@ fn debris_ice(in: DebrisOut, h: DebrisHit, rd: vec3f, ns: vec3f, albedo: vec3f, 
     return ice_finish(albedo, p, rd, ns, shadow, lit, dark, dist, interior);
 }
 
-fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade {
+fn debris_shade(in: DebrisOut, h: DebrisHit, visibility: f32) -> DebrisShade {
     let mat = materials[h.mat];
     let natural = mat.w < -0.5;
     let p = in.center + quat_rotate(in.rot, h.local - in.half);
@@ -526,23 +529,7 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
     }
 
     request_detail(vec3i(floor(p - n * 0.5)), dist);
-    // Same sun-ray setup as `hit_shadow_setup` in world.wgsl: terrain-like ground is gated by the
-    // shading normal, bounded by the terminator wrap, and starts above the surface.
-    var shadow = 0.0;
-    if (!trace_shadows || !EVALUATE_SHADOWS) {
-        shadow = 1.0;
-    } else {
-        let needed = (smooth_normals || dot(n, frame.sun_dir.xyz) > 0.0) && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
-        if (needed) {
-            let lift = n * 0.05;
-            var start = p + lift + n * max(footprint * 1.5, 0.0);
-            if (natural) { start = natural_shadow_start(p + lift + n * max(1.25, footprint * 1.5)); }
-            shadow = sun_shadow_surface(p + lift, start, dist);
-        }
-    }
-    if (!smooth_normals) {
-        shadow *= select(0.0, 1.0, dot(n, frame.sun_dir.xyz) > 0.0);
-    }
+    let shadow = visibility;
     // Ice reuses the same light field and cave lift as the opaque surface.
     let channels = light_channels(p, ns, 1.0 - 0.5 * gi_share);
     let camera_distance = length(p - frame.cam_pos.xyz);
@@ -588,28 +575,97 @@ struct DebrisSampleOut {
     @builtin(frag_depth) depth: f32,
 };
 
-@fragment
-fn fs_debris_fast(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisFastOut {
-    if (debris_skip(in, front)) { discard; }
-    let h = debris_trace(in);
-    if (!h.hit) { discard; }
-    let s = debris_shade(in, h, false);
-    var out: DebrisFastOut;
-    out.color = s.surface.color;
-    out.depth = s.depth;
-    return out;
+fn debris_visibility(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> f32 {
+    if (normals_debug()) { return 1.0; }
+    let mat = materials[h.mat];
+    let natural = mat.w < -0.5;
+    let p = in.center + quat_rotate(in.rot, h.local - in.half);
+    // `n` is the cell face (geometry, shadow offsets); `ns` the shading normal, smoothed like natural
+    // ground when the normal options ask for it.
+    let n = normalize(quat_rotate(in.rot, h.normal));
+    let smooth_normals = natural && !exact_voxels() && !flat_shading() && normals_enabled();
+    var ns = n;
+    if (smooth_normals) { ns = normalize(quat_rotate(in.rot, debris_local_normal(h.grid, h.local, h.normal))); }
+    let dist = length(p - frame.cam_pos.xyz);
+    let footprint = dist * pixel_angle();
+    // Same sun-ray setup as `hit_shadow_setup` in world.wgsl: terrain-like ground is gated by the
+    // shading normal, bounded by the terminator wrap, and starts above the surface.
+    var shadow = 0.0;
+    if (!trace_shadows || !EVALUATE_SHADOWS) {
+        shadow = 1.0;
+    } else {
+        let needed = (smooth_normals || dot(n, frame.sun_dir.xyz) > 0.0) && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
+        if (needed) {
+            let lift = n * 0.05;
+            var start = p + lift + n * max(footprint * 1.5, 0.0);
+            if (natural) { start = natural_shadow_start(p + lift + n * max(1.25, footprint * 1.5)); }
+            shadow = sun_shadow_surface(p + lift, start, dist);
+        }
+    }
+    if (!smooth_normals) {
+        shadow *= select(0.0, 1.0, dot(n, frame.sun_dir.xyz) > 0.0);
+    }
+    return shadow;
+}
+
+// Keep the terrain sun traversal separate from the ice reflection/refraction
+// path. Integer attachments preserve the exact local coordinates and sun term.
+struct DebrisVisibility {
+    @location(0) point: vec4u,
+    @location(1) detail: vec2u,
+    @builtin(frag_depth) depth: f32,
+};
+
+fn debris_store(in: DebrisOut, index: u32, h: DebrisHit, shadow: f32) -> DebrisVisibility {
+    let p = in.center + quat_rotate(in.rot, h.local - in.half);
+    let clip = frame.view_proj * vec4f(p - frame.cam_pos.xyz, 1.0);
+    // Each dimension fits a byte in the grid header. Keep the actual DDA
+    // cell because a face at an integer coordinate can belong to either cell.
+    let cell = vec3u(h.cell);
+    let packed_face = cell.x | (cell.y << 8u) | (cell.z << 16u) | (h.axis << 24u)
+        | (u32(h.normal[h.axis] > 0.0) << 26u);
+    return DebrisVisibility(vec4u(bitcast<vec3u>(h.local), index + 1u),
+        vec2u(packed_face, bitcast<u32>(shadow)), clip.z / clip.w);
 }
 
 @fragment
-fn fs_debris(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisFastOut {
+fn fs_debris_fast(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisVisibility {
     if (debris_skip(in, front)) { discard; }
     let h = debris_trace(in);
     if (!h.hit) { discard; }
-    let s = debris_shade(in, h, true);
-    var out: DebrisFastOut;
-    out.color = s.surface.color;
-    out.depth = s.depth;
-    return out;
+    return debris_store(in, in.owner, h, debris_visibility(in, h, false));
+}
+
+@fragment
+fn fs_debris(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisVisibility {
+    if (debris_skip(in, front)) { discard; }
+    let h = debris_trace(in);
+    if (!h.hit) { discard; }
+    return debris_store(in, in.owner, h, debris_visibility(in, h, true));
+}
+
+@group(1) @binding(0) var debris_points: texture_2d<u32>;
+@group(1) @binding(1) var debris_details: texture_2d<u32>;
+
+// Rasterize only the bounds again. The winning instance owns the pixel even
+// when multiple boxes overlap, share a grid, or have exactly equal depths.
+@fragment
+fn fs_debris_resolve(in: DebrisOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if (debris_skip(in, front)) { discard; }
+    let pixel = vec2i(in.pos.xy);
+    let point = textureLoad(debris_points, pixel, 0);
+    if (point.w != in.owner + 1u) { discard; }
+    let detail = textureLoad(debris_details, pixel, 0);
+    let packed_face = detail.x;
+    var h: DebrisHit;
+    h.hit = true;
+    h.local = bitcast<vec3f>(point.xyz);
+    h.grid = debris_grid(in.slot);
+    h.cell = vec3i(vec3u(packed_face, packed_face >> 8u, packed_face >> 16u) & vec3u(255u));
+    h.mat = debris_cell(h.grid, h.cell);
+    h.axis = (packed_face >> 24u) & 3u;
+    h.normal[h.axis] = select(-1.0, 1.0, (packed_face & (1u << 26u)) != 0u);
+    return debris_shade(in, h, bitcast<f32>(detail.y)).surface.color;
 }
 
 @fragment
@@ -617,7 +673,7 @@ fn fs_debris_samples(in: DebrisOut, @builtin(front_facing) front: bool) -> Debri
     if (debris_skip(in, front)) { discard; }
     let h = debris_trace(in);
     if (!h.hit) { discard; }
-    let s = debris_shade(in, h, true);
+    let s = debris_shade(in, h, debris_visibility(in, h, true));
     var out: DebrisSampleOut;
     out.color = s.surface.color;
     out.aux = vec2f(s.depth, frame.anim.w);
@@ -630,7 +686,7 @@ fn fs_debris_geometry(in: DebrisOut, @builtin(front_facing) front: bool) -> GBuf
     if (debris_skip(in, front)) { discard; }
     let h = debris_trace(in);
     if (!h.hit) { discard; }
-    let s = debris_shade(in, h, false);
+    let s = debris_shade(in, h, debris_visibility(in, h, false));
     // Kind 0: the lighting pass treats the piece as ground (shading normal, terminator, sun start).
     // Its axis is the world axis nearest the face, only used for a small ray offset there.
     let f = abs(s.face);

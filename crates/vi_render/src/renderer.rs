@@ -58,6 +58,11 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
     let marker = fragment.starts_with("fs_marker_");
     let constants = [("EVALUATE_SHADOWS", if geometry { 0.0 } else { 1.0 })];
     let mut targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if fragment == "fs_object_samples" || fragment == "fs_debris_samples" { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
+    if matches!(fragment, "fs_debris" | "fs_debris_fast") {
+        targets = DEBRIS_FORMATS.map(|format| Some(wgpu::ColorTargetState {
+            format, blend: None, write_mask: wgpu::ColorWrites::ALL,
+        })).to_vec();
+    }
     if wireframe {
         targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     }
@@ -75,7 +80,7 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
         fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(fragment),
             targets: &targets, compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } }),
         primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
-        depth_stencil: Some(depth),
+        depth_stencil: (fragment != "fs_debris_resolve").then_some(depth),
         multisample: Default::default(), cache,
     })
 }
@@ -1107,6 +1112,44 @@ struct CachedTraces {
     geometry: Option<wgpu::RenderPipeline>,
 }
 
+const DEBRIS_FORMATS: [wgpu::TextureFormat; 2] =
+    [wgpu::TextureFormat::Rgba32Uint, wgpu::TextureFormat::Rg32Uint];
+
+// The bind group owns its views. Create scratch attachments only for a frame
+// with visible fragments and reuse them across consecutive frames of a collapse.
+struct DebrisTargets {
+    size: (u32, u32),
+    views: [wgpu::TextureView; 2],
+    group: wgpu::BindGroup,
+}
+
+impl DebrisTargets {
+    fn new(device: &wgpu::Device, size: (u32, u32), layout: &wgpu::BindGroupLayout) -> Self {
+        let views = DEBRIS_FORMATS.map(|format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("debris surface"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }).create_view(&Default::default())
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("debris surface"), layout,
+            entries: &[0, 1].map(|binding| wgpu::BindGroupEntry {
+                binding, resource: wgpu::BindingResource::TextureView(&views[binding as usize]),
+            }),
+        });
+        Self { size, views, group }
+    }
+}
+
+#[derive(Clone)]
+struct DebrisResolve {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
 #[derive(Clone)]
 pub(crate) struct WireframePipelines {
     scene: ScenePipelines,
@@ -1141,6 +1184,7 @@ pub(crate) struct BasePipelines {
     object_inside_pipeline: wgpu::RenderPipeline,
     object_pipeline: wgpu::RenderPipeline,
     debris_pipeline: wgpu::RenderPipeline,
+    debris_resolve: DebrisResolve,
     marker_visible_pipeline: wgpu::RenderPipeline,
     marker_occluded_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -1269,6 +1313,7 @@ pub struct VoxelRenderer {
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     debris_pipeline: wgpu::RenderPipeline,
+    debris_resolve: DebrisResolve,
     marker_visible_pipeline: wgpu::RenderPipeline,
     marker_occluded_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -1310,6 +1355,7 @@ pub struct VoxelRenderer {
     debris_boxes: Vec<ObjectInstance>,
     debris_start: u32,
     debris_count: u32,
+    debris_targets: Option<DebrisTargets>,
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
     scene_shadows: crate::scene_shadows::SceneShadows,
@@ -1808,6 +1854,29 @@ impl VoxelRenderer {
             "vs_object", "fs_object_fast", Some(wgpu::Face::Back), cache_ref);
         let debris_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
             "vs_debris", "fs_debris_fast", None, cache_ref);
+        let debris_resolve = {
+            let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("debris surface"),
+                entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+                    binding, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                    },
+                    count: None,
+                }),
+            });
+            let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("debris lighting"),
+                bind_group_layouts: &[Some(&layout), Some(&surface_layout)],
+                immediate_size: 0,
+            });
+            DebrisResolve {
+                layout: surface_layout,
+                pipeline: make_object_pipeline(device, &object_shader, &resolve_layout,
+                    "vs_debris", "fs_debris_resolve", None, cache_ref),
+            }
+        };
         let marker_visible_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_visible", None, cache_ref);
         let marker_occluded_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_occluded", None, cache_ref);
         let particle_pipeline = make_particle_pipeline(device, &particle_shader, &scene_layout, "fs_particle_fast", cache_ref);
@@ -1848,7 +1917,7 @@ impl VoxelRenderer {
         let clipmap_pipeline = Clipmaps::compile(device, &source_layout, cache_ref);
         stage_done(4);
         let normal_pipelines = crate::voxel_normals::VoxelNormalCache::compile(device, &source_layout, cache_ref);
-        BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
+        BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, debris_resolve, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
     }
 
     pub fn new_cached(
@@ -1913,7 +1982,7 @@ impl VoxelRenderer {
             mapped_at_creation: false,
         });
 
-        let BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
+        let BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, debris_resolve, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
             Some(cache) => cache.base_pipelines(device, format),
             None => Self::compile_base_pipelines(device, format, None, |_| {}),
         };
@@ -2032,6 +2101,7 @@ impl VoxelRenderer {
             object_pipeline,
             object_inside_pipeline,
             debris_pipeline,
+            debris_resolve,
             marker_visible_pipeline,
             marker_occluded_pipeline,
             particle_pipeline,
@@ -2068,6 +2138,7 @@ impl VoxelRenderer {
             debris_boxes: Vec::new(),
             debris_start: 0,
             debris_count: 0,
+            debris_targets: None,
             objects: Vec::new(),
             models: None,
             scene_shadows,
@@ -4001,6 +4072,11 @@ impl VoxelRenderer {
             vortices.prepare(device, queue, &self.vortex_inputs, self.vortex_settings, camera,
                 view_proj_jittered, scene.time, NEAR, internal, &self.targets.as_ref().unwrap().depth);
         }
+        if self.debris_count == 0 || self.wireframe || ray_cost || split {
+            self.debris_targets = None;
+        } else if self.debris_targets.as_ref().is_none_or(|t| t.size != internal) {
+            self.debris_targets = Some(DebrisTargets::new(device, internal, &self.debris_resolve.layout));
+        }
         let targets = self.targets.as_ref().expect("targets created above");
 
         let timer = control;
@@ -4072,8 +4148,10 @@ impl VoxelRenderer {
                                 pass.draw(0..36, self.outside_count..self.instance_count);
                             }
                         }
-                        self.draw_debris(&mut pass, &self.debris_pipeline, None);
                     }
+                }
+                if !ray_cost {
+                    draws += self.encode_debris(encoder, targets, &self.debris_pipeline);
                 }
                 let color = |view| Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view, resolve_target: None,
@@ -4310,7 +4388,7 @@ impl VoxelRenderer {
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
         if (self.world_visible || self.instance_count > 0) && !ray_cost && !accumulate && !split {
             let particles = self.opaque_particles() > 0;
-            let boxes = self.instance_count > 0 || self.debris_count > 0;
+            let boxes = self.instance_count > 0;
             if diag.is_some() {
                 // Profiling isolates the two categories into their own passes. Without it they
                 // share one pass, so the profiler is the only thing changing the pass structure.
@@ -4331,6 +4409,8 @@ impl VoxelRenderer {
                     draws += self.draw_boxes(&mut pass);
                 }
             }
+            let debris = self.full_scene_pipelines.as_ref().map_or(&self.debris_pipeline, |p| &p.debris);
+            draws += self.encode_debris(encoder, targets, debris);
         }
         if !ray_cost {
             if let Some(models) = &self.models {
@@ -4546,7 +4626,40 @@ impl VoxelRenderer {
                 draws += 1;
             }
         }
-        draws + self.draw_debris(pass, self.full_scene_pipelines.as_ref().map_or(&self.debris_pipeline, |p| &p.debris), None)
+        draws
+    }
+
+    fn encode_debris(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets, visibility: &wgpu::RenderPipeline) -> u32 {
+        let Some(surface) = self.debris_targets.as_ref() else { return 0 };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("debris visibility"), multiview_mask: None,
+                color_attachments: &surface.views.each_ref().map(|view| Some(wgpu::RenderPassColorAttachment {
+                    view, resolve_target: None, depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            self.draw_debris(&mut pass, visibility, None);
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("debris lighting"), multiview_mask: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets.hdr, resolve_target: None, depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+        });
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &surface.group, &[]);
+        self.draw_debris(&mut pass, &self.debris_resolve.pipeline, None);
+        2
     }
 
     /// Rock fragments: one box each, the fragment shader marches the body's own voxel grid.
@@ -5403,6 +5516,7 @@ mod tests {
         let body = |rotation: Quat| crate::DebrisBody { shape: shape.clone(), position: aim, rotation, seed: 3 };
 
         let empty = draw(&mut renderer, &mut world);
+        assert!(renderer.debris_targets.is_none());
         assert_eq!(renderer.set_debris(&gpu.queue, &[body(Quat::IDENTITY)]), 1);
         let upright = draw(&mut renderer, &mut world);
         assert_eq!(renderer.debris_count, 1, "the fragment is inside the view");
@@ -5410,6 +5524,14 @@ mod tests {
         eprintln!("debris covers {covered} of {} pixels", 256 * 256);
         assert!(covered > 300, "the ray-marched fragment is not visible ({covered} pixels)");
         assert_eq!(draw(&mut renderer, &mut world), upright, "the same pose must give the same image");
+
+        // Two boxes share the grid but only the front instance owns the folded surface.
+        // Project a second, smaller silhouette entirely behind the front one.
+        let behind = crate::DebrisBody { position: aim + camera.forward * 60.0, ..body(Quat::IDENTITY) };
+        for pair in [[body(Quat::IDENTITY), behind.clone()], [behind, body(Quat::IDENTITY)]] {
+            renderer.set_debris(&gpu.queue, &pair);
+            assert_eq!(draw(&mut renderer, &mut world), upright, "overlap changed the front fragment");
+        }
 
         // Same grid, new transform: nothing is re-uploaded, the image follows the pose.
         let resident = renderer.debris_store.resident();
@@ -5422,6 +5544,7 @@ mod tests {
 
         renderer.set_debris(&gpu.queue, &[]);
         assert_eq!(draw(&mut renderer, &mut world), empty, "removing the body must restore the scene");
+        assert!(renderer.debris_targets.is_none());
         if let Ok(path) = std::env::var("VI_DEBRIS_CAPTURE") { std::fs::write(path, upright).unwrap(); }
     }
 
