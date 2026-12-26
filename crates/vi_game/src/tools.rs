@@ -36,8 +36,9 @@ const PICKAXE_CHIP_SPEED_M_S: f32 = 0.7;
 /// Pickaxe head radius per level, relative to [`PICKAXE_RADIUS_M`].
 const PICKAXE_RADIUS_SCALE: [f32; 4] = [0.55, 0.7, 0.85, 1.0];
 const HAND_DRILL_CHIP_SPEED_M_S: f32 = 2.0;
-/// One pickaxe blow: strike immediately, then recover for the full cycle.
-const PICKAXE_CYCLE_TICKS: u32 = 54;
+/// One pickaxe blow: strike immediately and recover at the shovel's digging cadence.
+/// Upgrades change the blow, not the fixed tick rate.
+const PICKAXE_CYCLE_TICKS: u32 = SHOVEL_CYCLE_TICKS;
 /// Tool id of the pickaxe in impact events.
 const PICKAXE_TOOL_ID: u8 = 1;
 /// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
@@ -4202,22 +4203,38 @@ mod tests {
 
     #[test]
     fn hammer_click_and_tool_switch_cannot_bypass_recovery() {
-        let mut world = vi_world::test_util::small_world(96);
-        let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let mut tools = full_kit();
-        let (eye, _) = stand(&world);
-        tools.tool = Tool::Pickaxe;
-        let click = ToolInput { primary_pressed: true, ..Default::default() };
-        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
-        assert_eq!(tools.swing_phase(0.0), Some(0.0), "even a miss immediately starts recovery");
-        for tick in 1..PICKAXE_CYCLE_TICKS {
-            tools.tool = if tick % 2 == 0 { Tool::Pickaxe } else { Tool::Empty };
+        assert_eq!(PICKAXE_CYCLE_TICKS, SHOVEL_CYCLE_TICKS);
+        assert_eq!(PICKAXE_CYCLE_TICKS, 14);
+        let cfg = vi_machines::ProgressionConfig::load_default().unwrap();
+        for level in 1..=4u8 {
+            let mut world = vi_world::test_util::small_world(96);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let mut tools = Toolbelt::new();
+            tools.sync_campaign(CampaignProgress { pickaxe: level, shovel: level, ..Default::default() },
+                cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+            let (eye, _) = stand(&world);
+            tools.tool = Tool::Pickaxe;
+            let click = ToolInput { primary_pressed: true, ..Default::default() };
             tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
-            assert_eq!(tools.pickaxe_cooldown, PICKAXE_CYCLE_TICKS - tick);
+            assert_eq!(tools.swing_phase(0.0), Some(0.0), "level {level}: even a miss immediately starts recovery");
+            for tick in 1..PICKAXE_CYCLE_TICKS {
+                tools.tool = if tick % 2 == 0 { Tool::Pickaxe } else { Tool::Empty };
+                tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
+                assert_eq!(tools.pickaxe_cooldown, PICKAXE_CYCLE_TICKS - tick, "level {level}: tick {tick}");
+            }
+            tools.tool = Tool::Pickaxe;
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
+            assert_eq!(tools.swing_phase(0.0), Some(0.0));
+            let held = ToolInput { primary: true, ..Default::default() };
+            for tick in 1..PICKAXE_CYCLE_TICKS {
+                tools.apply(&mut world, &mut machines, None, eye, Vec3::X, held, 1.0 / SIM_HZ);
+                assert_eq!(tools.pickaxe_cooldown, PICKAXE_CYCLE_TICKS - tick);
+                assert!((tools.swing_phase(0.0).unwrap() - tick as f32 / PICKAXE_CYCLE_TICKS as f32).abs() < 0.001);
+            }
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, held, 1.0 / SIM_HZ);
+            assert_eq!(tools.pickaxe_cooldown, PICKAXE_CYCLE_TICKS, "level {level}: held input repeats at shovel cadence");
+            assert_eq!(tools.swing_phase(0.0), Some(0.0));
         }
-        tools.tool = Tool::Pickaxe;
-        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, click, 1.0 / SIM_HZ);
-        assert_eq!(tools.swing_phase(0.0), Some(0.0));
     }
 
     #[test]
