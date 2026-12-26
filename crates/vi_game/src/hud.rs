@@ -2336,6 +2336,8 @@ pub fn draw(
                 hud_frame().show(ui, |ui| {
                     ui.strong(rig.kind.display_name());
                     if rig.kind.is_excavator() {
+                        ui.add(egui::ProgressBar::new(rig.bucket_fill).desired_width(160.0)
+                            .text(format!("Заполнение ковша: {:.0}%", rig.bucket_fill * 100.0)));
                         ui.label("W/S  Вылет ковша     A/D  Поворот     Space/Ctrl  Поднять/опустить     E  Выйти");
                     } else {
                         ui.label("W/S  Вперёд и назад     ЛКМ  Копать     E  Выйти");
@@ -2349,9 +2351,12 @@ pub fn draw(
 
     let show_interaction = !game.menu_open() && controlled.is_none()
         && !matches!(game.tools.tool, Tool::Build(_) | Tool::Rail(_));
-    if show_interaction && game.aimed_rig().is_some() {
+    if let Some(rig) = game.aimed_rig().filter(|_| show_interaction).and_then(|id| game.machines.rig_pose(id)) {
         egui::Area::new(egui::Id::new("rig_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
-            hud_frame().show(ui, |ui| { ui.strong("[E] Управлять    [I] Инвентарь"); });
+            hud_frame().show(ui, |ui| {
+                ui.strong("[E] Управлять    [I] Инвентарь");
+                if rig.kind.is_excavator() { ui.add(egui::ProgressBar::new(rig.bucket_fill).desired_width(160.0).text(format!("Заполнение ковша: {:.0}%", rig.bucket_fill * 100.0))); }
+            });
         });
     } else if show_interaction && game.aimed_reward().is_some() {
         egui::Area::new(egui::Id::new("reward_hint"))
