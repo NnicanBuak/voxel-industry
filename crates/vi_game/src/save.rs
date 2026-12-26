@@ -1180,6 +1180,18 @@ mod tests {
         assert_eq!(restored.tools.tool, tool);
         assert_eq!(restored.tools.pose.heading, Some(heading));
         assert_eq!(restored.tools.adjust, adjust);
+        // Existing sectioned saves have no selected-frame field. Decode the
+        // same real save with the field absent and use the loaded player heading.
+        let doc = crate::save_container::decode(&bytes).unwrap();
+        let mut sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
+        let mut player: serde_json::Value = serde_json::from_slice(&sections[4]).unwrap();
+        assert!(player.as_object_mut().unwrap().remove("build_heading").is_some());
+        sections[4] = serde_json::to_vec(&player).unwrap();
+        let old_bytes = crate::save_container::encode(doc.version, &doc.header, &sections).unwrap();
+        let old = file::prepare_lobby_game(&old_bytes, game.materials.clone()).unwrap();
+        assert_eq!(old.tools.tool, tool);
+        assert_eq!(old.tools.adjust, adjust);
+        assert!((old.tools.pose.heading.unwrap() * Vec3::Z).dot(old.player.heading) > 0.99);
     }
 
     #[test]
