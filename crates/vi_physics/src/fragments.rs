@@ -170,6 +170,7 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
         fragment.age_ticks = fragment.age_ticks.wrapping_add(1);
         fragment.previous = (fragment.position, fragment.rotation);
         if fragment.held { continue; }
+        let was_sleeping = fragment.sleeping;
         if fragment.sleeping {
             stats.sleeping += 1;
             if fragment.age_ticks.wrapping_add(fragment.id as u32) % SUPPORT_CHECK_TICKS == 0 {
@@ -200,13 +201,17 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
             continue;
         }
         active += 1;
-        // A low-energy body that begins a tick embedded in the grid would otherwise
-        // receive conflicting corrections and angular impulses on every substep.
-        // Resolve its pose once instead. Fast bodies still use the impact solver.
-        if fragment.velocity.length() * voxel_m < REST_EMBEDDED_SPEED_M_S
-            && overlaps_grid(world, fragment, obstacles, Vec3::ZERO)
-            && (fragment.angular_velocity.length() < REST_EMBEDDED_SPIN
-                || deeply_embedded(world, fragment, obstacles)) {
+        // Only a genuinely static body (including a sleeper woken by a terrain
+        // edit) may immediately use the one-shot recovery. A newly struck body
+        // can momentarily have a small velocity at a contact or the apex of its
+        // flight: that is not evidence that it has settled.
+        let static_recovery = (was_sleeping || fragment.age_ticks == 1)
+            && fragment.velocity == Vec3::ZERO
+            && fragment.angular_velocity == Vec3::ZERO;
+        if (static_recovery || fragment.still_ticks >= SLEEP_TICKS)
+            && fragment.velocity.length() * voxel_m < REST_EMBEDDED_SPEED_M_S
+            && fragment.angular_velocity.length() < REST_EMBEDDED_SPIN
+            && overlaps_grid(world, fragment, obstacles, Vec3::ZERO) {
             settle_fragment(world, fragment, obstacles);
             continue;
         }
@@ -294,7 +299,14 @@ pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionSha
             && fragment.angular_velocity.length() < REST_EMBEDDED_SPIN
             && fragment.position.distance_squared(fragment.previous.0) < 0.04 * 0.04
             && fragment.rotation.dot(fragment.previous.1).abs() > 0.99995;
-        if touching && (slow || stationary_pose) {
+        // A buried contact may make the pose fluctuate slightly despite having
+        // almost no kinetic motion. Require consecutive low-energy ticks before
+        // using the bounded recovery instead of repeatedly fighting the pocket.
+        let trapped_slow = touching && !slow && !stationary_pose
+            && fragment.velocity.length() * voxel_m < REST_EMBEDDED_SPEED_M_S
+            && fragment.angular_velocity.length() < REST_EMBEDDED_SPIN
+            && deeply_embedded(world, fragment, obstacles);
+        if touching && (slow || stationary_pose || trapped_slow) {
             fragment.still_ticks += 1;
             if fragment.still_ticks >= SLEEP_TICKS {
                 settle_fragment(world, fragment, obstacles);
@@ -397,6 +409,13 @@ fn settle_fragment(world: &VoxelWorld, fragment: &mut vi_world::Fragment, obstac
     }
     fragment.velocity = Vec3::ZERO;
     fragment.angular_velocity = Vec3::ZERO;
+    // Recovery can find clearance without finding a supporting surface (e.g.
+    // loose grains moved during the impact). Such a body must immediately fall,
+    // not hang in midair waiting for the periodic sleeper support check.
+    if !supported(world, fragment, obstacles) && !overlaps_grid(world, fragment, obstacles, Vec3::ZERO) {
+        fragment.wake();
+        return;
+    }
     fragment.sleeping = true;
     fragment.still_ticks = SLEEP_TICKS;
     fragment.rest_environment = Some(rest_environment(world, fragment, obstacles));
@@ -600,6 +619,52 @@ mod tests {
         world.set(added,AIR);
         for _ in 0..SUPPORT_CHECK_TICKS*2 { step_fragments(&mut world,1.0/30.0,&[]); }
         assert!(!world.fragments()[0].sleeping || world.fragments()[0].position.y < edited.y);
+        assert!((cargo_kg(&world)-mass).abs() < 1e-6*mass);
+    }
+
+    #[test]
+    fn a_moving_embedded_fragment_does_not_snap_to_sleep() {
+        let mut world = small_world(160);
+        let (base, mass) = drop_block(&mut world, 20.0, IVec3::splat(3));
+        let base = base.floor().as_ivec3();
+        let rock = world.materials().require("anorthosite").unwrap();
+        for x in 0..3 { for y in -1..=1 { for z in 0..3 {
+            world.set(base + IVec3::new(x,y,z), rock);
+        }}}
+        let voxel_m = world.body().voxel_m();
+        let up = world.up_at(world.fragments()[0].position);
+        let f = &mut world.fragments_mut()[0];
+        // A small but nonzero upward impulse is exactly the range where the
+        // previous fast path teleported a fresh fragment onto the surface.
+        f.velocity = up * (0.10 / voxel_m);
+        f.angular_velocity = Vec3::ZERO;
+        let start = f.position;
+        step_fragments(&mut world, 1.0/30.0, &[]);
+        let f = &world.fragments()[0];
+        assert!(!f.sleeping, "a moving fragment is not a resting pocket");
+        assert_eq!(f.previous.0, start);
+        assert!(f.position.distance(start) < 1.0, "no multi-voxel snap: {start:?} -> {:?}", f.position);
+        assert!((cargo_kg(&world)-mass).abs() < 1e-6*mass);
+    }
+
+    #[test]
+    fn a_slow_upward_flight_is_integrated_until_gravity_turns_it() {
+        let mut world = small_world(160);
+        let (_, mass) = drop_block(&mut world, 20.0, IVec3::splat(3));
+        let up = world.up_at(world.fragments()[0].position);
+        let voxel_m = world.body().voxel_m();
+        let f = &mut world.fragments_mut()[0];
+        f.velocity = up * (0.10 / voxel_m);
+        f.angular_velocity = Vec3::ZERO;
+        let dt = 1.0/30.0;
+        let original = f.clone();
+        let expected_velocity = original.velocity + world.gravity_at(original.position) / voxel_m * dt;
+        step_fragments(&mut world, dt, &[]);
+        let f = &world.fragments()[0];
+        assert!(!f.sleeping);
+        assert!(f.velocity.distance(expected_velocity) < 1e-5);
+        assert!(f.position.distance(original.position + expected_velocity * dt) < 1e-4);
+        assert!(f.position.dot(up) > original.position.dot(up));
         assert!((cargo_kg(&world)-mass).abs() < 1e-6*mass);
     }
 

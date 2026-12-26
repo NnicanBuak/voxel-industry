@@ -318,7 +318,7 @@ pub fn strike(world: &mut VoxelWorld, event: &ImpactEvent, budget: StrikeBudget)
             None => { anchored.insert(seed); }
         }
     }
-    let kick = (out_dir * 0.6 + world.up_at(event.point) * 0.4).normalize_or(out_dir) * event.chip_speed_m_s * 0.35;
+    let kick = fragment_kick(world, event);
     for cells in pieces {
         release_piece(world, cells, event, &bowl, kick, budget, &mut out);
     }
@@ -326,6 +326,13 @@ pub fn strike(world: &mut VoxelWorld, event: &ImpactEvent, budget: StrikeBudget)
     ledger.solid_kg += out.fragment_kg;
     ledger.granular_kg += out.sand_kg;
     out
+}
+
+/// The same bounded kick is used for chunks fractured from terrain and for
+/// chunks struck by the tool when they have already come to rest.
+fn fragment_kick(world: &VoxelWorld, event: &ImpactEvent) -> Vec3 {
+    let out_dir = -event.direction.normalize_or(Vec3::NEG_Y);
+    (out_dir * 0.6 + world.up_at(event.point) * 0.4).normalize_or(out_dir) * event.chip_speed_m_s * 0.35
 }
 
 /// Turns one detached piece into sand on its crack faces (as far as the balance asks) and
@@ -522,6 +529,9 @@ fn break_fragment(world: &mut VoxelWorld, index: usize, event: &ImpactEvent, cru
         }
     }
     out.crack_sand = sand_cells;
+    // Tool strikes supply the ordinary fracture kick. Collision-only breaks
+    // (tool 0) and grinding do not receive additional launch energy.
+    let kick = if crack_piece && event.tool != 0 { fragment_kick(world, event) } else { Vec3::ZERO };
     for part in bodies {
         let lo = part.iter().map(|&i| shape.cell(i)).reduce(IVec3::min).unwrap();
         let hi = part.iter().map(|&i| shape.cell(i)).reduce(IVec3::max).unwrap();
@@ -544,7 +554,7 @@ fn break_fragment(world: &mut VoxelWorld, index: usize, event: &ImpactEvent, cru
         // A rigid part keeps the parent's velocity at its own centre of mass.
         let velocity = fragment.velocity + fragment.angular_velocity.cross(com_world - fragment.position);
         out.fragment_kg += new_shape.mass_kg;
-        let id = world.add_fragment(new_shape, com_world, fragment.rotation, velocity * voxel_m, fragment.angular_velocity);
+        let id = world.add_fragment(new_shape, com_world, fragment.rotation, velocity * voxel_m + kick, fragment.angular_velocity);
         out.fragments.push(id);
     }
     // A pickaxe chunk that cracks into sand moves between the pickaxe's buckets; drilling is
@@ -614,6 +624,52 @@ mod tests {
         };
         assert_eq!(solid_cells(&world, base, size) + in_fragments + loose, before, "every voxel is rock, chunk or sand");
         assert_eq!(in_fragments + out.broken(), before - solid_cells(&world, base, size));
+    }
+
+    #[test]
+    fn a_pickaxe_strike_launches_chunks_over_successive_ticks() {
+        let mut world = small_world(160);
+        let size = 24;
+        let (base, _) = block(&mut world, "breccia", size);
+        let top = base + IVec3::new(size / 2, size - 1, size / 2);
+        let out = strike(&mut world, &event(top, 300.0, 7), StrikeBudget::default());
+        assert!(!out.fragments.is_empty());
+        let initial: Vec<_> = world.fragments().iter().map(|f| (f.id, f.position)).collect();
+        let mut upward_ticks = vec![0; initial.len()];
+        let mut previous = initial.clone();
+        for _ in 0..4 {
+            crate::fragments::step_fragments(&mut world, 1.0/30.0, &[]);
+            for (i, &(id, start)) in initial.iter().enumerate() {
+                let f = &world.fragments()[world.fragment_index(id).expect("fragment survives launch")];
+                assert!(!f.sleeping, "freshly struck chunk froze: {}", f.id);
+                assert!(f.position.distance(previous[i].1) < 1.0, "chunk jumped multiple voxels in a tick");
+                if (f.position - previous[i].1).dot(world.up_at(start)) > 0.0 { upward_ticks[i] += 1; }
+                previous[i].1 = f.position;
+            }
+        }
+        // Upward movement remains visible over more than one simulation tick.
+        assert!(upward_ticks.iter().all(|&ticks| ticks >= 2), "{upward_ticks:?}");
+        let mass: f64 = world.fragments().iter().map(|f| f.shape.mass_kg).sum();
+        assert!((mass - out.fragment_kg).abs() < 1e-6 * mass);
+    }
+
+    #[test]
+    fn striking_a_sleeping_chunk_gives_the_new_pieces_an_upward_kick() {
+        let mut world = small_world(160);
+        let size = 8;
+        let (base, _) = block(&mut world, "breccia", size);
+        let mut cells = Vec::new();
+        for x in 0..size { for y in 0..size { for z in 0..size { cells.push(base + IVec3::new(x,y,z)); } } }
+        world.detach_fragment(&cells, Vec3::ZERO, Vec3::ZERO).unwrap();
+        world.fragments_mut()[0].sleeping = true;
+        let mass = world.fragments()[0].shape.mass_kg;
+        let top = base + IVec3::new(size/2,size-1,size/2);
+        let blow = event(top, 200.0, 7);
+        let up = world.up_at(blow.point);
+        let out = split_fragment(&mut world,0,&blow,StrikeBudget::default());
+        assert!(!out.fragments.is_empty(), "{out:?}");
+        assert!(world.fragments().iter().all(|f| !f.sleeping && f.velocity.dot(up) * world.body().voxel_m() > 0.1));
+        assert!((out.fragment_kg + out.sand_kg - mass).abs() < 1e-6 * mass);
     }
 
     #[test]
