@@ -1233,6 +1233,33 @@ impl MachineSystem {
             .map(|m| (m.placement.origin, m.placement.rotation))
     }
 
+    /// Stable, saved landing slots in installation order. Capsule and foundation IDs are
+    /// permanent, so repeated lobby preparation never duplicates an existing slot.
+    pub fn capsule_slots(&self) -> impl Iterator<Item = (Vec3, Quat, bool)> + '_ {
+        self.machines.iter().filter_map(|m| match (&m.state, m.placement.kind) {
+            (State::Rocket(rocket), MachineKind::CargoCapsule) => Some((
+                m.placement.origin, m.placement.rotation, rocket.phase == RocketPhase::Arrival,
+            )),
+            _ => None,
+        })
+    }
+
+    /// Network arrival is per actor, rather than the first actor unlocking every ship.
+    pub fn finish_actor_capsule_descent(&mut self, actor: u32) {
+        let primary = self.cargo_ship().map(|m| m.id);
+        if let Some(machine) = self.machines.iter_mut()
+            .filter(|m| m.placement.kind == MachineKind::CargoCapsule).nth(actor as usize)
+        {
+            if let State::Rocket(rocket) = &mut machine.state {
+                if Some(machine.id) == primary { rocket.finish_descent(self.tick); }
+                else { rocket.finish_passenger_descent(self.tick); }
+            }
+        } else if actor == 0 {
+            // Legacy rocket-only image, unchanged from the old common landing bit.
+            self.finish_capsule_descent();
+        }
+    }
+
     pub fn finish_capsule_descent(&mut self) {
         if let Some(State::Rocket(rocket)) = self.machines.iter_mut()
             .find(|machine| machine.placement.kind.is_cargo_ship())
@@ -1365,10 +1392,11 @@ impl MachineSystem {
     /// their fall to the terrain active, even when the player has left the factory.
     pub fn simulation_regions(&self, world: &VoxelWorld) -> Vec<(Vec3, Vec3)> {
         let mut regions = Vec::new();
+        let primary = self.cargo_ship().map(|m| m.id);
         for m in &self.machines {
             let p = &m.placement;
             let xform = Xform::new(p, self.rates.voxel_m);
-            if p.kind.is_passive() {
+            if p.kind.is_passive() || (p.kind == MachineKind::CargoCapsule && Some(m.id) != primary) {
                 continue;
             }
             let (mut lo, mut hi) = if p.kind == MachineKind::Drill && !m.legacy_drill {
@@ -1948,8 +1976,10 @@ impl MachineSystem {
     /// The order is fixed once the rocket starts closing; it can be changed while loading and
     /// right after a return, when the next quota's cards are already on offer.
     pub fn order_open(&self) -> bool {
+        let primary = self.cargo_ship().map(|m| m.id);
         self.machines.iter().all(|m| match &m.state {
-            State::Rocket(rocket) => matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Opening),
+            State::Rocket(rocket) if m.placement.kind == MachineKind::Rocket || Some(m.id) == primary =>
+                matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Opening),
             _ => true,
         })
     }
@@ -3257,13 +3287,16 @@ impl MachineSystem {
     /// Whether the voxel under the crosshair belongs to the rocket hull.
     pub fn is_rocket_cell(&self, cell: IVec3) -> bool {
         let Some(&id) = self.occupied.get(&cell) else { return false };
-        self.machines.iter().any(|machine| machine.id == id && matches!(&machine.state, State::Rocket(_)))
+        let primary = self.cargo_ship().map(|m| m.id);
+        self.machines.iter().any(|m| m.id == id && (m.placement.kind == MachineKind::Rocket || Some(id) == primary))
     }
 
     /// Pours `count` voxels of `material` from a hand tool into the rocket owning `cell`;
     /// returns how many it took (0 unless its bays are open for loading).
     pub fn load_rocket_at(&mut self, materials: &MaterialRegistry, cell: IVec3, material: MaterialId, count: u32) -> u32 {
         let Some(&id) = self.occupied.get(&cell) else { return 0 };
+        let primary = self.cargo_ship().map(|m| m.id);
+        if !self.machines.iter().any(|m| m.id == id && (m.placement.kind == MachineKind::Rocket || Some(id) == primary)) { return 0; }
         let voxel_m3 = (self.rates.voxel_m as f64).powi(3);
         self.machines.iter_mut()
             .find(|machine| machine.id == id)
@@ -3276,7 +3309,8 @@ impl MachineSystem {
     /// Visual endpoint for explicitly created cargo effects; never collects world material.
     pub fn rocket_receiver_at(&self, cell: IVec3, from: Vec3) -> Option<Vec3> {
         let id = self.occupied.get(&cell)?;
-        let machine = self.machines.iter().find(|m| m.id == *id && m.placement.kind.is_cargo_ship())?;
+        let primary = self.cargo_ship().map(|m| m.id);
+        let machine = self.machines.iter().find(|m| m.id == *id && (m.placement.kind == MachineKind::Rocket || Some(*id) == primary))?;
         Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from,
             machine.placement.kind == MachineKind::CargoCapsule))
     }
@@ -3518,8 +3552,13 @@ impl MachineSystem {
                 idle[i] = true;
             }
         }
+        let primary = self.cargo_ship().map(|m| m.id);
         let mut order: Vec<usize> = (0..self.machines.len())
-            .filter(|&i| !idle[i] && !self.machines[i].placement.kind.is_passive()).collect();
+            .filter(|&i| {
+                let m = &self.machines[i];
+                !idle[i] && !m.placement.kind.is_passive()
+                    && (m.placement.kind != MachineKind::CargoCapsule || Some(m.id) == primary)
+            }).collect();
         let active = order.len();
         if let Some((focuses, _)) = budget {
             let priority = |index: usize| {

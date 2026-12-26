@@ -12,11 +12,11 @@ use std::cmp::Ordering;
 /// Version of the rules that decide how a tick evolves the world. Bump it whenever a change
 /// alters the state reached from the same start and the same commands; saves record it so an
 /// old file is never replayed under different rules without a migration.
-pub const SIMULATION_RULES_VERSION: u32 = 35;
+pub const SIMULATION_RULES_VERSION: u32 = 36;
 
 /// Shared-world network rules: one canonical tick applies all actors' commands,
 /// including production counters, meteor deposits and hand-tool recovery/ejection.
-pub const NETWORK_SIMULATION_RULES_VERSION: u32 = 39;
+pub const NETWORK_SIMULATION_RULES_VERSION: u32 = 40;
 
 /// Authoritative world and machine rate, ticks per second.
 pub const TICKS_PER_SECOND: u32 = 30;

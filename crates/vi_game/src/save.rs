@@ -514,7 +514,7 @@ pub(crate) fn create_lobby_world(
 ) -> Result<(Game, Vec<u8>)> {
     let mut game = Game::new(config, materials)?;
     game.save_name = "Новая Луна".into();
-    game.install_starting_capsule();
+    game.install_multiplayer_starting_capsule();
     let pending = game.begin_save(Path::new(""))?;
     let (_, header, state) = pending.try_finish()?
         .map_err(|_| anyhow!("New lobby world capture must be synchronous"))?;
@@ -724,6 +724,7 @@ impl Game {
         self.world.import_sand_balls(&state.sand_balls);
         self.world.body_mut().restore_state(&state.body);
         self.machines.restore_state(&mut self.world, state.machines);
+        self.refresh_shared_research_table();
         self.machines.restore_rails(state.rails)
             .map_err(|error| anyhow!("Не удалось восстановить монорельс: {error:?}"))?;
         self.machines.set_campaign(state.campaign.into());
@@ -761,7 +762,10 @@ impl Game {
         self.player.restore_jet(p.jet_heat, p.jet_locked);
         self.time = state.time_s;
         self.tutorial = state.tutorial;
-        if self.tutorial.capsule_has_landed() { self.machines.finish_capsule_descent(); }
+        // A complete lesson does not imply a multiplayer arrival completed. The machine
+        // phase is persisted independently. A legacy solo intro that progressed to a lesson
+        // step still needs the old migration, while a complete solo lesson settles next tick.
+        if self.tutorial.step != crate::tutorial::Step::Complete && self.tutorial.capsule_has_landed() { self.machines.finish_capsule_descent(); }
         self.highlight_voxels(None);
         // An older save may still have the player adrift.
         if self.player_is_outside_moon() && self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
@@ -1024,12 +1028,15 @@ mod tests {
         assert_eq!(header.save_id, game.save_id);
         assert!(game.machines.cargo_capsule_placement().is_some());
         assert_eq!(header.ticks, 0);
+        assert_eq!(game.tutorial.step, crate::tutorial::Step::Complete);
         let placement = game.machines.cargo_capsule_placement();
         drop(game);
         let restored = file::prepare_lobby_game(&bytes, materials).unwrap();
         assert_eq!(restored.config, config);
         assert_eq!(restored.save_id, header.save_id);
         assert_eq!(restored.machines.cargo_capsule_placement(), placement);
+        assert!(restored.machines.capsule_slots().next().unwrap().2);
+        assert_eq!(restored.tutorial.step, crate::tutorial::Step::Complete);
     }
 
     #[test]

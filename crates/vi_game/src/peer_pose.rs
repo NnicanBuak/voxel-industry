@@ -5,7 +5,7 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 use glam::Vec3;
 use crate::{body_rig::BodyPose, tool_model::HeldTool};
 
-pub(crate) const POSE_PREFIX: &[u8; 3] = b"VP1";
+pub(crate) const POSE_PREFIX: &[u8; 3] = b"VP2";
 pub(crate) const POSE_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PACKET: usize = 1170;
 const HEADER: usize = 19;
@@ -25,6 +25,8 @@ pub(crate) struct VisualPose {
     pub velocity: Vec3,
     pub pitch: f32,
     pub grounded: bool,
+    /// A cosmetic arrival clock; the avatar is hidden until the sender finishes.
+    pub arrival_s: Option<f32>,
     /// Leaned body axis (jet-dash), separate from the radial physics up.
     pub body_up: Option<Vec3>,
     pub body: Option<BodyPose>,
@@ -41,6 +43,7 @@ impl VisualPose {
         self.feet.is_finite() && self.feet.abs().max_element() < 1.0e8
             && self.velocity.is_finite() && self.velocity.abs().max_element() < 1.0e5
             && direction(self.heading) && angle(self.pitch)
+            && self.arrival_s.is_none_or(|t| t.is_finite() && (-3.0..=crate::tutorial::LANDING_END_S).contains(&t))
             && self.body_up.is_none_or(direction)
             && self.body.is_none_or(|b| {
                 direction(b.torso)
@@ -123,6 +126,11 @@ fn interpolate_body(a: BodyPose, b: BodyPose, t: f32) -> BodyPose {
 fn interpolate(a: VisualPose, b: VisualPose, t: f32) -> VisualPose {
     if a.feet.distance_squared(b.feet) > TELEPORT_DISTANCE*TELEPORT_DISTANCE { return if t < 1.0 { a } else { b }; }
     let mut r = if t < 0.5 { a } else { b };
+    r.arrival_s = match (a.arrival_s, b.arrival_s) {
+        (Some(a), Some(b)) => Some(lerp(a, b, t)),
+        (Some(a), None) if t < 1.0 => Some(a),
+        (_, b) => b,
+    };
     r.feet = a.feet.lerp(b.feet,t);
     r.heading = unit_lerp(a.heading,b.heading,t);
     r.velocity = a.velocity.lerp(b.velocity,t);
@@ -178,6 +186,7 @@ impl PoseTrack {
         // This is a visual approximation only. Clamp the displacement and time,
         // freeze after a dropped snapshot and never extrapolate authoritative actions.
         pose.feet += (pose.velocity * dt_s).clamp_length_max(MAX_DISPLACEMENT);
+        if let Some(t) = &mut pose.arrival_s { *t = (*t + dt_s).min(crate::tutorial::LANDING_END_S); }
         let prev = self.samples.iter().rev().nth(1);
         if let (Some(body),Some(prev)) = (&mut pose.body,prev) {
             if let Some(old) = prev.pose.body {
@@ -232,7 +241,22 @@ mod tests {
     use super::*;
     fn pose(x: f32, vx: f32) -> VisualPose {
         VisualPose { feet: Vec3::X*x, heading: Vec3::Z, velocity: Vec3::X*vx,
-            pitch: 0.0, grounded: true, body_up: None, body: None, held: None }
+            pitch: 0.0, grounded: true, arrival_s: None, body_up: None, body: None, held: None }
+    }
+
+    #[test]
+    fn arrival_clock_roundtrips_and_cannot_predict_an_early_avatar() {
+        let now = Instant::now();
+        let mut arrival = pose(0.0, 0.0);
+        arrival.arrival_s = Some(9.9);
+        let (_, decoded) = decode(7, &encode(7, 1, arrival).unwrap()).unwrap();
+        assert_eq!(decoded.arrival_s, arrival.arrival_s);
+        let mut track = PoseTrack::default();
+        track.push(1, decoded, now);
+        assert!(track.sample(now + Duration::from_secs(2)).unwrap().pose.arrival_s.is_some());
+        track.push(2, pose(0.0, 0.0), now + Duration::from_millis(100));
+        assert!(track.sample(now + Duration::from_millis(80)).unwrap().pose.arrival_s.is_some());
+        assert!(track.sample(now + Duration::from_millis(150)).unwrap().pose.arrival_s.is_none());
     }
 
     #[test]

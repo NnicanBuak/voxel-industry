@@ -449,6 +449,7 @@ impl AuthoritativeSim {
                 // A retired actor supplies no contacts or commands, but its
                 // already launched world objects and conserved cargo survive.
                 inventory.step_disconnected(world, machines, dt);
+                machines.finish_actor_capsule_descent(actor);
                 continue;
             };
             let request = &requests[index].1;
@@ -456,7 +457,7 @@ impl AuthoritativeSim {
             inventory.message = None;
             #[cfg(any(debug_assertions, test))]
             inventory.debug_results.clear();
-            if request.capsule_landed { machines.finish_capsule_descent(); }
+            if request.capsule_landed { machines.finish_actor_capsule_descent(actor); }
             for &(quota, index) in &request.reward_toggles { machines.choose_observed_reward(quota, index); }
             for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
             let progression = machines.progression().clone();

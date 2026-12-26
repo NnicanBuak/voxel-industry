@@ -62,6 +62,8 @@ pub enum RocketPhase {
     Opening,
     /// The player is still arriving in the starting capsule.
     Arrival,
+    /// A passenger-only starting capsule has landed; it remains a non-trading model.
+    PassengerLanded,
 }
 
 /// Rocket state for the HUD and its hologram.
@@ -161,9 +163,13 @@ impl Rocket {
         }
     }
 
+    pub(super) fn finish_passenger_descent(&mut self, tick: u64) {
+        if self.phase == RocketPhase::Arrival { self.enter(RocketPhase::PassengerLanded, tick); }
+    }
+
     /// Finish legacy flights on load; the saved in-flight payment has already left the moon.
     pub(super) fn restore_for_trading(&mut self, tick: u64) -> f64 {
-        if self.phase == RocketPhase::Arrival { return 0.0; }
+        if matches!(self.phase, RocketPhase::Arrival | RocketPhase::PassengerLanded) { return 0.0; }
         let payment = std::mem::take(&mut self.payment);
         self.enter(RocketPhase::Loading, tick);
         payment
@@ -172,7 +178,7 @@ impl Rocket {
     pub(super) fn openness_at(&self, tick: u64, alpha: f32) -> f32 {
         let time = self.elapsed_s(tick, alpha);
         match self.phase {
-            RocketPhase::Loading => 1.0,
+            RocketPhase::Loading | RocketPhase::PassengerLanded => 1.0,
             RocketPhase::Closing => 1.0 - (time / CLOSING_S).min(1.0),
             RocketPhase::Opening => (time / OPENING_S).min(1.0),
             _ => 0.0,
@@ -259,7 +265,7 @@ impl Rocket {
             RocketPhase::Loading => 1.0,
             RocketPhase::Closing | RocketPhase::Countdown => 1.0,
             RocketPhase::Opening => (t / OPENING_S).min(1.0),
-            RocketPhase::Flight | RocketPhase::Arrival => 0.0,
+            RocketPhase::Flight | RocketPhase::Arrival | RocketPhase::PassengerLanded => 0.0,
         }
     }
 
@@ -299,7 +305,7 @@ impl Rocket {
     ) -> RocketStatus {
         let t = self.elapsed_s(tick, 0.0);
         let length = match self.phase {
-            RocketPhase::Loading | RocketPhase::Arrival => t,
+            RocketPhase::Loading | RocketPhase::Arrival | RocketPhase::PassengerLanded => t,
             RocketPhase::Closing => CLOSING_S,
             RocketPhase::Countdown => COUNTDOWN_S,
             RocketPhase::Flight => FLIGHT_S,

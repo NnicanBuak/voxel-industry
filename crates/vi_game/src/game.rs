@@ -787,6 +787,142 @@ mod input_tests {
     }
 
     #[test]
+    fn multiplayer_landing_slots_are_distinct_deterministic_and_idempotent() {
+        let config = load_config(640);
+        let materials = load_materials();
+        let (created, image) = crate::save::create_lobby_world(config, materials.clone()).unwrap();
+        assert!(created.machines.capsule_slots().next().unwrap().2);
+        drop(created);
+        // The real lobby host and guest BOTH restore through the wire save path.
+        let mut host = crate::save::prepare_lobby_game(&image, materials.clone()).unwrap();
+        let mut guest = crate::save::prepare_lobby_game(&image, materials).unwrap();
+        let cargo_regions = host.machines.simulation_regions(&host.world).len();
+        host.prepare_multiplayer_landings(0, 4).unwrap();
+        guest.prepare_multiplayer_landings(3, 4).unwrap();
+        let host_slots: Vec<_> = host.machines.capsule_slots().collect();
+        let guest_slots: Vec<_> = guest.machines.capsule_slots().collect();
+        assert_eq!(host_slots, guest_slots);
+        // The serialized machine component and edited terrain hash used by lockstep agree.
+        assert_eq!(bincode::serialize(&host.machines.save_state()).unwrap(), bincode::serialize(&guest.machines.save_state()).unwrap());
+        let edited = |game: &Game| {
+            let mut h = vi_core::determinism::StateHasher::new();
+            game.world.visit_edits(|index, cells| { h.write_u32(index); h.write_bytes(&cells); });
+            h.finish()
+        };
+        assert_eq!(edited(&host), edited(&guest));
+        let tool_hash = |game: &Game| { let mut h = vi_core::determinism::StateHasher::new(); game.tools.hash_state(&mut h, true, true); h.finish() };
+        assert_eq!(tool_hash(&host), tool_hash(&guest));
+        assert_eq!(host_slots.len(), 4);
+        assert_eq!(host.machines.simulation_regions(&host.world).len(), cargo_regions,
+            "passenger-only pods must not generate extra production-active regions");
+        let table = host.research_table().unwrap();
+        let table_guest = guest.research_table().unwrap();
+        assert!(table.0.abs_diff_eq(table_guest.0, 1e-4));
+        let pad_center = host_slots.iter().map(|slot| slot.0).sum::<Vec3>() / 4.0;
+        let up = host.world.up_at(table.0);
+        let horizontal = (table.0 - pad_center) - up * (table.0 - pad_center).dot(up);
+        assert!(horizontal.length() < 2.0 * VPM, "table must be at the shared centre");
+        assert!(host_slots.iter().all(|slot| slot.2));
+        assert_eq!(host.machines.launch_site_colliders().count(), 0, "no phantom capsule hulls on the landing pads");
+        assert_eq!(host.machines.model_placements(0.0).filter(|m| m.placement.kind == vi_machines::MachineKind::Platform).count(), 4);
+        assert!(host.player.feet.distance(guest.player.feet) > 3.0 * VPM);
+        assert_eq!(host.tutorial.step, crate::tutorial::Step::Complete);
+        assert_eq!(guest.tutorial.step, crate::tutorial::Step::Complete);
+        for (i, a) in host_slots.iter().enumerate() {
+            for b in &host_slots[i+1..] { assert!(a.0.distance(b.0) > 4.0 * VPM); }
+        }
+        // The real model list contains four flying capsules but no visible local avatar.
+        let models = host.model_instances();
+        assert_eq!(models.iter().filter(|m| m.asset.animation_index("landing_open").is_some()).count(), 4);
+        assert!(models.iter().all(|m| m.layer != vi_render::ModelLayer::Player));
+        let capsule = host.multiplayer_entry_poses().next().unwrap().1;
+        let floor = capsule.origin + capsule.rotation * Vec3::Y * (crate::tutorial::CAPSULE_FLOOR_M * VPM);
+        assert!(host.player.feet.abs_diff_eq(floor, 1e-4));
+        assert!(host.player.feet.distance(host_slots[0].0) > 30.0 * VPM);
+        let camera = host.render_camera();
+        assert!(camera.position.distance(capsule.origin) > 5.0 * VPM);
+        assert!(camera.forward.dot((capsule.origin - camera.position).normalize()) > 0.9);
+        host.set_arrival_visible(false);
+        host.update_multiplayer_arrival(20.0);
+        assert_eq!(host.local_arrival_elapsed(), Some(0.0));
+        host.set_arrival_visible(true);
+        host.update_multiplayer_arrival(crate::tutorial::LANDING_END_S);
+        assert!(host.local_arrival_elapsed().is_none());
+        assert!(host.player.feet.abs_diff_eq(host_slots[0].0 + host_slots[0].1 * Vec3::new(0.0, 0.05, 2.0) * VPM, 1e-4));
+        assert!(!host.machines.capsule_slots().next().unwrap().2);
+        assert!(host.machines.capsule_slots().skip(1).all(|s| s.2));
+        let primary_colliders = host.machines.launch_site_colliders().count();
+        assert!(primary_colliders > 0);
+        #[cfg(vi_eos)] assert!(host.remote_arrival_hidden(1, None)); // no first cosmetic packet yet
+        host.machines.finish_actor_capsule_descent(1);
+        assert_eq!(host.machines.launch_site_colliders().count(), primary_colliders * 2);
+        #[cfg(vi_eos)] {
+            assert!(host.remote_arrival_hidden(1, Some(9.9))); // sender still inside
+            assert!(!host.remote_arrival_hidden(1, None));
+        }
+        // Auxiliary passenger capsules are open and solid but never collect or sell cargo.
+        let hull = |slot: (Vec3, glam::Quat, bool)| (slot.0 + slot.1 * Vec3::Y * (1.5 * VPM)).floor().as_ivec3();
+        let primary = hull(host_slots[0]);
+        let passenger = hull(host_slots[1]);
+        let material = host.machines.rocket().unwrap().requirements[0].material;
+        assert!(host.machines.is_rocket_cell(primary));
+        assert!(!host.machines.is_rocket_cell(passenger));
+        assert!(host.machines.order_open()); // another arrival cannot block shared rewards
+        assert_eq!(host.machines.load_rocket_at(host.world.materials(), passenger, material, 1), 0);
+        assert_eq!(host.machines.load_rocket_at(host.world.materials(), primary, material, 1), 1);
+        // A real save image round trip keeps all slots, their arrival states and no lesson.
+        let slots: Vec<_> = host.machines.capsule_slots().collect();
+        let (_, header, state) = host.begin_save(std::path::Path::new("")).unwrap().try_finish().unwrap().ok().unwrap();
+        let checkpoint = crate::save::encode(&header, &state).unwrap();
+        let mut resumed = crate::save::prepare_lobby_game(&checkpoint, host.materials.clone()).unwrap();
+        assert_eq!(resumed.machines.capsule_slots().collect::<Vec<_>>(), slots);
+        assert!(!resumed.machines.is_rocket_cell(passenger));
+        assert_eq!(resumed.machines.load_rocket_at(resumed.world.materials(), passenger, material, 1), 0);
+        resumed.prepare_multiplayer_landings(0, 4).unwrap();
+        assert!(resumed.local_arrival_elapsed().is_none());
+        assert_eq!(resumed.machines.capsule_slots().count(), 4);
+    }
+
+    #[test]
+    fn multiplayer_landing_extends_roster_without_duplicate_slots() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        game.install_multiplayer_starting_capsule();
+        game.prepare_multiplayer_landings(0, 1).unwrap();
+        game.update_multiplayer_arrival(crate::tutorial::LANDING_END_S);
+        let first = game.machines.capsule_slots().next().unwrap();
+        game.prepare_multiplayer_landings(1, 2).unwrap();
+        assert_eq!(game.machines.capsule_slots().count(), 2);
+        assert_eq!(game.machines.capsule_slots().next().unwrap(), first);
+        assert!(!first.2);
+        assert_eq!(game.local_arrival_elapsed(), Some(-1.0));
+        game.update_multiplayer_arrival(crate::tutorial::LANDING_END_S + 1.0);
+        assert!(game.machines.capsule_slots().all(|s| !s.2));
+        game.prepare_multiplayer_landings(2, 3).unwrap();
+        assert_eq!(game.machines.capsule_slots().count(), 3);
+        assert_eq!(game.local_arrival_elapsed(), Some(-2.0));
+        game.prepare_multiplayer_landings(3, 4).unwrap();
+        assert_eq!(game.machines.capsule_slots().count(), 4);
+        assert_eq!(game.local_arrival_elapsed(), Some(-3.0));
+    }
+
+    #[test]
+    fn multiplayer_legacy_rocket_remains_the_single_trading_ship() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        game.install_launch_site();
+        let rocket = game.machines.rocket_placement().unwrap();
+        assert!(game.machines.capsule_slots().next().is_none());
+        game.machines.finish_actor_capsule_descent(0);
+        assert_eq!(game.machines.rocket().unwrap().phase, vi_machines::RocketPhase::Loading);
+        game.prepare_multiplayer_landings(0, 1).unwrap();
+        assert_eq!(game.machines.rocket_placement().unwrap(), rocket);
+        let (origin, rotation, _) = game.machines.capsule_slots().next().unwrap();
+        game.update_multiplayer_arrival(crate::tutorial::LANDING_END_S);
+        let passenger = (origin + rotation * Vec3::Y * (1.5 * VPM)).floor().as_ivec3();
+        assert!(!game.machines.is_rocket_cell(passenger));
+        assert!(game.machines.order_open());
+    }
+
+    #[test]
     fn skipping_tutorial_during_descent_lands_the_capsule() {
         use crate::tutorial::Step;
         use vi_machines::RocketPhase;
@@ -1321,6 +1457,9 @@ pub struct Game {
     /// Seconds since start.
     pub time: f32,
     pub tutorial: crate::tutorial::Tutorial,
+    multiplayer_landing: Option<crate::tutorial::MultiplayerLanding>,
+    arrival_visible: bool,
+    shared_research_table: Option<(Vec3, glam::Quat)>,
     /// Optional material outline requested by a game system outside the tutorial.
     voxel_highlight: Option<vi_core::MaterialId>,
     /// Smoothed exposure of the view, advanced by [`Game::update_exposure`] once per frame.
@@ -1459,6 +1598,9 @@ impl Game {
             rail_models: crate::rail_models::RailModels::new()?,
             time: 0.0,
             tutorial: crate::tutorial::Tutorial::default(),
+            multiplayer_landing: None,
+            arrival_visible: true,
+            shared_research_table: None,
             voxel_highlight: None,
             eye: Default::default(),
             tick_count: 0,
@@ -1675,26 +1817,147 @@ impl Game {
     pub fn end_multiplayer(&mut self) {
         #[cfg(vi_eos)]
         { self.network = None; }
+        self.multiplayer_landing = None;
     }
 
     #[cfg(vi_eos)]
     pub fn start_multiplayer(&mut self, session: crate::lobby_transfer::GameSession, resume_host_checkpoint: bool) -> Result<()> {
         if session.local_actor == 0 && !resume_host_checkpoint { self.fork_multiplayer_save()?; }
-        // The owner retains the original spawn. Other actors receive separate
-        // physical players near that spawn whenever terrain permits.
-        let up = self.player.up(&self.world);
-        let right = self.player.heading.cross(up).normalize_or_zero();
-        let base = self.player.feet;
-        if session.local_actor != 0 {
-            for step in 1..=6 {
-                let lateral = right * (session.local_actor as f32 * 1.5 * VPM);
-                let candidate = base + lateral + up * (step as f32 * 0.25 * VPM);
-                if self.player.can_stand_at(&self.world, candidate) { self.player.feet = candidate; break; }
-            }
-        }
+        self.prepare_multiplayer_landings(session.local_actor as usize, session.names.len())?;
         self.paused = false;
         self.network = Some(session);
         Ok(())
+    }
+
+    /// All peers provision the same ordered permanent landing slots from the
+    /// same image before the first lockstep hash. Reopening a checkpoint only fills missing slots.
+    #[cfg(any(test, vi_eos))]
+    pub(crate) fn prepare_multiplayer_landings(&mut self, local_actor: usize, count: usize) -> Result<()> {
+        anyhow::ensure!((1..=4).contains(&count) && local_actor < count, "invalid arrival roster");
+        anyhow::ensure!(self.worker.is_none(), "landing slots must be installed before simulation starts");
+        self.tutorial.enter(crate::tutorial::Step::Complete);
+        if self.machines.rocket_placement().is_none() {
+            anyhow::ensure!(self.install_site(true), "could not install first landing site");
+        }
+        let existing: Vec<_> = self.machines.capsule_slots().collect();
+        let legacy_rocket = existing.is_empty();
+        let (base, base_rotation) = existing.first().map(|&(p, r, _)| (p, r))
+            .or_else(|| self.machines.rocket_placement()).ok_or_else(|| anyhow::anyhow!("no landing site"))?;
+        let center = self.world.center();
+        for actor in existing.len()..count {
+            let x = if actor & 1 == 0 { 0.0 } else { 1.0 };
+            let z = if actor & 2 == 0 { 0.0 } else { 1.0 };
+            let x = x + if legacy_rocket { 1.0 } else { 0.0 };
+            let mut placed = false;
+            for i in 0..8 {
+                let spacing = (7.0 + i as f32 * 1.5) * VPM;
+                let direction = (base - center + base_rotation * Vec3::new(x, 0.0, z) * spacing).normalize();
+                let floor = center + direction * top_solid_radius(&self.world, direction);
+                let rotation = basis_rotation(direction, base_rotation * Vec3::Z);
+                if self.machines.place_crater_capsule_site(&mut self.world, floor, rotation).is_ok() { placed = true; break; }
+            }
+            anyhow::ensure!(placed, "no clear supported landing platform for actor {}", actor + 1);
+        }
+        let slot_count = self.machines.capsule_slots().count();
+        for inactive in count..slot_count {
+            self.machines.finish_actor_capsule_descent(inactive as u32);
+        }
+        self.refresh_shared_research_table();
+        let slots: Vec<_> = self.machines.capsule_slots().collect();
+        let (origin, rotation, arriving) = slots[local_actor];
+        if arriving || local_actor != 0 {
+            let feet = if arriving {
+                let pose = crate::tutorial::entry_pose(origin, rotation, local_actor, -(local_actor as f32));
+                pose.origin + pose.rotation * Vec3::Y * (crate::tutorial::CAPSULE_FLOOR_M * VPM)
+            } else {
+                origin + rotation * Vec3::new(0.0, 0.05, 2.0) * VPM
+            };
+            self.player = Player::new(feet, rotation * Vec3::NEG_Z, self.player.config);
+            self.refresh_player_colliders();
+        }
+        // Do not change the local toolbelt here: the worker must receive the
+        // same host-owned tool state on every peer before guests reset controls.
+        self.multiplayer_landing = Some(crate::tutorial::MultiplayerLanding {
+            actor: local_actor, elapsed: 0.0, initial_arrivals: slots.iter().take(count).map(|&(_, _, arriving)| arriving).collect(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn arriving(&self) -> bool { self.local_arrival_elapsed().is_some() }
+
+    fn local_arrival_elapsed(&self) -> Option<f32> {
+        self.multiplayer_landing.as_ref()?.local_elapsed()
+    }
+
+    fn multiplayer_arrival_elapsed(&self, actor: usize, arriving: bool) -> Option<f32> {
+        let arrival = self.multiplayer_landing.as_ref()?;
+        if actor == arrival.actor { return arrival.local_elapsed(); }
+        #[cfg(vi_eos)]
+        if let Some(session) = &self.network {
+            if !session.actor_active(actor as u32) { return None; }
+            if let Some(visual) = session.render_actor_pose(actor as u32, Instant::now()) {
+                return visual.arrival_s;
+            }
+        }
+        (arriving && arrival.initial_arrivals.get(actor).copied().unwrap_or(false)).then(|| arrival.actor_elapsed(actor))
+    }
+
+    #[cfg(vi_eos)]
+    fn remote_arrival_hidden(&self, actor: u32, visual_elapsed: Option<f32>) -> bool {
+        visual_elapsed.is_some() || self.machines.capsule_slots().nth(actor as usize)
+            .is_some_and(|(_, _, arriving)| self.multiplayer_arrival_elapsed(actor as usize, arriving).is_some())
+    }
+
+    fn multiplayer_entry_poses(&self) -> impl Iterator<Item = (usize, crate::tutorial::EntryPose)> + '_ {
+        self.machines.capsule_slots().enumerate().filter_map(|(actor, (origin, rotation, arriving))| {
+            let elapsed = self.multiplayer_arrival_elapsed(actor, arriving).or_else(|| {
+                // The visually open door must not snap shut while the canonical
+                // landing acknowledgment is still traversing the network.
+                (arriving && self.multiplayer_landing.as_ref()?.initial_arrivals.get(actor).copied().unwrap_or(false))
+                    .then_some(crate::tutorial::LANDING_END_S)
+            });
+            elapsed.map(|elapsed| (actor, crate::tutorial::entry_pose(origin, rotation, actor, elapsed)))
+        })
+    }
+
+    fn multiplayer_arrival_camera(&self) -> Option<Camera> {
+        let arrival = self.multiplayer_landing.as_ref()?;
+        let elapsed = arrival.local_elapsed()?;
+        let (origin, rotation, _) = self.machines.capsule_slots().nth(arrival.actor)?;
+        let pose = crate::tutorial::entry_pose(origin, rotation, arrival.actor, elapsed);
+        let up = rotation * Vec3::Y;
+        let outward = rotation * Vec3::new(if arrival.actor & 1 == 0 { -1.0 } else { 1.0 }, 0.0,
+            if arrival.actor & 2 == 0 { -1.0 } else { 1.0 }).normalize();
+        let focus = pose.origin + up * (1.2 * VPM) - outward * (1.5 * VPM);
+        let position = pose.origin + (outward * 12.0 + up * 7.0) * VPM;
+        Some(Camera { position, forward: (focus - position).normalize(), up, fov_y: 75f32.to_radians() })
+    }
+
+    /// Cold shader preparation does not consume any of the player's cinematic.
+    /// Network and world simulation still run while this presentation is hidden.
+    pub(crate) fn set_arrival_visible(&mut self, visible: bool) { self.arrival_visible = visible; }
+
+    fn update_multiplayer_arrival(&mut self, dt: f32) {
+        let Some(arrival) = &mut self.multiplayer_landing else { return };
+        let was_arriving = arrival.local_elapsed().is_some();
+        if !self.paused && self.arrival_visible { arrival.elapsed = (arrival.elapsed + dt).min(crate::tutorial::LANDING_END_S + 3.0); }
+        if was_arriving {
+            if let Some((origin, rotation, _)) = self.machines.capsule_slots().nth(arrival.actor) {
+                if let Some(elapsed) = arrival.local_elapsed() {
+                    let pose = crate::tutorial::entry_pose(origin, rotation, arrival.actor, elapsed);
+                    // The passenger has no contacts or controls; the actual position
+                    // follows the capsule rather than standing on the destination pad.
+                    self.player.feet = pose.origin + pose.rotation * Vec3::Y * (crate::tutorial::CAPSULE_FLOOR_M * VPM);
+                    self.player.velocity = Vec3::ZERO;
+                } else {
+                    let feet = origin + rotation * Vec3::new(0.0, 0.05, 2.0) * VPM;
+                    self.player.relocate(&self.world, feet, true);
+                }
+            }
+        }
+        if arrival.local_elapsed().is_none() && self.worker.is_none() {
+            self.machines.finish_actor_capsule_descent(arrival.actor as u32);
+        }
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -1775,7 +2038,7 @@ impl Game {
     fn apply_local_player_control(&mut self, control: crate::debug_console::PlayerControl) -> Result<String, &'static str> {
         use crate::debug_console::PlayerControl;
         if self.operator.is_some() || self.camera_override.is_some() || self.scenario_camera_active()
-            || self.tutorial.step == crate::tutorial::Step::Descent {
+            || self.arriving() || self.tutorial.step == crate::tutorial::Step::Descent {
             return Err("Сначала выйдите из транспорта или завершите посадку/сценарий");
         }
         match control {
@@ -1898,7 +2161,8 @@ impl Game {
         let right = camera.forward.cross(camera.up).normalize_or_zero();
         let up = right.cross(camera.forward).normalize_or_zero();
         let scale = rect.height() / (2.0 * (camera.fov_y * 0.5).tan());
-        for (name, state) in session.render_peers(std::time::Instant::now()) {
+        for (actor, name, state) in session.render_peers(std::time::Instant::now()) {
+            if self.remote_arrival_hidden(actor, state.arrival_s) { continue; }
             let point = state.feet + self.world.up_at(state.feet) * (2.1 * VPM);
             let d = point - camera.position;
             let depth = d.dot(camera.forward);
@@ -1935,10 +2199,11 @@ impl Game {
                 self.player.feet + lift - up * (0.10 * VPM), basis_rotation(up, self.player.heading), self.tutorial.capsule_openness(),
             ));
         }
-        models.push(body.clone());
+        if self.local_arrival_elapsed().is_none() { models.push(body.clone()); }
         #[cfg(vi_eos)]
         if let Some(session) = &self.network {
-            for (_, state) in session.render_peers(std::time::Instant::now()) {
+            for (actor, _, state) in session.render_peers(std::time::Instant::now()) {
+                if self.remote_arrival_hidden(actor, state.arrival_s) { continue; }
                 // Cosmetic input is never allowed to create models at invalid/extreme positions.
                 let radial = state.feet - self.world.center();
                 if !state.feet.is_finite() || radial.length_squared() < 1e-4
@@ -1974,7 +2239,7 @@ impl Game {
         }
         models.extend(self.drone_model());
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| !o.uses_object_pass())));
-        if self.operator.is_some() || self.camera_override.is_some() {
+        if self.operator.is_some() || self.camera_override.is_some() || self.local_arrival_elapsed().is_some() {
             return models;
         }
         let held = self.held_tool(self.tools.swing_phase(0.0));
@@ -2071,16 +2336,26 @@ impl Game {
     /// Models that come from glTF assets and procedural meshes, without the box bridge.
     fn authored_model_instances(&self) -> Vec<vi_render::ModelInstance> {
         let mut models = self.scene.imported_models(self.time);
-        let placements = self.machines.model_placements(self.tick_alpha()).map(|mut pose| {
+        let entry_poses: Vec<_> = self.multiplayer_entry_poses().collect();
+        let mut capsule_actor = 0usize;
+        let placements = self.machines.model_placements(self.tick_alpha()).filter_map(|mut pose| {
+            if pose.placement.kind == vi_machines::MachineKind::CargoCapsule {
+                let actor = capsule_actor;
+                capsule_actor += 1;
+                if entry_poses.iter().any(|&(index, _)| index == actor) { return None; }
+            }
             if let (Some(vi_machines::SiteModelPose::Capsule { .. }), Some(height)) = (pose.site, self.tutorial.descent_height()) {
                 pose.site = Some(vi_machines::SiteModelPose::Capsule {
                     altitude_m: Some(height / VPM),
                     openness: self.tutorial.capsule_openness(),
                 });
             }
-            pose
+            Some(pose)
         });
         models.extend(self.machine_models.instances(placements, self.time));
+        for (_, pose) in entry_poses {
+            models.push(self.machine_models.capsule.instance(pose.origin, pose.rotation, pose.openness));
+        }
         if matches!(self.tools.tool, Tool::Build(_)) && self.remove_zone.is_none() {
             if let Some(plan) = self.build_plan() {
                 let invalid = plan.in_air || self.build_verdict(&plan.line) == BuildVerdict::Forbidden;
@@ -2211,7 +2486,13 @@ impl Game {
         self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
         let locked_input = FrameInput::default();
-        let input = if self.tutorial.step == crate::tutorial::Step::Descent { &locked_input } else { input };
+        self.update_multiplayer_arrival(dt);
+        let arriving = self.local_arrival_elapsed().is_some();
+        if arriving {
+            self.primary_latched = false; self.secondary_latched = false; self.carry_pending = false;
+            self.remove_latched = None; self.inventory_actions_pending.clear();
+        }
+        let input = if self.tutorial.step == crate::tutorial::Step::Descent || arriving { &locked_input } else { input };
         let mut rig_action = self.rig_input(input);
         let input = if self.operator.is_some() { &locked_input } else { input };
         if let Some((id, bounds, elapsed)) = self.remove_zone {
@@ -2272,7 +2553,7 @@ impl Game {
         // keys held earlier keep moving, while released keys never enter a catch-up queue.
         let timing = input.movement_timing.unwrap_or_default();
         let mut steps = 0;
-        if self.operator.is_some() {
+        if self.operator.is_some() || arriving {
             self.physics_acc = 0.0;
             self.player.velocity = Vec3::ZERO;
         }
@@ -2292,7 +2573,7 @@ impl Game {
             steps += 1;
         }
         // Likewise the 0.1 s frame clamp bounds the steps due per frame; no step is discarded.
-        if movement.look != Vec2::ZERO {
+        if !arriving && movement.look != Vec2::ZERO {
             // No physics step this frame: still turn the camera.
             self.player.update(
                 &self.world,
@@ -2308,7 +2589,7 @@ impl Game {
         if let Some(started) = physics_started {
             self.physics_ms = started.elapsed().as_secs_f32() * 1000.0;
         }
-        self.update_space_death();
+        if !arriving { self.update_space_death(); }
 
         self.refresh_target();
         let sprinting = movement.sprint && !movement.using_tool && (movement.forward != 0.0 || movement.right != 0.0);
@@ -2320,10 +2601,10 @@ impl Game {
             if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) { held.visual_swing = Some(self.hand_swing); }
             held.fill = held.fill.clamp(0.0,1.0);
             held.payload = held.payload.map(|(material,fill)| (material,fill.clamp(0.0,1.0)));
-            let visible = self.operator.is_none() && self.camera_override.is_none() && !self.tools_hidden_in_air();
+            let visible = !arriving && self.operator.is_none() && self.camera_override.is_none() && !self.tools_hidden_in_air();
             let visual = crate::peer_pose::VisualPose {
                 feet: self.player.feet, heading: self.player.heading, velocity: self.player.velocity,
-                pitch: self.player.pitch, grounded: self.player.grounded,
+                pitch: self.player.pitch, grounded: self.player.grounded, arrival_s: self.local_arrival_elapsed(),
                 body_up: Some(self.player.body_up(&self.world)),
                 body: Some(self.scene.avatar().rig.pose()), held: visible.then_some(held),
             };
@@ -2369,15 +2650,15 @@ impl Game {
                     look: aim_look,
                     focus: self.player.feet,
                     player_capsule,
-                    player_noclip: self.player.noclip,
+                    player_noclip: self.player.noclip || arriving,
                     player_mass_kg: self.player.config.mass_kg,
-                    foot_pressure: if self.paused {
+                    foot_pressure: if self.paused || arriving {
                         FootPressure::default()
                     } else {
                         self.player.pending_foot_pressure()
                     },
                     paused: self.paused,
-                    capsule_landed: self.tutorial.capsule_has_landed(),
+                    capsule_landed: !arriving && self.tutorial.capsule_has_landed(),
                     world_rules: self.world_rules_pending.take(),
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
@@ -2833,16 +3114,49 @@ impl Game {
         true
     }
 
-    /// The fixed research table stands on the starting deck next to the capsule.
-    fn research_table(&self) -> Option<(Vec3, glam::Quat, f32)> {
-        let capsule = self.machines.cargo_capsule_placement();
+    /// Place the shared table at the geometric centre of the landing-pad group.
+    /// A one-time exact terrain probe puts the feet on the highest ground in the
+    /// footprint, not at an average deck height floating above the gap.
+    pub(crate) fn refresh_shared_research_table(&mut self) {
+        let slots: Vec<_> = self.machines.capsule_slots().collect();
+        self.shared_research_table = None;
+        let Some(&(base, rotation, _)) = slots.first() else { return };
+        if slots.len() < 2 { return; }
+        let inverse = rotation.inverse();
+        let mut min = Vec3::ZERO;
+        let mut max = Vec3::ZERO;
+        for (origin, _, _) in &slots {
+            let local = inverse * (*origin - base);
+            min = min.min(local);
+            max = max.max(local);
+        }
+        let center = self.world.center();
+        let midpoint = base + rotation * ((min + max) * 0.5);
+        let up = (midpoint - center).normalize();
+        let rotation = basis_rotation(up, rotation * Vec3::Z);
+        let floor = center + up * top_solid_radius(&self.world, up);
+        let mut rise = 0.0f32;
+        for x in [-0.8, 0.0, 0.8] { for z in [-0.45, 0.0, 0.45] {
+            let direction = (floor - center + rotation * Vec3::new(x, 0.0, z) * VPM).normalize();
+            let ground = center + direction * top_solid_radius(&self.world, direction);
+            rise = rise.max((ground - floor).dot(up));
+        }}
+        self.shared_research_table = Some((floor + up * (rise + 0.65 * VPM), rotation));
+    }
+
+    /// Solo retains its table beside the original cargo capsule; multiplayer
+    /// uses the shared central table once there is more than one landing pad.
+    fn research_table(&self) -> Option<(Vec3, glam::Quat, Vec3)> {
+        let half = Vec3::new(0.8, 0.65, 0.45) * VPM;
+        if let Some((origin, rotation)) = self.shared_research_table { return Some((origin, rotation, half)); }
+        let capsule = self.machines.capsule_slots().next().map(|(origin, rotation, _)| (origin, rotation));
         let (origin, rotation) = capsule.or_else(|| self.machines.rocket_placement())?;
-        let scale = vi_core::units::VOXELS_PER_METRE;
-        let offset = if capsule.is_some() { Vec3::new(2.0, 0.5, 0.0) } else { Vec3::new(0.0, 0.5, 2.0) };
-        Some((origin + rotation * offset * scale, rotation, 0.5 * scale))
+        let offset = if capsule.is_some() { Vec3::new(1.65, 0.65, 0.0) } else { Vec3::new(0.0, 0.65, 2.0) };
+        Some((origin + rotation * offset * VPM, rotation, half))
     }
 
     pub fn research_table_in_reach(&self) -> bool {
+        if self.arriving() { return false; }
         let Some((center, rotation, half)) = self.research_table() else { return false };
         let camera = self.camera();
         let origin = rotation.inverse() * (camera.position - center);
@@ -2851,10 +3165,10 @@ impl Game {
         let mut far = 3.0 * vi_core::units::VOXELS_PER_METRE;
         for axis in 0..3 {
             if direction[axis].abs() < 1e-6 {
-                if origin[axis].abs() > half { return false; }
+                if origin[axis].abs() > half[axis] { return false; }
             } else {
-                let a = (-half - origin[axis]) / direction[axis];
-                let b = (half - origin[axis]) / direction[axis];
+                let a = (-half[axis] - origin[axis]) / direction[axis];
+                let b = (half[axis] - origin[axis]) / direction[axis];
                 near = near.max(a.min(b));
                 far = far.min(a.max(b));
             }
@@ -2901,12 +3215,13 @@ impl Game {
 
     /// The crosshair is on the rocket hull within three metres, close enough to open its panel.
     pub fn rocket_in_reach(&self) -> bool {
-        self.tutorial.step != crate::tutorial::Step::Descent && self.target.is_some_and(|hit| {
+        !self.arriving() && self.tutorial.step != crate::tutorial::Step::Descent && self.target.is_some_and(|hit| {
             self.machines.is_rocket_cell(hit.cell) && hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M <= 3.0
         })
     }
 
     pub fn aimed_reward(&self) -> Option<(u64, String)> {
+        if self.arriving() { return None; }
         let camera = self.camera();
         self.machines.campaign().parcels.iter().filter_map(|parcel| {
             let position = self.machines.parcel_position(parcel.id, 0.0)?;
@@ -2922,6 +3237,7 @@ impl Game {
     /// E: takes the rock fragment under the crosshair in hand, or puts down the one carried.
     /// `false` when there is neither, so E falls through to other interactions.
     pub fn toggle_carry(&mut self) -> bool {
+        if self.arriving() { return false; }
         let (eye, look) = self.aim_eye_look();
         let can = self.tools.held_fragment().is_some()
             || vi_physics::fragments::raycast_fragments(&self.world, eye, look, crate::tools::carry_reach_voxels()).is_some();
@@ -3043,7 +3359,7 @@ impl Game {
     /// target and where the body looks all meet at one world point.
     pub fn camera(&self) -> Camera {
         let mut camera = self.base_camera();
-        if self.camera_override.is_some() {
+        if self.camera_override.is_some() || self.local_arrival_elapsed().is_some() {
             return camera;
         }
         #[cfg(any(debug_assertions, test))]
@@ -3081,6 +3397,7 @@ impl Game {
     /// Where actions start and which way they point: the aim camera in third person, the eyes
     /// and the view direction otherwise.
     fn aim_eye_look(&self) -> (Vec3, Vec3) {
+        if self.arriving() { return (self.player.eye(&self.world), self.player.view_dir(&self.world)); }
         if self.third_person_rig(&self.player).is_some() && self.camera_override.is_none() {
             let camera = self.camera();
             return (camera.position, camera.forward);
@@ -3094,6 +3411,7 @@ impl Game {
         if let Some(camera) = self.camera_override {
             return camera;
         }
+        if let Some(camera) = self.multiplayer_arrival_camera() { return camera; }
         if let Some(camera) = self.rig_camera() { return camera; }
         let intro_player = self.intro_player();
         let player = intro_player.as_ref().unwrap_or(&self.player);
@@ -3256,6 +3574,7 @@ impl Game {
     /// projects world points onto the screen uses this; aiming uses `camera()`.
     pub fn view_camera(&self) -> Camera {
         let mut camera = self.base_camera();
+        if self.local_arrival_elapsed().is_some() { return camera; }
         let intro_player = self.intro_player();
         if let Some((_, back)) = self.third_person_rig(intro_player.as_ref().unwrap_or(&self.player)) {
             camera.position -= camera.forward * back;
@@ -3557,8 +3876,24 @@ impl Game {
             }
         }
         if let Some((center, rotation, half)) = self.research_table() {
-            if let Some(material) = self.world.materials().id("machine_frame") {
-                objects.push(ObjectInstance { center: center.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: rotation.to_array(), material: material as u32, block: 0.0 });
+            if let Some(frame) = self.world.materials().id("machine_frame") {
+                let accents = self.world.materials().id("drone_orange").unwrap_or(frame);
+                let panel = self.world.materials().id("light_cube_green").unwrap_or(accents);
+                let mut part = |local: Vec3, size: Vec3, material: u8| {
+                    objects.push(ObjectInstance { center: (center + rotation * local * VPM).to_array(),
+                        half_extents: (size * (0.5 * VPM)).to_array(), rotation: rotation.to_array(), material: material as u32, block: 0.0 });
+                };
+                // Four visible legs, slab, lower brace and an illuminated desktop terminal.
+                for x in [-0.61, 0.61] { for z in [-0.30, 0.30] {
+                    part(Vec3::new(x, -0.22, z), Vec3::new(0.12, 0.86, 0.12), frame);
+                    part(Vec3::new(x, -0.61, z), Vec3::new(0.22, 0.08, 0.22), accents);
+                }}
+                part(Vec3::new(0.0, 0.16, 0.0), Vec3::new(1.60, 0.16, 0.90), frame);
+                part(Vec3::new(0.0, 0.255, 0.0), Vec3::new(1.48, 0.03, 0.78), accents);
+                part(Vec3::new(0.0, -0.32, 0.0), Vec3::new(1.25, 0.10, 0.14), frame);
+                part(Vec3::new(0.37, 0.40, -0.20), Vec3::new(0.48, 0.28, 0.34), frame);
+                part(Vec3::new(0.37, 0.55, -0.20), Vec3::new(0.38, 0.02, 0.25), panel);
+                let _ = half; // interaction and collision use the complete table envelope.
             }
         }
         // Fallback: the cube, only when the drone model did not load.
@@ -3576,7 +3911,7 @@ impl Game {
             let position = cube.visual_position(self.tick_alpha());
             self.tool_palette.append_beacon(&mut objects, position, self.world.up_at(position), cube.remaining_seconds());
         }
-        if include_held && self.camera_override.is_none() && !self.tools_hidden_in_air() {
+        if include_held && self.camera_override.is_none() && !self.tools_hidden_in_air() && self.local_arrival_elapsed().is_none() {
             self.append_held_tool(&mut objects, None);
         }
         let (eye, look) = self.aim_eye_look();
@@ -3615,6 +3950,7 @@ impl Game {
             }
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active, self.time, self.tick_alpha());
+        for (_, pose) in self.multiplayer_entry_poses() { ToolPalette::append_capsule_wake(&mut objects, pose, self.time); }
         objects
     }
 
@@ -3694,6 +4030,11 @@ impl Game {
         self.install_site(false);
     }
 
+    #[cfg(any(test, vi_eos))]
+    pub(crate) fn install_multiplayer_starting_capsule(&mut self) {
+        if self.install_site(true) { self.tools.select(Tool::Empty); }
+    }
+
     pub fn install_starting_capsule(&mut self) {
         if self.install_site(true) {
             self.tutorial = crate::tutorial::Tutorial::start();
@@ -3755,7 +4096,7 @@ impl Game {
             half: bounds.half_extents,
         }).collect();
         if let Some((center, rotation, half)) = self.research_table() {
-            colliders.push(vi_core::shape::OrientedBox { center, axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z], half: Vec3::splat(half) });
+            colliders.push(vi_core::shape::OrientedBox { center, axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z], half });
         }
         // Rock fragments near the player block movement by their bounding boxes.
         let reach = FRAGMENT_COLLIDER_REACH_M * vi_core::units::VOXELS_PER_METRE;

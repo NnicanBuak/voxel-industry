@@ -504,6 +504,7 @@ fn cargo_list(
 fn rocket_panel(ui: &mut egui::Ui, ship: &str, rocket: &RocketStatus, _materials: &MaterialRegistry) {
     let text = match rocket.phase {
         RocketPhase::Arrival => format!("{ship} · landing"),
+        RocketPhase::PassengerLanded => format!("{ship} · landed"),
         RocketPhase::Loading => format!("{ship} · instant trading"),
         RocketPhase::Closing => format!("{ship} · closing bays"),
         RocketPhase::Countdown => format!("{ship} · lift-off in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
@@ -2384,7 +2385,7 @@ pub fn draw(
         });
     }
 
-    let show_interaction = !game.menu_open() && controlled.is_none()
+    let show_interaction = !game.arriving() && !game.menu_open() && controlled.is_none()
         && !matches!(game.tools.tool, Tool::Build(_) | Tool::Rail(_));
     if let Some(rig) = game.aimed_rig().filter(|_| show_interaction).and_then(|id| game.machines.rig_pose(id)) {
         egui::Area::new(egui::Id::new("rig_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {

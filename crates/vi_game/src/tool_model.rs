@@ -608,6 +608,37 @@ impl ToolPalette {
         }
     }
 
+    /// Small blue aerodynamic wake, then a short downward rocket-brake plume.
+    /// Both use the existing emissive plasma object pass, with no simulation particles.
+    pub(crate) fn append_capsule_wake(out: &mut Vec<ObjectInstance>, pose: crate::tutorial::EntryPose, time: f32) {
+        let up = pose.rotation * Vec3::Y;
+        let vpm = vi_core::units::VOXELS_PER_METRE;
+        let mut plume = |root: Vec3, direction: Vec3, length: f32, radius: f32, heat: u32| {
+            if length <= 0.02 { return; }
+            let end = root + direction * (length * vpm);
+            out.push(ObjectInstance {
+                center: ((root + end) * 0.5).to_array(),
+                half_extents: [radius * vpm, radius * vpm, root.distance(end) * 0.5],
+                material: ObjectInstance::METEOR | (heat << ObjectInstance::METEOR_PLASMA_SHIFT),
+                block: 0.0,
+                rotation: Quat::from_rotation_arc(Vec3::Z, direction).to_array(),
+            });
+        };
+        let flicker = 0.92 + 0.08 * (time * 31.0).sin();
+        if pose.trail > 0.0 {
+            let root = pose.origin + up * (2.1 * vpm);
+            plume(root, pose.trail_dir, 7.0 * pose.trail * flicker, 0.52, 1);
+            plume(root, pose.trail_dir, 4.5 * pose.trail * flicker, 0.35, 2);
+            plume(root, pose.trail_dir, 1.8 * pose.trail, 0.22, 3);
+        }
+        if pose.brake > 0.0 {
+            let root = pose.origin + up * (0.12 * vpm);
+            plume(root, -up, 2.4 * pose.brake * flicker, 0.22, 1);
+            plume(root, -up, 1.5 * pose.brake * flicker, 0.16, 2);
+            plume(root, -up, 0.7 * pose.brake, 0.10, 3);
+        }
+    }
+
     fn append_meteor_wake(out: &mut Vec<ObjectInstance>, position: Vec3, direction: Vec3, radius_m: f32, time: f32) {
         let direction = direction.normalize_or(Vec3::Y);
         let rotation = Quat::from_rotation_arc(Vec3::Z, direction);

@@ -14,7 +14,7 @@ impl Game {
     }
 
     pub fn aimed_rig(&self) -> Option<u32> {
-        if self.operator.is_some() || self.menu_open() || self.tutorial.descent_height().is_some()
+        if self.operator.is_some() || self.menu_open() || self.arriving() || self.tutorial.descent_height().is_some()
             || matches!(self.tools.tool, Tool::Build(_) | Tool::Rail(_)) { return None; }
         let camera = self.camera();
         let limit = self.target.map_or(6.0 * VPM, |hit| (hit.distance + 0.5).min(6.0 * VPM));

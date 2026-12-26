@@ -50,6 +50,94 @@ impl Tutorial {
     }
 }
 
+/// A cosmetic multiplayer arrival is independent of the solo lesson. Only a
+/// completed local arrival is published as the existing authoritative landing bit.
+#[derive(Clone, Debug)]
+pub(crate) struct MultiplayerLanding {
+    pub actor: usize,
+    pub elapsed: f32,
+    pub initial_arrivals: Vec<bool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EntryPose {
+    pub origin: Vec3,
+    pub rotation: Quat,
+    pub openness: f32,
+    pub trail: f32,
+    pub brake: f32,
+    pub trail_dir: Vec3,
+}
+
+impl MultiplayerLanding {
+    pub fn actor_elapsed(&self, actor: usize) -> f32 {
+        (self.elapsed - actor as f32).clamp(-3.0, LANDING_END_S)
+    }
+
+    pub fn local_elapsed(&self) -> Option<f32> {
+        (self.initial_arrivals.get(self.actor).copied().unwrap_or(false)
+            && self.actor_elapsed(self.actor) < LANDING_END_S).then(|| self.actor_elapsed(self.actor))
+    }
+}
+
+/// The pads are a 2-by-2 arrangement. Radially outward approaches keep the
+/// separate capsules from intersecting before they line up over their own decks.
+pub(crate) fn entry_pose(origin: Vec3, rotation: Quat, actor: usize, elapsed: f32) -> EntryPose {
+    let t = elapsed.max(0.0);
+    let progress = (t / TOUCHDOWN_S).clamp(0.0, 1.0);
+    let remaining = 1.0 - progress;
+    let local_out = Vec3::new(if actor & 1 == 0 { -1.0 } else { 1.0 }, 0.0,
+        if actor & 2 == 0 { -1.0 } else { 1.0 }).normalize();
+    let outward = rotation * local_out;
+    let up = rotation * Vec3::Y;
+    let height = 35.0 * remaining.powi(2) * VPM;
+    let sideways = 13.0 * remaining.powi(3) * VPM;
+    // The capsule straightens smoothly, before the final two-second brake.
+    let tilt = (1.0 - (progress / 0.72).clamp(0.0, 1.0)).powi(2) * 0.46;
+    let tilted_up = (up + outward * tilt).normalize();
+    EntryPose {
+        origin: origin + up * height + outward * sideways,
+        rotation: Quat::from_rotation_arc(up, tilted_up) * rotation,
+        openness: ((t - TOUCHDOWN_S) / CAPSULE_OPEN_S).clamp(0.0, 1.0),
+        trail: if elapsed < 0.0 { 0.0 } else { (1.0 - (progress / 0.70).clamp(0.0, 1.0)).sqrt() },
+        brake: ((progress - 0.60) / 0.10).clamp(0.0, 1.0) * ((1.0 - progress) / 0.05).clamp(0.0, 1.0),
+        trail_dir: (up + outward * (0.56 * remaining)).normalize(),
+    }
+}
+
+#[cfg(test)]
+mod multiplayer_entry_tests {
+    use super::*;
+
+    #[test]
+    fn capsule_approaches_at_an_angle_then_straightens_and_opens() {
+        let origin = Vec3::splat(100.0);
+        let initial = entry_pose(origin, Quat::IDENTITY, 2, 0.0);
+        assert!(initial.origin.y > origin.y + 30.0 * VPM);
+        assert!(initial.origin.x < origin.x - 5.0 * VPM);
+        assert!(initial.rotation.dot(Quat::IDENTITY).abs() < 0.999);
+        assert_eq!(initial.openness, 0.0);
+        assert!(initial.trail > 0.0);
+        let braking = entry_pose(origin, Quat::IDENTITY, 2, 7.0);
+        assert!(braking.rotation.abs_diff_eq(Quat::IDENTITY, 1e-5));
+        assert!(braking.brake > 0.0);
+        let landed = entry_pose(origin, Quat::IDENTITY, 2, LANDING_END_S);
+        assert_eq!(landed.origin, origin);
+        assert_eq!(landed.openness, 1.0);
+        assert_eq!(landed.brake, 0.0);
+    }
+
+    #[test]
+    fn actor_stagger_is_one_second_and_lesson_is_not_involved() {
+        let mut entry = MultiplayerLanding { actor: 2, elapsed: LANDING_END_S, initial_arrivals: vec![true; 4] };
+        assert_eq!(entry.actor_elapsed(0), LANDING_END_S);
+        assert_eq!(entry.local_elapsed(), Some(LANDING_END_S - 2.0));
+        entry.elapsed += 2.0;
+        assert!(entry.local_elapsed().is_none());
+        assert_eq!(entry.actor_elapsed(3), LANDING_END_S - 1.0);
+    }
+}
+
 /// The same capsule mesh is used in the intro and every cargo flight.
 pub struct LandingCapsule {
     asset: Arc<ModelAsset>,

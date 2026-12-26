@@ -1836,24 +1836,28 @@ impl GameSession {
     }
 
     /// The same smoothed visual snapshots drive world models and HUD names.
-    pub fn render_peers(&self, now: Instant) -> Vec<(String, VisualPose)> {
+    pub(crate) fn render_actor_pose(&self, actor: u32, now: Instant) -> Option<VisualPose> {
+        self.visual_poses.get(&actor)?.sample(now).map(|state| state.pose)
+    }
+
+    pub fn render_peers(&self, now: Instant) -> Vec<(u32, String, VisualPose)> {
         let mut peers = Vec::new();
         for (index,name) in self.names.iter().enumerate() {
             let actor = index as u32;
             if actor == self.local_actor || !self.actor_active(actor) { continue; }
             if let Some(state) = self.visual_poses.get(&actor).and_then(|track| track.sample(now)) {
-                peers.push((name.clone(),state.pose));
+                peers.push((actor,name.clone(),state.pose));
             } else if let Some(state) = self.poses.get(&actor) {
                 // Initial pose until the independent visual stream first arrives.
-                peers.push((name.clone(),VisualPose {
+                peers.push((actor,name.clone(),VisualPose {
                     feet: state.feet, heading: state.heading, velocity: Vec3::ZERO,
-                    pitch: state.pitch, grounded: state.grounded, body_up: None, body: None, held: None,
+                    pitch: state.pitch, grounded: state.grounded, arrival_s: None, body_up: None, body: None, held: None,
                 }));
             }
         }
         #[cfg(any(debug_assertions, test))]
         if let Some(sample) = self.puppet.as_ref().and_then(|p| p.sample(now)) {
-            peers.push((format!("Манекен · RTT 90 мс · прогноз {} мс",sample.predicted_ms),sample.pose));
+            peers.push((u32::MAX,format!("Манекен · RTT 90 мс · прогноз {} мс",sample.predicted_ms),sample.pose));
         }
         peers
     }
