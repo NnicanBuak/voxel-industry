@@ -335,19 +335,19 @@ impl Rig {
         let turn = EXCAVATOR_TURN_STEP;
         let previous = (self.yaw, self.radius_m, self.depth_m);
         let outward = self.layer % 2 == 1;
-        let mut aligned = true;
+        let raise_limit = -EXCAVATOR_RAISE_M * scale;
+        let mut automatic_goal = None;
+        let mut horizontal = (previous.0, previous.1);
         let mut lifting = false;
-        if let Some(cmd) = input {
-            self.yaw =
-                (self.yaw + cmd.turn.signum() as f32 * turn).rem_euclid(std::f32::consts::TAU);
-            self.radius_m = (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(inner, outer);
-            self.depth_m = (self.depth_m - cmd.vertical.signum() as f32 * 0.05)
-                .clamp(-EXCAVATOR_RAISE_M * scale, max_depth - voxel);
+        let requested = if let Some(cmd) = input {
+            (
+                (self.yaw + cmd.turn.signum() as f32 * turn).rem_euclid(std::f32::consts::TAU),
+                (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(inner, outer),
+                (self.depth_m - cmd.vertical.signum() as f32 * 0.05).clamp(raise_limit, max_depth - voxel),
+            )
         } else {
             let layer = f32::from(self.layer) * voxel;
-            if layer >= max_depth || budget == 0 {
-                return;
-            }
+            if layer >= max_depth || budget == 0 { return; }
             // Reference the lowest tooth to the surface, not the axle.
             let depth = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale + layer + voxel;
             let offset = f32::from(self.ring) * RING_STEP_M * scale;
@@ -355,45 +355,91 @@ impl Rig {
             let target = f32::from(self.sweep) * turn;
             let delta = (target - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            horizontal = (
+                if delta.abs() > turn + 1e-6 {
+                    (self.yaw + delta.signum() * turn).rem_euclid(std::f32::consts::TAU)
+                } else { target },
+                radius.clamp(self.radius_m - 0.05, self.radius_m + 0.05),
+            );
+            automatic_goal = Some((target, radius, depth));
             lifting = self.depth_m > depth;
             if lifting {
-                self.depth_m = (self.depth_m - 0.05).max(depth);
+                // Recover a deeper manual pose before resuming the planned cut.
+                (previous.0, previous.1, (self.depth_m - 0.05).max(depth))
             } else {
-                // Slew, extend and lower concurrently when resuming from manual control.
-                self.yaw = if delta.abs() > turn + 1e-6 {
-                    (self.yaw + delta.signum() * turn).rem_euclid(std::f32::consts::TAU)
-                } else {
-                    target
-                };
-                self.radius_m = radius.clamp(self.radius_m - 0.05, self.radius_m + 0.05);
-                self.depth_m = (self.depth_m + 0.05).min(depth);
+                (horizontal.0, horizontal.1, (self.depth_m + 0.05).min(depth))
             }
-            aligned = self.yaw == target && self.radius_m == radius && self.depth_m == depth;
-        }
-        let mut old = x;
-        old.rotation *= Quat::from_rotation_y(previous.0);
-        let old_centre = Vec3::new(0.0, 5.94 * scale - previous.2, -previous.1);
-        x.rotation *= Quat::from_rotation_y(self.yaw);
-        let centre = Vec3::new(0.0, 5.94 * scale - self.depth_m, -self.radius_m);
+        };
         let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
         let outer_radius = EXCAVATOR_WHEEL_RADIUS_M * scale;
         let inner_radius = (outer_radius - EXCAVATOR_BUCKET_DEPTH_M * scale).max(0.0);
         let core = Vec3::new(half_width, inner_radius, inner_radius);
         let inside = |v: Vec3| v.x.abs() <= half_width && v.y * v.y + v.z * v.z < inner_radius * inner_radius;
-        let moving = previous != (self.yaw, self.radius_m, self.depth_m);
-        // Only newly covered cells block motion, so an embedded saved wheel can back out.
-        if moving && iter_obb_cells(&x.obb(centre - core, centre + core)).any(|c| {
-            let p = c.as_vec3() + Vec3::splat(0.5);
-            inside(x.to_local(p) - centre) && !inside(old.to_local(p) - old_centre)
-                && (world.get(c) != AIR || occupied.contains_key(&c))
-        }) {
-            (self.yaw, self.radius_m, self.depth_m) = previous;
-            return;
-        }
+        let frame = |pose: (f32, f32, f32)| {
+            let mut transform = x;
+            transform.rotation *= Quat::from_rotation_y(pose.0);
+            let centre = Vec3::new(0.0, 5.94 * scale - pose.2, -pose.1);
+            (transform, centre)
+        };
+        let (old, old_centre) = frame(previous);
+        // Only newly covered terrain cells block motion, so an embedded saved wheel
+        // can back out. Machine ownership and voxelized hulls are deliberately not
+        // physical obstacles for the cutter; harvest still protects both.
+        let can_move = |pose| {
+            if pose == previous { return true; }
+            let (next, centre) = frame(pose);
+            !iter_obb_cells(&next.obb(centre - core, centre + core)).any(|c| {
+                let p = c.as_vec3() + Vec3::splat(0.5);
+                if !inside(next.to_local(p) - centre) || inside(old.to_local(p) - old_centre) {
+                    return false;
+                }
+                let material = world.get(c);
+                material != AIR && !world.materials().is_machine(material)
+            })
+        };
+        let blocked = !can_move(requested);
+        let mut contour = false;
+        let chosen = if !blocked {
+            requested
+        } else if automatic_goal.is_some() {
+            // Follow the surface rather than reverting all three axes and
+            // freezing. First slide horizontally without lowering, then try
+            // lifting while moving, and finally lift in place to clear a step.
+            // Each candidate is bounded by the normal per-tick actuator rates.
+            let raised = if previous.2 <= raise_limit { previous.2 } else { (previous.2 - 0.05).max(raise_limit) };
+            let hold_height = (horizontal.0, horizontal.1, previous.2);
+            let over_step = (horizontal.0, horizontal.1, raised);
+            let lift = (previous.0, previous.1, raised);
+            let mut chosen = previous;
+            for candidate in [hold_height, over_step, lift] {
+                // A zero horizontal step can be a valid blocked descent at the
+                // target; don't suppress a necessary lift when recovering a
+                // deliberately lowered manual pose.
+                let blocked_descent = horizontal == (previous.0, previous.1) && requested.2 > previous.2;
+                if candidate == previous && !blocked_descent { continue; }
+                if candidate != requested && can_move(candidate) {
+                    chosen = candidate;
+                    contour = candidate.0 == horizontal.0 && candidate.1 == horizontal.1;
+                    break;
+                }
+            }
+            chosen
+        } else {
+            previous
+        };
+        (self.yaw, self.radius_m, self.depth_m) = chosen;
+        let moving = chosen != previous;
+        let aligned = automatic_goal.is_some_and(|(yaw, radius, depth)| {
+            self.yaw == yaw && self.radius_m == radius
+                && (self.depth_m == depth || (contour && self.depth_m <= depth))
+        });
+        let (wheel, centre) = frame(chosen);
+        x = wheel;
         self.working = moving || input.is_none();
-        if budget == 0 || (lifting && !aligned) {
-            return;
-        }
+        if budget == 0 || (lifting && !aligned && !blocked) { return; }
+        let initial_budget = budget;
+        // A collision is not a reason to stop the rotating teeth: they can
+        // clear the rim at the actual safe pose, then the next tick retries.
         let lo = centre - Vec3::new(half_width, outer_radius, outer_radius);
         let hi = centre + Vec3::new(half_width, outer_radius, outer_radius);
         for c in iter_obb_cells(&x.obb(lo, hi)) {
@@ -406,17 +452,19 @@ impl Rig {
                 continue;
             };
             budget -= mined;
-            if budget == 0 {
-                return;
-            }
+            if mined > 0 { self.working = true; }
+            if budget == 0 { return; }
         }
-        if input.is_some() || !aligned {
-            return;
-        }
+        let Some((_, target_radius, _)) = automatic_goal else { return; };
+        // An immovable waypoint beyond the actuator's reach must not trap the
+        // entire automatic schedule. Retry while the rim can still cut;
+        // otherwise advance the requested angle without teleporting the wheel.
+        let unreachable = blocked && !moving && budget == initial_budget;
+        if !aligned && !unreachable { return; }
         self.sweep += 1;
         if self.sweep == EXCAVATOR_SWEEP_STEPS {
             self.sweep = 0;
-            if (outward && self.radius_m >= outer) || (!outward && self.radius_m <= inner) {
+            if (outward && target_radius >= outer) || (!outward && target_radius <= inner) {
                 self.layer += 1;
                 self.ring = 0;
             } else {
