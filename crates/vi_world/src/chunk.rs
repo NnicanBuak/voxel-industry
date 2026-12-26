@@ -205,6 +205,34 @@ impl Chunk {
         }
     }
 
+    /// Exact 8-cube change mask between two materialized regions. A
+    /// residency/representation change without voxel changes is not dirty;
+    /// unknown procedural versus exact data is conservatively full dirty.
+    pub fn changed_bricks(&self, previous: &Self) -> u64 {
+        fn same(a: &Brick, b: &Brick) -> bool {
+            match (a, b) {
+                (Brick::Uniform(x), Brick::Uniform(y)) => x == y,
+                (Brick::Dense(x), Brick::Dense(y)) => x == y,
+                (Brick::Uniform(x), Brick::Dense(y)) | (Brick::Dense(y), Brick::Uniform(x)) =>
+                    y.iter().all(|v| v == x),
+            }
+        }
+        match (self, previous) {
+            (Self::Uniform(a), Self::Uniform(b)) => if a == b { 0 } else { u64::MAX },
+            (Self::Procedural, Self::Procedural) => 0,
+            (Self::Bricked(a), Self::Bricked(b)) => {
+                if Arc::ptr_eq(a, b) { return 0; }
+                a.iter().zip(b.iter()).enumerate().fold(0, |mask, (i, (a, b))|
+                    if same(a,b) { mask } else { mask | (1 << i) })
+            }
+            (Self::Uniform(m), Self::Bricked(b)) | (Self::Bricked(b), Self::Uniform(m)) => {
+                b.iter().enumerate().fold(0, |mask, (i, brick)|
+                    if brick.uniform_value() == Some(*m) { mask } else { mask | (1 << i) })
+            }
+            _ => u64::MAX,
+        }
+    }
+
     /// Compacts bricks and collapses the chunk to `Uniform` when possible.
     pub fn compact(&mut self) {
         if let Chunk::Bricked(bricks) = self {
@@ -285,5 +313,24 @@ mod tests {
         }
         assert!(Chunk::Procedural.raw_cells().is_none());
         assert!(Chunk::Coarse(Box::new([1; BRICKS_PER_CHUNK])).raw_cells().is_none());
+    }
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+    #[test]
+    fn correction_mask_marks_only_changed_bricks_and_ignores_equal_representations() {
+        let base = Chunk::Uniform(1);
+        let mut edited = base.clone();
+        edited.set(3, 5, 6, 2);
+        edited.set(9, 17, 25, 3);
+        let mask = (1u64 << brick_index(3,5,6)) | (1u64 << brick_index(9,17,25));
+        assert_eq!(edited.changed_bricks(&base), mask);
+        assert_eq!(base.changed_bricks(&edited), mask);
+        assert_eq!(edited.changed_bricks(&edited.clone()), 0);
+        edited.set(3,5,6,1); edited.set(9,17,25,1);
+        assert_eq!(edited.changed_bricks(&base), 0);
+        assert_eq!(edited.changed_bricks(&Chunk::Procedural), u64::MAX);
     }
 }

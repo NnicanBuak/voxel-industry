@@ -200,6 +200,9 @@ pub struct TickResult {
     pub tick: TickId,
     /// False for local speculative presentation; canonical TPS does not count it.
     pub confirmed: bool,
+    /// Canonical receipt only: keep the currently displayed speculative world
+    /// and inventory; deliver accepted effects and tick progress exactly once.
+    pub(crate) preserve_prediction: bool,
     pub updates: Vec<(u32, u64, Chunk, bool)>,
     pub machines: MachineSystem,
     pub tools: Toolbelt,
@@ -389,7 +392,7 @@ impl AuthoritativeSim {
             grains: world.grain_count(),
             tick_ms: 0.0,
             timings,
-            network_actors: Vec::new(), confirmed: true,
+            network_actors: Vec::new(), confirmed: true, preserve_prediction: false,
         };
         result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
         result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -560,7 +563,7 @@ impl AuthoritativeSim {
             tick: *tick, updates, machines: machines.clone(), tools: tools.clone(), meteors: meteors.clone(),
             stats: sim.stats, active: sim.active_chunks().to_vec(), flights: world.flights().to_vec(),
             fragments: world.fragments().to_vec(), body: world.body_query_copy(), grains: world.grain_count(),
-            tick_ms: 0.0, timings, player_impulse_m_s: Vec3::ZERO, network_actors, confirmed: true,
+            tick_ms: 0.0, timings, player_impulse_m_s: Vec3::ZERO, network_actors, confirmed: true, preserve_prediction: false,
         };
         result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
         result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -650,14 +653,49 @@ struct PredictionBranch {
     positions: BTreeMap<u32, Vec3>,
 }
 
+#[derive(Clone)]
+struct PendingRound {
+    sequence: TickId,
+    request: TickRequest,
+    known: Vec<(u32, TickRequest)>,
+    mask: u8,
+    signature: Option<Vec<u8>>,
+    local_digest: Option<u64>,
+    updates: Vec<(u32, u64, Chunk, bool)>,
+}
+
+/// Up to two non-conflicting authoritative corrections can be coalesced. The
+/// third confirmation, a local outcome change, overlapping changed bricks,
+/// roster change or an empty prediction suffix always repairs immediately.
+const MAX_DEFERRED_RECONCILIATIONS: u8 = 2;
+const MAX_RECONCILIATION_AGE: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[derive(Default)]
 struct NetworkPrediction {
-    pending: VecDeque<(TickId, TickRequest, Vec<(u32,TickRequest)>)>,
+    pending: VecDeque<PendingRound>,
     branch: Option<PredictionBranch>,
     // Most recent authoritative remote poses/controls, with no repeated clicks.
     remote: BTreeMap<u32, TickRequest>,
     touched: BTreeSet<u32>,
     promotable: Option<(TickId,Vec<u8>,TickResult)>,
+    deferred: u8,
+    deferred_since: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReconciliationKind { Exact, Deferred, Corrected }
+struct Reconciliation {
+    result: TickResult,
+    kind: ReconciliationKind,
+    replayed: usize,
+    fork_ms: f64,
+    replay_ms: f64,
+    delta_ms: f64,
+}
+impl Reconciliation {
+    fn receipt(result: TickResult, kind: ReconciliationKind) -> Self {
+        Self { result, kind, replayed: 0, fork_ms: 0.0, replay_ms: 0.0, delta_ms: 0.0 }
+    }
 }
 
 fn neutral_remote(request: &TickRequest) -> TickRequest {
@@ -707,14 +745,14 @@ impl NetworkPrediction {
     /// match exactly. No extra world checkpoint is allocated for this fast path.
     fn promote_single(&mut self,state:&mut AuthoritativeSim,actors:&mut BTreeMap<u32,Toolbelt>,positions:&mut BTreeMap<u32,Vec3>,sequence:TickId,canonical:&[(u32,TickRequest)]) -> Option<TickResult> {
         let (tick,signature,_)=self.promotable.as_ref()?;
-        if self.pending.len()!=1 || *tick!=sequence || self.pending.front()?.0!=sequence || Self::signature(canonical).as_ref()!=Some(signature) {return None;}
+        if self.deferred != 0 || self.pending.len()!=1 || *tick!=sequence || self.pending.front()?.sequence!=sequence || Self::signature(canonical).as_ref()!=Some(signature) {return None;}
         let branch=self.branch.take()?;
         if branch.state.tick!=sequence {self.branch=Some(branch);return None;}
         let (_,_,mut result)=self.promotable.take()?;
         self.pending.pop_front();self.touched.clear();
         self.remote=canonical.iter().map(|(id,r)|(*id,r.clone())).collect();
         *state=branch.state;*actors=branch.actors;*positions=branch.positions;
-        result.confirmed=true;result.updates.clear();Some(result)
+        result.confirmed=true;result.updates.clear();self.deferred_since=None;Some(result)
     }
 
     fn confirmed_effects(result: &mut TickResult, state: &AuthoritativeSim,
@@ -731,6 +769,45 @@ impl NetworkPrediction {
         }
     }
 
+    fn local_digest(result: &TickResult, actor: u32) -> Option<u64> {
+        let tools = &result.network_actors.iter().find(|r| r.actor == actor)?.tools;
+        let mut hash = StateHasher::new();
+        tools.hash_state(&mut hash, true);
+        tools.hash_network_progression(&mut hash);
+        Some(hash.finish())
+    }
+
+    fn complete_signature(batch: &[(u32, TickRequest)], mask: u8) -> Option<Vec<u8>> {
+        if batch.len() == mask.count_ones() as usize { Self::signature(batch) } else { None }
+    }
+
+    // Only an actual changed 8-cube brick that a later prediction also wrote
+    // requires an immediate repair, not another player's changing pose alone.
+    fn overlapping_conflict(head: &PendingRound, pending: &VecDeque<PendingRound>, result: &TickResult) -> bool {
+        if pending.is_empty() { return false; }
+        let mut future = BTreeMap::<u32,u64>::new();
+        for p in pending { for (index, mask, _, _) in &p.updates { *future.entry(*index).or_default() |= mask; } }
+        if future.is_empty() { return false; }
+        let predicted: BTreeMap<_,_> = head.updates.iter().map(|u| (u.0,u)).collect();
+        let actual: BTreeMap<_,_> = result.updates.iter().map(|u| (u.0,u)).collect();
+        for (index, future_mask) in future {
+            let p = predicted.get(&index); let a = actual.get(&index);
+            let affected = (p.map_or(0, |u|u.1) | a.map_or(0, |u|u.1)) & future_mask;
+            if affected == 0 { continue; }
+            match (p,a) {
+                (Some(p),Some(a)) if p.3 == a.3 && (p.2.changed_bricks(&a.2) & affected) == 0 => {},
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    fn receipt_only(mut result: TickResult, kind: ReconciliationKind) -> Reconciliation {
+        result.updates.clear();
+        result.preserve_prediction = true;
+        Reconciliation::receipt(result, kind)
+    }
+
     fn predict(&mut self, state: &AuthoritativeSim, actors: &BTreeMap<u32, Toolbelt>,
         positions: &BTreeMap<u32, Vec3>, sequence: TickId, actor: u32, mask: u8,
         request: TickRequest) -> Result<TickResult> { self.predict_known(state,actors,positions,sequence,actor,mask,request,Vec::new()) }
@@ -743,9 +820,11 @@ impl NetworkPrediction {
         let branch = self.branch.get_or_insert_with(|| Self::fork(state, actors, positions));
         let batch=Self::guessed_batch(&self.remote,actor,mask,&request,&known);
         let mut result=Self::step(branch,&batch)?;
-        self.promotable=if self.pending.is_empty() && batch.len()==mask.count_ones() as usize {Self::signature(&batch).map(|sig|(sequence,sig,result.clone()))} else {None};
+        let signature = Self::complete_signature(&batch,mask);
+        self.promotable=if self.pending.is_empty() && self.deferred == 0 {signature.clone().map(|sig|(sequence,sig,result.clone()))} else {None};
         self.touched.extend(result.updates.iter().map(|u| u.0));
-        self.pending.push_back((sequence,request,known));
+        self.pending.push_back(PendingRound { sequence, request, known, mask, signature,
+            local_digest: Self::local_digest(&result, actor), updates: result.updates.clone() });
         result.confirmed = false;
         Self::confirmed_effects(&mut result, state, actors, actor, Vec3::ZERO);
         if let Some(view) = result.network_actors.iter_mut().find(|r| r.actor == actor) {
@@ -758,45 +837,98 @@ impl NetworkPrediction {
 
     fn reconcile(&mut self, state: &AuthoritativeSim, actors: &BTreeMap<u32, Toolbelt>,
         positions: &BTreeMap<u32, Vec3>, sequence: TickId, actor: u32,
-        canonical: &[(u32, TickRequest)], mut result: TickResult) -> Result<TickResult> {
+        canonical: &[(u32, TickRequest)], mut result: TickResult) -> Result<Reconciliation> {
         anyhow::ensure!(result.tick == sequence, "Incorrect confirmed tick");
-        let Some((head, _, _)) = self.pending.pop_front() else { anyhow::bail!("Missing local prediction"); };
-        anyhow::ensure!(head == sequence, "Incorrect prediction acknowledgement");
+        let Some(head) = self.pending.pop_front() else { anyhow::bail!("Missing local prediction"); };
+        anyhow::ensure!(head.sequence == sequence, "Incorrect prediction acknowledgement");
         self.remote = canonical.iter().map(|(id, r)| (*id, r.clone())).collect();
         let mask = canonical.iter().fold(0u8, |mask, (id, _)| mask | (1 << id));
+        let exact = self.deferred == 0 && head.signature.is_some() && head.signature == Self::signature(canonical);
+        if exact {
+            // Canonical state reached the same head state: the existing suffix
+            // is still valid. No fork, replay or GPU upload is necessary.
+            self.touched = self.pending.iter().flat_map(|p| p.updates.iter().map(|u|u.0)).collect();
+            self.promotable = None;
+            if self.pending.is_empty() {
+                self.branch = None;
+                result.updates.clear();
+                return Ok(Reconciliation::receipt(result, ReconciliationKind::Exact));
+            }
+            return Ok(Self::receipt_only(result, ReconciliationKind::Exact));
+        }
+        let local = canonical.iter().find(|(id,_)| *id == actor);
+        let command_same = local.is_some_and(|(id,request)| Self::signature(&[(*id,request.clone())])
+            == Self::signature(&[(actor,head.request.clone())]));
+        let local_same = head.local_digest.is_some() && head.local_digest == Self::local_digest(&result,actor);
+        let now = Instant::now();
+        if !self.pending.is_empty() && head.signature.is_some() && head.mask == mask && command_same && local_same
+            && self.deferred < MAX_DEFERRED_RECONCILIATIONS
+            && self.deferred_since.is_none_or(|since| now.saturating_duration_since(since) < MAX_RECONCILIATION_AGE)
+            && !Self::overlapping_conflict(&head,&self.pending,&result) {
+            // A harmless remote discrepancy can be reconciled with the next
+            // receipts. Keep displaying the locally advanced branch. Any
+            // canonical edits still join the eventual replacement union.
+            self.touched.extend(result.updates.iter().map(|u|u.0));
+            self.deferred += 1;
+            self.deferred_since.get_or_insert(now);
+            self.promotable = None;
+            return Ok(Self::receipt_only(result, ReconciliationKind::Deferred));
+        }
         let timings = result.timings;
         let tick_ms = result.tick_ms;
         let impulse = result.network_actors.iter().find(|r| r.actor == actor)
             .map_or(Vec3::ZERO, |r| r.player_impulse_m_s);
-        // Full-replace the union of previously displayed speculative chunks,
-        // new canonical changes and newly replayed speculative changes.
         let mut replace = std::mem::take(&mut self.touched);
         replace.extend(result.updates.iter().map(|u| u.0));
-        self.branch = None;self.promotable=None;
-        if !self.pending.is_empty() {
+        let old_branch = self.branch.take();
+        self.promotable=None;
+        self.deferred = 0;
+        self.deferred_since = None;
+        let mut fork_ms = 0.0;
+        let mut replay_ms = 0.0;
+        let replayed = self.pending.len();
+        if replayed != 0 {
+            let began = Instant::now();
             let mut branch = Self::fork(state, actors, positions);
-            for (seq,request,known) in &self.pending {
-                let batch=Self::guessed_batch(&self.remote,actor,mask,request,known);
+            fork_ms = began.elapsed().as_secs_f64()*1000.0;
+            let began = Instant::now();
+            for round in &mut self.pending {
+                let batch=Self::guessed_batch(&self.remote,actor,mask,&round.request,&round.known);
                 let replay=Self::step(&mut branch,&batch)?;
-                if self.pending.len()==1 && batch.len()==mask.count_ones() as usize {self.promotable=Self::signature(&batch).map(|sig|(*seq,sig,replay.clone()));}
-                anyhow::ensure!(replay.tick == *seq, "Incorrect replay tick");
+                round.mask = mask;
+                round.signature = Self::complete_signature(&batch,mask);
+                round.local_digest = Self::local_digest(&replay,actor);
+                round.updates = replay.updates.clone();
+                if replayed==1 { self.promotable=round.signature.clone().map(|sig|(round.sequence,sig,replay.clone())); }
+                anyhow::ensure!(replay.tick == round.sequence, "Incorrect replay tick");
                 self.touched.extend(replay.updates.iter().map(|u| u.0));
                 result = replay;
             }
+            replay_ms = began.elapsed().as_secs_f64()*1000.0;
             replace.extend(self.touched.iter().copied());
-            result.updates = replace.into_iter().map(|i| branch.state.world.reconciliation_update(i)).collect();
             self.branch = Some(branch);
-        } else {
-            result.updates = replace.into_iter().map(|i| state.world.reconciliation_update(i)).collect();
         }
+        // Compare the previous displayed branch to the corrected branch. A
+        // region with equal bytes does not need replacing, and only the actual
+        // differing 8-cube bricks are dirtied when it does change.
+        let began = Instant::now();
+        let corrected = self.branch.as_ref().map_or(&state.world, |branch| &branch.state.world);
+        result.updates = replace.into_iter().filter_map(|index| match &old_branch {
+            Some(old) => corrected.reconciliation_delta(&old.state.world,index),
+            None => Some(corrected.reconciliation_update(index)),
+        }).collect();
+        drop(old_branch);
+        let delta_ms = began.elapsed().as_secs_f64()*1000.0;
         // Expose the authoritative tick number even when presentation is ahead.
         result.tick = sequence;
         result.confirmed = true;
+        result.preserve_prediction = false;
         result.timings = timings;
         result.tick_ms = tick_ms;
         Self::confirmed_effects(&mut result, state, actors, actor, impulse);
-        Ok(result)
+        Ok(Reconciliation { result, kind: ReconciliationKind::Corrected, replayed, fork_ms, replay_ms, delta_ms })
     }
+
 }
 
 pub struct SimWorker {
@@ -846,6 +978,11 @@ struct NetworkWorkTimings {
     replayed: usize,
     local_advances: u32,
     promoted: usize,
+    matched_heads: usize,
+    deferred_receipts: usize,
+    fork_ms: f64,
+    replay_ms: f64,
+    delta_ms: f64,
     recomputed_regions:usize,
 }
 
@@ -872,7 +1009,7 @@ impl NetworkWorkTimings {
             let modified_regions=world.modified_region_count();
             let raw_voxel_bytes=modified_regions.saturating_mul((vi_world::CHUNK_SIZE as usize).pow(3)).saturating_mul(std::mem::size_of::<vi_core::MaterialId>());
             let (individual_grains,sand_balls)=world.debris_profile_counts();
-            profile.record(format_args!("worker seconds={seconds:.3} confirmed_tps={:.2} local_tps={:.2} exact_promotions={} recomputed_regions={} prediction_count={} prediction_mean_ms={:.2} prediction_max_ms={:.2} canonical_count={} canonical_mean_ms={:.2} canonical_max_ms={:.2} replay_count={} reconciliation_count={} reconciliation_mean_ms={:.2} reconciliation_max_ms={:.2} hash_count={} hash_mean_ms={:.2} hash_max_ms={:.2} modified_regions_last_tick={modified_regions} raw_voxel_bytes_last_tick={raw_voxel_bytes} individual_grains_last_tick={individual_grains} sand_balls_last_tick={sand_balls} fragments_last_tick={}", f64::from(self.count[1])/seconds,f64::from(self.local_advances)/seconds,self.promoted,self.recomputed_regions,self.count[0],self.mean(0),self.max_ms[0],self.count[1],self.mean(1),self.max_ms[1],self.replayed,self.count[2],self.mean(2),self.max_ms[2],self.count[3],self.mean(3),self.max_ms[3],world.fragment_count()));
+            profile.record(format_args!("worker seconds={seconds:.3} confirmed_tps={:.2} local_tps={:.2} exact_promotions={} matched_heads={} deferred_receipts={} recomputed_regions={} prediction_count={} prediction_mean_ms={:.2} prediction_max_ms={:.2} canonical_count={} canonical_mean_ms={:.2} canonical_max_ms={:.2} replay_count={} reconciliation_count={} reconciliation_mean_ms={:.2} reconciliation_max_ms={:.2} fork_total_ms={:.2} replay_total_ms={:.2} delta_total_ms={:.2} hash_count={} hash_mean_ms={:.2} hash_max_ms={:.2} modified_regions_last_tick={modified_regions} raw_voxel_bytes_last_tick={raw_voxel_bytes} individual_grains_last_tick={individual_grains} sand_balls_last_tick={sand_balls} fragments_last_tick={}", f64::from(self.count[1])/seconds,f64::from(self.local_advances)/seconds,self.promoted,self.matched_heads,self.deferred_receipts,self.recomputed_regions,self.count[0],self.mean(0),self.max_ms[0],self.count[1],self.mean(1),self.max_ms[1],self.replayed,self.count[2],self.mean(2),self.max_ms[2],self.fork_ms,self.replay_ms,self.delta_ms,self.count[3],self.mean(3),self.max_ms[3],world.fragment_count()));
         }
     }
 }
@@ -959,9 +1096,21 @@ impl SimWorker {
                                 result
                             } else if let Some((sequence,actor))=ack {
                                 let started = Instant::now();
-                                network_timings.replayed += prediction.pending.len().saturating_sub(1);
                                 match prediction.reconcile(&state, &actor_tools, &actor_positions, sequence, actor, &requests, result) {
-                                    Ok(result) => { network_timings.record(2, started); result },
+                                    Ok(outcome) => {
+                                        network_timings.replayed += outcome.replayed;
+                                        match outcome.kind {
+                                            ReconciliationKind::Exact => network_timings.matched_heads += 1,
+                                            ReconciliationKind::Deferred => network_timings.deferred_receipts += 1,
+                                            ReconciliationKind::Corrected => {
+                                                network_timings.record(2, started);
+                                                network_timings.fork_ms += outcome.fork_ms;
+                                                network_timings.replay_ms += outcome.replay_ms;
+                                                network_timings.delta_ms += outcome.delta_ms;
+                                            }
+                                        }
+                                        outcome.result
+                                    },
                                     Err(error) => { log::error!("Reconciliation failed: {error:#}"); break; }
                                 }
                             } else { result };
@@ -1281,6 +1430,98 @@ pub(crate) mod tests {
         let mut canonical = AuthoritativeSim::new(world, sim, actual, Toolbelt::new(), MeteorSystem::quiet(), 0);
         canonical.network_round(&[(0, remove)], &mut BTreeMap::new(), &mut BTreeMap::new(), 0.0).unwrap();
         assert!(canonical.machines.exists(actual_id), "do not remove a different actor's building");
+    }
+
+    #[test]
+    fn exact_head_reuses_multiple_predictions_without_replaying_suffix() {
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * (world.radius()+16.0);
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut state = AuthoritativeSim::new(world,sim,machines,Toolbelt::new(),MeteorSystem::quiet(),0);
+        let (mut actors,mut positions) = (BTreeMap::new(), BTreeMap::new());
+        let mut prediction = NetworkPrediction::default();
+        let local = request(focus,false);
+        let remote = request(focus + Vec3::X,false);
+        let batch = vec![(0,local.clone()),(1,remote.clone())];
+        for tick in 1..=4 {
+            prediction.predict_known(&state,&actors,&positions,TickId(tick),0,3,local.clone(),vec![(1,remote.clone())]).unwrap();
+        }
+        let expected = { let b = prediction.branch.as_ref().unwrap(); network_hashes(&b.state,&b.actors,&b.positions) };
+        for tick in 1..=4 {
+            let canonical = state.network_round(&batch,&mut actors,&mut positions,0.0).unwrap();
+            let result = prediction.reconcile(&state,&actors,&positions,TickId(tick),0,&batch,canonical).unwrap();
+            assert_eq!(result.kind,ReconciliationKind::Exact);
+            assert_eq!(result.replayed,0);
+            assert_eq!(result.result.preserve_prediction,tick<4);
+            assert!(result.result.updates.is_empty());
+        }
+        assert!(prediction.pending.is_empty() && prediction.branch.is_none());
+        assert_eq!(network_hashes(&state,&actors,&positions),expected);
+    }
+
+    #[test]
+    fn coalesces_harmless_remote_pose_drift_but_corrects_at_bound() {
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * (world.radius()+20.0);
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut state = AuthoritativeSim::new(world,sim,machines,Toolbelt::new(),MeteorSystem::quiet(),0);
+        let (mut actors,mut positions) = (BTreeMap::new(), BTreeMap::new());
+        let mut prediction = NetworkPrediction::default();
+        let local = request(focus,false);
+        let guess = request(focus+Vec3::X*2.0,false);
+        for tick in 1..=5 {
+            prediction.predict_known(&state,&actors,&positions,TickId(tick),0,3,local.clone(),vec![(1,guess.clone())]).unwrap();
+        }
+        let mut replayed = 0;
+        for tick in 1..=5 {
+            let remote = request(focus+Vec3::X*(2.0+tick as f32),false);
+            let batch = vec![(0,local.clone()),(1,remote)];
+            let canonical = state.network_round(&batch,&mut actors,&mut positions,0.0).unwrap();
+            // Make the wall-clock safeguard deterministic under a slow CI host;
+            // the independent confirmed-count bound still must trigger.
+            if prediction.deferred_since.is_some() { prediction.deferred_since = Some(Instant::now()); }
+            let outcome = prediction.reconcile(&state,&actors,&positions,TickId(tick),0,&batch,canonical).unwrap();
+            replayed += outcome.replayed;
+            if tick <= 2 {
+                assert_eq!(outcome.kind,ReconciliationKind::Deferred);
+                assert!(outcome.result.preserve_prediction);
+                assert_eq!(outcome.replayed,0);
+            } else if tick == 3 {
+                assert_eq!(outcome.kind,ReconciliationKind::Corrected);
+                assert_eq!(outcome.replayed,2);
+                assert!(!outcome.result.preserve_prediction);
+                assert_eq!(prediction.branch.as_ref().unwrap().state.tick,TickId(5));
+            }
+        }
+        assert!(prediction.pending.is_empty() && prediction.branch.is_none());
+        assert_eq!(prediction.deferred,0);
+        assert!(replayed < 4+3+2+1, "coalescing must reduce the old replay-every-ack count");
+    }
+
+    #[test]
+    fn future_overlap_checks_actual_8_cube_brick_content() {
+        let world = small_world(96);
+        let focus = world.center()+Vec3::Y*(world.radius()+20.0);
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut state = AuthoritativeSim::new(world,sim,machines,Toolbelt::new(),MeteorSystem::quiet(),0);
+        let (mut actors,mut positions) = (BTreeMap::new(), BTreeMap::new());
+        let request = request(focus,false);
+        let mut canonical = state.network_round(&[(0,request.clone())],&mut actors,&mut positions,0.0).unwrap();
+        let mut a = Chunk::Uniform(1); a.set(1,1,1,2);
+        let mut b = a.clone(); b.set(1,1,1,3);
+        let round = |chunk: Chunk, mask| PendingRound { sequence:TickId(1), request:request.clone(), known:vec![], mask:1,
+            signature:None, local_digest:None, updates:vec![(7,mask,chunk,true)] };
+        let head = round(a.clone(),1);
+        let future_disjoint = VecDeque::from([round(a.clone(),2)]);
+        canonical.updates = vec![(7,1,b.clone(),true)];
+        assert!(!NetworkPrediction::overlapping_conflict(&head,&future_disjoint,&canonical));
+        let future_overlap = VecDeque::from([round(b,1)]);
+        assert!(NetworkPrediction::overlapping_conflict(&head,&future_overlap,&canonical));
+        canonical.updates = vec![(7,1,a,true)];
+        assert!(!NetworkPrediction::overlapping_conflict(&head,&future_overlap,&canonical));
     }
 
     #[test]

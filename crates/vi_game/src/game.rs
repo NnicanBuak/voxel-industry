@@ -2097,6 +2097,26 @@ impl Game {
             else { break };
             #[cfg(any(debug_assertions, test))]
             if let Some(recorder) = &mut self.recorder { recorder.on_result(&result); }
+            if result.preserve_prediction {
+                // The worker has confirmed the head, not replaced the visible
+                // speculative suffix. Never overwrite local prediction with a
+                // canonical snapshot from several ticks earlier.
+                #[cfg(vi_eos)]
+                if let Some(local) = self.network.as_ref().and_then(|session|
+                    result.network_actors.iter().find(|view| view.actor == session.local_actor)) {
+                    self.player.apply_impulse_m_s(local.player_impulse_m_s);
+                    #[cfg(any(debug_assertions, test))]
+                    let mut debug_results = std::mem::take(&mut self.tools.debug_results);
+                    self.tools.copy_confirmed_effects_from(&local.tools);
+                    #[cfg(any(debug_assertions, test))]
+                    { debug_results.append(&mut self.tools.debug_results); self.tools.debug_results = debug_results; }
+                }
+                self.meteors = result.meteors;
+                self.log_sim_timings(result.timings);
+                self.background_tick_ms = result.tick_ms;
+                if result.confirmed { self.background_ticks += 1; }
+                continue;
+            }
             let apply_started = Instant::now();
             self.world.apply_simulation_updates(result.updates);
             self.world_apply_ms += apply_started.elapsed().as_secs_f32() * 1000.0;

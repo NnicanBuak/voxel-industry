@@ -235,7 +235,8 @@ pub struct VoxelWorld {
     dims: i32,
     chunks: HashMap<usize, Chunk>,
     occupied_roots: HashSet<IVec3>,
-    archives: HashMap<usize, Archive>,
+    // Immutable cold edits are shared by independent simulation snapshots.
+    archives: HashMap<usize, Arc<Archive>>,
     modified: HashSet<usize>,
     network_voxel_cache: Mutex<std::collections::BTreeMap<u32,u64>>,
     simulation_edited_regions: HashSet<u32>,
@@ -881,7 +882,7 @@ impl VoxelWorld {
             let chunk = self.chunks.remove(&i).unwrap();
             if self.modified.contains(&i) {
                 let coarse = chunk.coarse_proxy();
-                self.archives.insert(i, Archive::new(&chunk));
+                self.archives.insert(i, Arc::new(Archive::new(&chunk)));
                 self.chunks.insert(i, Chunk::Coarse(coarse));
             } else if self.generator.region_has_caves(self.chunk_coord(i)) {
                 // NOTE: dropping to `Procedural` would show the caves as solid rock.
@@ -1457,7 +1458,7 @@ impl VoxelWorld {
                 let chunk = self
                     .archives
                     .get(&index)
-                    .map_or_else(|| self.chunk(index).clone(), Archive::restore);
+                    .map_or_else(|| self.chunk(index).clone(), |archive| archive.restore());
                 (i, mask, chunk, self.modified.contains(&index))
             })
             .collect()
@@ -1468,8 +1469,30 @@ impl VoxelWorld {
     /// bricks even when the authoritative region was never edited.
     pub fn reconciliation_update(&self, index: u32) -> (u32, u64, Chunk, bool) {
         let i = index as usize;
-        let chunk = self.archives.get(&i).map_or_else(|| self.chunk(i).clone(), Archive::restore);
+        let chunk = self.archives.get(&i).map_or_else(|| self.chunk(i).clone(), |archive| archive.restore());
         (index, u64::MAX, chunk, self.modified.contains(&i))
+    }
+
+    /// Correction against an already displayed speculative snapshot. Shared
+    /// cold archives are identical by construction, so do not restore or
+    /// decompress them merely to verify nothing changed.
+    pub fn reconciliation_delta(&self, previous: &Self, index: u32) -> Option<(u32,u64,Chunk,bool)> {
+        let i = index as usize;
+        let modified = self.modified.contains(&i);
+        if modified != previous.modified.contains(&i) { return Some(self.reconciliation_update(index)); }
+        match (self.archives.get(&i), previous.archives.get(&i)) {
+            (Some(current), Some(old)) if Arc::ptr_eq(current,old) => None,
+            (None,None) => {
+                let mask = self.chunk(i).changed_bricks(previous.chunk(i));
+                (mask != 0).then(|| (index,mask,self.chunk(i).clone(),modified))
+            }
+            _ => {
+                let mut update = self.reconciliation_update(index);
+                let old = previous.reconciliation_update(index);
+                update.1 = update.2.changed_bricks(&old.2);
+                (update.1 != 0).then_some(update)
+            }
+        }
     }
 
     /// Two-level deterministic network digest. Only actual voxel writes
@@ -1486,7 +1509,7 @@ impl VoxelWorld {
                 let raw=self.chunk(i).raw_cells().unwrap_or_else(||self.archives.get(&i).map_or_else(|| {
                     let origin=self.chunk_coord(i)*CHUNK_SIZE;
                     (0..32*32*32).map(|v|self.generator.voxel(origin+IVec3::new(v%32,v/32%32,v/1024))).collect()
-                }, Archive::to_raw));
+                }, |archive| archive.to_raw()));
                 h.write_bytes(&raw);
                 recomputed+=1;
                 h.finish()
@@ -1569,7 +1592,7 @@ impl VoxelWorld {
             let restored = archive.restore();
             let coarse = restored.coarse_proxy();
             self.chunks.insert(index, Chunk::Coarse(coarse));
-            self.archives.insert(index, archive);
+            self.archives.insert(index, Arc::new(archive));
             self.mark_modified(index);
             self.mark_resident(index);
             self.mark_dirty(index, u64::MAX);
@@ -1586,10 +1609,10 @@ impl VoxelWorld {
             self.chunks.insert(index, Chunk::Coarse(coarse));
             self.archives.insert(
                 index,
-                Archive::Dag {
+                Arc::new(Archive::Dag {
                     data: data.clone(),
                     root,
-                },
+                }),
             );
             self.mark_modified(index);
             self.mark_resident(index);
@@ -1605,7 +1628,7 @@ impl VoxelWorld {
             + self
                 .archives
                 .values()
-                .map(Archive::heap_bytes)
+                .map(|archive| archive.heap_bytes())
                 .sum::<usize>()
             + self.generator.heap_bytes()
     }
@@ -1653,6 +1676,24 @@ fn measure_profile(
 mod hash_tests {
     use super::*;
     use vi_core::determinism::StateHasher;
+
+    #[test]
+    fn prediction_forks_share_cold_edits_and_correction_dirties_only_changed_bricks() {
+        let mut world = crate::test_util::small_world(96);
+        world.import_edits(vec![(1, vec![7;32768])]);
+        let mut fork = world.simulation_snapshot();
+        assert!(Arc::ptr_eq(&world.archives[&1], &fork.archives[&1]));
+        assert!(fork.reconciliation_delta(&world,1).is_none());
+        fork.materialize(1);
+        assert!(fork.reconciliation_delta(&world,1).is_none());
+        fork.chunks.get_mut(&1).unwrap().set(9,17,25,1);
+        let (_,mask,chunk,modified) = fork.reconciliation_delta(&world,1).unwrap();
+        assert_eq!(mask, 1u64 << crate::chunk::brick_index(9,17,25));
+        assert!(modified);
+        assert_eq!(chunk.get(9,17,25),Some(1));
+        assert_eq!(world.archives[&1].get(9,17,25),7);
+        assert_eq!(world.export_edits()[0].1,vec![7;32768]);
+    }
 
     #[test]
     fn streamed_edits_preserve_the_old_order_and_hash_for_resident_and_cold_regions() {
