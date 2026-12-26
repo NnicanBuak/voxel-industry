@@ -1,70 +1,46 @@
 {
   "schema": 1,
   "active": {
-    "id": "CAVE-ENTRY-SUPPORT",
-    "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
-    "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved. User explicitly specified independent generation version 0.5.1 rather than game version 0.6.8; document independent generator versioning without changing game version or old-save rejection. User explicitly authorized merging and pushing and confirmed starting a new world on 2026-12-26 17:24 Moscow after being warned that existing generation 0.5.0 saves cannot load. Preserve the existing save files and keep VISUAL pending.",
-    "status": "implemented",
-    "revision": "f8e75e54e81431304e49be119ee10aaec0c2247d",
-    "snapshot": "612e5f743f27ca2d50819082a9f3c29ebb331e543738b4aedab5c535fda98051",
-    "blocker": "Generation 0.5.1 is intentionally incompatible with pre-alpha 0.5.0 worlds; user explicitly approved the new-world requirement. Live appearance not verified.",
+    "id": "MP-RECONCILE-BUDGET",
+    "goal": "Remove repeated speculative suffix replay from the confirmed-grant path while preserving canonical deterministic results and immediate local conflict correction. The actual two-peer gameplay logs exhibit 10–15 TPS during high reconciliation cost.",
+    "scope_change": "18:01 Moscow user reports gameplay TPS drops to 15. Session 4146ea905b503de2 on e483752: 334 windows, median 25.74 confirmed TPS, 185.5 replayed ticks/window, 24.41 ms median reconciliation, 49–64 ms during low TPS and 1.6 s spike. RTT ~75 ms and no failed sends. Keep authoritative commands and packet formats unchanged, preserve all predicted local input and accepted effects.",
+    "status": "in_progress",
     "criteria": [
       {
-        "id": "MOUTH",
-        "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5–10 voxels, retaining open air volume.",
-        "status": "passed",
-        "evidence": [
-          "Preindexed expanded actual entrance tube AABBs and same floor/squash/wobble geometry. True 6–10 voxel expanded support applied only where generator would emit loose sand. Actual ramp/shaft samples, open shafts and grid-boundary tests pass."
-        ]
+        "id": "REUSE",
+        "requirement": "Exact head match with multiple pending predictions reuses speculative suffix, never recomputes merely because a tick has confirmed.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "SIZE",
-        "requirement": "Retain horizontal/diagonal/vertical variation; physical cross-section of each entrance kind independent of world size, nominal vertical radius ~3 m, existing nonvertical nominal widths and traversability retained.",
-        "status": "passed",
-        "evidence": [
-          "3m fixed shaft nominal radius and existing 3–6m ramp ranges retained. Both types verified on 1024, 2048, 4096 and same seed deterministic. Full existing a_ramp_leads_from_the_surface_to_a_chamber_on_foot passes."
-        ]
+        "id": "COALESCE",
+        "requirement": "When safe, coalesce remote divergence correction over at most two confirmations; immediate rebase on local command/inventory or conflicting touched brick and roster change; empty suffix always corrected. Preserve accepted effects and canonical hashes.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "MATERIAL",
-        "requirement": "Only generated granular material in the collar is converted to the authored compatible solid counterpart, not Breccia or a foreign geology.",
-        "status": "passed",
-        "evidence": [
-          "Only loose generated Regolith sand becomes its authored compressed_regolith solid; natural rock, ore and ice unchanged; no fill inside cave void. Test compared cave-disabled material baseline against real entrance sample."
-        ]
+        "id": "DELTA",
+        "requirement": "On actual correction compare previous displayed and corrected regions; mark only changed 8-cube bricks, skip byte-identical regions; preserve edited marker.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "NATURAL",
-        "requirement": "Support naturally follows cave shape and existing material strata with an irregular transition, no obvious manufactured ring.",
-        "status": "passed",
-        "evidence": [
-          "6–10 voxel width varies by actual tube noise, retains natural wobble, floor/roof and terrain geometry rather than circular cap. Three native procedural conceptual variants shown to user; not actual live render."
-        ]
-      },
-      {
-        "id": "DETERMINISM",
-        "requirement": "Coordinate-local deterministic generation with no new large per-cell search; CPU/procedural/render parity and explicit generator version preservation or compatibility.",
-        "status": "passed",
-        "evidence": [
-          "Dedicated spatial support grid, exact/chunky streamed samples agree, distant surface material cube map uses generator sample. Fresh isolated target guard passed at requested GENERATION_VERSION 0.5.1 and fingerprint 0x0f30f527d65a81da; independent generator version documented. Old world rejection preserved, no save modified."
-        ]
+        "id": "METRICS",
+        "requirement": "Record actual replays rather than presumed suffix, matched/deferred receipts, fork/replay/delta cost. Test quantitative replay reduction with multiple predictions.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Regression tests for real horizontal and vertical mouths, nearby and distant terrain, streaming, native build.",
-        "status": "passed",
-        "evidence": [
-          "Broad native world/core: 144 world tests passed, four ignored; fingerprint guard initially linked stale 0.5.0/old hash due shared incremental target, actual produced fingerprint matched candidate 0x0f30f527d65a81da. Re-ran guard and all 4 version tests in new isolated target with final 0.5.1; all passed. 145 world +41 core distinct tests, native vi_game cargo check succeeded, source map/diff checks passed.",
-          "After rebase onto 24989a4 (game 0.6.9 plus jetpack rules 29/33): fresh isolated target generation guard passed, all four entrance-specific world tests and four core version tests passed; native Windows EOS vi_game cargo check succeeded; source map and diff-check passed. All previously tested cave source unchanged."
-        ]
+        "requirement": "Native tests, including earlier network matrix and worker rejection/rollback; model test output preserves local state and exactly-once canonical effects.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "VISUAL",
-        "requirement": "Actual in-game sight check remains pending; conceptual visualization must be clearly distinguished.",
+        "id": "LIVE",
+        "requirement": "Actual two/four-player gameplay with same build, 30 real TPS and visual correction/packet statistics; do not claim until measured.",
         "status": "pending",
-        "evidence": [
-          "Conceptual procedural render only. Runtime cave appearance and collapse/TPS improvement on actual new world not verified."
-        ]
+        "evidence": []
       }
     ]
   },
@@ -3287,6 +3263,74 @@
           "status": "pending",
           "evidence": [
             "Native actual Player::update path verified, but no live gameplay control test while user plays."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CAVE-ENTRY-SUPPORT",
+      "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
+      "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved. User explicitly specified independent generation version 0.5.1 rather than game version 0.6.8; document independent generator versioning without changing game version or old-save rejection. User explicitly authorized merging and pushing and confirmed starting a new world on 2026-12-26 17:24 Moscow after being warned that existing generation 0.5.0 saves cannot load. Preserve the existing save files and keep VISUAL pending.",
+      "status": "implemented",
+      "revision": "f8e75e54e81431304e49be119ee10aaec0c2247d",
+      "snapshot": "612e5f743f27ca2d50819082a9f3c29ebb331e543738b4aedab5c535fda98051",
+      "blocker": "Generation 0.5.1 is intentionally incompatible with pre-alpha 0.5.0 worlds; user explicitly approved the new-world requirement. Live appearance not verified.",
+      "criteria": [
+        {
+          "id": "MOUTH",
+          "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5–10 voxels, retaining open air volume.",
+          "status": "passed",
+          "evidence": [
+            "Preindexed expanded actual entrance tube AABBs and same floor/squash/wobble geometry. True 6–10 voxel expanded support applied only where generator would emit loose sand. Actual ramp/shaft samples, open shafts and grid-boundary tests pass."
+          ]
+        },
+        {
+          "id": "SIZE",
+          "requirement": "Retain horizontal/diagonal/vertical variation; physical cross-section of each entrance kind independent of world size, nominal vertical radius ~3 m, existing nonvertical nominal widths and traversability retained.",
+          "status": "passed",
+          "evidence": [
+            "3m fixed shaft nominal radius and existing 3–6m ramp ranges retained. Both types verified on 1024, 2048, 4096 and same seed deterministic. Full existing a_ramp_leads_from_the_surface_to_a_chamber_on_foot passes."
+          ]
+        },
+        {
+          "id": "MATERIAL",
+          "requirement": "Only generated granular material in the collar is converted to the authored compatible solid counterpart, not Breccia or a foreign geology.",
+          "status": "passed",
+          "evidence": [
+            "Only loose generated Regolith sand becomes its authored compressed_regolith solid; natural rock, ore and ice unchanged; no fill inside cave void. Test compared cave-disabled material baseline against real entrance sample."
+          ]
+        },
+        {
+          "id": "NATURAL",
+          "requirement": "Support naturally follows cave shape and existing material strata with an irregular transition, no obvious manufactured ring.",
+          "status": "passed",
+          "evidence": [
+            "6–10 voxel width varies by actual tube noise, retains natural wobble, floor/roof and terrain geometry rather than circular cap. Three native procedural conceptual variants shown to user; not actual live render."
+          ]
+        },
+        {
+          "id": "DETERMINISM",
+          "requirement": "Coordinate-local deterministic generation with no new large per-cell search; CPU/procedural/render parity and explicit generator version preservation or compatibility.",
+          "status": "passed",
+          "evidence": [
+            "Dedicated spatial support grid, exact/chunky streamed samples agree, distant surface material cube map uses generator sample. Fresh isolated target guard passed at requested GENERATION_VERSION 0.5.1 and fingerprint 0x0f30f527d65a81da; independent generator version documented. Old world rejection preserved, no save modified."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Regression tests for real horizontal and vertical mouths, nearby and distant terrain, streaming, native build.",
+          "status": "passed",
+          "evidence": [
+            "Broad native world/core: 144 world tests passed, four ignored; fingerprint guard initially linked stale 0.5.0/old hash due shared incremental target, actual produced fingerprint matched candidate 0x0f30f527d65a81da. Re-ran guard and all 4 version tests in new isolated target with final 0.5.1; all passed. 145 world +41 core distinct tests, native vi_game cargo check succeeded, source map/diff checks passed.",
+            "After rebase onto 24989a4 (game 0.6.9 plus jetpack rules 29/33): fresh isolated target generation guard passed, all four entrance-specific world tests and four core version tests passed; native Windows EOS vi_game cargo check succeeded; source map and diff-check passed. All previously tested cave source unchanged."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Actual in-game sight check remains pending; conceptual visualization must be clearly distinguished.",
+          "status": "pending",
+          "evidence": [
+            "Conceptual procedural render only. Runtime cave appearance and collapse/TPS improvement on actual new world not verified."
           ]
         }
       ]
