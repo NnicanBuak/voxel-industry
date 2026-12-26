@@ -1314,6 +1314,30 @@ impl MachineSystem {
         })
     }
 
+    /// Player-only collision for the solid wheel, following its authoritative
+    /// turret yaw, reach, and depth. The thin outer bucket rim is not solid.
+    /// A pair of coaxial cylinders fits the wider but tapered side plates.
+    /// Keep these out of model_colliders: they do not stop machine actuators
+    /// or affect granular transfer through the bucket ring.
+    pub fn excavator_wheel_colliders(&self) -> impl Iterator<Item = vi_core::OrientedCylinder> + '_ {
+        let voxels_per_metre = 1.0 / self.rates.voxel_m;
+        self.machines.iter()
+            .filter(|m| m.build_ticks_left == 0 && m.placement.kind.is_excavator())
+            .filter_map(Machine::rig_pose)
+            .flat_map(move |pose| {
+                let scale = pose.kind.excavator_scale();
+                let rotation = pose.rotation * Quat::from_rotation_y(pose.yaw);
+                let center = pose.origin + rotation * Vec3::new(0.0,
+                    rigs::wheel_center_height(scale) - pose.depth_m, -pose.radius_m) * voxels_per_metre;
+                [(rigs::wheel_core_radius(scale), rigs::wheel_core_half_width(scale)),
+                    (rigs::wheel_hub_radius(scale), rigs::wheel_hub_half_width(scale))]
+                    .map(|(radius, half_width)| vi_core::OrientedCylinder {
+                        center, axis: rotation * Vec3::X,
+                        radius: radius * voxels_per_metre, half_height: half_width * voxels_per_metre,
+                    })
+            })
+    }
+
     pub fn raycast_model(&self, origin: Vec3, direction: Vec3, reach: f32) -> Option<vi_world::RayHit> {
         let direction = direction.normalize_or_zero();
         if direction == Vec3::ZERO { return None; }

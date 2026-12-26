@@ -4,7 +4,7 @@
 //! contact, and short terrain corrections are filtered out of the eye position.
 
 use glam::{IVec3, Vec2, Vec3};
-use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule, AIR};
+use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule, OrientedCylinder, AIR};
 use vi_world::{VoxelWorld, BRICK_SIZE};
 
 pub mod fracture;
@@ -135,6 +135,7 @@ pub struct Player {
     /// Unit direction of the dash acceleration in world space, eased while dashing.
     jet_dir: Vec3,
     building_colliders: Vec<OrientedBox>,
+    wheel_colliders: Vec<OrientedCylinder>,
 }
 
 const FLIGHT_LIFT: u8 = 1 << 0;
@@ -222,12 +223,18 @@ impl Player {
             jet_dash: 0.0,
             jet_dir: Vec3::ZERO,
             building_colliders: Vec::new(),
+            wheel_colliders: Vec::new(),
         }
     }
 
     /// Replace the nearby oriented building colliders used by movement and headroom checks.
     pub fn set_building_colliders(&mut self, colliders: Vec<OrientedBox>) {
         self.building_colliders = colliders;
+    }
+
+    /// Replace the current solid cores of articulated excavator wheels.
+    pub fn set_wheel_colliders(&mut self, colliders: Vec<OrientedCylinder>) {
+        self.wheel_colliders = colliders;
     }
 
     /// External impulse expressed as a velocity change in metres per second.
@@ -782,7 +789,8 @@ impl Player {
             if correction_found.is_none() {
                 let capsule = self.collider_at(self.feet, up);
                 correction_found = self.building_colliders.iter()
-                    .find_map(|building| capsule.separation_from_box(building));
+                    .find_map(|building| capsule.separation_from_box(building))
+                    .or_else(|| self.wheel_colliders.iter().find_map(|wheel| capsule.separation_from_cylinder(wheel)));
             }
             let Some(correction) = correction_found else {
                 break;
@@ -809,7 +817,8 @@ impl Player {
 
     fn overlaps_height(&self, world: &VoxelWorld, feet: Vec3, up: Vec3, height_m: f32) -> bool {
         let capsule = self.collider_with_height(feet, up, height_m);
-        if self.building_colliders.iter().any(|building| capsule.separation_from_box(building).is_some()) {
+        if self.building_colliders.iter().any(|building| capsule.separation_from_box(building).is_some())
+            || self.wheel_colliders.iter().any(|wheel| capsule.separation_from_cylinder(wheel).is_some()) {
             return true;
         }
         for collider in [CollisionShape::Capsule(self.collider_with_height(feet, up, height_m))] {
@@ -898,6 +907,34 @@ mod tests {
         player.resolve(&world, Vec3::Y);
         assert!(player.grounded);
         assert!(!player.overlaps(&world, player.feet, Vec3::Y));
+    }
+
+    #[test]
+    fn wheel_core_supports_player_and_resolves_side_contact_without_blocking_its_box_corner() {
+        let world = small_world(32);
+        let feet = world.center() + Vec3::Y * 100.0;
+        let mut player = Player::new(feet, Vec3::Z, PlayerConfig::default());
+        let wheel = OrientedCylinder { center: feet - Vec3::Y * 10.0, axis: Vec3::X, radius: 10.0, half_height: 4.0 };
+        player.set_wheel_colliders(vec![wheel]);
+        assert!(!player.overlaps(&world, feet + Vec3::Y * 0.1, Vec3::Y));
+        assert!(player.overlaps(&world, feet - Vec3::Y * 0.2, Vec3::Y));
+        player.feet = feet - Vec3::Y * 0.2;
+        player.resolve(&world, Vec3::Y);
+        assert!(player.grounded);
+        assert!(!player.overlaps(&world, player.feet, Vec3::Y));
+        let side = wheel.center + Vec3::X * 5.0 - Vec3::Y * 10.0;
+        player.feet = side;
+        player.velocity = Vec3::NEG_X;
+        assert!(player.overlaps(&world, side, Vec3::Y));
+        assert!(player.resolve(&world, Vec3::Y));
+        assert!(player.feet.x > side.x);
+        assert!(player.velocity.x.abs() < 1e-5);
+        assert!(!player.overlaps(&world, player.feet, Vec3::Y));
+        let gap = wheel.center + Vec3::new(0.0, 8.0, 11.0);
+        assert!(!player.overlaps(&world, gap, Vec3::Y));
+        // A wheel that has moved away cannot retain a stale collision.
+        player.set_wheel_colliders(vec![OrientedCylinder { center: wheel.center + Vec3::Z * 80., ..wheel }]);
+        assert!(!player.overlaps(&world, side, Vec3::Y));
     }
 
     fn stair_world() -> (VoxelWorld, Vec3) {

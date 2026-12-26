@@ -267,6 +267,80 @@ impl OrientedCapsule {
         })
     }
 
+    /// Separate the player's swept-sphere segment from a finite solid cylinder.
+    /// A box proxy would block empty corners beside a wheel or flatten its rim.
+    pub fn separation_from_cylinder(&self, obstacle: &OrientedCylinder) -> Option<Vec3> {
+        let axis = obstacle.axis.normalize_or_zero();
+        if axis.length_squared() < 0.99 || obstacle.radius <= 0.0 || obstacle.half_height <= 0.0 {
+            return None;
+        }
+        if (self.center - obstacle.center).abs().cmpge(self.aabb_half() + obstacle.aabb_half()).any() {
+            return None;
+        }
+        // The point-to-convex-solid squared distance is convex along a segment.
+        // Its derivative is the projection residual dotted with the segment direction.
+        // Locate its zero using a fixed number of bisections (no world-space sampling).
+        let center = self.center - obstacle.center;
+        let start = center - self.axis * self.half_segment;
+        let direction = self.axis * (2.0 * self.half_segment);
+        let residual = |t: f32| {
+            let p = start + direction * t;
+            let axial = p.dot(axis);
+            let radial = p - axis * axial;
+            let excess = (axial.abs() - obstacle.half_height).max(0.0);
+            let radial_distance = radial.length();
+            axis * (axial.signum() * excess)
+                + if radial_distance > obstacle.radius {
+                    radial * ((radial_distance - obstacle.radius) / radial_distance)
+                } else { Vec3::ZERO }
+        };
+        let a = residual(0.0);
+        let b = residual(1.0);
+        let delta = if a.dot(direction) >= 0.0 {
+            a
+        } else if b.dot(direction) <= 0.0 {
+            b
+        } else {
+            let mut lo = 0.0;
+            let mut hi = 1.0;
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if residual(mid).dot(direction) < 0.0 { lo = mid; } else { hi = mid; }
+            }
+            residual((lo + hi) * 0.5)
+        };
+        let distance = delta.length();
+        if distance >= self.radius {
+            return None;
+        }
+        if distance > 1e-5 {
+            // At the closest pair of convex sets, this normal separates the entire
+            // capsule, including the spherical caps, when moved by the penetration.
+            return Some(delta * ((self.radius - distance) / distance));
+        }
+        // The segment crosses the cylinder itself. Use a valid separating support
+        // plane rather than normalize a zero-length closest pair. Try both end caps
+        // and several radial directions; the shortest valid correction wins.
+        let mut correction = Vec3::splat(f32::INFINITY);
+        let mut test = |normal: Vec3, support: f32| {
+            let segment_min = center.dot(normal) - self.half_segment * self.axis.dot(normal).abs();
+            let penetration = support + self.radius - segment_min;
+            if penetration > 0.0 && penetration * penetration < correction.length_squared() {
+                correction = normal * penetration;
+            }
+        };
+        test(axis, obstacle.half_height);
+        test(-axis, obstacle.half_height);
+        let radial_center = center - axis * center.dot(axis);
+        let radial_direction = self.axis - axis * self.axis.dot(axis);
+        for candidate in [radial_center, axis.cross(radial_direction), radial_direction, axis.any_orthonormal_vector()] {
+            let Some(normal) = candidate.try_normalize() else { continue };
+            test(normal, obstacle.radius);
+            test(-normal, obstacle.radius);
+        }
+        Some(correction)
+    }
+
     fn separation_from_aabb(&self, lo: Vec3, hi: Vec3) -> Option<Vec3> {
         if (self.center - (lo + hi) * 0.5).abs()
             .cmpge(self.aabb_half() + (hi - lo) * 0.5).any()
@@ -527,6 +601,32 @@ mod tests {
         assert!(capsule.separation_from_box(&obstacle).is_none());
         capsule.center = obstacle.center + obstacle.axes[0] * 5.0;
         assert!(capsule.separation_from_box(&obstacle).is_none());
+    }
+
+    #[test]
+    fn capsule_separates_from_cylinder_side_cap_and_edges_without_empty_corner_collision() {
+        let wheel = OrientedCylinder { center: Vec3::ZERO, axis: Vec3::X, radius: 5.0, half_height: 1.5 };
+        let capsule = OrientedCapsule { center: Vec3::new(0.0, 0.0, 5.2), axis: Vec3::Y, radius: 0.35, half_segment: 0.65 };
+        let correction = capsule.separation_from_cylinder(&wheel).unwrap();
+        assert!(correction.abs_diff_eq(Vec3::Z * 0.15, 1e-5));
+        let cap = OrientedCapsule { center: Vec3::new(1.7, 0.0, 0.0), ..capsule };
+        assert!(cap.separation_from_cylinder(&wheel).unwrap().abs_diff_eq(Vec3::X * 0.15, 1e-5));
+        for center in [Vec3::new(1.7, 0.0, 5.2), Vec3::ZERO, Vec3::new(0.1, 4.7, 0.0)] {
+            let touching = OrientedCapsule { center, ..capsule };
+            let correction = touching.separation_from_cylinder(&wheel).expect("intersects solid cylinder");
+            assert!(correction.is_finite());
+            let shifted = OrientedCapsule { center: center + correction * 1.001, ..touching };
+            assert!(shifted.separation_from_cylinder(&wheel).is_none(), "correction failed: {center:?} {correction:?}");
+        }
+        let gap = OrientedCapsule { center: Vec3::new(0.0, 4.5, 4.5), ..capsule };
+        assert!(gap.separation_from_cylinder(&wheel).is_none(), "bounding box corner must stay empty");
+        // Both shapes rotate together about a nonprincipal world axis.
+        let q = glam::Quat::from_rotation_y(0.42) * glam::Quat::from_rotation_z(1.1);
+        let offset = Vec3::new(100., 400., 25.);
+        let wheel = OrientedCylinder { center: offset, axis: q * wheel.axis, ..wheel };
+        let cap = OrientedCapsule { center: offset + q * cap.center, axis: q * cap.axis, ..cap };
+        let correction = cap.separation_from_cylinder(&wheel).unwrap();
+        assert!(correction.abs_diff_eq(q * (Vec3::X * 0.15), 5e-5));
     }
 
     fn upright(center: Vec3, half: Vec3) -> OrientedBox {

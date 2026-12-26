@@ -594,6 +594,42 @@ mod input_tests {
     }
 
     #[test]
+    fn excavator_wheel_player_collision_follows_the_live_pose_in_both_sizes() {
+        use vi_machines::{MachineKind, Placement, RigControl};
+        for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+            let mut config = load_config(96);
+            config.margin_voxels = 520;
+            let mut game = Game::new(config, load_materials()).unwrap();
+            let origin = game.world.center() + Vec3::Y * 140.0;
+            let id = game.machines.place(&mut game.world, Placement::new(kind, origin, glam::Quat::IDENTITY)).unwrap();
+            let wheels: Vec<_> = game.machines.excavator_wheel_colliders().collect();
+            assert_eq!(wheels.len(), 2);
+            assert_eq!(game.machines.model_colliders().count(), 1, "wheel must not become a machine obstacle");
+            let wheel = wheels[0];
+            let up = game.world.up_at(wheel.center);
+            let radial = (up - wheel.axis * up.dot(wheel.axis)).normalize();
+            let feet = wheel.center + radial * (wheel.radius + 0.1);
+            game.refresh_player_colliders_at(feet);
+            assert!(game.player.can_stand_at(&game.world, feet), "{kind:?} must support player at the solid wheel top");
+            assert!(!game.player.can_stand_at(&game.world, feet - radial), "{kind:?} must obstruct standing inside its body");
+            for _ in 0..15 {
+                assert!(game.machines.control_rig(id, RigControl { turn: 1, vertical: 1, ..Default::default() }));
+                game.machines.tick(&mut game.world);
+            }
+            let pose = game.machines.rig_pose(id).unwrap();
+            let live = game.machines.excavator_wheel_colliders().next().unwrap();
+            assert!(live.center.distance(wheel.center) > 2.0);
+            assert!(live.axis.abs_diff_eq(pose.rotation * glam::Quat::from_rotation_y(pose.yaw) * Vec3::X, 1e-5));
+            assert!(live.radius == wheel.radius && live.half_height == wheel.half_height);
+            let up = game.world.up_at(live.center);
+            let radial = (up - live.axis * up.dot(live.axis)).normalize();
+            let feet = live.center + radial * (live.radius + 0.1);
+            game.refresh_player_colliders_at(feet);
+            assert!(game.player.can_stand_at(&game.world, feet), "{kind:?} collision must move with the wheel");
+        }
+    }
+
+    #[test]
     fn both_round_drill_shafts_fit_the_standing_player() {
         let mut game = flying_game();
         game.player.noclip = false;
@@ -3252,6 +3288,7 @@ impl Game {
             .filter(|f| !f.held && f.position.distance(feet) < reach + f.shape.radius && f.shape.count >= FRAGMENT_COLLIDER_MIN_VOXELS)
             .map(vi_physics::fragments::fragment_box));
         self.player.set_building_colliders(colliders);
+        self.player.set_wheel_colliders(self.machines.excavator_wheel_colliders().collect());
     }
 
     /// Search the deck for a supported position with room for a standing player.
