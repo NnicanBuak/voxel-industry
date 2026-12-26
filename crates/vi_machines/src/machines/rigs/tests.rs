@@ -373,6 +373,80 @@ fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
 }
 
 #[test]
+fn excavator_visual_slots_preserve_actual_loads_through_the_chute() {
+    let mut rig = Rig::new(MachineKind::Excavator);
+    let scale = MachineKind::Excavator.excavator_scale();
+    let capacity = bucket_capacity(scale, vi_core::units::WORLD_VOXEL_SIZE_M) as f32;
+    rig.excavation.bucket.insert(1, 3);
+    rig.excavation.bucket.insert(2, 5);
+    let before = rig.bucket_visuals(scale);
+    assert_eq!(before[0].material, 2);
+    assert!((before[0].fill - 8.0 / capacity).abs() < 1e-6);
+    assert_eq!(before.iter().filter(|b| b.fill > 0.0).count(), 1);
+    let advance_to = |rig: &mut Rig, sector| {
+        while rig.bucket_sector() < sector { rig.advance_wheel(0.5, true); }
+    };
+    advance_to(&mut rig, 1);
+    assert_eq!(rig.bucket_visuals(scale), before, "leaving the loading sector must not move cargo into a different scoop");
+    assert_eq!(rig.excavation.loads[0].release_sector, 1 + DISCHARGE_SECTORS);
+    rig.excavation.bucket.insert(3, 5);
+    let two = rig.bucket_visuals(scale);
+    assert_eq!(two[1].material, 3);
+    assert_eq!(two.iter().filter(|b| b.fill > 0.0).count(), 2);
+    advance_to(&mut rig, DISCHARGE_SECTORS);
+    assert!(rig.items.is_empty());
+    assert_eq!(rig.bucket_visuals(scale), two);
+    advance_to(&mut rig, DISCHARGE_SECTORS + 1);
+    assert_eq!(rig.items.get(&1), Some(&3));
+    assert_eq!(rig.items.get(&2), Some(&5));
+    assert_eq!(rig.bucket_visuals(scale)[0].fill, 0.0);
+    assert_eq!(rig.bucket_visuals(scale)[1], two[1]);
+    advance_to(&mut rig, DISCHARGE_SECTORS + 2);
+    assert_eq!(rig.items.get(&3), Some(&5));
+    assert!(rig.bucket_visuals(scale).iter().all(|b| b.fill == 0.0));
+}
+
+#[test]
+fn excavator_full_output_retains_scoop_until_next_chute_pass() {
+    let mut rig = Rig::new(MachineKind::MiniExcavator);
+    let scale = MachineKind::MiniExcavator.excavator_scale();
+    rig.items.insert(1, u32::MAX);
+    rig.excavation.bucket.insert(1, 3);
+    let advance_to = |rig: &mut Rig, sector| {
+        while rig.bucket_sector() < sector { rig.advance_wheel(0.5, true); }
+    };
+    advance_to(&mut rig, DISCHARGE_SECTORS + 1);
+    assert_eq!(rig.items[&1], u32::MAX);
+    let vis = rig.bucket_visuals(scale)[0];
+    assert!(vis.fill > 0.0);
+    assert_eq!(rig.excavation.loads[0].release_sector, DISCHARGE_SECTORS + 1 + BUCKETS);
+    rig.items.insert(1, 0);
+    advance_to(&mut rig, BUCKETS);
+    assert!(!rig.active_bucket_available(), "a retained load must prevent reloading the same scoop");
+    assert_eq!(rig.items[&1], 0, "cargo cannot disappear away from the release chute");
+    assert_eq!(rig.bucket_visuals(scale)[0], vis);
+    advance_to(&mut rig, DISCHARGE_SECTORS + 1 + BUCKETS);
+    assert_eq!(rig.items[&1], 3);
+    assert_eq!(rig.bucket_visuals(scale)[0].fill, 0.0);
+}
+
+#[test]
+fn excavator_legacy_eight_sector_load_retimes_without_losing_material() {
+    let mut rig = Rig::new(MachineKind::Excavator);
+    rig.excavation.loads.push_back(BucketLoad { release_sector: 5, items: BTreeMap::from([(1, 11)]) });
+    let scale = MachineKind::Excavator.excavator_scale();
+    let prior = rig.bucket_visuals(scale);
+    assert!(prior.iter().any(|b| b.material == 1 && b.fill > 0.0));
+    rig.advance_wheel(0.5, true);
+    assert!(rig.excavation.physical_buckets);
+    assert_eq!(rig.excavation.loads[0].release_sector, 10);
+    assert_eq!(rig.bucket_visuals(scale), prior);
+    while rig.bucket_sector() < 10 { rig.advance_wheel(0.5, true); }
+    assert_eq!(rig.items[&1], 11);
+    assert!(rig.excavation.loads.is_empty());
+}
+
+#[test]
 fn excavator_sizes_share_the_slow_slew_and_support_vertical_control() {
     for (kind, scale) in [(MachineKind::Excavator, 0.5), (MachineKind::MiniExcavator, 0.25)] {
         let (mut world, mut machines, _, id) = scene(kind);

@@ -19,7 +19,7 @@ mod flat;
 mod displace;
 mod ground;
 mod rigs;
-pub use rigs::{RigControl, RigPose, EXCAVATOR_INNER_RADIUS_M, EXCAVATOR_OUTER_RADIUS_M};
+pub use rigs::{BucketVisual, EXCAVATOR_BUCKET_COUNT, RigControl, RigPose, EXCAVATOR_INNER_RADIUS_M, EXCAVATOR_OUTER_RADIUS_M};
 use rigs::{Rig, EXCAVATOR_DEPTH_M};
 
 pub use flat::BuildSurface;

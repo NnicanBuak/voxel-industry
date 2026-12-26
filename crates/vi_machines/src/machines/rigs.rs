@@ -45,7 +45,12 @@ const EXCAVATOR_RAISE_M: f32 = 6.0;
 const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
 // One full revolution per simulated minute.
 const EXCAVATOR_TURN_STEP: f32 = std::f32::consts::TAU / EXCAVATOR_SWEEP_STEPS as f32;
-const BUCKETS: u64 = 8;
+/// The wheel's authored mesh has sixteen physical scoops, evenly spaced by 22.5 degrees.
+pub const EXCAVATOR_BUCKET_COUNT: usize = 16;
+const BUCKETS: u64 = EXCAVATOR_BUCKET_COUNT as u64;
+// A scoop leaves the cutting sector at the bottom, rises on the front, then reaches
+// the discharge chute in the upper rear quadrant (33.75 degrees behind vertical).
+const DISCHARGE_SECTORS: u64 = 9;
 const WHEEL_TICKS: u64 = 6 * vi_core::determinism::TICKS_PER_SECOND as u64;
 const WHEEL_SUBTICKS: u32 = 1024;
 const SCAN_BRICK_LIMIT: u32 = 1024;
@@ -61,6 +66,14 @@ pub struct RigControl {
     pub vertical: i8,
 }
 
+/// The visible contents of one physical scoop. The representative material is
+/// the most numerous actual material in its load (ties prefer the smaller ID).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BucketVisual {
+    pub material: MaterialId,
+    pub fill: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RigPose {
     pub id: u32,
@@ -74,9 +87,15 @@ pub struct RigPose {
     pub clock: u64,
     pub wheel_subtick: u16,
     pub bucket_fill: f32,
+    pub bucket_visuals: [BucketVisual; EXCAVATOR_BUCKET_COUNT],
 }
 
 impl RigPose {
+    /// A modulo-revolution phase, avoiding loss of low bits after long saves.
+    pub fn wheel_phase(self) -> f32 {
+        ((self.clock % WHEEL_TICKS) as f32 + self.wheel_subtick as f32 / WHEEL_SUBTICKS as f32) / WHEEL_TICKS as f32
+    }
+
     pub fn elapsed_s(self) -> f32 {
         (self.clock as f32 + self.wheel_subtick as f32 / WHEEL_SUBTICKS as f32)
             / vi_core::determinism::TICKS_PER_SECOND as f32
@@ -97,6 +116,10 @@ struct Excavation {
     bucket: BTreeMap<MaterialId, u32>,
     loads: VecDeque<BucketLoad>,
     wheel_subtick: u16,
+    /// Old saves used eight logical sectors. The release time is converted to
+    /// sixteen sectors once; neither the active nor queued material is discarded.
+    #[serde(default)]
+    physical_buckets: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -245,6 +268,7 @@ impl Machine {
             clock: r.clock,
             wheel_subtick: r.excavation.wheel_subtick,
             bucket_fill: if p.kind.is_excavator() { (r.excavation.bucket.values().sum::<u32>() as f32 / bucket_capacity(p.kind.excavator_scale(), vi_core::units::WORLD_VOXEL_SIZE_M) as f32).clamp(0.0, 1.0) } else { 0.0 },
+            bucket_visuals: if p.kind.is_excavator() { r.bucket_visuals(p.kind.excavator_scale()) } else { [BucketVisual::default(); EXCAVATOR_BUCKET_COUNT] },
         })
     }
 
@@ -668,7 +692,7 @@ impl Rig {
         budget=budget.min(sector_rate);
         let initial_budget=budget;
         let mut room=capacity.saturating_sub(self.excavation.bucket.values().sum());
-        if self.excavation.loads.len() >= BUCKETS as usize { room=0; }
+        if self.excavation.loads.len() >= BUCKETS as usize || !self.active_bucket_available() { room=0; }
         // Lower to the core-contact depth before starting to remove the slab.
         // A genuine obstacle may stop descent sooner; the teeth can then
         // cut at the physical contact pose rather than deadlocking.
@@ -715,30 +739,84 @@ impl Rig {
         self.advance_wheel(contact_hardness,self.working);
     }
 
+    fn bucket_sector(&self) -> u64 {
+        ((self.clock as u128 * WHEEL_SUBTICKS as u128 + self.excavation.wheel_subtick as u128)
+            * BUCKETS as u128 / (WHEEL_TICKS as u128 * WHEEL_SUBTICKS as u128)) as u64
+    }
+
+    fn release_sector(&self, load: &BucketLoad) -> u64 {
+        if self.excavation.physical_buckets { load.release_sector } else { load.release_sector.saturating_mul(2) }
+    }
+
+    fn loaded_slot(release_sector: u64) -> usize {
+        ((release_sector % BUCKETS + BUCKETS - (DISCHARGE_SECTORS + 1)) % BUCKETS) as usize
+    }
+
+    fn active_bucket_available(&self) -> bool {
+        let slot = (self.bucket_sector() % BUCKETS) as usize;
+        !self.excavation.loads.iter().any(|load| Self::loaded_slot(self.release_sector(load)) == slot)
+    }
+
+    fn bucket_visuals(&self, scale: f32) -> [BucketVisual; EXCAVATOR_BUCKET_COUNT] {
+        let capacity = bucket_capacity(scale, vi_core::units::WORLD_VOXEL_SIZE_M) as f32;
+        let mut visuals = [BucketVisual::default(); EXCAVATOR_BUCKET_COUNT];
+        let mut largest = [0; EXCAVATOR_BUCKET_COUNT];
+        let mut add = |slot: usize, items: &BTreeMap<MaterialId, u32>| {
+            for (&material, &count) in items {
+                if count == 0 { continue; }
+                let vis = &mut visuals[slot];
+                vis.fill = (vis.fill + count as f32 / capacity).min(1.0);
+                if count > largest[slot] || (count == largest[slot] && material < vis.material) {
+                    largest[slot] = count;
+                    vis.material = material;
+                }
+            }
+        };
+        add((self.bucket_sector() % BUCKETS) as usize, &self.excavation.bucket);
+        for load in &self.excavation.loads {
+            add(Self::loaded_slot(self.release_sector(load)), &load.items);
+        }
+        visuals
+    }
+
     fn advance_wheel(&mut self, hardness: f32, active: bool) {
         if !active && self.excavation.bucket.is_empty() && self.excavation.loads.is_empty() { return; }
+        if !self.excavation.physical_buckets {
+            for load in &mut self.excavation.loads { load.release_sector = load.release_sector.saturating_mul(2); }
+            self.excavation.physical_buckets = true;
+        }
         self.working=true;
-        let sector=|clock:u64, fraction:u16| ((clock as u128*WHEEL_SUBTICKS as u128+fraction as u128)*BUCKETS as u128/(WHEEL_TICKS as u128*WHEEL_SUBTICKS as u128)) as u64;
-        let prior=sector(self.clock,self.excavation.wheel_subtick);
+        let prior=self.bucket_sector();
         let rate=(WHEEL_SUBTICKS as f32*0.5/hardness.max(0.5)).round().max(1.0) as u32;
         let advance=self.excavation.wheel_subtick as u32+rate;
         self.clock=self.clock.wrapping_add(u64::from(advance/WHEEL_SUBTICKS));
         self.excavation.wheel_subtick=(advance%WHEEL_SUBTICKS) as u16;
-        let now=sector(self.clock,self.excavation.wheel_subtick);
-        if now!=prior && !self.excavation.bucket.is_empty() && self.excavation.loads.len()<BUCKETS as usize {
-            self.excavation.loads.push_back(BucketLoad { release_sector:now+BUCKETS/2,items:std::mem::take(&mut self.excavation.bucket) });
+        let now=self.bucket_sector();
+        if now != prior && !self.excavation.bucket.is_empty() {
+            // Exactly one physical scoop leaves the active loading sector.
+            self.excavation.loads.push_back(BucketLoad { release_sector:now+DISCHARGE_SECTORS,items:std::mem::take(&mut self.excavation.bucket) });
         }
-        // Loaded buckets reach the discharge point after half a revolution.
-        // Preserve any material that cannot yet fit in the u32 output counts.
-        while self.excavation.loads.front().is_some_and(|load|load.release_sector<=now) {
-            let load=self.excavation.loads.front_mut().unwrap();
-            for (&mat,count) in &mut load.items {
-                let output=self.items.entry(mat).or_default();
-                let moved=(*count).min(u32::MAX-*output);
-                *count-=moved; *output+=moved;
+        // Unload only at the chute. A blocked output retains the remainder in
+        // that scoop until the next revolution, rather than losing cargo or
+        // teleporting it to a different scoop during the next loading pass.
+        let pending = self.excavation.loads.len();
+        for _ in 0..pending {
+            let mut load = self.excavation.loads.pop_front().unwrap();
+            if load.release_sector <= now {
+                if load.release_sector == now {
+                    for (&mat,count) in &mut load.items {
+                        let output=self.items.entry(mat).or_default();
+                        let moved=(*count).min(u32::MAX-*output);
+                        *count-=moved; *output+=moved;
+                    }
+                    load.items.retain(|_,count|*count!=0);
+                }
+                if !load.items.is_empty() {
+                    let revolutions = (now - load.release_sector) / BUCKETS + 1;
+                    load.release_sector = load.release_sector.saturating_add(revolutions.saturating_mul(BUCKETS));
+                }
             }
-            load.items.retain(|_,count|*count!=0);
-            if load.items.is_empty() { self.excavation.loads.pop_front(); } else {break;}
+            if !load.items.is_empty() { self.excavation.loads.push_back(load); }
         }
     }
 

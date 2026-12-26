@@ -1122,6 +1122,7 @@ impl Game {
         let player_model = PlayerModel::new(&materials)?;
         let tool_palette = ToolPalette::new(&materials);
         let box_models = vi_render::BoxModels::new(&materials)?;
+        let machine_models = crate::machine_models::MachineModels::new(&materials)?;
         Ok(Self {
             save_id: crate::save::SaveId::new()?,
             save_name: "РќРѕРІР°СЏ Р›СѓРЅР°".into(),
@@ -1157,7 +1158,7 @@ impl Game {
             #[cfg(any(debug_assertions, test))]
             cataclysm: None,
             showcase: Vec::new(),
-            machine_models: crate::machine_models::MachineModels::new()?,
+            machine_models,
             rail_models: crate::rail_models::RailModels::new()?,
             time: 0.0,
             tutorial: crate::tutorial::Tutorial::default(),
