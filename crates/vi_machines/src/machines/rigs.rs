@@ -251,6 +251,20 @@ impl MachineSystem {
 }
 
 impl Machine {
+    /// A collision query must not assemble the sixteen presentation-only cargo
+    /// slots. Use the same authoritative pose and dimensions directly.
+    pub(super) fn wheel_colliders(&self, voxel:f32) -> Option<[vi_core::OrientedCylinder;2]> {
+        let State::Rig(r)=&self.state else { return None; };
+        let p=self.placement;
+        let scale=p.kind.excavator_scale();
+        let rotation=p.rotation*Quat::from_rotation_y(r.yaw);
+        let center=p.origin+rotation*Vec3::new(0.0,wheel_center_height(scale)-r.depth_m,-r.radius_m)/voxel;
+        Some([(wheel_core_radius(scale),wheel_core_half_width(scale)),
+              (wheel_hub_radius(scale),wheel_hub_half_width(scale))].map(|(radius,half_width)|vi_core::OrientedCylinder {
+            center,axis:rotation*Vec3::X,radius:radius/voxel,half_height:half_width/voxel,
+        }))
+    }
+
     pub(super) fn rig_pose(&self) -> Option<RigPose> {
         let State::Rig(r) = &self.state else {
             return None;
