@@ -170,31 +170,38 @@ fn miner_respects_hardness_limit() {
     assert_eq!(strong.mine(&mut world, target, 0, 1.0, Vec3::Y).broken, 1);
 }
 #[test]
-fn rotated_building_is_one_block_with_an_invisible_hull() {
+fn rotated_container_keeps_model_collision_and_ownership_without_voxel_hull() {
     let mut world = small_world(640);
     let hull = world.materials().require("machine_hull").unwrap();
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let rotation = Quat::from_rotation_y(30f32.to_radians()) * Quat::from_rotation_x(15f32.to_radians());
     let placement = Placement::new(MachineKind::Container, origin, rotation);
-    machines.place(&mut world, placement).unwrap();
+    let id = machines.place(&mut world, placement).unwrap();
 
     let r = vox(5.0) as i32;
     let c = origin.as_ivec3();
     let hull_cells = |w: &VoxelWorld| count_in_box(w, c - IVec3::splat(r), c + IVec3::splat(r), |m| m == hull);
-    let block = vox(2.0) * vox(2.0) * vox(5.0);
-    let n = hull_cells(&world) as f32;
-    assert!(n > block * 0.8 && n < block * 1.05, "hull is not one block: {n} of {block}");
-    assert!(world.materials().get(hull).invisible);
-
-    let visuals = machines.visuals(0.0);
-    assert!(!visuals.is_empty());
-    assert!(visuals.iter().all(|v| (v.obb.rotation.dot(rotation)).abs() > 0.999), "blocks keep the building rotation");
-
-    assert_eq!(machines.place(&mut world, placement), Err(PlaceError::Overlap));
+    // Containers have a dedicated oriented model collider; they do not fill the
+    // voxel field with an additional invisible box. Ownership still prevents
+    // overlapping construction and supports selection and demolition.
+    assert_eq!(hull_cells(&world), 0);
+    let bounds = machines.bounds(&placement);
+    let colliders: Vec<_> = machines.model_colliders().collect();
+    assert_eq!(colliders.len(), 1);
+    assert!(colliders[0].center.abs_diff_eq(bounds.center, 0.001));
+    assert!(colliders[0].half_extents.abs_diff_eq(Vec3::new(vox(1.0), vox(1.0), vox(2.5)), 0.001));
+    assert!(colliders[0].rotation.dot(rotation).abs() > 0.999);
+    let eye = bounds.center + rotation * Vec3::Z * vox(5.0);
+    let hit = machines.raycast_model(eye, rotation * Vec3::NEG_Z, vox(10.0)).unwrap();
+    assert_eq!(machines.target_machine(hit.cell).unwrap().0, id);
     let body = (origin + rotation * Vec3::Y * vox(0.25)).floor().as_ivec3();
+    assert_eq!(machines.target_machine(body).unwrap().0, id);
+    assert_eq!(machines.place(&mut world, placement), Err(PlaceError::Overlap));
     assert!(machines.remove_at(&mut world, body));
     assert_eq!(hull_cells(&world), 0);
+    assert_eq!(machines.model_colliders().count(), 0);
+    assert!(machines.target_machine(body).is_none());
     assert!(machines.visuals(0.0).is_empty());
 }
 
