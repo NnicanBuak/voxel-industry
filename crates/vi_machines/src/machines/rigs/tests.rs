@@ -392,6 +392,60 @@ fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
     }
 }
 
+#[test]
+fn excavator_scoop_texture_follows_last_successful_source_not_dominant_product() {
+    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+        let (mut world, mut machines, origin, id) = scene(kind);
+        let scale = kind.excavator_scale(); let voxel = machines.rates.voxel_m;
+        let radius = machines.rig_pose(id).unwrap().radius_m;
+        let rim_y = (5.94 - EXCAVATOR_WHEEL_RADIUS_M + 0.3) * scale;
+        let cell = (origin + Vec3::new(0.0, rim_y, -radius) / voxel).floor().as_ivec3();
+        let sand = world.materials().require("regolith").unwrap();
+        let rock = world.materials().require("breccia").unwrap();
+        let rubble = world.materials().require("breccia_rubble").unwrap();
+        let hard = world.materials().require("peridotite").unwrap();
+        let tick = |world: &mut VoxelWorld, machines: &mut MachineSystem| {
+            assert!(machines.control_rig(id, RigControl::default())); machines.tick(world);
+        };
+        for _ in 0..3 {
+            assert!(world.set(cell, sand)); tick(&mut world, &mut machines);
+        }
+        assert_eq!(carried(&machines, id, sand), 3);
+        assert_eq!(machines.rig_pose(id).unwrap().bucket_visuals[0].material, sand);
+        assert!(world.set(cell, rock)); tick(&mut world, &mut machines);
+        let rock_load = machines.rig_pose(id).unwrap().bucket_visuals[0];
+        assert_eq!(rock_load.material, rock, "last successful source, not its fracture product or the majority sand");
+        assert_eq!(carried(&machines, id, rubble), 1);
+        assert_eq!(carried(&machines, id, rock), 0);
+        // A harder rejected material must not change the visual tag.
+        assert!(world.set(cell, hard)); tick(&mut world, &mut machines);
+        assert_eq!(world.get(cell), hard);
+        assert_eq!(machines.rig_pose(id).unwrap().bucket_visuals[0], rock_load);
+        assert!(world.set(cell, AIR));
+        let saved = machines.save_state(); machines.restore_state(&mut world, saved);
+        assert_eq!(machines.rig_pose(id).unwrap().bucket_visuals[0], rock_load);
+        // Let that scoop leave the bottom. A newly cut sand voxel belongs to
+        // the next scoop and must not recolor the rock-textured previous one.
+        for _ in 0..24 {
+            let pose = machines.rig_pose(id).unwrap();
+            if pose.wheel_phase() * EXCAVATOR_BUCKET_COUNT as f32 >= 1.0 { break; }
+            tick(&mut world, &mut machines);
+        }
+        assert!(world.set(cell, sand)); tick(&mut world, &mut machines);
+        let two = machines.rig_pose(id).unwrap();
+        assert_eq!(two.bucket_visuals[0], rock_load);
+        assert_eq!(two.bucket_visuals[1].material, sand);
+        assert_eq!(machines.inventory_take(id, rubble, 1), 0, "not discharged yet");
+        let saved = machines.save_state(); machines.restore_state(&mut world, saved);
+        assert_eq!(machines.rig_pose(id).unwrap().bucket_visuals, two.bucket_visuals);
+        for _ in 0..200 { tick(&mut world, &mut machines); }
+        let done = machines.rig_pose(id).unwrap();
+        assert!(done.bucket_visuals.iter().all(|b| b.fill == 0.0));
+        assert_eq!(machines.inventory_take(id, rubble, 1), 1);
+        assert_eq!(machines.inventory_take(id, sand, 4), 4);
+    }
+}
+
 fn advance_wheel_to(rig: &mut Rig, scale: f32, wheel_subticks: i128) {
     while rig.wheel_subticks() < wheel_subticks { rig.advance_wheel(0.5, true, scale); }
 }
@@ -512,7 +566,7 @@ fn excavator_chute_tracks_arm_and_crosses_held_scoops_in_both_directions() {
             rig.excavation.previous_chute_subtick = Some(old_chute);
             let subticks = i128::from((raised + lowered) / 2);
             set_wheel_subticks(&mut rig, subticks);
-            rig.excavation.loads.push_back(BucketLoad { release_sector: 10, items: BTreeMap::from([(1, 7)]), slot: Some(0) });
+            rig.excavation.loads.push_back(BucketLoad { release_sector: 10, items: BTreeMap::from([(1, 7)]), slot: Some(0), visual_material: None });
             assert_eq!(rig.bucket_visuals(scale)[0].material, 1);
             rig.radius_m = new_reach;
             rig.depth_m = new_depth;

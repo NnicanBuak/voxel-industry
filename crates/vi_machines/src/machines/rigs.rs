@@ -73,8 +73,9 @@ pub struct RigControl {
     pub vertical: i8,
 }
 
-/// The visible contents of one physical scoop. The representative material is
-/// the most numerous actual material in its load (ties prefer the smaller ID).
+/// The visible contents of one physical scoop. Its material is the last source
+/// voxel actually removed into that scoop, while fill uses the actual cargo
+/// counts. Older saves without a source record fall back to their largest cargo.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BucketVisual {
     pub material: MaterialId,
@@ -127,6 +128,9 @@ struct Excavation {
     had_target: bool,
     scan_pause: u8,
     bucket: BTreeMap<MaterialId, u32>,
+    /// Presentation only: source material before conversion to fracture output.
+    #[serde(default)]
+    bucket_visual_material: Option<MaterialId>,
     loads: VecDeque<BucketLoad>,
     wheel_subtick: u16,
     /// Old saves used eight logical sectors. The release time is converted to
@@ -147,6 +151,8 @@ struct BucketLoad {
     /// The physical scoop owning this cargo; independent of the moving chute.
     #[serde(default)]
     slot: Option<u8>,
+    #[serde(default)]
+    visual_material: Option<MaterialId>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -798,7 +804,13 @@ impl Rig {
             let Some(mined)=Self::harvest_into(&mut self.excavation.bucket,world,occupied,c,false,true,available) else {continue};
             budget-=mined*cost;
             room-=mined;
-            if mined>0 { self.working=true; }
+            if mined>0 {
+                // Record only a successful terrain removal, not a sampled or
+                // rejected material. The harvested fracture product and amount
+                // in the actual bucket inventory remain unchanged.
+                self.excavation.bucket_visual_material = Some(mat);
+                self.working=true;
+            }
         }
         // If a raised head still cannot reach the requested spot, retain the
         // current elevation and try other positions on this same level; a
@@ -838,21 +850,30 @@ impl Rig {
         let capacity = bucket_capacity(scale, vi_core::units::WORLD_VOXEL_SIZE_M) as f32;
         let mut visuals = [BucketVisual::default(); EXCAVATOR_BUCKET_COUNT];
         let mut largest = [0; EXCAVATOR_BUCKET_COUNT];
-        let mut add = |slot: usize, items: &BTreeMap<MaterialId, u32>| {
+        let mut explicit = [false; EXCAVATOR_BUCKET_COUNT];
+        let mut add = |slot: usize, items: &BTreeMap<MaterialId, u32>, source: Option<MaterialId>| {
+            if items.values().all(|&count| count == 0) { return; }
+            let vis = &mut visuals[slot];
+            // Legacy saves may lack the source tag. Pick a stable real product
+            // only until a source tag exists; never override a known source by
+            // selecting the dominant material or an unmined terrain sample.
             for (&material, &count) in items {
                 if count == 0 { continue; }
-                let vis = &mut visuals[slot];
                 vis.fill = (vis.fill + count as f32 / capacity).min(1.0);
-                if count > largest[slot] || (count == largest[slot] && material < vis.material) {
+                if !explicit[slot] && (count > largest[slot] || (count == largest[slot] && material < vis.material)) {
                     largest[slot] = count;
                     vis.material = material;
                 }
             }
+            if let Some(material) = source.filter(|&material| material != AIR) {
+                explicit[slot] = true;
+                vis.material = material;
+            }
         };
-        add((self.bucket_sector() % BUCKETS) as usize, &self.excavation.bucket);
         for load in &self.excavation.loads {
-            add(self.loaded_slot(load), &load.items);
+            add(self.loaded_slot(load), &load.items, load.visual_material);
         }
+        add((self.bucket_sector() % BUCKETS) as usize, &self.excavation.bucket, self.excavation.bucket_visual_material);
         visuals
     }
 
@@ -882,7 +903,8 @@ impl Rig {
         if now != prior && !self.excavation.bucket.is_empty() {
             // Exactly one physical scoop leaves the active loading sector.
             self.excavation.loads.push_back(BucketLoad { release_sector: now + LEGACY_DISCHARGE_SECTORS,
-                items: std::mem::take(&mut self.excavation.bucket), slot: Some((prior % BUCKETS) as u8) });
+                items: std::mem::take(&mut self.excavation.bucket), slot: Some((prior % BUCKETS) as u8),
+                visual_material: self.excavation.bucket_visual_material.take() });
         }
         // Release only when the centre of a loaded scoop crosses the actual
         // chute direction. The arm may move it across a scoop forwards or
