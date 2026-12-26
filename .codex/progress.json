@@ -1,53 +1,43 @@
 {
   "schema": 1,
   "active": {
-    "id": "PERF-PANEL-STABLE",
-    "goal": "Keep the F3 performance panel stable and make frame, GPU and simulation timings readable and correctly scoped.",
-    "scope_change": "User requested a separate F3 UI revision after the authorized excavator integration. Preserve all earlier pending visual criteria and unrelated work. User explicitly authorized merging and pushing into main on 2026-12-26 15:04 Moscow after disclosure that live in-game key navigation is pending. Preserve the pending VISUAL criterion.",
-    "status": "implemented",
-    "revision": "5227794df5a7d98713ac18137e7f5a3cdd68fc7c",
-    "snapshot": "62109407940f6d3ead75effb8e46d59a6a176899301137cd53b77c67e4b01bc0",
-    "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
+    "id": "EXCAVATOR-FULL-DEPTH",
+    "goal": "Excavator scoops must descend to actual local terrain/core contact rather than grazing the global slab height. Preserve complete top-down excavation, physical collision, machine and inventory semantics.",
+    "scope_change": "User reported that the previous authorized excavator patch still leaves the scoops shallow in live game. Preserve the prior F3 pending visual check and unrelated work.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "LAYOUT",
-        "requirement": "Panel bounds and text scale depend only on viewport, not changing numbers, paths or measurement availability; fixed slots and readable at 720/1080/1440.",
-        "status": "passed",
-        "evidence": [
-          "F3 uses exact panel rectangle and viewport-only transform; child clipping uses inverse viewport coordinates. Native egui paint test verifies exact identical bounds across 720p/1080p/1440p, startup, missing GPU, no simulation tick, abnormal timing and all four pages with visible labels."
-        ]
+        "id": "DEPTH",
+        "requirement": "Both excavators lower to local core-contact level before cutting a lower surface within the selected slab.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "TIMING",
-        "requirement": "Separate main-thread CPU per frame, GPU per frame and simulation worker per tick; show 60 FPS and 30 TPS reference budgets, honest missing samples and no misleading sums or bottleneck diagnosis.",
-        "status": "passed",
-        "evidence": [
-          "perf_view tests prove GPU grouped pass sum equals PassTimes::total without duplicate diagnostic/whole-frame times; missing timestamps and no-tick samples are unknown. CPU per-frame and simulation per-tick sums are separate, idle time excluded; 16.7/33.3 ms references tested. UI shows percentages, frame p50/p95/p99/worst and presentation settings."
-        ]
+        "id": "MOTION",
+        "requirement": "Blocked combined sweep does not unnecessarily prevent safe lowering. Real core collisions, player and building behavior remain.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "DETAIL",
-        "requirement": "Keep GPU pass, upload breakdown and diagnostic counters accessible with keyboard while player cursor is captured; distinguish latest-frame detail from averages; preserve F4 system info.",
-        "status": "passed",
-        "evidence": [
-          "Shift+F4 cycles Overview, GPU passes, last-sync Upload Breakdown, Upload Counters; F4 original system details retained. Detail tree test confirms root is the actual last sync sum, not mean CPU upload value. All pages paint visible representative labels at common heights. Keyboard routing reviewed in app."
-        ]
+        "id": "ORDER",
+        "requirement": "Only selected height band is harvested; hardness, material conservation, save migration and deterministic order stay valid.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Regression tests for fixed geometry, data/denominators, page navigation, compile and source map.",
-        "status": "passed",
-        "evidence": [
-          "Native Windows test executable compiled EOS and WGSL 30/200. perf_ 13 passed/1 ignored, HUD suite 23 passed/1 ignored (one overlapping perf test), profiling suite 3 passed; native GPU isolated capture test passed separately on Intel Arc B580 Vulkan 101.9261 = 39 distinct relevant tests. Source map and diff-check passed. Offscreen F3 frame at 1280x720 visually inspected, synthetic sample values."
-        ]
+        "requirement": "Regression reproduces prior behavior and passes on the candidate along with machine/core tests.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "VISUAL",
-        "requirement": "Verify actual GPU-rendered HUD appearance and key navigation in a live window.",
+        "requirement": "Verify actual wheel reaches the surface in live game; pending user test if game is in use.",
         "status": "pending",
-        "evidence": [
-          "Native isolated egui offscreen 720p capture visually inspected on Arc B580. Live in-game window and physical key navigation are not tested."
-        ]
+        "evidence": []
       }
     ]
   },
@@ -501,7 +491,7 @@
           "requirement": "Handheld and deployed light cubes show turquoise stepped pixel borders and a pulsing central light with view-dependent translucent resin depth in fast and standard shading. Preserve final-lifetime warning and world light behavior.",
           "status": "pending",
           "evidence": [
-            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84\u20130.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
+            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84–0.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
             "Repository vi_render beacon tests passed (2 GLB/material tests plus the ignored actual Vulkan beacon_resin_gpu_response compute test)."
           ]
         },
@@ -1454,7 +1444,7 @@
           "evidence": [
             "Shared sun and ambient receiver on inline, DDA and RT paths; procedural-only leaf traversal, depth and cave bounds; corrected cached procedural level 8 tag handling.",
             "User reports residual bands exactly in streamed areas after the procedural-only correction; resident hits carry 32+level, previously excluded from projection.",
-            "Resident LOD 1\u20135 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0\u21921."
+            "Resident LOD 1–5 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0→1."
           ]
         },
         {
@@ -1464,7 +1454,7 @@
           "evidence": [
             "Combined vi_game and vi_render test typecheck passed; 30 modules/199 SPIR-V stages validated, five far-shading source/math tests passed. Actual orbit camera replay on hardware not run.",
             "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending.",
-            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled \u00d7 shadows Off/On combinations.",
+            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled × shadows Off/On combinations.",
             "Build-time assembly prepared 30 modules and 199 portable SPIR-V stages; actual llvmpipe Vulkan compute regression passed all 22 scenarios, with identical open sky/sun for seven accepted projections under both settled and pending dark field, and covered receivers remaining dark. Five far-shading tests and shader-shake validation passed; full moving-camera visual replay remains pending.",
             "vi_render library suite: 196 passed, 61 ignored; the two focused ignored Vulkan compute and actual streamed-pyramid tests also passed. Code index is current. No physical GPU or Windows orbital playback performed."
           ]
@@ -1644,7 +1634,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Live Windows EOS 2\u20134-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
+      "blocker": "Live Windows EOS 2–4-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
       "criteria": [
         {
           "id": "CAPSULE",
@@ -1672,7 +1662,7 @@
         },
         {
           "id": "VERIFY",
-          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2\u20134-player shared TPS at 90\u2013200 ms latency remains a separate live acceptance.",
+          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2–4-player shared TPS at 90–200 ms latency remains a separate live acceptance.",
           "status": "pending",
           "evidence": [
             "Combined Linux cargo check --locked -p vi_game --tests --bin voxel-industry passed; Windows network Rust gates forced in isolated Linux copy for debug/tests and release paths typechecked. No MSVC native EOS linkage. 54 Python tests passed, code map and generated index current. Network throughput and worker phase logs separate canonical, prediction, reconciliation and hash cost."
@@ -1796,7 +1786,7 @@
     {
       "id": "MODEL-METAL-PORTABILITY",
       "goal": "Correct concrete glTF sampling and shader portability defects; validate actual model WGSL to MSL without weakening lighting.",
-      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Naga\u2192Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
+      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Naga→Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
@@ -2252,13 +2242,13 @@
           "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
           "status": "pending",
           "evidence": [
-            "User requested the blue atmospheric wake, nickel\u2013iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
+            "User requested the blue atmospheric wake, nickel–iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
             "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
             "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
             "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
             "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending.",
-            "User correction: normal meteor diameter \u22645 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
-            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle \u00b11.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
+            "User correction: normal meteor diameter ≤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
+            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle ±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
             "Final combined code: 10 production meteor-module tests passed with real vi_core/world/physics/machines rlibs; all three classes land, leave iron_nickel mined to iron_grit, and an oversized saved meteor caps radius and energy. Actual visual box sphere test typechecked. No live playtest."
           ]
         },
@@ -2712,6 +2702,57 @@
       ],
       "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
       "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design. User further clarified that a continuous circular cutting envelope is acceptable, but the active bottom scoop must take the visual texture of the last actually excavated source material; harder rock must slow angular rotation, not merely increase dwell. User explicitly authorized merging and pushing this candidate into main on 2026-12-26 14:40 Moscow after disclosure that live in-game visual verification is pending. Preserve the pending VISUAL criterion."
+    },
+    {
+      "id": "PERF-PANEL-STABLE",
+      "goal": "Keep the F3 performance panel stable and make frame, GPU and simulation timings readable and correctly scoped.",
+      "scope_change": "User requested a separate F3 UI revision after the authorized excavator integration. Preserve all earlier pending visual criteria and unrelated work. User explicitly authorized merging and pushing into main on 2026-12-26 15:04 Moscow after disclosure that live in-game key navigation is pending. Preserve the pending VISUAL criterion.",
+      "status": "implemented",
+      "revision": "5227794df5a7d98713ac18137e7f5a3cdd68fc7c",
+      "snapshot": "62109407940f6d3ead75effb8e46d59a6a176899301137cd53b77c67e4b01bc0",
+      "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
+      "criteria": [
+        {
+          "id": "LAYOUT",
+          "requirement": "Panel bounds and text scale depend only on viewport, not changing numbers, paths or measurement availability; fixed slots and readable at 720/1080/1440.",
+          "status": "passed",
+          "evidence": [
+            "F3 uses exact panel rectangle and viewport-only transform; child clipping uses inverse viewport coordinates. Native egui paint test verifies exact identical bounds across 720p/1080p/1440p, startup, missing GPU, no simulation tick, abnormal timing and all four pages with visible labels."
+          ]
+        },
+        {
+          "id": "TIMING",
+          "requirement": "Separate main-thread CPU per frame, GPU per frame and simulation worker per tick; show 60 FPS and 30 TPS reference budgets, honest missing samples and no misleading sums or bottleneck diagnosis.",
+          "status": "passed",
+          "evidence": [
+            "perf_view tests prove GPU grouped pass sum equals PassTimes::total without duplicate diagnostic/whole-frame times; missing timestamps and no-tick samples are unknown. CPU per-frame and simulation per-tick sums are separate, idle time excluded; 16.7/33.3 ms references tested. UI shows percentages, frame p50/p95/p99/worst and presentation settings."
+          ]
+        },
+        {
+          "id": "DETAIL",
+          "requirement": "Keep GPU pass, upload breakdown and diagnostic counters accessible with keyboard while player cursor is captured; distinguish latest-frame detail from averages; preserve F4 system info.",
+          "status": "passed",
+          "evidence": [
+            "Shift+F4 cycles Overview, GPU passes, last-sync Upload Breakdown, Upload Counters; F4 original system details retained. Detail tree test confirms root is the actual last sync sum, not mean CPU upload value. All pages paint visible representative labels at common heights. Keyboard routing reviewed in app."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Regression tests for fixed geometry, data/denominators, page navigation, compile and source map.",
+          "status": "passed",
+          "evidence": [
+            "Native Windows test executable compiled EOS and WGSL 30/200. perf_ 13 passed/1 ignored, HUD suite 23 passed/1 ignored (one overlapping perf test), profiling suite 3 passed; native GPU isolated capture test passed separately on Intel Arc B580 Vulkan 101.9261 = 39 distinct relevant tests. Source map and diff-check passed. Offscreen F3 frame at 1280x720 visually inspected, synthetic sample values."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Verify actual GPU-rendered HUD appearance and key navigation in a live window.",
+          "status": "pending",
+          "evidence": [
+            "Native isolated egui offscreen 720p capture visually inspected on Arc B580. Live in-game window and physical key navigation are not tested."
+          ]
+        }
+      ]
     }
   ]
 }
