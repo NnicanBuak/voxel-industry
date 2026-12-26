@@ -99,9 +99,8 @@ pub struct HudState {
     /// Draw ranges in force during the last frame, voxels.
     pub ranges: vi_render::RangeReport,
     pub rt_build: vi_render::RtBuildStats,
-    /// Smoothing and ranking of the F3 GPU and CPU timing lists.
-    pub gpu_rank: crate::perf_rows::PerfSmoother,
-    pub cpu_rank: crate::perf_rows::PerfSmoother,
+    /// Keyboard-selected F3 page; independent of the F4 system overlay.
+    pub perf_page: crate::perf_view::PerfPage,
     /// Averages published a few times per second while F3 is open.
     pub perf: crate::profiling::PerfSnapshot,
     /// Camera, rendering and moon details next to the performance window.
@@ -446,8 +445,7 @@ impl HudState {
             ranges: Default::default(),
             upload_prep: Default::default(),
             rt_build: Default::default(),
-            gpu_rank: Default::default(),
-            cpu_rank: Default::default(),
+            perf_page: Default::default(),
             cache: Default::default(),
             perf: Default::default(),
             show_details: false,
@@ -1588,7 +1586,7 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
 }
 
 fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::FrameSample>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, Color32::from_gray(24));
     let threshold_y = rect.bottom() - (16.67 / FRAMETIME_GRAPH_MS) * rect.height();
@@ -1642,7 +1640,9 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::Fr
     }).response.on_hover_text("Frame: interval between frames, including waits.\nCPU Frame: main-thread work after image acquisition and before submission; excludes presentation and the simulation worker.\nGPU Frame: latest available whole-frame GPU timestamp measurement; results arrive asynchronously.");
 }
 
-const PERF_WINDOW_WIDTH: f32 = 560.0;
+const PERF_WINDOW_WIDTH: f32 = 600.0;
+/// Reference layout height; scale is a function of viewport only.
+const PERF_WINDOW_HEIGHT: f32 = 860.0;
 /// Horizontal gap between the F3 panel and the viewport edge, in egui points.
 const PERF_MARGIN: f32 = 10.0;
 /// Body text of the F3 window; lists use it so they stay readable at a glance.
@@ -1654,44 +1654,16 @@ pub(crate) fn ms_label(value: f32) -> String {
     if value >= 100.0 { format!("{value:.0} ms") } else { format!("{value:.1} ms") }
 }
 
-fn perf_card(ui: &mut egui::Ui, width: f32, name: &str, value: String, unit: &str) {
-    egui::Frame::new()
-        .fill(Color32::from_white_alpha(14))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(width - 20.0);
-            ui.label(RichText::new(name).size(14.0).color(PERF_DIM));
-            ui.label(RichText::new(value).size(26.0).strong());
-            ui.label(RichText::new(if unit.is_empty() { " " } else { unit }).size(13.0).color(PERF_DIM));
-        });
-}
-
-/// One timing row: label, bar scaled to the slowest entry of its list, value on the right.
-fn timing_row(ui: &mut egui::Ui, name: &str, value: Option<f32>, scale_ms: f32, name_width: f32, value_width: f32) {
-    ui.horizontal(|ui| {
-        // Exact-size slot with the text at its left edge, so bars line up whatever the label.
-        let (slot, _) = ui.allocate_exact_size(egui::vec2(name_width, 18.0), egui::Sense::hover());
-        ui.painter().text(slot.left_center(), Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), Color32::WHITE);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - value_width).max(24.0), 10.0), egui::Sense::hover());
-        let rect = rect.translate(egui::vec2(0.0, 4.0));
-        ui.painter().rect_filled(rect, 5.0, Color32::from_white_alpha(18));
-        if let Some(ms) = value {
-            let fraction = (ms / scale_ms.max(0.001)).clamp(0.0, 1.0);
-            let mut fill = rect;
-            fill.set_width((rect.width() * fraction).max(if ms > 0.0 { 3.0 } else { 0.0 }));
-            ui.painter().rect_filled(fill, 5.0, Color32::from_rgb(88, 160, 220));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(value.map_or("N/A".to_owned(), ms_label)).size(14.0).monospace());
-        });
-    });
-}
-
-/// Entries slowest first, each named with its place in the list ("1. Name").
-fn ranked<'a>(mut rows: Vec<(&'a str, f32)>) -> Vec<(String, f32)> {
-    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
-    rows.into_iter().enumerate().map(|(i, (name, ms))| (format!("{}. {name}", i + 1), ms)).collect()
+fn perf_card(ui:&mut egui::Ui,width:f32,name:&str,value:String,unit:&str) {
+    let (rect,response)=ui.allocate_exact_size(egui::vec2(width,60.0),egui::Sense::hover());
+    let painter=ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect,7.0,Color32::from_white_alpha(14));
+    painter.text(rect.center_top()+egui::vec2(0.0,5.0),Align2::CENTER_TOP,name,egui::FontId::proportional(13.0),PERF_DIM);
+    let size=(width/(value.chars().count().max(1) as f32)*1.5).clamp(13.0,23.0);
+    painter.text(rect.center()+egui::vec2(0.0,1.0),Align2::CENTER_CENTER,value,egui::FontId::monospace(size),Color32::WHITE);
+    painter.text(rect.center_bottom()-egui::vec2(0.0,4.0),Align2::CENTER_BOTTOM,unit,egui::FontId::proportional(12.0),PERF_DIM);
+    let hint=match name {"CPU"=>"Game process usage across all logical CPUs", "GPU"=>"Busiest GPU engine used by the game process", "VRAM"=>"Dedicated GPU memory attributed to this process", "RAM"=>"Game process resident RAM", "TPS"=>"Actual measured simulation ticks per second", _=>"Actual measured frames per second"};
+    response.on_hover_text(hint);
 }
 
 /// Value and unit for a byte count: MiB below 1 GiB, GiB above.
@@ -1766,140 +1738,140 @@ fn system_details(ui: &mut egui::Ui, hud: &HudState, game: &Game) {
     }
 }
 
-/// Performance panel for F3: load cards, frame time graph, GPU and CPU timings; full screen height, scaled to fit.
-/// Values come from the published snapshot, refreshed only a few times per second.
-fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
-    let screen = ctx.content_rect();
-    if !screen.is_positive() {
-        return;
+/// A label that occupies a single stable row; never wraps into the layout.
+fn perf_line(ui:&mut egui::Ui,text:&str,color:Color32,size:f32) {
+    let (r,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),size+4.0),egui::Sense::hover());
+    ui.painter().with_clip_rect(r).text(r.left_center(),Align2::LEFT_CENTER,text,egui::FontId::proportional(size),color);
+}
+
+fn budget_group(ui:&mut egui::Ui,title:&str,total:Option<f32>,reference:f32,reference_label:&str,color:Color32,rows:&[crate::perf_view::Timing]) {
+    ui.add_space(5.0);
+    let total_label=total.map_or("—".to_owned(),|ms|format!("{} ({:.0}%)",ms_label(ms),100.0*ms/reference));
+    let heading=format!("{title}  |  {total_label}  /  {reference_label}");
+    let tone=if total.is_some_and(|t|t>reference){Color32::from_rgb(255,155,105)}else{color};
+    perf_line(ui,&heading,tone,16.0);
+    for (name,value) in rows { crate::perf_view::draw_timing(ui,name,*value,reference,color,0); }
+}
+
+fn perf_overview(ui:&mut egui::Ui,hud:&HudState,history:&VecDeque<crate::profiling::FrameSample>,presentation:Option<(bool,u32)>) {
+    use crate::perf_view as v;
+    let p=&hud.perf;
+    let cpu_color=Color32::from_rgb(255,194,100);
+    let gpu_color=Color32::from_rgb(130,225,160);
+    let sim_color=Color32::from_rgb(110,195,255);
+    perf_line(ui,"Frame interval • includes waiting and presentation",Color32::WHITE,15.0);
+    frametime_graph(ui,history);
+    let percentile_line=|name:&str,t:&crate::profiling::Percentiles| {
+        let label=|ms|if p.valid{ms_label(ms)}else{"—".to_owned()};
+        format!("{name}  median {}   p95 {}   p99 {}   worst {}",label(t.p50),label(t.p95),label(t.p99),label(t.max))
+    };
+    perf_line(ui,&percentile_line("Frame",&p.frame_ms),PERF_DIM,13.0);
+    perf_line(ui,&percentile_line("CPU path",&p.critical_path_ms),PERF_DIM,13.0);
+    perf_line(ui,"p95 / p99: 95% / 99% of frames at or below these times.",PERF_DIM,12.0);
+    let pacing = match presentation {
+        Some((true,_))=>format!("VSync on • display {}",hud.display_hz.map_or("refresh unknown".to_owned(),|v|format!("{v:.0} Hz"))),
+        Some((false,0))=>"VSync off • no FPS limit".to_owned(),
+        Some((false,limit))=>format!("VSync off • limit {limit} FPS"),
+        None=>"Presentation settings unavailable".to_owned(),
+    };
+    perf_line(ui,&pacing,PERF_DIM,12.0);
+    perf_line(ui,"CPU and GPU overlap; tick time is separate. Do not sum the totals.",PERF_DIM,12.0);
+    let gpu=p.gpu.latest.as_ref();
+    let gpu_title=match gpu {
+        Some(t) if t.frame>0.0 && t.frame.is_finite()=>"GPU · last frame",
+        Some(_)=>"GPU · pass sum only",
+        None if p.gpu.supported=>"GPU · waiting for timestamps",
+        None=>"GPU · no timestamps",
+    };
+    budget_group(ui,gpu_title,gpu.map(|t|t.budget_ms()),v::FRAME_BUDGET_MS,"16.7 ms (60 FPS ref.)",gpu_color,&v::gpu_summary(gpu));
+    budget_group(ui,"CPU · main thread / frame (mean)",p.valid.then(||p.cpu.critical_path_ms()),v::FRAME_BUDGET_MS,"16.7 ms (60 FPS ref.)",cpu_color,&v::cpu_frame_summary(p));
+    let sim_valid=p.valid&&p.sim_ticks>0;
+    budget_group(ui,"CPU · simulation worker / tick (mean)",sim_valid.then_some(p.sim.tick_ms),v::TICK_BUDGET_MS,"33.3 ms (30 TPS)",sim_color,&v::sim_summary(p));
+    let idle=if sim_valid{ms_label(p.sim.wait_ms)}else{"—".to_owned()};
+    perf_line(ui,&format!("Worker idle between requests: {idle}  •  {} ticks in sample; idle is not work",p.sim_ticks),PERF_DIM,12.0);
+}
+
+fn perf_details(ui:&mut egui::Ui,hud:&HudState) {
+    use crate::perf_view::{self as v,PerfPage};
+    let p=&hud.perf;
+    let color=Color32::from_rgb(130,225,160);
+    match hud.perf_page {
+        PerfPage::GpuPasses=>{
+            perf_line(ui,"GPU pass timings • latest completed timestamp sample",Color32::WHITE,16.0);
+            perf_line(ui,"Bars use 16.7 ms as the 60 FPS reference; passes do not include presentation.",PERF_DIM,13.0);
+            if let Some(t)=p.gpu.latest.as_ref(){
+                let whole=if t.frame>0.0 {ms_label(t.frame)}else{"not measured".to_owned()};
+                perf_line(ui,&format!("Pass sum: {}   |   Whole GPU frame: {whole}",ms_label(t.total())),color,15.0);
+                v::detail_tree(ui,&v::gpu_timing_tree(t),v::FRAME_BUDGET_MS,color,0);
+                perf_line(ui,"Other GPU frame time (when known) is outside the named passes.",PERF_DIM,13.0);
+            }else{perf_line(ui,if p.gpu.supported{"Waiting for timestamps"}else{"GPU timestamp queries are unavailable"},PERF_DIM,14.0);}
+        },
+        PerfPage::UploadBreakdown=>{
+            perf_line(ui,"CPU upload preparation • LAST sync, not the frame average",Color32::WHITE,16.0);
+            perf_line(ui,"Indented timings are included in their parent. Do not sum parent + children.",PERF_DIM,13.0);
+            perf_line(ui,"Bars use 16.7 ms reference. This page is for finding streaming/upload costs.",PERF_DIM,13.0);
+            if p.valid { v::detail_tree(ui,&v::cpu_upload_tree(hud),v::FRAME_BUDGET_MS,Color32::from_rgb(255,194,100),0); }
+            else {perf_line(ui,"Waiting for CPU samples",PERF_DIM,14.0);}
+        },
+        PerfPage::UploadCounters=>{
+            perf_line(ui,"Upload & streaming counters • last sync",Color32::WHITE,16.0);
+            perf_line(ui,"Counts are work items / regions / bytes, not frame milliseconds.",PERF_DIM,13.0);
+            if p.valid {
+                let mut notes=Vec::new();
+                v::detail_notes(&v::cpu_upload_tree(hud),&mut notes);
+                for note in notes { ui.label(RichText::new(note).size(14.0).color(PERF_DIM)); ui.add_space(5.0); }
+            } else {perf_line(ui,"Waiting for CPU samples",PERF_DIM,14.0);}
+        },
+        PerfPage::Overview=>{}
     }
-    let gpu_tree = hud.perf.gpu.latest.as_ref().map(crate::perf_view::gpu_timing_tree);
-    let cpu_tree = hud.perf.valid.then(|| crate::perf_view::cpu_timing_tree(hud));
-    if ctx.current_pass_index() == 0 {
-        if let Some(tree) = &gpu_tree {
-            hud.gpu_rank.update(tree);
-        }
-        if let Some(tree) = &cpu_tree {
-            hud.cpu_rank.update(tree);
-        }
-    }
-    let gpu_rows = gpu_tree.map(|t| hud.gpu_rank.rows(&t, true));
-    let cpu_rows = cpu_tree.map(|t| hud.cpu_rank.rows(&t, true));
-    let hud = &*hud;
-    let perf = &hud.perf;
-    let frame = egui::Frame::window(&ctx.global_style())
-        .fill(Color32::from_rgba_unmultiplied(16, 17, 20, 214))
-        .corner_radius(12.0)
-        .inner_margin(egui::Margin::same(16));
-    let padding = frame.total_margin();
-    let panel_width = PERF_WINDOW_WIDTH + padding.sum().x;
-    let margin = PERF_MARGIN.min(screen.width() * 0.1);
-    let width_scale = (screen.width() - 2.0 * margin) / panel_width;
-    let scale_for = |height| crate::perf_view::fit_scale(height, screen.height()).min(width_scale);
-    let measured_id = egui::Id::new("perf_content_height");
-    let content_h = ctx.data(|d| d.get_temp::<f32>(measured_id)).unwrap_or(0.0);
-    let scale = scale_for(content_h);
-    let area_id = egui::Id::new("performance [F3]");
-    let layer = egui::LayerId::new(egui::Order::Middle, area_id);
-    let to_screen = egui::emath::TSTransform::from_scaling(scale);
-    ctx.set_transform_layer(layer, to_screen);
-    // The area clips its contents in layer coordinates, before egui scales them for painting.
-    let local_screen = to_screen.inverse() * screen;
-    egui::Area::new(area_id)
-        .order(egui::Order::Middle)
-        .constrain_to(local_screen)
-        .constrain(false)
-        .fixed_pos(local_screen.left_top() + egui::vec2(margin / scale, 0.0))
-        .default_width(panel_width)
-        .show(ctx, |ui| {
-          frame.show(ui, |ui| {
-            ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-            ui.set_width(PERF_WINDOW_WIDTH);
-            ui.label(hud.debug_view);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                let p = |x: f32, y: f32| rect.min + egui::vec2(x, y) * 18.0;
-                let accent = Color32::from_rgb(88, 190, 160);
-                ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
-                ui.painter().add(egui::Shape::line(
-                    vec![p(0.1, 0.55), p(0.3, 0.55), p(0.42, 0.2), p(0.58, 0.85), p(0.7, 0.5), p(0.9, 0.5)],
-                    egui::Stroke::new(1.5_f32, accent),
-                ));
-                ui.label(RichText::new("Voxel Industry · Performance").heading().strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    ui.label(RichText::new("F3 · F4 details").size(12.0).color(PERF_DIM));
-                });
-            });
-            ui.add_space(8.0);
-            let hardware = &hud.hardware;
-            let cpu = hardware.cpu_game.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
-            let (vram, vram_unit) = memory_value(hardware.gpu_memory_bytes);
-            let (ram, ram_unit) = memory_value(hardware.process_memory_bytes);
-            let cards = [
-                ("FPS", format!("{:.0}", hud.fps), ""),
-                ("TPS", format!("{:.0}", hud.tps), ""),
-                ("CPU", cpu, "%"),
-                ("GPU", percent_text(hardware.gpu_game), "%"),
-                ("VRAM", vram, vram_unit),
-                ("RAM", ram, ram_unit),
-            ];
-            let gap = ui.spacing().item_spacing.x;
-            let card_count = cards.len() as f32;
-            let card_width = (ui.available_width() - gap * (card_count - 1.0)) / card_count;
-            ui.horizontal(|ui| {
-                for (name, value, unit) in cards {
-                    perf_card(ui, card_width, name, value, unit);
-                }
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new("Frame time").heading().strong());
-            frametime_graph(ui, frametimes_ms);
-            if perf.valid {
-                let frame = &perf.frame_ms;
-                ui.columns(4, |columns| {
-                    for (column, (name, ms)) in columns.iter_mut().zip([("Median", frame.p50), ("p95", frame.p95), ("p99", frame.p99), ("Max", frame.max)]) {
-                        column.label(RichText::new(name).size(13.0).color(PERF_DIM));
-                        column.label(RichText::new(ms_label(ms)).size(PERF_TEXT).monospace());
-                    }
-                });
-                let path = &perf.critical_path_ms;
-                ui.label(RichText::new("CPU critical path (game, world apply, upload prep, models, encoding, UI)").size(13.0).color(PERF_DIM));
-                ui.columns(4, |columns| {
-                    for (column, ms) in columns.iter_mut().zip([path.p50, path.p95, path.p99, path.max]) {
-                        column.label(RichText::new(ms_label(ms)).size(PERF_TEXT).monospace());
-                    }
-                });
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("GPU timings").heading().strong());
-            let gpu = perf.gpu;
-            match (gpu.supported, gpu.latest) {
-                (true, Some(_)) => crate::perf_view::perf_tree(ui, gpu_rows.as_deref().unwrap_or_default(), 190.0),
-                (true, None) => {
-                    ui.label(RichText::new("Waiting for the first GPU measurement…").size(PERF_TEXT));
-                }
-                (false, _) => {
-                    for name in ["World: surface search", "World: lighting", "glTF Models", "Voxel Particles", "Smoke Particles"] {
-                        timing_row(ui, name, None, 1.0, 170.0, 80.0);
-                    }
-                    ui.label(RichText::new("GPU timestamp queries are not supported by this adapter.").size(PERF_TEXT));
-                }
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("CPU timings").heading().strong());
-            if perf.valid {
-                crate::perf_view::perf_tree(ui, cpu_rows.as_deref().unwrap_or_default(), 240.0);
-            } else {
-                ui.label(RichText::new("Collecting…").size(PERF_TEXT));
-            }
-            // Measure the natural layout before stretching the frame to fill the viewport.
-            let used = ui.min_rect().height() + padding.sum().y;
-            ui.expand_to_include_y(local_screen.bottom() - padding.bottom);
-            ctx.data_mut(|d| d.insert_temp(measured_id, used));
-            if (scale_for(used) - scale).abs() > 0.001 {
-                ctx.request_discard("Fit F3 panel to viewport");
-            }
-          });
+}
+
+/// Fixed bounds and reference typography. Only viewport dimensions affect the
+/// transform. A measured value, long counter, or no-data transition must never
+/// change the panel's position, width, height or text scale.
+fn perf_window(ctx:&egui::Context,hud:&mut HudState,frametimes_ms:&VecDeque<crate::profiling::FrameSample>,presentation:Option<(bool,u32)>) {
+    let screen=ctx.content_rect();
+    if !screen.is_positive(){return;}
+    let margin=PERF_MARGIN.min(screen.width()*0.1);
+    let scale=((screen.width()-2.0*margin)/PERF_WINDOW_WIDTH).min(screen.height()/PERF_WINDOW_HEIGHT).min(1.0).max(0.01);
+    let area_id=egui::Id::new("performance [F3]");
+    let layer=egui::LayerId::new(egui::Order::Middle,area_id);
+    let transform=egui::emath::TSTransform::from_scaling(scale);
+    ctx.set_transform_layer(layer,transform);
+    let local_screen=transform.inverse()*screen;
+    let panel_size=egui::vec2(PERF_WINDOW_WIDTH,local_screen.height());
+    egui::Area::new(area_id).order(egui::Order::Middle).constrain(false)
+        .constrain_to(local_screen).fixed_pos(local_screen.left_top()+egui::vec2(margin/scale,0.0)).default_size(panel_size)
+        .show(ctx,|ui| {
+            // egui provides the untransformed screen clip by default. In this
+            // layer we must use inverse-transformed coordinates or the bottom
+            // gets clipped twice at 720p.
+            ui.set_clip_rect(local_screen);
+            // Allocate one exact rectangle. A separate clipped child never measures
+            // or expands the outer area, even if a diagnostic line is very long.
+            let (panel,_)=ui.allocate_exact_size(panel_size,egui::Sense::hover());
+            ui.painter().rect_filled(panel,12.0,Color32::from_rgba_unmultiplied(16,17,20,230));
+            let inner=panel.shrink(14.0);
+            let mut child=ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            let ui=&mut child;
+            ui.set_width(inner.width());
+            ui.set_clip_rect(inner.intersect(local_screen));
+            ui.visuals_mut().override_text_color=Some(Color32::WHITE);
+            ui.spacing_mut().item_spacing=egui::vec2(6.0,2.0);
+            perf_line(ui,"Voxel Industry · Performance",Color32::WHITE,19.0);
+            perf_line(ui,&format!("{}  |  Shift+F4: next timing page   F4: system   F3: close",hud.perf_page.title()),PERF_DIM,12.0);
+            let hardware=&hud.hardware;
+            let cpu=hardware.cpu_game.map_or_else(||"—".to_owned(),|v|format!("{v:.1}"));
+            let (vram,vram_unit)=memory_value(hardware.gpu_memory_bytes);
+            let (ram,ram_unit)=memory_value(hardware.process_memory_bytes);
+            let cards=[("FPS",format!("{:.0}",hud.fps),""),("TPS",format!("{:.0}",hud.tps),""),
+                ("CPU",cpu,"%"),("GPU",percent_text(hardware.gpu_game),"%"),("VRAM",vram,vram_unit),("RAM",ram,ram_unit)];
+            let gap=ui.spacing().item_spacing.x;
+            let card_w=(inner.width()-5.0*gap)/6.0;
+            ui.horizontal(|ui|for (name,value,unit) in cards {perf_card(ui,card_w,name,value,unit);});
+            ui.add_space(4.0);
+            if hud.perf_page==crate::perf_view::PerfPage::Overview {perf_overview(ui,hud,frametimes_ms,presentation);}
+            else {perf_details(ui,hud);}
         });
 }
 
@@ -2013,7 +1985,7 @@ pub fn draw(
     // profiling window and its F4 toggle exist only in debug builds.
     let deep_profiling = cfg!(debug_assertions);
     if show_debug && deep_profiling {
-        perf_window(ctx, hud, frametimes_ms);
+        perf_window(ctx, hud, frametimes_ms, Some((game.graphics.vsync,game.graphics.fps_limit)));
     }
     if show_debug && (hud.show_details || !deep_profiling) {
         // Reserve two stable columns and scale typography to fit the viewport.
@@ -2718,54 +2690,96 @@ fn catalog_and_research_paint_visible_model_previews() {
 #[cfg(test)]
 mod perf_panel_tests {
     use super::*;
+    use crate::perf_view::PerfPage;
+
+    fn panel_rect(output:&egui::FullOutput)->egui::Rect {
+        output.shapes.iter().flat_map(|item| match &item.shape{egui::Shape::Vec(shapes)=>shapes.as_slice(),shape=>std::slice::from_ref(shape)})
+            .find_map(|shape|match shape {egui::Shape::Rect(r) if r.fill==Color32::from_rgba_unmultiplied(16,17,20,230)=>Some(r.rect),_=>None})
+            .expect("F3 fixed rectangle")
+    }
+    fn assert_visible(output:&egui::FullOutput,panel:egui::Rect,screen:egui::Rect,label:&str) {
+        let item=output.shapes.iter().find(|item|matches!(&item.shape,egui::Shape::Text(t) if t.galley.text()==label))
+            .unwrap_or_else(||panic!("missing F3 label {label:?}"));
+        let rect=item.shape.visual_bounding_rect();
+        assert!(item.clip_rect.intersect(screen).intersect(panel).expand(1.0).contains_rect(rect),"clipped {label:?}: {rect:?}, clip {:?}, panel {panel:?}",item.clip_rect);
+    }
 
     #[test]
-    fn perf_panel_paints_the_full_list_at_each_viewport_height() {
-        let ctx = egui::Context::default();
-        let mut hud = HudState::new();
-        hud.hardware.gpu_memory_bytes = Some(2_300_000_000);
-        hud.hardware.gpu_shared_memory_bytes = Some(180_000_000);
-        let history = VecDeque::new();
-        let sizes = [(1920.0, 1080.0), (1920.0, 1080.0), (1280.0, 720.0), (2560.0, 1440.0)];
-        for (pass, (width, height)) in sizes.into_iter().enumerate() {
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
-            let mut output = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), time: Some(pass as f64), ..Default::default()
-            }, |ui| perf_window(ui.ctx(), &mut hud, &history));
-            output.textures_delta.clear();
-            if pass == 0 {
-                hud.perf = crate::profiling::PerfSnapshot::demo();
-                continue;
-            }
-
-            let background = output.shapes.iter()
-                .flat_map(|item| match &item.shape {
-                    egui::Shape::Vec(shapes) => shapes.as_slice(),
-                    shape => std::slice::from_ref(shape),
-                })
-                .find_map(|shape| match shape {
-                    egui::Shape::Rect(rect) if rect.fill == Color32::from_rgba_unmultiplied(16, 17, 20, 214) => Some(rect.rect),
-                    _ => None,
-                })
-                .expect("F3 background was painted");
-            assert!(
-                background.top().abs() < 1.0 && (background.bottom() - height).abs() < 1.0,
-                "F3 background {background:?} at {height}",
-            );
-            let cpu_rows = hud.cpu_rank.rows(&crate::perf_view::cpu_timing_tree(&hud), true);
-            let cards = ["FPS", "TPS", "CPU", "GPU", "VRAM", "RAM", "2.1", "GiB"];
-            for label in cpu_rows.iter().map(|row| row.label.as_str()).chain(cards) {
-                let text = output.shapes.iter().find(|item| {
-                    matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == label)
-                }).unwrap_or_else(|| panic!("missing F3 label {label:?}"));
-                let bounds = text.shape.visual_bounding_rect();
-                assert!(
-                    text.clip_rect.intersect(screen).intersect(background).expand(1.0).contains_rect(bounds),
-                    "clipped label {label:?} at {height}",
-                );
+    fn perf_panel_is_stable_across_samples_modes_pages_and_viewports() {
+        for (width,height) in [(1280.0,720.0),(1920.0,1080.0),(2560.0,1440.0)] {
+            let ctx=egui::Context::default(); let mut hud=HudState::new(); let history=VecDeque::new();
+            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height));
+            let mut reference=None;
+            for i in 0..10 {
+                hud.perf=if i<2 {Default::default()}else{crate::profiling::PerfSnapshot::demo()};
+                if i==3 { hud.perf.sim_ticks=0; hud.perf.gpu.latest=None; hud.hardware.gpu_memory_bytes=Some(4_000_000_000_000); }
+                if i==4 { hud.perf.gpu.latest=Some(vi_render::PassTimes{rt_trace:400.0,rt_shadow:20.0,frame:900.0,..Default::default()}); hud.perf.cpu.gpu_upload_prep_ms=2000.0; }
+                hud.perf_page=match i{5|6=>PerfPage::GpuPasses,7|8=>PerfPage::UploadBreakdown,9=>PerfPage::UploadCounters,_=>PerfPage::Overview};
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(i as f64),..Default::default()},|ui|perf_window(ui.ctx(),&mut hud,&history,Some((false,60))));
+                output.textures_delta.clear();
+                if i==0 {continue;}
+                let panel=panel_rect(&output);
+                assert!(screen.expand(1.0).contains_rect(panel),"panel outside viewport: {panel:?}");
+                assert!((panel.top()-screen.top()).abs()<1.0&&(panel.bottom()-screen.bottom()).abs()<1.0);
+                if let Some(first)=reference {assert_eq!(panel,first,"F3 panel changed size/position when data changed");} else {reference=Some(panel);}
+                let visible=match hud.perf_page {
+                    PerfPage::Overview=>vec!["FPS","TPS","CPU","GPU","VRAM","RAM","World lighting / combined","UI","Other tick work"],
+                    PerfPage::GpuPasses=>vec!["Voxel World","Vortex"],
+                    PerfPage::UploadBreakdown=>vec!["GPU upload prep (last sync)","GPU upload prep (last sync)","Explicit device wait"],
+                    PerfPage::UploadCounters=>vec!["Upload & streaming counters • last sync"],
+                };
+                for label in visible {assert_visible(&output,panel,screen,label);}
             }
         }
     }
+
+    #[test]
+    #[ignore = "requires a native GPU; optional VI_PERF_PANEL_CAPTURE PNG"]
+    fn perf_panel_native_gpu_capture() {
+        let gpu=pollster::block_on(vi_render::Gpu::new(vi_render::GraphicsBackend::Auto.instance(),None)).unwrap();
+        eprintln!("F3 capture adapter: {:?}",gpu.adapter.get_info());
+        let (width,height)=(1280,720);
+        let format=wgpu::TextureFormat::Rgba8UnormSrgb;
+        let tex=gpu.device.create_texture(&wgpu::TextureDescriptor {label:Some("F3 layout capture"),
+            size:wgpu::Extent3d{width,height,depth_or_array_layers:1},mip_level_count:1,sample_count:1,
+            dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_SRC,view_formats:&[]});
+        let view=tex.create_view(&Default::default());
+        let ctx=egui::Context::default();
+        let mut renderer=egui_wgpu::Renderer::new(&gpu.device,format,egui_wgpu::RendererOptions{dithering:false,..Default::default()});
+        let mut hud=HudState::new(); hud.fps=45.0;hud.tps=30.0;hud.perf=crate::profiling::PerfSnapshot::demo();
+        hud.perf.frame_ms=crate::profiling::Percentiles{p50:22.0,p95:24.0,p99:25.0,max:29.0};
+        hud.perf.critical_path_ms=crate::profiling::Percentiles{p50:8.1,p95:9.2,p99:10.0,max:10.8};
+        hud.perf.cpu=crate::profiling::FrameCpu{game_update_ms:1.0,world_apply_ms:0.3,gpu_upload_prep_ms:3.0,model_prepare_ms:0.3,render_encode_ms:2.3,ui_ms:1.2};
+        hud.perf.gpu.latest=Some(vi_render::PassTimes{frame:7.0,world:2.8,rt_trace:1.2,smoke:2.1,particles:0.4,composite:0.2,models:0.1,viewmodels:0.1,..Default::default()});
+        hud.hardware.cpu_game=Some(27.5); hud.hardware.gpu_game=Some(68.0);
+        hud.hardware.gpu_memory_bytes=Some(2_300_000_000); hud.hardware.process_memory_bytes=Some(1_900_000_000);
+        let history:VecDeque<_>=(0..100).map(|i|crate::profiling::FrameSample{frame_ms:22.0+2.0*(i as f32*0.3).sin(),cpu_ms:Some(8.0),gpu_ms:Some(7.0)}).collect();
+        let screen_rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width as f32,height as f32));
+        let mut output=None;
+        for i in 0..3 {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen_rect),time:Some(i as f64),..Default::default()},|ui|perf_window(ui.ctx(),&mut hud,&history,Some((false,0))));
+            for (id,deltas) in &out.textures_delta.set { for delta in deltas { renderer.update_texture(&gpu.device,&gpu.queue,*id,delta); } }
+            for id in &out.textures_delta.free { renderer.free_texture(id); }
+            out.textures_delta.clear();
+            output=Some(out);
+        }
+        let out=output.unwrap(); let panel=panel_rect(&out); assert_visible(&out,panel,screen_rect,"Other tick work");
+        let primitives=ctx.tessellate(out.shapes,out.pixels_per_point);
+        let screen=egui_wgpu::ScreenDescriptor{size_in_pixels:[width,height],pixels_per_point:out.pixels_per_point};
+        let mut encoder=gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("F3 capture")});
+        let extra=renderer.update_buffers(&gpu.device,&gpu.queue,&mut encoder,&primitives,&screen);
+        let pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {multiview_mask:None,label:Some("F3 capture"),
+            color_attachments:&[Some(wgpu::RenderPassColorAttachment{depth_slice:None,view:&view,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color{r:0.11,g:0.14,b:0.20,a:1.0}),store:wgpu::StoreOp::Store}})],
+            depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
+        renderer.render(&mut pass.forget_lifetime(),&primitives,&screen);
+        gpu.queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
+        let pixels=vi_render::read_texture_rgba8(&gpu,&tex).unwrap();
+        assert_eq!(pixels.len(),(width*height*4) as usize);
+        let bright=pixels.chunks_exact(4).filter(|p|p[0]>210&&p[1]>210&&p[2]>210).count();
+        assert!(bright>1000,"no readable rendered text: only {bright} bright pixels");
+        if let Some(path)=std::env::var_os("VI_PERF_PANEL_CAPTURE") {image::save_buffer(path,&pixels,width,height,image::ColorType::Rgba8).unwrap();}
+    }
+
 }
 
 #[cfg(test)]

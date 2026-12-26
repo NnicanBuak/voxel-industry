@@ -2500,6 +2500,7 @@ impl App {
         self.perf.clear();
         self.publish_perf = false;
         self.hud.perf = PerfSnapshot::default();
+        self.hud.perf_page = Default::default();
         if mode.hardware_monitor() {
             if self.hardware_monitor.is_none() {
                 self.hardware_monitor = crate::hardware::HardwareMonitor::start().map_err(|error| {
@@ -2866,7 +2867,12 @@ impl App {
                 self.set_profiling(self.profiling.toggled_f3());
             }
             KeyCode::F4 if !self.keys.alt_pressed() => {
-                self.hud.show_details = !self.hud.show_details;
+                if cfg!(debug_assertions) && self.profiling == ProfilingMode::F3
+                    && (self.keys.modifiers.shift_key() || self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)) {
+                    self.hud.perf_page = self.hud.perf_page.next();
+                } else {
+                    self.hud.show_details = !self.hud.show_details;
+                }
             }
             KeyCode::F1 => {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
