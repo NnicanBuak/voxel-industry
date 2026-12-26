@@ -4162,52 +4162,66 @@
   "active": {
     "id": "UNBLOCK-SHADERS-MULTIPLAYER-LANDING",
     "goal": "Remove shader readiness barriers from game entry and implement distinct multiplayer onboarding and cinematic per-player landings.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "3f6387ba073905ad3dc7d21e1ed4b8758632575c",
+    "snapshot": "6c36a3f803477ef0bfd3bb0dbbd9e1bca85337de25f3f01b8822d1735fe014b9",
+    "blocker": "True mid-session hot join is not implemented in the existing fixed-roster protocol; subsequent lobby/checkpoint roster extension is verified, while guest identity/position persistence remains unresolved. Live two/four-client EOS, visual arrival, fully cold hardware cache, native injected driver failure and cross-vendor GPU tests remain pending.",
     "criteria": [
       {
         "id": "SHADER-ENTRY",
         "requirement": "Solo create/load, multiplayer lobby join/create/start and live join controls never gate on optional shader preparation; no player-facing ready badge.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "19 native main menu tests including real egui clicks of host Play with Unknown/Failed shader metadata and solo create; no lobby shader status text; worker admission condition no longer uses shader status. Multiplayer world/session is activated independently of renderer."
+        ]
       },
       {
         "id": "SHADER-PROGRESSIVE",
         "requirement": "World and networking can initialize while pipelines are prepared asynchronously; rendering has a safe fallback until required handles exist, no false readiness or blocking gameplay solely on optional pipelines.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native Arc B580 Vulkan 1600x900 Ultra RT+GI debug test, fresh isolated app cache, system driver warm, no artificial delay: menu first frame 1.719s, ordinary Create, base child 23 pipelines/11 groups 0.4s; playable base first frame 4.27s after click. Selected child 34 pipelines/14 groups 0.7s; selected full frame 6.51s, 57 sim ticks while selected pending, 66 total. Explicit rt_active=true, rt_gi_active=true, RT self-test 30ms, local optional 0.2s. Separate controlled test with 20s intentional delay processed 633 ticks while full receipt pending and switched RT+GI without restart. Logs: vi-staged-smoke-20261227-0035-natural and vi-staged-smoke-20261227-0030 in local Temp."
+        ]
       },
       {
         "id": "SHADER-RECOVERY",
         "requirement": "Preserve safe driver failure/retry path, deterministic simulation and full selected graphics after preparation; verify native entry and failure paths where feasible.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Base vs selected cache/journal distinct scope and receipt; 7 native preflight tests passed; previously verified exact receipt and fallback persists user selection. Final natural smoke exited 0, no driver-loss/watchdog/fatal or redundant cached/HVIC matches, isolated settings unchanged. Standalone pending-RT unit test written but not run (separate feature build); final native run directly exercised the suppression. Native failure injection and cross-vendor verification not run."
+        ]
       },
       {
         "id": "TUTORIAL",
         "requirement": "Multiplayer new/loaded worlds do not start individual tutorial; remove tutorial selection for new multiplayer worlds while retaining correct solo behavior.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Windows EOS native tests: fresh lobby world and imported host/guest saves have Tutorial::Complete with per-actor Arrival independent of tutorial. Existing solo tutorial tests passed; multiplayer menu had no tutorial checkbox. Source solo save unaffected by fork."
+        ]
       },
       {
         "id": "LANDING-SITES",
         "requirement": "Deterministic per-player platform and capsule for initial and new actors (up to four), no duplicate on reconnect; center shared recognizable enlarged research table; save compatibility.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Deterministic 1–4 roster slot allocation, machine-state and voxel-edit hashes match host/guest, checkpoint roundtrip and idempotent expansion 1→4, centered supported table, primary cargo and passive passenger capsules, legacy real rockets and collider behavior covered; 170 machine tests passed (1 ignored). Hot join into already running world remains unsupported by fixed-roster network architecture; no duplicate on checkpoint extension, existing guest identity/position gap remains."
+        ]
       },
       {
         "id": "LANDING-CINEMA",
         "requirement": "Third person entry, angled descent with atmospheric effect, upright rocket landing on own platform, approximately one-second stagger; other players see capsules instead of avatars before landing, actual avatar spawn after intro.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Native unit/in-memory tests cover angled entry, upright landing, braking/trail intensity, exact one-second stagger, real model instances and external camera, arrival freeze when renderer absent, physical player moves inside capsule/no collider before arrival then moves to own pad; peer pose interpolation cannot reveal avatar early. Live visual test of two/four players not run."
+        ]
       },
       {
         "id": "NATIVE",
         "requirement": "Build and targeted regression tests; verify visual/native multiplayer scenarios where feasible and explicitly record missing evidence.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Final Windows EOS debug game compiled successfully (2m12s); prior final landing native EOS test build 41 relevant tests passed, including 23 lobby protocol tests, actual save and lockstep hash regressions; full current vi_machines 170 passed/1 ignored. Final natural native solo staged smoke exit 0. Source map and git diff checks passed. No live multiplayer visual/driver-cold/cross-vendor proof."
+        ]
       }
     ],
     "scope_change": "2026-12-27 00:03 Moscow: user explicitly superseded mandatory shader entry gate and requested separate multiplayer tutorial and individual capsule landing task; preceding background-menu task and its unfinished evidence preserved under suspended."
