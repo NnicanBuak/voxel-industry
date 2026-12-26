@@ -319,9 +319,117 @@ mod input_tests {
         for third_person in [false, true] {
             game.third_person = third_person;
             let models = game.model_instances();
-            assert!(models.iter().all(|m| m.layer != ModelLayer::Viewmodel));
+            let visible = game.player_body_visible(&game.player);
+            assert_eq!(models.iter().any(|m| m.layer == ModelLayer::Viewmodel), !visible);
             assert_eq!(models.iter().filter(|m| m.layer == ModelLayer::Player).count(), 1);
-            assert!(models.iter().all(|m| m.asset.animation_index("Lopata_Kopka").is_none()));
+            assert!(models.iter().filter(|m| m.layer == ModelLayer::Player).all(|m| m.asset.animation_index("Lopata_Kopka").is_none()));
+        }
+    }
+
+    /// Actual imported/box vertices, not only model counts: a foreground tool
+    /// must intersect the screen and keep a substantial silhouette.
+    fn foreground_vertices(models: &[vi_render::ModelInstance], camera: Camera) -> Vec<Vec3> {
+        let forward = camera.forward.normalize();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward);
+        models.iter().filter(|m| m.layer == vi_render::ModelLayer::Viewmodel && !m.shadow_only)
+            .flat_map(|m| m.asset.posed_points(m.animation, m.time, m.looping, m.pose_tweak.as_deref())
+                .into_iter().map(move |p| {
+                    let d = m.transform.transform_point3(p) - camera.position;
+                    Vec3::new(right.dot(d), up.dot(d), forward.dot(d))
+                })).collect()
+    }
+
+    fn assert_visible_foreground(points: &[Vec3], tool: Tool, phase: f32) {
+        assert!(!points.is_empty(), "{tool:?} has no foreground geometry");
+        for aspect in [4.0/3.0, 16.0/9.0, 21.0/9.0] {
+            let tan = (vi_render::VIEWMODEL_FOV_Y*0.5).tan();
+            let mut lo = glam::Vec2::splat(f32::INFINITY);
+            let mut hi = glam::Vec2::splat(f32::NEG_INFINITY);
+            let mut visible = 0;
+            for p in points {
+                assert!(p.is_finite() && p.z > 0.05, "{tool:?} phase={phase}: vertex behind near plane {p:?}");
+                let ndc = glam::Vec2::new(p.x/(p.z*tan*aspect), p.y/(p.z*tan));
+                if ndc.abs().max_element() < 1.0 { visible += 1; }
+                lo = lo.min(ndc); hi = hi.max(ndc);
+            }
+            // Some intentional edge clipping is fine, but the useful tool
+            // silhouette stays present at every tested phase and viewport.
+            assert!(visible*3 >= points.len(), "{tool:?} phase={phase} aspect={aspect}: only {visible}/{} vertices visible ({lo:?}..{hi:?})",points.len());
+            let extent = hi.min(glam::Vec2::ONE)-lo.max(-glam::Vec2::ONE);
+            assert!(extent.min_element() > 0.045, "{tool:?} phase={phase} tiny silhouette {extent:?}");
+        }
+    }
+
+    #[test]
+    fn camera_tools_are_invariant_to_look_pitch_flight_and_body_rig() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        game.skip_tutorial();
+        let tools = [Tool::Shovel, Tool::HandDrill, Tool::DrillVacuum, Tool::Vacuum, Tool::Pickaxe,
+            Tool::Dynamite, Tool::LightCube, Tool::Build(vi_machines::MachineKind::Platform), Tool::Rail(crate::tools::RailTool::Track)];
+        for tool in tools {
+            game.tools.tool = tool;
+            game.player.walk_amount = 0.0;
+            game.player.pitch = 0.0;
+            game.player.grounded = true;
+            game.player.velocity = Vec3::ZERO;
+            game.update_body_rig(0.25, false);
+            let rest = foreground_vertices(&game.model_instances(), game.view_camera());
+            assert_visible_foreground(&rest, tool, 0.0);
+            for grounded in [true, false] {
+                game.player.grounded = grounded;
+                game.player.velocity = if grounded { Vec3::ZERO } else { -game.player.up(&game.world)*(5.0*VPM) };
+                for pitch in [-1.55, -0.75, 0.0, 0.75, 1.55] {
+                    game.player.pitch = pitch;
+                    game.update_body_rig(0.25, false);
+                    assert!(game.view_camera().forward.abs_diff_eq(game.player.view_dir(&game.world), 1e-5));
+                    let models = game.model_instances();
+                    let points = foreground_vertices(&models, game.view_camera());
+                    assert_eq!(points.len(), rest.len(), "{tool:?} depends on body rig");
+                    assert!(points.iter().zip(&rest).all(|(a,b)| a.abs_diff_eq(*b, 0.002)),
+                        "{tool:?} moved relative to camera at pitch {pitch}, grounded={grounded}");
+                    assert_visible_foreground(&points, tool, 0.0);
+                    assert!(models.iter().filter(|m| m.layer == vi_render::ModelLayer::Player).all(|m| m.shadow_only));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn camera_tools_keep_action_strokes_nozzles_and_blade_payload_visible() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        game.skip_tutorial();
+        let avatar = &game.scene.avatar().model;
+        let camera = game.view_camera();
+        let sand = u32::from(game.world.materials().require("regolith").unwrap());
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::DrillVacuum, Tool::Vacuum, Tool::Pickaxe,
+            Tool::Dynamite, Tool::LightCube, Tool::Build(vi_machines::MachineKind::Platform), Tool::Rail(crate::tools::RailTool::Track)] {
+            let mut previous = None;
+            let mut changed = false;
+            for i in 0..=10 {
+                let phase=i as f32/10.0;
+                let held = HeldTool { tool, fill: 1.0, working: i > 0, time: phase*0.5, swing: Some(phase),
+                    visual_swing: None, level: 4, payload: (tool == Tool::Shovel).then_some((sand, 0.7)) };
+                let camera_pose = crate::player_model::ViewmodelPose::new(camera, held, phase, phase*6.28, 1.0, Some(phase), phase);
+                let mut models = Vec::new();
+                game.append_camera_tool_models(&mut models, camera_pose);
+                assert!(models.iter().all(|m| m.layer == vi_render::ModelLayer::Viewmodel && !m.shadow_only));
+                let points = foreground_vertices(&models, camera);
+                assert_visible_foreground(&points, tool, phase);
+                if let Some(p) = previous { changed |= points[0].distance(p) > 0.01; }
+                previous = Some(points[0]);
+                if matches!(tool, Tool::HandDrill | Tool::DrillVacuum) {
+                    let drill = avatar.viewmodel_instance(camera_pose).unwrap();
+                    assert_eq!(drill.animation.is_some(), held.working);
+                    if tool == Tool::DrillVacuum { assert_eq!(models.len(), 5, "four collar parts plus animated drill"); }
+                }
+                if tool == Tool::Shovel { assert_eq!(models.len(), 2, "loaded shovel plus attached heap"); }
+                if matches!(tool, Tool::DrillVacuum | Tool::Vacuum) {
+                    let (nozzle, axis) = avatar.viewmodel_mouth(camera_pose).unwrap();
+                    assert!(nozzle.is_finite() && axis.dot(camera.forward) > 0.9);
+                }
+            }
+            assert!(changed,"{tool:?}: camera action/idle animation was frozen");
         }
     }
 
@@ -1652,44 +1760,61 @@ impl Game {
         }
         models.extend(self.drone_model());
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| !o.uses_object_pass())));
-        if self.operator.is_some() || self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
+        if self.operator.is_some() || self.camera_override.is_some() {
             return models;
         }
         let held = self.held_tool(self.tools.swing_phase(0.0));
         let tool = held.tool;
-        if body_visible {
-            // The tool sits in the animated hands of the visible body.
+        let world_tool_visible = intro_player.is_some() || !self.tools_hidden_in_air();
+        // The actual avatar and held item remain on the existing world-space
+        // rig in third person and for shadows. They never supply the visible
+        // first-person tool's transform.
+        if world_tool_visible {
             if PlayerModel::has_hand_model(tool) {
-                let model = self.scene.avatar().model.tool_instance(&body, &pose, tool, false);
-                models.extend(self.shovel_load_boxes(model.as_ref(), tool));
-                if let Some(instance) = &model { models.extend(self.combo_attachment_models(instance, tool)); }
-                models.extend(model);
-            } else {
-                let mut boxes = Vec::new();
-                self.append_held_tool(&mut boxes, Some(&body));
-                models.extend(self.box_models.instances(boxes));
-            }
-        } else {
-            // In the hands the tool uses the foreground pass. The hidden body casts its shadow.
-            if PlayerModel::has_hand_model(tool) {
-                if let Some(tool_model) = self.scene.avatar().model.tool_instance(&body, &pose, tool, true) {
-                    models.extend(self.shovel_load_boxes(Some(&tool_model), tool).into_iter().map(|mut m| { m.layer = vi_render::ModelLayer::Viewmodel; m }));
-                    let visible = vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() };
-                    models.extend(self.combo_attachment_models(&visible, tool));
-                    models.extend(self.combo_attachment_models(&tool_model, tool));
-                    models.push(visible);
-                    models.push(tool_model);
+                if let Some(model) = self.scene.avatar().model.tool_instance(&body, &pose, tool, !body_visible) {
+                    models.extend(self.shovel_load_boxes(Some(&model), tool).into_iter().map(|mut m| {
+                        m.layer = model.layer; m.shadow_only = model.shadow_only; m
+                    }));
+                    models.extend(self.combo_attachment_models(&model, tool));
+                    models.push(model);
                 }
             } else {
                 let mut boxes = Vec::new();
                 self.append_held_tool(&mut boxes, Some(&body));
-                models.extend(self.box_models.instances(boxes).into_iter().map(|mut model| {
-                    model.layer = vi_render::ModelLayer::Viewmodel;
-                    model
+                models.extend(self.box_models.instances(boxes).into_iter().map(|mut m| {
+                    m.layer = vi_render::ModelLayer::Player;
+                    m.shadow_only = !body_visible;
+                    m
                 }));
             }
         }
+        if !body_visible {
+            // Purely camera-driven: even a flight/landing pose without a held
+            // item still shows the selected first-person tool. No glove mesh.
+            self.append_camera_tool_models(&mut models, self.viewmodel_pose(held));
+        }
         models
+    }
+
+    fn append_camera_tool_models(&self, models: &mut Vec<vi_render::ModelInstance>, view: crate::player_model::ViewmodelPose) {
+        let tool = view.held.tool;
+        if PlayerModel::has_hand_model(tool) {
+            if let Some(model) = self.scene.avatar().model.viewmodel_instance(view) {
+                let heap = (tool == Tool::Shovel).then_some(view.held.payload).flatten()
+                    .and_then(|(material, fill)| self.scene.avatar().model.shovel_heap(&model, material, fill));
+                models.extend(self.box_models.instances(heap).into_iter().map(|mut m| {
+                    m.layer = vi_render::ModelLayer::Viewmodel; m
+                }));
+                models.extend(self.combo_attachment_models(&model, tool));
+                models.push(model);
+            }
+        } else {
+            let mut boxes = Vec::new();
+            self.tool_palette.append_held(&mut boxes, view.basis, view.held);
+            models.extend(self.box_models.instances(boxes).into_iter().map(|mut m| {
+                m.layer = vi_render::ModelLayer::Viewmodel; m
+            }));
+        }
     }
 
     /// The drone's glTF model, upright at its position and facing the player's heading.
@@ -3020,6 +3145,11 @@ impl Game {
         }
     }
 
+    fn viewmodel_pose(&self, held: HeldTool) -> crate::player_model::ViewmodelPose {
+        crate::player_model::ViewmodelPose::new(self.view_camera(), held, self.arm_work,
+            self.player.walk_phase, self.player.walk_amount, self.tools.throw_phase(0.0), self.tools.shovel_thrust())
+    }
+
     /// Frame of the tool in the player's hand as the suit model shows it, which the simulation
     /// uses for the tool's working point.
     fn tool_anchor(&self) -> Option<Basis> {
@@ -3244,7 +3374,11 @@ impl Game {
                 held.visual_swing = Some(self.hand_swing);
             }
             if matches!(held.tool, Tool::Vacuum | Tool::DrillVacuum) && held.working {
-                let (mouth, axis) = self.vacuum_mouth().unwrap_or_else(|| {
+                // Only the rendered vortex follows the camera tool. The
+                // authoritative intake/flight origin in tool_anchor is unchanged.
+                let view_mouth = (self.operator.is_none() && !self.player_body_visible(&self.player))
+                    .then(|| self.scene.avatar().model.viewmodel_mouth(self.viewmodel_pose(held))).flatten();
+                let (mouth, axis) = view_mouth.or_else(|| self.vacuum_mouth()).unwrap_or_else(|| {
                     let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
                     tool_model::held_mouth(self.scene.avatar().model.hand_basis(&self.player, &self.world, pose), held)
                 });

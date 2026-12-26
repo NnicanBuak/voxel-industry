@@ -16,6 +16,27 @@ use crate::voxel_buffers::{GpuWorld, UploadStats};
 pub const SUN_ANGULAR_RADIUS: f32 = 0.010;
 /// Near plane for rasterized objects and depth, voxels.
 const NEAR: f32 = 0.05;
+/// Dedicated foreground lens. It stays fixed even if the world camera changes FOV.
+pub const VIEWMODEL_FOV_Y: f32 = 75.0 * std::f32::consts::PI / 180.0;
+fn foreground_projection(aspect: f32) -> Mat4 {
+    glam::camera::rh::proj::directx::perspective_infinite_reverse(VIEWMODEL_FOV_Y, aspect, NEAR)
+}
+
+#[test]
+fn first_person_projection_has_its_own_lens_and_compatible_reversed_depth() {
+    let aspect = 16.0/9.0;
+    let foreground = foreground_projection(aspect);
+    let wide_world = glam::camera::rh::proj::directx::perspective_infinite_reverse(100f32.to_radians(),aspect,NEAR);
+    let narrow_world = glam::camera::rh::proj::directx::perspective_infinite_reverse(45f32.to_radians(),aspect,NEAR);
+    let point = Vec3::new(1.0,-0.5,-4.0).extend(1.0);
+    let screen = |m: Mat4| { let p=m*point; p.truncate()/p.w };
+    assert!(screen(foreground).x > screen(wide_world).x);
+    assert!(screen(foreground).x < screen(narrow_world).x);
+    assert!((screen(foreground).z-screen(wide_world).z).abs() < 1e-6);
+    assert!((screen(foreground).z-screen(narrow_world).z).abs() < 1e-6);
+    assert!((screen(foreground).z-NEAR/4.0).abs() < 1e-6);
+}
+
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Progressive history: reversed-Z depth (0 = sky) and the view stamp it was traced for.
@@ -1360,6 +1381,8 @@ pub struct VoxelRenderer {
     models: Option<crate::model_gpu::ModelRenderer>,
     scene_shadows: crate::scene_shadows::SceneShadows,
     viewmodel_shadows: crate::scene_shadows::SceneShadows,
+    player_group: wgpu::BindGroup,
+    viewmodel_uniforms: wgpu::Buffer,
     viewmodel_group: wgpu::BindGroup,
     /// Sun depth map of the model triangles: buildings and models cast shadows from their real shape.
     pub model_shadows: bool,
@@ -1960,6 +1983,12 @@ impl VoxelRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let viewmodel_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("first-person frame uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let materials = create_material_buffer(device, world.materials());
         let flag_words = vec![0u32; FEEDBACK_WORDS];
         let flags = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2046,7 +2075,9 @@ impl VoxelRenderer {
             Some(&clipmaps),
             Some(&scene_shadows),
          &normals);
-        let viewmodel_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world,
+        let player_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world,
+            &materials, &flags, &feedback, &height_view, Some(&particles), Some(&clipmaps), Some(&viewmodel_shadows), &normals);
+        let viewmodel_group = Self::make_bind_group(device, &layout, &viewmodel_uniforms, &gpu_world,
             &materials, &flags, &feedback, &height_view, Some(&particles), Some(&clipmaps), Some(&viewmodel_shadows), &normals);
         log::info!(
             "renderer startup: renderer construction took {:.2}s",
@@ -2143,6 +2174,8 @@ impl VoxelRenderer {
             models: None,
             scene_shadows,
             viewmodel_shadows,
+            player_group,
+            viewmodel_uniforms,
             viewmodel_group,
             model_shadows: true,
             reflections: false,
@@ -3195,7 +3228,10 @@ impl VoxelRenderer {
         let normals_resized = self.normals.resize(device);
         if self.gpu_world.generation != self.bound_generation || self.scene_shadows.generation != self.bound_shadow_generation || normals_resized {
             self.bound_shadow_generation = self.scene_shadows.generation;
-            self.viewmodel_group = Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world,
+            self.player_group = Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world,
+                &self.materials, &self.flags, &self.feedback, &self.height_view, Some(&self.particles),
+                Some(&self.clipmaps), Some(&self.viewmodel_shadows), &self.normals);
+            self.viewmodel_group = Self::make_bind_group(device, &self.layout, &self.viewmodel_uniforms, &self.gpu_world,
                 &self.materials, &self.flags, &self.feedback, &self.height_view, Some(&self.particles),
                 Some(&self.clipmaps), Some(&self.viewmodel_shadows), &self.normals);
             self.bind_group = Self::make_bind_group(
@@ -3926,9 +3962,10 @@ impl VoxelRenderer {
             (None, false) => glam::Vec2::ZERO,
         };
         // Moving the image by -jitter in NDC makes raster draws sample the same sub-pixel as the primary rays.
-        let view_proj_jittered = if taa_active {
-            Mat4::from_translation(Vec3::new(-jitter.x * 2.0 / internal.0 as f32, jitter.y * 2.0 / internal.1 as f32, 0.0)) * view_proj
-        } else { view_proj };
+        let clip_jitter = if taa_active {
+            Mat4::from_translation(Vec3::new(-jitter.x * 2.0 / internal.0 as f32, jitter.y * 2.0 / internal.1 as f32, 0.0))
+        } else { Mat4::IDENTITY };
+        let view_proj_jittered = clip_jitter * view_proj;
         let bloom_on = self.bloom_strength > 0.0 && !self.wireframe && !ray_cost && !self.normals_debug;
         let uniforms = FrameUniforms {
             view_proj: view_proj_jittered.to_cols_array_2d(),
@@ -4031,6 +4068,19 @@ impl VoxelRenderer {
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));
+        // Same physical camera and near-depth convention for environment
+        // lighting and composite, but a separate fixed foreground perspective.
+        // Normal player models still bind the world uniforms.
+        if self.models.as_ref().is_some_and(|m| m.has_viewmodels()) {
+            let viewmodel_tan = (VIEWMODEL_FOV_Y*0.5).tan();
+            let mut first_person = uniforms;
+            first_person.view_proj = (clip_jitter * foreground_projection(aspect) * view_matrix).to_cols_array_2d();
+            first_person.cam_right = (right*(viewmodel_tan*aspect)).extend(uniforms.cam_right[3]).to_array();
+            first_person.cam_up = (up*viewmodel_tan).extend(uniforms.cam_up[3]).to_array();
+            first_person.cam_pos[3] = 2.0*viewmodel_tan/internal.1 as f32;
+            queue.write_buffer(&self.viewmodel_uniforms, 0, bytemuck::bytes_of(&first_person));
+            note_upload(std::mem::size_of_val(&first_person));
+        }
         // Control timers feed the Cached Progressive budget and run whenever it is active;
         // diagnostic timers (and the extra passes that isolate categories) only while profiling.
         let span = self.timer.as_ref().filter(|_| self.profiling || self.track_frame_time);
@@ -4418,7 +4468,7 @@ impl VoxelRenderer {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 let mut drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::World);
                 if has_player {
-                    pass.set_bind_group(0, &self.viewmodel_group, &[]);
+                    pass.set_bind_group(0, &self.player_group, &[]);
                     let p = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::Player);
                     drawn.drawn += p.drawn; drawn.culled += p.culled; drawn.draw_calls += p.draw_calls;
                 }

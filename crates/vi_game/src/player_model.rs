@@ -1,4 +1,4 @@
-//! The player's body model and the position of the held item in first-person view.
+//! Third-person body rig and independent camera-relative first-person tool presentation.
 //! The helmet is drawn separately.
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use vi_render::{ModelAsset, ModelInstance};
 use vi_world::VoxelWorld;
 
 use crate::body_rig::{BodyPose, Clip};
-use crate::tool_model::{swing_pose, Basis, HeldTool};
+use crate::tool_model::{swing_pose, Basis, HeldTool, SwingPose};
 use crate::tools::Tool;
 
 const BODY_GLB: &[u8] = include_bytes!("../../../assets/models/human.glb");
@@ -219,6 +219,69 @@ pub struct ModelPose {
     pub time: f32,
     pub work: f32,
     pub held: Option<HeldTool>,
+}
+
+/// A cosmetic grip in the rendered camera frame, not the avatar's animated hand.
+/// World interaction still uses the original body/physics anchor. All offsets are
+/// in metres before conversion to voxels; the separate foreground projection keeps
+/// the composition independent of world FOV and player pose.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewmodelPose {
+    pub basis: Basis,
+    pub held: HeldTool,
+}
+
+impl ViewmodelPose {
+    pub fn new(camera: vi_render::Camera, mut held: HeldTool, work: f32, walk_phase: f32,
+        walk_amount: f32, throw: Option<f32>, thrust: f32) -> Self {
+        let forward = camera.forward.normalize_or(Vec3::NEG_Z);
+        let right = forward.cross(camera.up).normalize_or(forward.any_orthonormal_vector());
+        let up = right.cross(forward).normalize();
+        // Per-tool grips keep large hammer heads clear of the near plane and
+        // place long drill/shovel models in the lower-right view instead of
+        // inheriting the avatar's chest, shoulder, landing or flight tracks.
+        let mut offset = match held.tool {
+            Tool::Pickaxe => Vec3::new(0.34, -0.40, 0.96),
+            Tool::Shovel => Vec3::new(0.36, -0.33, 0.66),
+            Tool::HandDrill | Tool::DrillVacuum => Vec3::new(0.27, -0.30, 0.76),
+            Tool::Vacuum => Vec3::new(0.32, -0.28, 0.70),
+            Tool::Dynamite => Vec3::new(0.34, -0.32, 0.69),
+            Tool::LightCube => Vec3::new(0.33, -0.29, 0.64),
+            _ => Vec3::new(0.33, -0.32, 0.68),
+        };
+        let raw = held.swing.map(|phase| swing_pose(held.tool, phase)).unwrap_or_default();
+        // Same stroke/impact/recovery phase, with the authored motion reduced
+        // to an in-screen range (the first-person tool is closer to the lens).
+        let mut swing = SwingPose {
+            lift: raw.lift * 0.40,
+            reach: raw.reach * 0.65,
+            pitch: raw.pitch * 0.52,
+        };
+        if matches!(held.tool, Tool::Dynamite | Tool::LightCube) {
+            let release = throw.map_or(0.0, |p| (p.clamp(0.0, 1.0)*std::f32::consts::PI).sin());
+            swing.reach += 0.16 * release;
+            swing.lift += 0.07 * release;
+            swing.pitch -= 0.20 * release;
+        }
+        if held.tool == Tool::Shovel {
+            let thrust = thrust.clamp(0.0, 1.0);
+            swing.reach += 0.13 * thrust;
+            swing.pitch -= 0.25 * thrust;
+        }
+        let walk = walk_amount.clamp(0.0, 1.0);
+        let active = if matches!(held.tool, Tool::HandDrill | Tool::DrillVacuum | Tool::Vacuum) {
+            work.clamp(0.0, 1.0)
+        } else { 0.0 };
+        // Subtle presentation motion, bounded even when the avatar sprints,
+        // jumps or the jetpack changes its skeletal animation.
+        offset.x += walk_phase.sin() * walk * 0.013 + (held.time*1.3).sin()*0.003;
+        offset.y += (walk_phase*2.0).sin()*walk*0.016 + (held.time*1.7).sin()*0.004
+            + (held.time*52.0).sin()*0.004*active + swing.lift;
+        offset.z += walk_phase.cos()*walk*0.009 + 0.065*active + swing.reach;
+        held.visual_swing = Some(swing);
+        let origin = camera.position + (right*offset.x + up*offset.y + forward*offset.z)*VPM;
+        Self { basis: Basis { origin, right, up, forward }, held }
+    }
 }
 
 struct Frame {
@@ -591,6 +654,50 @@ impl PlayerModel {
             asset: asset.clone(), transform: to_world * matrix, animation, time: pose.time, looping: !pose.clip.is_one_shot(),
             shadow_only, layer: vi_render::ModelLayer::Player, build: None, pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
+    }
+
+    /// Camera tool only. Imported assets keep the same bit/nozzle and blade
+    /// meshes as third person, but their pose does not sample the body rig or
+    /// its body-space shovel clips. The dedicated stroke moves the shovel as
+    /// a complete tool and the carried material still follows its blade.
+    pub(crate) fn viewmodel_instance(&self, pose: ViewmodelPose) -> Option<ModelInstance> {
+        let tool = pose.held.tool;
+        let (asset, grip, idle_pitch) = match tool {
+            Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP, -0.14),
+            Tool::HandDrill | Tool::DrillVacuum => (&self.tools.drill, &DRILL_GRIP, -0.08),
+            Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, 0.02),
+            _ => return None,
+        };
+        let pitch = idle_pitch + pose.held.visual_swing.unwrap_or_default().pitch;
+        let basis = pose.basis.pitched(pitch);
+        let (axis, side) = match tool {
+            // Its authored positive Y points from blade to handle.
+            Tool::Shovel => (-basis.forward, basis.up),
+            Tool::HandDrill | Tool::DrillVacuum => (basis.forward, -basis.right),
+            _ => (basis.forward, basis.up),
+        };
+        let rotation = frame(axis, side) * frame(grip.axis, grip.side).transpose();
+        let r = rotation*VPM;
+        let transform = Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0),
+            r.z_axis.extend(0.0), (basis.origin-r*grip.grip).extend(1.0));
+        let animation = (matches!(tool, Tool::HandDrill | Tool::DrillVacuum) && pose.held.working)
+            .then(|| asset.animation_index(DRILL_CLIP)).flatten();
+        Some(ModelInstance {
+            asset: asset.clone(), transform, animation, time: pose.held.time, looping: true,
+            shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, build: None,
+            pose_tweak: self.tool_tweak(tool).map(Arc::new),
+        })
+    }
+
+    /// The rendered nozzle; gameplay retains its existing world-space anchor.
+    pub(crate) fn viewmodel_mouth(&self, pose: ViewmodelPose) -> Option<(Vec3, Vec3)> {
+        let tool = self.viewmodel_instance(pose)?;
+        let (axis, point) = match pose.held.tool {
+            Tool::Vacuum => (VACUUM_GRIP.axis, self.tools.vacuum_nozzle),
+            Tool::DrillVacuum => (DRILL_GRIP.axis, crate::tool_model::COMBO_NOZZLE_CENTER_M),
+            _ => return None,
+        };
+        Some((tool.transform.transform_point3(point), tool.transform.transform_vector3(axis).normalize_or(Vec3::Z)))
     }
 
     /// Nozzle opening of the vacuum as drawn in the body's hands and the direction it points,

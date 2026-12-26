@@ -30,6 +30,22 @@ impl DrawSet {
     }
 }
 
+fn casts_in_shadow_map(layer: crate::ModelLayer, exclude_player: bool) -> bool {
+    layer != crate::ModelLayer::Viewmodel && !(exclude_player && layer == crate::ModelLayer::Player)
+}
+
+#[test]
+fn foreground_is_not_part_of_world_geometry_or_either_shadow_map() {
+    use crate::ModelLayer::{Player, Viewmodel, World};
+    assert!(DrawSet::Scene.includes(World) && DrawSet::Scene.includes(Player));
+    assert!(!DrawSet::Scene.includes(Viewmodel) && !DrawSet::World.includes(Viewmodel) && !DrawSet::Player.includes(Viewmodel));
+    assert!(DrawSet::Viewmodel.includes(Viewmodel));
+    assert!(!DrawSet::Viewmodel.includes(World) && !DrawSet::Viewmodel.includes(Player));
+    assert!(casts_in_shadow_map(World, false) && casts_in_shadow_map(World, true));
+    assert!(casts_in_shadow_map(Player, false) && !casts_in_shadow_map(Player, true));
+    assert!(!casts_in_shadow_map(Viewmodel, false) && !casts_in_shadow_map(Viewmodel, true));
+}
+
 /// Instances inside and outside the draw radius, and the draw calls recorded for the former.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ModelDrawStats {
@@ -1012,7 +1028,7 @@ impl ModelRenderer {
         let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
-            if instance.layer == crate::ModelLayer::Viewmodel || (exclude_player && instance.layer == crate::ModelLayer::Player) { continue; }
+            if !casts_in_shadow_map(instance.layer, exclude_player) { continue; }
             if !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
                 continue;
             }
