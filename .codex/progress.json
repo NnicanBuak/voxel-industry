@@ -1,54 +1,49 @@
 {
   "schema": 1,
   "active": {
-    "id": "JETPACK-FALL-ACTIVATION",
-    "goal": "Space and Shift activate jetpack flight on falling without prior jump when player feet are more than 2 metres above ground/support, including nonstandard gravity orientations.",
-    "scope_change": "User requested separate jetpack activation bug fix. Preserve normal jump/sprint near ground, existing fuel/cooldowns and controls. Independent of repo tasks in progress. User explicitly authorized merging and pushing all remaining fixes on 2026-12-26 17:23 Moscow after being informed of the separate jetpack branch; cave generation compatibility was separately approved. Keep live criterion pending.",
-    "status": "implemented",
-    "revision": "fbeba31874642ab89e522e6d93e4051bcb05969b",
-    "snapshot": "46cf059b670546e7e2ad27404fddf8d56efa5d0e1a376a6d46940d64098de17a",
-    "blocker": "Live gameplay observation remains pending. Rebased onto current 0.6.9 main and user authorized integration. Native Windows 51 physics tests and game check passed.",
+    "id": "CAVE-ENTRY-SUPPORT",
+    "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
+    "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "DROP",
-        "requirement": "Space lift and Shift+movement dash activate immediately during a no-jump fall more than 2 m above support; Ctrl descent also works without changing mappings.",
-        "status": "passed",
-        "evidence": [
-          "Native Player::update tests for 1.8/2.2 m above terrain in three gravity directions, all three flight actions, held Space after landing and Shift sprint carried into fall. Above 2 m arms flight without a synthetic jump or jump impulse."
-        ]
+        "id": "MOUTH",
+        "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5–10 voxels, retaining open air volume.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "NEAR",
-        "requirement": "Normal jump/sprint, near-ground gating, fuel, cooldown and landing behave as before.",
-        "status": "passed",
-        "evidence": [
-          "Normal jump and held high-apex jump under weak gravity retain separate press latch. Near-ground Space/Shift/Ctrl, fuel heat, lockout, recharge tests pass. Shift alone remains sprint, Shift+movement dash, Ctrl descent."
-        ]
+        "id": "MATERIAL",
+        "requirement": "Only generated granular material in the collar is converted to the authored compatible solid counterpart, not Breccia or a foreign geology.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "GROUND",
-        "requirement": "Use actual terrain/building support and local gravity; bounded query with no large per-frame work.",
-        "status": "passed",
-        "evidence": [
-          "Short terrain DDA max 2 m from feet along local gravity and narrow segment vs relevant box/cylinder model colliders. Tests oriented support and wheel at 1.5, 2.0 and 2.1 m, procedural vs resident exact repeat. No check while idle, grounded, armed or without jetpack."
-        ]
+        "id": "NATURAL",
+        "requirement": "Support naturally follows cave shape and existing material strata with an irregular transition, no obvious manufactured ring.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "DETERMINISM",
+        "requirement": "Coordinate-local deterministic generation with no new large per-cell search; CPU/procedural/render parity and explicit generator version preservation or compatibility.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Regression tests for drop, 2 m boundary, both keys and relevant gravity/support cases pass; native gameplay compile and deterministic versioning.",
-        "status": "passed",
-        "evidence": [
-          "47/47 vi_physics tests passed (5 new, 42 prior) on combined branch; Windows game cargo check succeeded, code map and diff-check passed, replay/network versions 26/30. No live multiplayer or playable GPU run.",
-          "After rebase on 27a2ab8: 51/51 vi_physics tests passed including all fragment and 5 flight regressions; native Windows EOS cargo check vi_game 0.6.9 succeeded; source map and diff-check passed, replay/network versions 29/33."
-        ]
+        "requirement": "Regression tests for real horizontal and vertical mouths, nearby and distant terrain, streaming, native build.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "VISUAL",
-        "requirement": "Live gameplay verification remains pending if user is playing.",
+        "requirement": "Actual in-game sight check remains pending; conceptual visualization must be clearly distinguished.",
         "status": "pending",
-        "evidence": [
-          "Native actual Player::update path verified, but no live gameplay control test while user plays."
-        ]
+        "evidence": []
       }
     ]
   },
@@ -3222,6 +3217,58 @@
       "revision": "6d325b1b4ad914bf75cc21ee0b96f9eb781a3f81",
       "snapshot": "244f78cf877b5704540517a78a95a76b10e0c032f91db3c7ddd3ae19053ef08e",
       "blocker": "Live EOS owner election, reconnect and hardware test unavailable on one computer. Current fixed host-grant protocol deliberately stops the old simulation on owner migration; surviving lobby is retained, readiness reset and a fresh world selection required. Guest live world rejoin/checkpoint migration and 30 TPS still outstanding. Integration authorized despite outstanding live verification."
+    },
+    {
+      "id": "JETPACK-FALL-ACTIVATION",
+      "goal": "Space and Shift activate jetpack flight on falling without prior jump when player feet are more than 2 metres above ground/support, including nonstandard gravity orientations.",
+      "scope_change": "User requested separate jetpack activation bug fix. Preserve normal jump/sprint near ground, existing fuel/cooldowns and controls. Independent of repo tasks in progress. User explicitly authorized merging and pushing all remaining fixes on 2026-12-26 17:23 Moscow after being informed of the separate jetpack branch; cave generation compatibility was separately approved. Keep live criterion pending.",
+      "status": "implemented",
+      "revision": "fbeba31874642ab89e522e6d93e4051bcb05969b",
+      "snapshot": "46cf059b670546e7e2ad27404fddf8d56efa5d0e1a376a6d46940d64098de17a",
+      "blocker": "Live gameplay observation remains pending. Rebased onto current 0.6.9 main and user authorized integration. Native Windows 51 physics tests and game check passed.",
+      "criteria": [
+        {
+          "id": "DROP",
+          "requirement": "Space lift and Shift+movement dash activate immediately during a no-jump fall more than 2 m above support; Ctrl descent also works without changing mappings.",
+          "status": "passed",
+          "evidence": [
+            "Native Player::update tests for 1.8/2.2 m above terrain in three gravity directions, all three flight actions, held Space after landing and Shift sprint carried into fall. Above 2 m arms flight without a synthetic jump or jump impulse."
+          ]
+        },
+        {
+          "id": "NEAR",
+          "requirement": "Normal jump/sprint, near-ground gating, fuel, cooldown and landing behave as before.",
+          "status": "passed",
+          "evidence": [
+            "Normal jump and held high-apex jump under weak gravity retain separate press latch. Near-ground Space/Shift/Ctrl, fuel heat, lockout, recharge tests pass. Shift alone remains sprint, Shift+movement dash, Ctrl descent."
+          ]
+        },
+        {
+          "id": "GROUND",
+          "requirement": "Use actual terrain/building support and local gravity; bounded query with no large per-frame work.",
+          "status": "passed",
+          "evidence": [
+            "Short terrain DDA max 2 m from feet along local gravity and narrow segment vs relevant box/cylinder model colliders. Tests oriented support and wheel at 1.5, 2.0 and 2.1 m, procedural vs resident exact repeat. No check while idle, grounded, armed or without jetpack."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Regression tests for drop, 2 m boundary, both keys and relevant gravity/support cases pass; native gameplay compile and deterministic versioning.",
+          "status": "passed",
+          "evidence": [
+            "47/47 vi_physics tests passed (5 new, 42 prior) on combined branch; Windows game cargo check succeeded, code map and diff-check passed, replay/network versions 26/30. No live multiplayer or playable GPU run.",
+            "After rebase on 27a2ab8: 51/51 vi_physics tests passed including all fragment and 5 flight regressions; native Windows EOS cargo check vi_game 0.6.9 succeeded; source map and diff-check passed, replay/network versions 29/33."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Live gameplay verification remains pending if user is playing.",
+          "status": "pending",
+          "evidence": [
+            "Native actual Player::update path verified, but no live gameplay control test while user plays."
+          ]
+        }
+      ]
     }
   ]
 }
