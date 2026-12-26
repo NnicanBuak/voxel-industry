@@ -4,40 +4,50 @@
     "id": "JETPACK-FALL-ACTIVATION",
     "goal": "Space and Shift activate jetpack flight on falling without prior jump when player feet are more than 2 metres above ground/support, including nonstandard gravity orientations.",
     "scope_change": "User requested separate jetpack activation bug fix. Preserve normal jump/sprint near ground, existing fuel/cooldowns and controls. Independent of repo tasks in progress.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "4489b77c00654ab4585db62c1bcdc6e1f9aa0703",
+    "snapshot": "1bb56b2683e16084ca450ada97e877658f1bee8f344ab792d0b6505a7eee0ea0",
+    "blocker": "Live gameplay observation remains pending. Native Windows physics tests and game compile passed after rebasing onto the depot integration.",
     "criteria": [
       {
         "id": "DROP",
         "requirement": "Space lift and Shift+movement dash activate immediately during a no-jump fall more than 2 m above support; Ctrl descent also works without changing mappings.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native Player::update tests for 1.8/2.2 m above terrain in three gravity directions, all three flight actions, held Space after landing and Shift sprint carried into fall. Above 2 m arms flight without a synthetic jump or jump impulse."
+        ]
       },
       {
         "id": "NEAR",
         "requirement": "Normal jump/sprint, near-ground gating, fuel, cooldown and landing behave as before.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Normal jump and held high-apex jump under weak gravity retain separate press latch. Near-ground Space/Shift/Ctrl, fuel heat, lockout, recharge tests pass. Shift alone remains sprint, Shift+movement dash, Ctrl descent."
+        ]
       },
       {
         "id": "GROUND",
         "requirement": "Use actual terrain/building support and local gravity; bounded query with no large per-frame work.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Short terrain DDA max 2 m from feet along local gravity and narrow segment vs relevant box/cylinder model colliders. Tests oriented support and wheel at 1.5, 2.0 and 2.1 m, procedural vs resident exact repeat. No check while idle, grounded, armed or without jetpack."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Regression tests for drop, 2 m boundary, both keys and relevant gravity/support cases pass; native gameplay compile and deterministic versioning.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "47/47 vi_physics tests passed (5 new, 42 prior) on combined branch; Windows game cargo check succeeded, code map and diff-check passed, replay/network versions 26/30. No live multiplayer or playable GPU run."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Live gameplay verification remains pending if user is playing.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Native actual Player::update path verified, but no live gameplay control test while user plays."
+        ]
       }
     ]
   },
