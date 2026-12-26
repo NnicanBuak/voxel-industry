@@ -3776,6 +3776,46 @@
           ]
         }
       ]
+    },
+    {
+      "id": "CAMERA-TOOL-CONTACT",
+      "goal": "Correct rest shovel orientation and transition first-person mining tools to their actual work surface, preserving independent idle grip and third-person simulation.",
+      "scope_change": "User correction after camera-tools visual inspection: blade was backwards; during a reachable action tools should be fixed in front of the work zone, except vacuum (combined tool only anchors for solid drilling). Direct main, no new branches/worktrees per user. Previous camera and Astra criteria retained.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "SHOVEL",
+          "requirement": "Rest shovel blade is farther from eye than grip; dish opens up using actual authored rest geometry.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "CONTACT",
+          "requirement": "Active reachable mining tools align working end with real surface and use its normal; idle/no target and vacuum retain camera grip.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "LAYERS",
+          "requirement": "World-depth target rendering, smooth entry/exit, no duplicate render and third-person unchanged.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native geometry, layer and selection regression checks; no authoritative changes.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Verify first-person shovel orientation and work contact in live game.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "active": {
