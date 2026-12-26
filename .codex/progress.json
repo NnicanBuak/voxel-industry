@@ -3731,40 +3731,50 @@
     "id": "CAMERA-TOOLS",
     "goal": "Dedicated camera-relative first-person tool presentation with unchanged authoritative action anchors and third-person holds.",
     "scope_change": "User requested always-visible first-person tools without visible hands, separate rendering and independent action presentation. Keep prior pending visual criteria.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "2e07e0446ceba9d617e50f26756dbd76bd3938e9",
+    "snapshot": "add71392814cd042f99fca6b7d7534ea1ad9244f92767ac01ed38ef2fd74b7ce",
+    "blocker": "Live visual test is pending. No unattended game launch or exclusive GPU test performed.",
     "criteria": [
       {
         "id": "POSITION",
         "requirement": "Every held item stays reliably within the foreground camera frustum across pitch, movement and airborne poses. No skeletal dependency.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Actual visible geometry (not model count) tested for nine tool types, five view pitches from -1.55 to +1.55 radians, both grounded and flying/falling poses. Camera-space vertices match within 0.002 voxels; model silhouette visible at 4:3, 16:9 and 21:9."
+        ]
       },
       {
         "id": "ACTION",
         "requirement": "Drill bit, suction collar, shovel load and action swing remain attached; action timing unchanged.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Eleven action phases at tier IV with walking, work, throw and pour variation. Authored drill bit animation remains active; drill-vacuum retains all four collar pieces; shovel load follows actual blade; rendered suction vortex follows visual nozzle. Simulation tool anchor, action state and network messages unchanged."
+        ]
       },
       {
         "id": "LAYERS",
         "requirement": "First-person depth/projection independent; body and held item cast world shadows without visible body/hands; third-person and remote rigs remain separate.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Separate depth already cleared each foreground pass; now dedicated 75 degree lens/buffer, with world-projection player-only shadow-free group retained. Pure renderer tests verify projection independence and compatible reversed depth, draw/shadow layer roles. Hidden local body and world-held tool copies are shadow-only; airborne first-person tool is independent of body. Existing third-person body and remote pose tests passed."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "CPU projected geometry tests and native compile, no gameplay input/network rules changed.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native Windows game test target compiled, 32 input tests + 30 player model tests + 42 body rig tests + 4 peer pose tests passed. 2 renderer CPU tests passed; Naga build produced 30 shader modules and 200 portable SPIR-V stages. Total 110 distinct tests. Source map and diff-check passed."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Live visual verification on user build.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "No live game/GPU replay run; the user was playing. Existing exclusive-GPU foreground regression was not run."
+        ]
       }
     ]
   }
