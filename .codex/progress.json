@@ -5,8 +5,8 @@
     "goal": "Manage the seven-cart line through a depot slot: add a cart directly to either depot and take an existing empty cart from that depot, with visible total/limit and wagon icon only when line is nonempty.",
     "scope_change": "User requested this independent depot interface and simulation task while separate container rail/preview candidate was awaiting authorization. No automatic changes to cart costs/ownership or unrelated tasks.",
     "status": "implemented",
-    "revision": "ae704fe44abcbd65d5496345b80cece8dc27a68e",
-    "snapshot": "c869087448708988401f391d493dcb69ea36b034d9d13bd04aacca41b63e1d81",
+    "revision": "76e8067a2536387b0c8a55aa39172e269d059be8",
+    "snapshot": "6eaf37025690e5e0a946aa69a07576cfdc0109a45b02891cdb569201e204fe64",
     "blocker": "Live gameplay clicks remain pending. Native UI paint, rail and network regression tests passed.",
     "criteria": [
       {
@@ -46,7 +46,8 @@
         "requirement": "Native machine, game UI and command tests, compilation and index check pass.",
         "status": "passed",
         "evidence": [
-          "Rebased on a85fe0f. Native Windows 30 rail/machine tests, 1 depot slot paint, 2 network worker, 2 binary command, 10 rail building and 1 catalog UI test = 46 distinct passed. Game test target compiled 30 shader modules/200 SPIR-V stages. Code map and diff-check passed."
+          "Rebased on a85fe0f. Native Windows 30 rail/machine tests, 1 depot slot paint, 2 network worker, 2 binary command, 10 rail building and 1 catalog UI test = 46 distinct passed. Game test target compiled 30 shader modules/200 SPIR-V stages. Code map and diff-check passed.",
+          "After a related collector fixture exposed the intentional socket height difference, use Auto graded track in that fixture (no production change). Full native vi_machines suite 156 passed, 1 existing ignored; with 16 non-overlapping native game tests = 172 distinct. Collector-to-container delivery test passes."
         ]
       },
       {
