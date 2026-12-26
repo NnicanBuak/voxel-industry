@@ -4,17 +4,17 @@
     "id": "F3-SKY-VISIBILITY",
     "goal": "Restore current Alt+F3 debug label and fix remaining LOD Sky Visibility dark surface artifacts, retaining real cave occlusion and stable F3 layout.",
     "scope_change": "User requested both independent corrections in the same message; combine already separate source commits for one integration. Preserve all earlier pending checks.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "cbc96a5e7a9ae34730cd2e3e4e8756d924dae80f",
+    "snapshot": "d583acd208d841878b31c4a4f55f9c9afaf7c6db9114477130f453d6317ea743",
+    "blocker": "Live Sky Visibility reproduction/verification (including distant orbital view), actual cave darkness and Alt+F3 game navigation are pending; no GPU workload during active game.",
     "criteria": [
       {
         "id": "LABEL",
         "requirement": "Header presents actual HudState debug_view and Alt+F3 cue in builds where shortcut exists, all four pages.",
         "status": "passed",
         "evidence": [
-          "Existing app updates HudState.debug_view from actual DebugView::name every frame. All F3 pages share fixed header; restoration paints View: <name> and Alt+F3. Release without shortcut omits hint."
+          "App already supplies actual debug view every frame; restored name and Alt+F3 cue in fixed header on every page, omitted shortcut where unsupported."
         ]
       },
       {
@@ -22,38 +22,48 @@
         "requirement": "No changes in panel bounds or timings row positions as render view changes; labels stay visible at common resolutions.",
         "status": "passed",
         "evidence": [
-          "Header preserves the original exact 23-point height, left title and right render view paint without layout measurement. Native test checks 10 varying debug views, all four pages at 720/1080/1440, exact bounds, labels visible and no title/view overlap."
+          "Exact original 23-point fixed title row; native test varies views across 720/1080/1440 and verifies stable bounds, all timing pages, visible render label without overlapping title."
         ]
       },
       {
         "id": "ROOT",
         "requirement": "Identify concrete remaining code path and distinguish from prior fixed streaming bug, reproduce via targeted test if feasible.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Confirmed residual source defect: the previous projected shell receiver corrected coarse sky only, while ambient still mixed exact field sampled at the geometric LOD proxy p inside terrain at intermediate fade. Shared shader now passes projection proof into both paths. Source regression identifies the gap; specific screenshot root cause not confirmed by GPU reproduction."
+        ]
       },
       {
         "id": "SKY",
         "requirement": "Exposed surface visibility remains stable with motion, distant LOD and resident/procedural transitions; avoid false occluders.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Implemented common geometry-gated coarse sky for proven projected shell across the blend, retaining field at raw point for non-shell. Naga validates all paths and extended mocked GPU regression WGSL (27 cases including half-blend settled/pending). Actual GPU regression not executed; stable live distant/moving behavior remains pending."
+        ]
       },
       {
         "id": "CAVES",
         "requirement": "Preserve real cave occlusion, correct shadows and lighting, no blanket visibility override.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "No blanket sky override. Exact, edited, cave, and unproven receivers retain existing field; artificial block light uses raw hit. Source tests and shader validation pass. Cave visual verification remains within VISUAL."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Native F3 UI and far-light regression tests, portable shader validation, source map check on combined candidate.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Combined branch based 01c8f03: 5 far_shading native CPU/source tests, 13 perf tests and 25 HUD tests (one overlapping) =42 distinct passed. Native game test target and build 30 WGSL modules/200 portable SPIR-V stages compiled; independent Naga validates actual common world, DDA trace/light, RT trace/light and extended regression shader. Source map and diff-check pass."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Live rendering and F3 navigation at orbit and near cave; pending if user playing.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Actual native GPU regression and live orbital/cave movement not run because user playing. Exact cause of remaining screenshot unconfirmed."
+        ]
       }
     ]
   },
