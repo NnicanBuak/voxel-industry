@@ -783,6 +783,13 @@ pub(crate) fn world_traced(world_visible: bool, camera_in_solid: bool, xray_requ
     world_visible && (!camera_in_solid || xray_requested)
 }
 
+/// The fast world remains sufficient while RT is merely preparing. A known
+/// RT failure/unsupported resolution may use the existing cached fallback;
+/// don't compile unrelated cached GI and HVIC just for a few pending frames.
+fn cached_fallback_allowed(mode: crate::rt::RenderMode, rt_failed: bool, rt_resolution_unavailable: bool) -> bool {
+    mode != crate::rt::RenderMode::Rt || rt_failed || rt_resolution_unavailable
+}
+
 /// Cull whole bounds, rather than individual faces or a screen-space pixel threshold.
 pub(crate) fn within_object_radius(relative_center: Vec3, bounds_radius: f32, draw_radius: f32) -> bool {
     relative_center.length_squared() <= (draw_radius.max(0.0) + bounds_radius).powi(2)
@@ -1342,6 +1349,11 @@ pub struct VoxelRenderer {
     pub upload_prep: UploadPrepTimes,
     cached_renderer: Option<crate::cached::CachedRenderer>,
     pub gi: bool,
+    /// A startup worker owns selected effect compilation. Render a cheap fallback rather
+    /// than waiting on an in-progress process-registry OnceLock on the frame thread.
+    pub defer_unready_effects: bool,
+    /// Until the selected-mode isolated native receipt succeeds, only verified base shaders run.
+    pub startup_base_only: bool,
     /// Indirect light from the world-space HVIC; `false` keeps the screen-space GI as a reference.
     pub hvic: bool,
     /// Temporal anti-aliasing and upscaling of the standard world pass (see `taa.rs`); off by default.
@@ -2143,7 +2155,7 @@ impl VoxelRenderer {
         let bloom_pipelines = pipeline_cache.as_ref().and_then(|cache| cache.bloom.get()).cloned();
         Self {
             bloom_pipelines,
-            cached_renderer: None, gi: false, hvic: true, taa: false, taa_state: None,
+            cached_renderer: None, gi: false, defer_unready_effects: false, startup_base_only: false, hvic: true, taa: false, taa_state: None,
             clipmaps,
 
             sky_pipeline,
@@ -2592,6 +2604,7 @@ impl VoxelRenderer {
     /// Builds pipelines for selected optional modes off the render thread. The base world
     /// pipeline remains active until the selected mode is ready.
     pub fn prepare_active_pipelines(&mut self, device: &wgpu::Device) {
+        if self.startup_base_only { return; }
         // User-facing progressive modes now use the intersection cache. Keep legacy
         // pipeline code isolated for old captures, never prepare it for live rendering.
         let want_full_world = self.wants_full_world();
@@ -2604,6 +2617,7 @@ impl VoxelRenderer {
     // During RT or cached compilation the lightweight preview is sufficient; only request
     // standard DDA when that is the selected mode or a known fallback is needed.
     fn wants_full_world(&self) -> bool {
+        if self.startup_base_only { return false; }
         if !self.dda_capable || !self.world_visible || self.wireframe || self.ray_cost || self.structure_debug != 0 { return false; }
         if self.dda_required_fallback || self.normals_debug || xray_active(self.xray_requested, self.camera_in_solid) { return true; }
         match self.render_mode {
@@ -3442,6 +3456,7 @@ impl VoxelRenderer {
 
     /// Creates or resizes the G-buffer of the RT path and rebinds reallocated acceleration structures.
     fn prepare_rt_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, internal: (u32, u32), want_gi: bool) {
+        let want_gi = want_gi && (!self.defer_unready_effects || self.pipeline_cache.as_ref().is_none_or(|cache| cache.rt_gi_ready()));
         let Some(rt) = self.rt.runtime_mut() else { return };
         if let Some(frame) = rt.frame.as_mut().filter(|f| f.size() != internal) {
             frame.resize(device, &rt.scene, internal);
@@ -3472,6 +3487,7 @@ impl VoxelRenderer {
     /// `rt_build_budget` candidate BLAS. Starts the runtime on first use.
     fn sync_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld) {
         self.upload_prep.rt_queue_ms = 0.0;
+        if self.startup_base_only { return; }
         if self.render_mode != crate::rt::RenderMode::Rt {
             return;
         }
@@ -3538,6 +3554,11 @@ impl VoxelRenderer {
             crate::rt::RenderMode::Dda => self.dda_capable && self.dda_resolution_supported && !self.rt_drawn,
             crate::rt::RenderMode::Rt => !self.rt.failed() && !self.rt_drawn,
         }
+    }
+
+    /// The last frame actually drew RT and its real GI state was available.
+    pub fn rt_gi_active(&self) -> bool {
+        self.rt_drawn && self.rt.runtime().and_then(|rt| rt.frame.as_ref()).is_some_and(|frame| frame.gi_ready())
     }
 
     /// State of the ray tracing path for the debug screen and benchmark reports.
@@ -3646,13 +3667,31 @@ impl VoxelRenderer {
         self.debris_boxes.len()
     }
 
+    /// When both isolated receipts have been verified, adopt the selected cache
+    /// without recreating terrain buffers, history, model instances or layouts.
+    pub fn use_verified_selected_cache(&mut self, cache: std::sync::Arc<crate::ShaderCache>) {
+        self.pipeline_cache = Some(cache);
+        self.startup_base_only = false;
+    }
+
+    /// Avoid changing the process recovery journal while a local base shader job is active.
+    pub fn base_shader_jobs_pending(&self) -> bool { self.pending_scene_pipelines.is_some() }
+
+    /// Initial model handles are essential for the capsule/controls. Prepare them on the
+    /// handover worker so first visible-frame model upload never waits for compilation.
+    pub fn prepare_model_pipelines(&mut self, device: &wgpu::Device) {
+        if self.models.is_none() {
+            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout,
+                self.pipeline_cache.as_ref()));
+            if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
+        }
+    }
+
     /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
         crate::model_gpu::ModelRenderer::validate_instances(instances)?;
         if self.models.is_none() && !instances.is_empty() {
-            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout,
-                self.pipeline_cache.as_ref()));
-            if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
+            self.prepare_model_pipelines(device);
         }
         if let Some(models) = &mut self.models {
             models.set_settings(queue, self.model_pbr);
@@ -3791,12 +3830,19 @@ impl VoxelRenderer {
         }
         self.feedback_frame = self.feedback_frame.wrapping_add(1);
         self.poll_mode_pipelines();
-        if let Some(Ok(pipelines)) = self.pending_scene_pipelines.as_ref().map(|rx| rx.try_recv()) {
-            self.full_scene_pipelines = Some(pipelines);
-            self.pending_scene_pipelines = None;
-            log::info!("scene shadow pipelines ready");
+        match self.pending_scene_pipelines.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(pipelines)) => {
+                self.full_scene_pipelines = Some(pipelines);
+                self.pending_scene_pipelines = None;
+                log::info!("scene shadow pipelines ready");
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.pending_scene_pipelines = None;
+                log::warn!("scene shadow pipeline worker stopped unexpectedly");
+            }
+            _ => {}
         }
-        self.prepare_wireframe(device);
+        if !self.startup_base_only { self.prepare_wireframe(device); }
         self.prepare_active_pipelines(device);
         if let Some(timer) = &self.timer {
             self.sample_budget.poll(device, timer.period);
@@ -3886,7 +3932,10 @@ impl VoxelRenderer {
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
         let gi = self.gi || self.hvic_debug;
-        let wants_cache = (self.progressive != 1 || gi) && !self.wireframe && !ray_cost && !self.normals_debug && trace_world && !rt_active;
+        let cached_fallback = cached_fallback_allowed(self.render_mode, self.rt.failed(),
+            self.rt.ready() && !crate::rt::RtFrame::supported(device, internal));
+        let wants_cache = !self.startup_base_only && cached_fallback && (self.progressive != 1 || gi)
+            && !self.wireframe && !ray_cost && !self.normals_debug && trace_world && !rt_active;
         let cached_supported = crate::cached::CachedRenderer::supported(device, internal);
         if wants_cache && cached_supported {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
@@ -4008,7 +4057,7 @@ impl VoxelRenderer {
             }
         }
         // TAA covers only the plain world pass: the other paths build their own history.
-        let taa_active = self.taa && !self.wireframe && !ray_cost && !self.normals_debug && trace_world
+        let taa_active = self.taa && (!self.defer_unready_effects || self.pipeline_cache.as_ref().is_none_or(|cache| cache.taa.get().is_some())) && !self.wireframe && !ray_cost && !self.normals_debug && trace_world
             && !rt_active && !cache_active && !split && !accumulate && block <= 1;
         let jitter = match (&mut self.taa_state, taa_active) {
             (state, true) => state.get_or_insert_with(|| crate::taa::Taa::new(device, self.pipeline_cache.as_deref())).jitter(scale),
@@ -4020,7 +4069,7 @@ impl VoxelRenderer {
             Mat4::from_translation(Vec3::new(-jitter.x * 2.0 / internal.0 as f32, jitter.y * 2.0 / internal.1 as f32, 0.0))
         } else { Mat4::IDENTITY };
         let view_proj_jittered = clip_jitter * view_proj;
-        let bloom_on = self.bloom_strength > 0.0 && !self.wireframe && !ray_cost && !self.normals_debug;
+        let bloom_on = self.bloom_strength > 0.0 && (!self.defer_unready_effects || self.pipeline_cache.as_ref().is_none_or(|cache| cache.bloom.get().is_some())) && !self.wireframe && !ray_cost && !self.normals_debug;
         let uniforms = FrameUniforms {
             view_proj: view_proj_jittered.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
@@ -4168,7 +4217,8 @@ impl VoxelRenderer {
             &self.source_group,
             control.map(|timer| timer.compute_writes(SLOT_CLIPMAPS as u32)),
         );
-        if self.vortices.is_none() && !self.vortex_inputs.is_empty() {
+        if self.vortices.is_none() && !self.vortex_inputs.is_empty()
+            && (!self.defer_unready_effects || self.pipeline_cache.as_ref().is_none_or(|cache| cache.vortex.get().is_some())) {
             self.vortices = Some(crate::vortex::VortexRenderer::new(device, self.pipeline_cache.as_deref()));
             if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
         }
@@ -4900,7 +4950,7 @@ impl VoxelRenderer {
     }
 
     pub fn preparing(&self) -> bool {
-        self.pending_scene_pipelines.is_some() || (self.dust && self.smoke_pipeline.is_none())
+        self.startup_base_only || self.defer_unready_effects || self.pending_scene_pipelines.is_some() || (self.dust && self.smoke_pipeline.is_none())
             || self.pending_mode_pipelines.is_some()
             || self.pipeline_cache.as_ref().is_some_and(|cache| cache.cached_pending())
             || self.cached_renderer.as_ref().is_some_and(|c|c.preparing())
@@ -5171,6 +5221,16 @@ fn moon_fog_distance_m(radius_voxels: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_rt_does_not_request_unrelated_cached_fallback() {
+        use crate::rt::RenderMode;
+        assert!(!super::cached_fallback_allowed(RenderMode::Rt, false, false));
+        assert!(super::cached_fallback_allowed(RenderMode::Rt, true, false));
+        assert!(super::cached_fallback_allowed(RenderMode::Rt, false, true));
+        assert!(super::cached_fallback_allowed(RenderMode::Dda, false, false));
+        assert!(super::cached_fallback_allowed(RenderMode::Standard, false, false));
+    }
+
     #[test]
     fn resolution_budget_uses_the_whole_gpu_frame_when_available() {
         let passes = super::PassTimes { world: 10.0, composite: 1.0, ..Default::default() };

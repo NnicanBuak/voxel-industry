@@ -302,7 +302,7 @@ impl Drop for RecoveryAttempt {
 
 struct RecoveryPlan { mode: RecoveryMode, fingerprint: String, fresh_isolated: bool }
 
-fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) -> RecoveryPlan {
+fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>, explicit_cache: bool) -> RecoveryPlan {
     *ACTIVE_RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let baseline = RecoveryMode::Normal.with_failures(PREFLIGHT_FAILURES.load(Ordering::Acquire));
     if baseline.serial() { crate::enable_pipeline_recovery_serial(); }
@@ -323,7 +323,7 @@ fn configure_recovery(info: &wgpu::AdapterInfo, path: Option<&std::path::Path>) 
         identity.extend_from_slice(b"\0render-selection\0");
         identity.extend_from_slice(scope.as_bytes());
     }
-    if std::env::var_os("VI_SHADER_CACHE_DIR").is_some() {
+    if explicit_cache {
         identity.extend_from_slice(path.to_string_lossy().as_bytes());
     }
     if let Some(source) = std::env::var_os("VI_SHADER_SOURCE") {
@@ -586,10 +586,26 @@ fn cache_digest(data: &[u8]) -> [u8; 32] {
 impl ShaderCache {
     /// Opens the driver pipeline cache of this adapter; `None` when the device or the cache directory does not support one.
     pub fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
+        Self::load_impl(device, info, cache_dir(), std::env::var_os("VI_SHADER_CACHE_DIR").is_some())
+    }
+
+    /// The base-only child and local base renderer use a separate persistent cache
+    /// and journal; the selected-mode child may safely write the regular cache.
+    pub fn base_preflight_cache_dir() -> Option<PathBuf> {
+        let path = cache_dir()?;
+        let name = path.file_name()?.to_string_lossy();
+        Some(path.with_file_name(format!("{name}-base")))
+    }
+
+    pub fn load_base_preflight(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
+        Self::load_impl(device, info, Self::base_preflight_cache_dir(), true)
+    }
+
+    fn load_impl(device: &wgpu::Device, info: &wgpu::AdapterInfo, directory: Option<PathBuf>, explicit_cache: bool) -> Option<Arc<Self>> {
         let supported = device.features().contains(wgpu::Features::PIPELINE_CACHE);
         let key = wgpu::util::pipeline_cache_key(info);
         let mut cache_state = DriverCacheState::Unavailable;
-        let mut path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
+        let mut path = if let (true, Some(key), Some(dir)) = (supported, key, directory) {
             match std::fs::create_dir_all(&dir) {
                 Ok(()) => {
                     remove_stale_temps(&dir);
@@ -608,7 +624,7 @@ impl ShaderCache {
             } else { format!("{:?}: no compatible cache key or absolute cache directory", info.backend) });
             None
         };
-        let recovery = configure_recovery(info, path.as_deref());
+        let recovery = configure_recovery(info, path.as_deref(), explicit_cache);
         if recovery.mode == RecoveryMode::IsolatedCache {
             path = path.map(|path| path.with_extension(format!("isolated-{}.bin", recovery.fingerprint)));
         } else if recovery.mode.no_cache() {
@@ -744,6 +760,20 @@ impl ShaderCache {
 
     pub fn recovery_exhausted(&self) -> bool { self.recovery_mode == RecoveryMode::Exhausted }
 
+    /// Reuse process-local base handles from the same device, so the selected
+    /// cache never rebuilds an incompatible bind-group layout on a live world.
+    /// Call only after all base jobs have finished.
+    pub fn adopt_base_registry(&self, base: &Self) {
+        if std::ptr::eq(self, base) { return; }
+        let source = base.base.lock().unwrap();
+        let mut target = self.base.lock().unwrap();
+        for (format, pipelines) in source.iter() {
+            target.entry(*format).or_insert_with(|| pipelines.clone());
+        }
+        if let Some(models) = base.models.get() { let _ = self.models.set(models.clone()); }
+        if let Some(scene) = base.shadowed_scene.get() { let _ = self.shadowed_scene.set(scene.clone()); }
+    }
+
     /// Prepare just the initial view without compiling optional render modes.
     pub fn warm_base(&self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         self.base_pipelines(device, format);
@@ -775,7 +805,7 @@ impl ShaderCache {
     pub fn precompile_all(
         self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, rt: bool,
     ) -> Option<Arc<PrecompileProgress>> {
-        self.precompile_impl(device, queue, format, rt, None)
+        self.precompile_impl(device, queue, format, rt, None, false)
     }
 
     /// Build only the mode and effects needed for the initial frame. A later
@@ -785,17 +815,30 @@ impl ShaderCache {
         format: wgpu::TextureFormat, selection: PrecompileSelection,
     ) -> Option<Arc<PrecompileProgress>> {
         log::info!("shader startup selection: {selection:?}");
-        self.precompile_impl(device, queue, format, false, Some(selection))
+        self.precompile_impl(device, queue, format, false, Some(selection), false)
+    }
+
+    /// Compiles just the fast world, object/debris, compositing and glTF
+    /// pipelines needed for actual interaction. Optional mode validation runs
+    /// in a second isolated process and does not delay this base receipt.
+    pub fn precompile_base(
+        self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue,
+        format: wgpu::TextureFormat, selection: PrecompileSelection,
+    ) -> Option<Arc<PrecompileProgress>> {
+        self.precompile_impl(device, queue, format, false, Some(selection), true)
     }
 
     fn precompile_impl(
         self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue,
-        format: wgpu::TextureFormat, exhaustive_rt: bool, selection: Option<PrecompileSelection>,
+        format: wgpu::TextureFormat, exhaustive_rt: bool, selection: Option<PrecompileSelection>, base_only: bool,
     ) -> Option<Arc<PrecompileProgress>> {
         let cached_supported = crate::cached::CachedRenderer::supported(device, (1, 1));
-        let (standard, cached, rt, cached_gi, rt_gi) = selection
-            .map(|s| s.plan(cached_supported))
-            .unwrap_or((true, cached_supported, exhaustive_rt, cached_supported, exhaustive_rt));
+        let (standard, cached, rt, cached_gi, rt_gi) = if base_only {
+            (false, false, false, false, false)
+        } else {
+            selection.map(|s| s.plan(cached_supported))
+                .unwrap_or((true, cached_supported, exhaustive_rt, cached_supported, exhaustive_rt))
+        };
         let progress = Arc::new(PrecompileProgress::default());
         progress.total.store(Self::precompile_steps(rt, cached, rt_gi, cached_gi), Ordering::Release);
         let _ = progress.started.set(Instant::now());
@@ -839,7 +882,10 @@ impl ShaderCache {
             report.done.fetch_max(5, Ordering::AcqRel);
             set_stage(5);
             let scene = || {
-                if let Some(s) = selection {
+                if base_only {
+                    VoxelRenderer::precompile_selected_scene_variants(&device, &cache, &base,
+                        false, false, false, false, &step);
+                } else if let Some(s) = selection {
                     VoxelRenderer::precompile_selected_scene_variants(&device, &cache, &base,
                         standard, s.dust, s.taa && standard, s.bloom, &step);
                 } else {
@@ -980,6 +1026,8 @@ impl ShaderCache {
         if entry.get().is_some() { report_registry_reuse(&format!("World variant {variant}")); }
         entry.get_or_init(compile).clone()
     }
+
+    pub(crate) fn rt_gi_ready(&self) -> bool { self.rt_gi.get().is_some() }
 
     pub(crate) fn rt_gi_pipelines(
         &self,

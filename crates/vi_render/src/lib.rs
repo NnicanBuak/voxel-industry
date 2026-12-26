@@ -84,6 +84,9 @@ fn spawn_pipeline(name: &str, job: impl FnOnce() + Send + 'static) -> std::io::R
     result.map(|_| ())
 }
 
+/// Nonblocking check used before switching the process-local native crash journal.
+pub fn pipeline_jobs_pending() -> bool { PIPELINE_JOBS.load(std::sync::atomic::Ordering::Acquire) != 0 }
+
 /// Blocks until background pipeline compilation threads finish, or `timeout` passes.
 /// The RT self-test builds ray-query pipelines and acceleration structures; running it while
 /// other threads compile pipelines or serialize the shared pipeline cache crashed the Intel

@@ -208,6 +208,31 @@ struct Handover {
     progress: Arc<crate::warmup::Progress>,
 }
 
+/// A live multiplayer game is admitted before its local renderer. The pending
+/// renderer owns only a terrain snapshot; it never owns the session or player.
+struct NetworkRendererPreparation {
+    receiver: Option<Receiver<Result<VoxelRenderer>>>,
+    started: Instant,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct StagedStartupSmoke {
+    requested: Option<Instant>,
+    first_world: Option<Instant>,
+    base_visible: bool,
+    last_pending_tick: u64,
+    requested_mode: Option<vi_render::RenderMode>,
+    requested_gi: bool,
+}
+
+#[cfg(debug_assertions)]
+fn staged_startup_smoke_enabled() -> bool {
+    std::env::var("VI_TEST_STAGED_MENU").as_deref() == Ok("1")
+        && ["VI_DATA", "VI_SHADER_CACHE_DIR", "VI_LOG_DIR"].iter().all(|key|
+            std::env::var_os(key).is_some_and(|value| PathBuf::from(value).is_absolute()))
+}
+
 /// With `stand_in` the window shows the sky while the real moon is generated and uploaded.
 /// `saves` is the save root for autosaves and the save on exit; `None` turns saving off.
 pub fn run(game: Game, worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool, saves: Option<PathBuf>) -> Result<()> {
@@ -300,10 +325,17 @@ fn run_with(
         menu_job: None,
         menu_preflight: None,
         menu_preflight_pending: false,
+        menu_base_ready: false,
+        menu_selected_ready: false,
+        selected_graphics: None,
+        selected_cache: None,
         menu_local_precompile_needed: false,
         menu_preflight_error: None,
         deferred_shader_world: None,
+        network_renderer: None,
         menu_paused: false,
+        #[cfg(debug_assertions)]
+        staged_smoke: staged_startup_smoke_enabled().then(StagedStartupSmoke::default),
         quit_requested: false,
     };
     let _frame_watchdog = crate::diagnostics::start_frame_watchdog();
@@ -504,6 +536,7 @@ struct Gfx {
     renderer: Option<VoxelRenderer>,
     preview: StartupPreview,
     shader_warmup: Option<crate::main_menu::ShaderWarmup>,
+    shader_optional_failed: bool,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -567,10 +600,17 @@ struct App {
     menu_job: Option<MenuJob>,
     menu_preflight: Option<MenuPreflight>,
     menu_preflight_pending: bool,
+    menu_base_ready: bool,
+    menu_selected_ready: bool,
+    selected_graphics: Option<GraphicsSettings>,
+    selected_cache: Option<Receiver<Result<Arc<vi_render::ShaderCache>>>>,
     menu_local_precompile_needed: bool,
     menu_preflight_error: Option<String>,
     deferred_shader_world: Option<Game>,
+    network_renderer: Option<NetworkRendererPreparation>,
     menu_paused: bool,
+    #[cfg(debug_assertions)]
+    staged_smoke: Option<StagedStartupSmoke>,
     quit_requested: bool,
     voice: crate::voice::VoiceChat,
     audio: Option<crate::audio::SuitAudio>,
@@ -681,6 +721,8 @@ fn precompile_startup(gpu: &Gpu, format: wgpu::TextureFormat, settings: &Graphic
 struct ShaderPreflightRequest {
     #[serde(default)]
     failures: usize,
+    #[serde(default)]
+    base_only: bool,
     graphics: GraphicsSettings,
     tracer: vi_render::RenderMode,
     progressive: u32,
@@ -689,7 +731,7 @@ struct ShaderPreflightRequest {
 
 impl ShaderPreflightRequest {
     fn new(graphics: GraphicsSettings) -> Self {
-        Self { failures: 0, graphics, tracer: graphics.tracer, progressive: graphics.progressive, hvic: graphics.hvic }
+        Self { failures: 0, base_only: false, graphics, tracer: graphics.tracer, progressive: graphics.progressive, hvic: graphics.hvic }
     }
 
     fn settings(&self) -> GraphicsSettings {
@@ -701,13 +743,14 @@ impl ShaderPreflightRequest {
     fn scope(&self) -> String {
         let g = self.settings();
         let potato = g.quality == crate::quality::Quality::Preset(crate::quality::Preset::Potato);
-        format!("preflight-v1:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{}",
+        let phase = if self.base_only { "preflight-base-v1" } else { "preflight-v1" };
+        format!("{phase}:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}:{}",
             g.backend, g.ray_tracing, g.tracer, g.progressive, g.gi, g.hvic, g.dust,
             !potato && g.taa, !potato && g.bloom > 0.0)
     }
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ShaderPreflightReceipt {
     adapter: String,
     format: String,
@@ -1196,6 +1239,7 @@ fn paint_shader_startup_window(window: &Window, status: &ShaderStartupStatus) {
 
 struct ShaderPreflightApp {
     settings: GraphicsSettings,
+    base_only: bool,
     progress_path: PathBuf,
     result: Option<Result<ShaderPreflightReceipt>>,
 }
@@ -1216,14 +1260,22 @@ impl ShaderPreflightApp {
         let surface = instance.create_surface(window)?;
         let gpu = startup_gpu(instance, &surface, &self.settings)?;
         let format = startup_surface_format(&gpu, &surface)?;
-        let receipt = ShaderPreflightReceipt::of(&gpu, format, &self.settings);
+        let mut receipt = ShaderPreflightReceipt::of(&gpu, format, &self.settings);
+        if self.base_only {
+            let mut request = ShaderPreflightRequest::new(self.settings);
+            request.base_only = true;
+            receipt.scope = request.scope();
+        }
         log::info!("shader preflight child: {:?}", receipt);
         publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::phase("Компиляция шейдера загрузочного экрана"));
         let _preview = StartupPreview::new_cached(&gpu.device, format, gpu.pipeline_cache.as_deref());
         publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::phase("Компиляция шейдеров интерфейса"));
         let _egui = egui_wgpu::Renderer::new(&gpu.device, format,
             egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
-        let progress = precompile_startup(&gpu, format, &self.settings)
+        let progress = if self.base_only {
+            gpu.pipeline_cache.as_ref().and_then(|cache| cache.precompile_base(
+                &gpu.device, &gpu.queue, format, startup_selection(&self.settings, &gpu)))
+        } else { precompile_startup(&gpu, format, &self.settings) }
             .context("could not start shader preflight compiler")?;
         while !progress.is_finished() {
             publish_compiler_status(&self.progress_path, &ShaderCompilerStatus::from_progress(&progress));
@@ -1270,6 +1322,7 @@ pub(crate) fn shader_preflight_child(path: &std::path::Path, request: &str) -> R
     let event_loop = EventLoop::new()?;
     let mut handler = ShaderPreflightApp {
         settings: request.settings(),
+        base_only: request.base_only,
         progress_path: path.with_file_name("progress.json"),
         result: None,
     };
@@ -1347,14 +1400,14 @@ impl PreflightStatus for MenuPreflightStatus {
     }
 }
 
-struct MenuPreflightReady {
-    graphics: GraphicsSettings,
-    cache: Arc<vi_render::ShaderCache>,
+enum MenuPreflightEvent {
+    Base(Arc<vi_render::ShaderCache>),
+    Selected(GraphicsSettings),
 }
 
 struct MenuPreflight {
     shared: MenuPreflightStatus,
-    receiver: Receiver<Result<MenuPreflightReady>>,
+    receiver: Receiver<Result<MenuPreflightEvent>>,
 }
 
 impl MenuPreflight {
@@ -1369,25 +1422,39 @@ impl MenuPreflight {
         let requested_receipt = ShaderPreflightReceipt::of(&gfx.gpu, format, &requested);
         let safe_receipt = ShaderPreflightReceipt::of(&gfx.gpu, format, &safe);
         std::thread::Builder::new().name("menu-shader-preflight".into()).spawn(move || {
-            let result = (|| -> Result<MenuPreflightReady> {
+            let result = (|| -> Result<()> {
+                // The fast renderer and model handles are a separate native proof.
+                // Its cache and recovery journal never overlap the selected child.
+                let mut base_request = ShaderPreflightRequest::new(requested);
+                base_request.base_only = true;
+                let mut expected = requested_receipt.clone();
+                expected.scope = base_request.scope();
+                let (receipt, failures) = shader_base_preflight_run(&mut base_request, &mut status)?;
+                anyhow::ensure!(receipt == expected, "GPU or base shader selection changed since isolated preflight");
+                vi_render::set_shader_recovery_scope(&base_request.scope());
+                vi_render::set_shader_preflight_failures(failures);
+                vi_render::mark_shader_preflight_complete();
+                let cache = vi_render::ShaderCache::load_base_preflight(&device, &info).context("Loading verified base shader cache")?;
+                anyhow::ensure!(!cache.recovery_exhausted(), "Base shader recovery exhausted");
+                sender.send(Ok(MenuPreflightEvent::Base(cache))).context("Menu closed")?;
+                log::info!("verified base shader receipt ready; starting selected mode compiler independently");
+                #[cfg(debug_assertions)]
+                if staged_startup_smoke_enabled() {
+                    let delay = std::env::var("VI_TEST_STAGED_SELECTED_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(60_000);
+                    let until = Instant::now() + Duration::from_millis(delay);
+                    while Instant::now() < until && status.alive()? { std::thread::sleep(Duration::from_millis(50)); }
+                }
+                // Now run the existing full isolated crash/retry policy on the ordinary
+                // cache path. Base world rendering may proceed concurrently.
                 let mut graphics = requested;
-                anyhow::ensure!(shader_preflight_run(&mut graphics, &mut status)?, "Shader preparation cancelled");
-                anyhow::ensure!(status.alive()?, "Shader preparation cancelled");
+                anyhow::ensure!(shader_preflight_run(&mut graphics, &mut status)?, "Selected shader preparation cancelled");
                 let fallback = ShaderPreflightRequest::new(graphics).scope() != ShaderPreflightRequest::new(requested).scope();
                 let expected = if fallback { safe_receipt } else { requested_receipt };
-                anyhow::ensure!(SHADER_PREFLIGHT_RECEIPT.get() == Some(&expected), "GPU or shader selection changed since isolated preflight");
-                status.update("Shader preparation", ShaderCompilerStatus::phase("Loading verified cache on menu device"), false);
-                // The original menu device deliberately did not read or write the persistent
-                // world cache before the isolated compiler completed. Load its fresh output now.
-                let cache = vi_render::ShaderCache::load(&device, &info).context("Loading verified shader cache")?;
-                anyhow::ensure!(!cache.recovery_exhausted(), "Shader recovery exhausted");
-                // Do not compile handles on the menu device now. A cold Intel driver
-                // can serialize queue.present for over twenty seconds at RT self-test/cache flush.
-                // The expensive selected shader set was already compiled by the isolated child.
-                log::info!("menu shader receipt matched; verified driver cache ready for world loading");
-                Ok(MenuPreflightReady { graphics, cache })
+                anyhow::ensure!(SHADER_PREFLIGHT_RECEIPT.get() == Some(&expected), "GPU or selected shader mode changed since isolated preflight");
+                sender.send(Ok(MenuPreflightEvent::Selected(graphics))).context("Menu closed")?;
+                Ok(())
             })();
-            let _ = sender.send(result);
+            if let Err(error) = result { let _ = sender.send(Err(error)); }
         })?;
         Ok(Self { shared, receiver })
     }
@@ -1403,19 +1470,10 @@ impl Drop for MenuPreflight {
     fn drop(&mut self) { self.shared.cancelled.store(true, Ordering::Release); }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ShaderGate { Preparing, Ready, Failed }
-
 fn local_shader_failed(warmup: &crate::main_menu::ShaderWarmup) -> bool {
     let details = warmup.details();
     details.error.is_some() || details.warnings.iter().any(|w| w.starts_with("RT self-test failed"))
         || (!warmup.is_running() && warmup.progress().is_none_or(|(done, total)| total == 0 || done != total))
-}
-
-fn shader_gate(isolated: bool, failed: bool, local_running: bool) -> ShaderGate {
-    if failed { ShaderGate::Failed }
-    else if isolated || local_running { ShaderGate::Preparing }
-    else { ShaderGate::Ready }
 }
 
 fn draw_menu_preflight(ctx: &egui::Context, status: &ShaderStartupStatus, error: Option<&str>) {
@@ -1442,11 +1500,21 @@ fn draw_menu_preflight(ctx: &egui::Context, status: &ShaderStartupStatus, error:
 }
 
 impl App {
-    fn shader_gate(&self) -> ShaderGate {
-        let warmup = self.gfx.as_ref().and_then(|gfx| gfx.shader_warmup.as_ref());
-        shader_gate(self.menu_preflight_pending || self.menu_preflight.is_some(), self.menu_preflight_error.is_some()
-            || warmup.is_some_and(local_shader_failed),
-            warmup.is_some_and(crate::main_menu::ShaderWarmup::is_running))
+    fn isolated_preflight_pending(&self) -> bool {
+        (!self.menu_base_ready && (self.menu_preflight_pending || self.menu_preflight.is_some()))
+            || (self.selected_cache.is_some() && self.gfx.as_ref().is_none_or(|gfx| gfx.renderer.is_none()))
+    }
+
+    /// Only the initial verified native cache is required for the local base
+    /// renderer. The selected optional local pipeline worker runs during play.
+    fn start_local_precompile(&mut self) {
+        if !std::mem::take(&mut self.menu_local_precompile_needed) { return; }
+        if let Some(gfx) = &mut self.gfx {
+            gfx.shader_optional_failed = false;
+            gfx.shader_warmup = precompile_startup(&gfx.gpu, gfx.config.format, &self.game.graphics)
+                .map(crate::main_menu::ShaderWarmup::new);
+            log::info!("world entry: preparing optional process-local shader handles in background");
+        }
     }
 
     fn poll_menu_preflight(&mut self) {
@@ -1465,31 +1533,94 @@ impl App {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Shader preparation worker disconnected")),
         };
-        self.menu_preflight = None;
         match result {
-            Ok(ready) => {
-                // Preserve controls, audio and other non-shader settings changed in the menu.
-                let g = &mut self.game.graphics;
-                let verified = ready.graphics;
-                g.tracer = verified.tracer;
-                g.ray_tracing = verified.ray_tracing;
-                g.progressive = verified.progressive;
-                g.gi = verified.gi;
-                g.hvic = verified.hvic;
-                g.dust = verified.dust;
-                g.taa = verified.taa;
-                g.bloom = verified.bloom;
-                g.quality = verified.quality;
-                if let Some(gfx) = &mut self.gfx {
-                    gfx.gpu.pipeline_cache = Some(ready.cache);
-                    self.menu_local_precompile_needed = true;
-                }
+            Ok(MenuPreflightEvent::Base(cache)) => {
+                if let Some(gfx) = &mut self.gfx { gfx.gpu.pipeline_cache = Some(cache); }
+                self.menu_base_ready = true;
+            }
+            Ok(MenuPreflightEvent::Selected(graphics)) => {
+                self.menu_preflight = None;
+                self.selected_graphics = Some(graphics);
             }
             Err(error) => {
-                log::error!("menu shader preparation failed: {error:#}");
-                self.menu_preflight_error = Some(format!("{error:#}"));
+                self.menu_preflight = None;
+                if self.menu_base_ready {
+                    log::error!("selected native shader preparation failed; staying with verified base rendering: {error:#}");
+                    if let Some(menu) = &mut self.main_menu { menu.error = Some("Selected graphics unavailable; using compatibility rendering. Restart or change Graphics API.".into()); }
+                    self.hud.notify("Selected graphics unavailable; using compatibility rendering".into(), self.game.time);
+                } else {
+                    log::error!("base shader preparation failed: {error:#}");
+                    self.menu_preflight_error = Some(format!("{error:#}"));
+                }
             }
         }
+    }
+
+    /// Import the selected cache only after the base device's shader jobs settle.
+    /// Both caches have different crash journals and persistent paths. The local
+    /// selected registry adopts existing base handles on the same GPU device.
+    fn poll_selected_cache(&mut self) {
+        if let Some(receiver) = &self.selected_cache {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Selected cache worker disconnected")),
+            };
+            self.selected_cache = None;
+            let verified = self.selected_graphics.take().expect("selected receipt");
+            match result {
+                Ok(cache) => {
+                    let g = &mut self.game.graphics;
+                    g.tracer = verified.tracer;
+                    g.ray_tracing = verified.ray_tracing;
+                    g.progressive = verified.progressive;
+                    g.gi = verified.gi;
+                    g.hvic = verified.hvic;
+                    g.dust = verified.dust;
+                    g.taa = verified.taa;
+                    g.bloom = verified.bloom;
+                    g.quality = verified.quality;
+                    if let Some(gfx) = &mut self.gfx {
+                        if !self.stand_in { if let Some(renderer) = &mut gfx.renderer { renderer.use_verified_selected_cache(cache.clone()); } }
+                        gfx.gpu.pipeline_cache = Some(cache);
+                    }
+                    self.menu_selected_ready = true;
+                    self.menu_local_precompile_needed = true;
+                    if !self.stand_in && self.gfx.as_ref().is_some_and(|gfx| gfx.renderer.is_some()) {
+                        self.start_local_precompile();
+                    }
+                    log::info!("selected mode receipt/cache verified; optional effects may activate without replacing the world");
+                }
+                Err(error) => {
+                    log::error!("selected cache could not be imported; staying with verified base rendering: {error:#}");
+                    if let Some(menu) = &mut self.main_menu { menu.error = Some("Selected graphics unavailable; using compatibility rendering. Restart or change Graphics API.".into()); }
+                    self.hud.notify("Selected graphics unavailable; using compatibility rendering".into(), self.game.time);
+                }
+            }
+            return;
+        }
+        if self.selected_graphics.is_none() || self.handover.is_some()
+            || self.network_renderer.as_ref().is_some_and(|job| job.receiver.is_some()) { return; }
+        let Some(gfx) = &self.gfx else { return };
+        if vi_render::pipeline_jobs_pending() || gfx.renderer.as_ref().is_some_and(VoxelRenderer::base_shader_jobs_pending) { return; }
+        let device = gfx.gpu.device.clone();
+        let info = gfx.gpu.adapter.get_info();
+        let base = gfx.gpu.pipeline_cache.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("selected-shader-cache".into()).spawn(move || {
+            let result = (|| -> Result<Arc<vi_render::ShaderCache>> {
+                let cache = vi_render::ShaderCache::load(&device, &info).context("Loading verified selected shader cache")?;
+                anyhow::ensure!(!cache.recovery_exhausted(), "Selected shader recovery exhausted");
+                if let Some(base) = &base { cache.adopt_base_registry(base); }
+                Ok(cache)
+            })();
+            let _ = sender.send(result);
+        });
+        match spawned {
+            Ok(_) => self.selected_cache = Some(receiver),
+            Err(error) => { self.selected_graphics = None; log::error!("Could not start selected cache import: {error}"); }
+        }
+
     }
 }
 
@@ -1505,6 +1636,9 @@ fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool, splas
     let result = (|| {
         let mut command = startup_child_command()?;
         command.arg(SHADER_PREFLIGHT_CHILD).arg(&receipt_path).arg(serde_json::to_string(request)?);
+        if request.base_only {
+            if let Some(dir) = vi_render::ShaderCache::base_preflight_cache_dir() { command.env("VI_SHADER_CACHE_DIR", dir); }
+        }
         if !reset { command.env_remove("VI_SHADER_RECOVERY_RESET"); }
         let mut child = command.spawn().context("starting shader preflight subprocess")?;
         let pid = child.id();
@@ -1586,6 +1720,14 @@ fn shader_preflight_safe_settings(mut graphics: GraphicsSettings) -> GraphicsSet
     graphics
 }
 
+/// Base rendering is a temporary presentation fallback, not a graphics preset.
+/// Preserve the chosen tier's caps (particularly Potato on low-end GPUs).
+fn startup_base_settings(requested: GraphicsSettings) -> GraphicsSettings {
+    let mut temporary = shader_preflight_safe_settings(requested);
+    temporary.quality = requested.quality;
+    temporary
+}
+
 /// Native startup compiler runs first in the sacrificial process. Native errors
 /// cannot unwind the main game and no known interrupted configuration is used
 /// unless a subsequent isolated preflight has completed successfully.
@@ -1600,6 +1742,27 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
 }
 
 fn menu_preflight_enabled() -> bool { std::env::var("VI_SHADER_PREFLIGHT").as_deref() != Ok("0") }
+
+fn shader_base_preflight_run(request: &mut ShaderPreflightRequest, status: &mut impl PreflightStatus)
+    -> Result<(ShaderPreflightReceipt, usize)> {
+    debug_assert!(request.base_only);
+    let mut last_error = String::new();
+    for attempt in 0..SHADER_PREFLIGHT_ATTEMPTS {
+        request.failures = attempt;
+        let phase = format!("Preparing initial world renderer ({}/{})", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS);
+        match shader_preflight_attempt(request, attempt == 0, status, &phase)? {
+            ShaderPreflightOutcome::Ready(receipt) => return Ok((receipt, attempt)),
+            ShaderPreflightOutcome::Cancelled => anyhow::bail!("Base shader preparation cancelled"),
+            ShaderPreflightOutcome::Interrupted(error) => { last_error = error; }
+            ShaderPreflightOutcome::Failed(error) => {
+                last_error = error;
+                if attempt >= 2 { break; }
+            }
+        }
+        log::warn!("{last_error}; retrying isolated base renderer");
+    }
+    anyhow::bail!("No safe base renderer was prepared: {last_error}")
+}
 
 fn shader_preflight_run(settings: &mut GraphicsSettings, splash: &mut impl PreflightStatus) -> Result<bool> {
     if std::env::var("VI_SHADER_PREFLIGHT").as_deref() == Ok("0") {
@@ -1672,11 +1835,15 @@ mod shader_preflight_tests {
     use super::*;
 
     #[test]
-    fn menu_shader_gate_requires_isolated_and_local_preparation() {
-        assert_eq!(shader_gate(true, false, false), ShaderGate::Preparing);
-        assert_eq!(shader_gate(false, false, true), ShaderGate::Preparing);
-        assert_eq!(shader_gate(false, true, true), ShaderGate::Failed);
-        assert_eq!(shader_gate(false, false, false), ShaderGate::Ready);
+    fn staged_base_receipt_has_a_distinct_scope_and_request_roundtrip() {
+        let selected = ShaderPreflightRequest::new(GraphicsSettings::default());
+        let mut base = ShaderPreflightRequest::new(GraphicsSettings::default());
+        base.base_only = true;
+        assert_ne!(base.scope(), selected.scope());
+        let restored: ShaderPreflightRequest = serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        assert!(restored.base_only);
+        assert_eq!(restored.scope(), base.scope());
+        assert_eq!(restored.settings().tracer, selected.settings().tracer);
     }
 
     #[test]
@@ -1903,6 +2070,7 @@ impl Gfx {
             renderer,
             preview,
             shader_warmup,
+            shader_optional_failed: false,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -2259,6 +2427,13 @@ const OWNER_MIGRATED: u8 = 2;
 #[cfg(vi_eos)]
 const GUEST_GAME_INTERRUPTED: u8 = 3;
 
+/// Only world transfer and player readiness admit a session; graphics is local.
+#[cfg(vi_eos)]
+fn lobby_start_authorized(snapshot: &crate::eos::LobbySnapshot, verified: bool) -> bool {
+    !snapshot.running && snapshot.local_id == snapshot.owner_id && verified
+        && !snapshot.members.is_empty() && snapshot.members.iter().all(|id| snapshot.ready_ids.contains(id))
+}
+
 /// A transient read/action error must not implicitly call EOS LeaveLobby.
 #[cfg(vi_eos)]
 fn reset_lobby_platform(poisoned: bool, connect_requested: bool, client_present: bool, failed: bool) -> bool {
@@ -2274,6 +2449,20 @@ mod lobby_fault_tests {
             member_shaders: [2;4], save_name: Some("old world".into()),
             save_revision: Some("old revision".into()), ready_ids: vec![], running: true }
     }
+    #[test]
+    fn shader_diagnostics_never_admit_or_block_network_members() {
+        let mut value = snapshot("a", "a");
+        value.running = false;
+        value.ready_ids = value.members.clone();
+        value.member_shaders = [0, 1, 3, 0];
+        assert!(lobby_start_authorized(&value, true));
+        assert!(!lobby_start_authorized(&value, false));
+        value.ready_ids.pop();
+        assert!(!lobby_start_authorized(&value, true));
+        value.ready_ids = vec!["a".into(), "b".into(), "not-a-member".into()];
+        assert!(!lobby_start_authorized(&value, true));
+    }
+
     #[test]
     fn ordinary_lobby_refresh_errors_never_force_a_platform_reset() {
         assert!(!reset_lobby_platform(false, false, true, true));
@@ -2328,7 +2517,6 @@ struct LobbyWorker {
     chat_requests: std::sync::mpsc::SyncSender<(String, String)>,
     chat_updates: std::sync::mpsc::Receiver<(String, String, String)>,
     probes: std::sync::mpsc::Receiver<(crate::main_menu::ReconnectTicket, Instant, anyhow::Result<bool>)>,
-    shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
     starts: std::sync::mpsc::Receiver<Game>,
 }
 
@@ -2365,8 +2553,6 @@ impl LobbyWorker {
         let (chat_tx, chat_updates) = std::sync::mpsc::sync_channel::<(String, String, String)>(crate::lobby_transfer::MAX_CHAT_PENDING);
         let (probes_tx, probes) = std::sync::mpsc::channel();
         let (starts_tx, starts) = std::sync::mpsc::channel();
-        let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let local_shaders = shaders.clone();
         let returning_to_lobby = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let returning = returning_to_lobby.clone();
         let thread = std::thread::Builder::new().name("eos-lobby".into()).spawn(move || {
@@ -2379,8 +2565,6 @@ impl LobbyWorker {
             let mut client: Option<crate::eos::LobbyClient> = None;
             let mut code = String::new();
             let mut transfer = LobbySaveTransfer::default();
-            let mut published_shaders = 0;
-            let mut shader_retry_at = Instant::now();
             let mut session: Option<crate::lobby_transfer::SessionBridge> = None;
             let mut next_roster_check = Instant::now();
             let mut observed_running = false;
@@ -2481,7 +2665,6 @@ impl LobbyWorker {
                         transfer = LobbySaveTransfer::default();
                         code.clear();
                         owner_state = LobbyOwnerState::default();
-                        published_shaders = 0;
                         reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                         let lobby = if requested_leave { Ok(None) } else { Err(error) };
                         if updates_tx.send(LobbyWorkerUpdate {
@@ -2551,8 +2734,6 @@ impl LobbyWorker {
                                     symbol
                                 }).collect();
                                 client.create(&new_code)?;
-                                published_shaders = 0;
-                                shader_retry_at = Instant::now();
                                 code = new_code;
                                 owner_state = LobbyOwnerState::default();
                                 transfer = LobbySaveTransfer::default();
@@ -2561,8 +2742,6 @@ impl LobbyWorker {
                             }
                             Action::JoinLobby(new_code, name) => {
                                 client.join(&new_code)?;
-                                published_shaders = 0;
-                                shader_retry_at = Instant::now();
                                 code = new_code;
                                 owner_state = LobbyOwnerState::default();
                                 transfer = LobbySaveTransfer::default();
@@ -2571,8 +2750,6 @@ impl LobbyWorker {
                             Action::ReconnectLobby(ticket, name) => {
                                 // Re-resolve the exact immutable id/owner at click time.
                                 client.join_reconnect(&ticket)?;
-                                published_shaders = 0;
-                                shader_retry_at = Instant::now();
                                 code = ticket.code;
                                 owner_state = LobbyOwnerState::default();
                                 transfer = LobbySaveTransfer::default();
@@ -2669,24 +2846,12 @@ impl LobbyWorker {
                         transfer = LobbySaveTransfer::default();
                         anyhow::ensure!(!start_requested, "Lobby owner changed; select a world and ready again");
                     }
-                    let local_status = local_shaders.load(Ordering::Relaxed);
-                    if !completed_request && local_status != published_shaders && Instant::now() >= shader_retry_at {
-                        match client.set_shaders(local_status) {
-                            Ok(()) => published_shaders = local_status,
-                            Err(error) => {
-                                log::warn!("Failed to publish lobby shader status: {error}");
-                                shader_retry_at = Instant::now() + std::time::Duration::from_secs(2);
-                            }
-                        }
-                    }
                     anyhow::ensure!(!client.needs_reset(), "EOS request timed out; recovering connection");
                     if !snapshot.running || transfer.verified {
                         transfer.tick(client, &snapshot, &materials)?;
                     }
                     if start_requested {
-                        anyhow::ensure!(!snapshot.running && snapshot.local_id == snapshot.owner_id && transfer.verified
-                            && !snapshot.members.is_empty() && snapshot.ready_ids.len() == snapshot.members.len()
-                            && local_status == 2 && snapshot.members.iter().enumerate().all(|(index, id)| id == &snapshot.local_id || snapshot.member_shaders[index] == 2),
+                        anyhow::ensure!(lobby_start_authorized(&snapshot, transfer.verified),
                             "Не все игроки готовы к запуску");
                         let manifest = transfer.ready_manifest.context("Подготовленный мир недоступен")?;
                         let frozen = transfer.start_roster.as_ref().context("Подготовленный состав игроков недоступен")?;
@@ -2712,7 +2877,6 @@ impl LobbyWorker {
                         next_roster_check = Instant::now();
                         return Ok(None);
                     }
-                    let local_id = snapshot.local_id.clone();
                     let member_shaders = snapshot.member_shaders;
                     Ok(Some(LobbyView {
                         code: code.clone(),
@@ -2725,7 +2889,7 @@ impl LobbyWorker {
                         save_verified: transfer.verified,
                         members: snapshot.members.into_iter().zip(snapshot.member_names).enumerate().map(|(index, (id, name))| LobbyMember {
                             ready: snapshot.ready_ids.contains(&id),
-                            shaders: match if id == local_id { local_status } else { member_shaders[index] } {
+                            shaders: match member_shaders[index] {
                                 1 => LobbyShaders::Preparing,
                                 2 => LobbyShaders::Ready,
                                 3 => LobbyShaders::Failed,
@@ -2736,8 +2900,7 @@ impl LobbyWorker {
                         }).collect(),
                     }))
                 })();
-                // Timeout can occur in any native call, including an otherwise
-                // handled shader update. Never reuse that platform or its callbacks.
+                // Timeout can occur in any native call. Never reuse a poisoned platform or its callbacks.
                 let poisoned = client.as_ref().is_some_and(|client| client.needs_reset());
                 let session_reset = reset_lobby_platform(poisoned, connect_requested, client.is_some(), result.is_err());
                 if session_reset {
@@ -2745,7 +2908,6 @@ impl LobbyWorker {
                     transfer = LobbySaveTransfer::default();
                     code.clear();
                     owner_state = LobbyOwnerState::default();
-                    published_shaders = 0;
                     reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                 }
                 let result = if poisoned && result.is_ok() {
@@ -2756,7 +2918,7 @@ impl LobbyWorker {
                 }
             }
         })?;
-        Ok(Self { requests: Some(requests), thread: Some(thread), returning_to_lobby, updates, chat_requests, chat_updates, probes, shaders, starts })
+        Ok(Self { requests: Some(requests), thread: Some(thread), returning_to_lobby, updates, chat_requests, chat_updates, probes, starts })
     }
 }
 
@@ -2792,8 +2954,6 @@ impl App {
             anyhow::ensure!(!self.eos_worker_failed, "Поток EOS аварийно завершился. Перезапустите игру.");
             if self.lobby_worker.is_none() {
                 let worker = LobbyWorker::spawn(self.game.materials.clone())?;
-                let status = match self.shader_gate() { ShaderGate::Preparing => 1, ShaderGate::Ready => 2, ShaderGate::Failed => 3 };
-                worker.shaders.store(status, std::sync::atomic::Ordering::Release);
                 self.lobby_worker = Some(worker);
             }
             if self.lobby_worker.as_ref().unwrap().send(action).is_err() {
@@ -2907,8 +3067,6 @@ impl App {
 
     fn menu_action(&mut self, action: crate::main_menu::Action) {
         use crate::main_menu::Action;
-        if matches!(&action, Action::Load(..) | Action::Create { .. } | Action::StartLobbyGame)
-            && self.stand_in && self.shader_gate() != ShaderGate::Ready { return; }
         match action {
             Action::Resume => {
                 if let Some(menu) = &mut self.main_menu {
@@ -3462,29 +3620,26 @@ impl App {
     /// window keeps drawing the current moon until [`Self::finish_handover`] swaps the result in.
     fn begin_handover(&mut self, mut game: Game) {
         if self.stand_in && self.main_menu.is_some() {
-            if self.shader_gate() != ShaderGate::Ready {
+            if game.is_multiplayer() {
+                self.admit_network_world(game);
+                return;
+            }
+            // World generation/loading was already requested and completed; the
+            // local base renderer cannot safely be built until the isolated
+            // native compiler has returned its verified cache. Optional handle
+            // compilation is not part of this wait.
+            if self.isolated_preflight_pending() {
                 self.deferred_shader_world = Some(game);
                 return;
             }
-            if self.menu_local_precompile_needed {
-                // World entry was explicitly requested. Only now materialize the precompiled
-                // driver pipelines on the menu device, with the world loading screen active.
-                self.menu_local_precompile_needed = false;
-                if let Some(menu) = &mut self.main_menu { menu.loading = Some("Preparing renderer...".into()); }
-                let progress = self.gfx.as_ref().and_then(|gfx| precompile_startup(&gfx.gpu, gfx.config.format, &self.game.graphics));
-                match progress {
-                    Some(progress) => {
-                        if let Some(gfx) = &mut self.gfx { gfx.shader_warmup = Some(crate::main_menu::ShaderWarmup::new(progress)); }
-                        log::info!("world entry requested; preparing process-local shader handles");
-                        self.deferred_shader_world = Some(game);
-                    }
-                    None => {
-                        self.menu_preflight_error = Some("Could not prepare process-local world shaders".into());
-                        if let Some(menu) = &mut self.main_menu { menu.loading = None; }
-                    }
+            if let Some(error) = &self.menu_preflight_error {
+                if let Some(menu) = &mut self.main_menu {
+                    menu.loading = None;
+                    menu.error = Some(format!("Renderer unavailable: {error}"));
                 }
                 return;
             }
+            self.start_local_precompile();
         }
         let Some(gfx) = &self.gfx else { return };
         self.loading_preview = Some(LoadingPreview {
@@ -3499,7 +3654,8 @@ impl App {
         let device = gfx.gpu.device.clone();
         let queue = gfx.gpu.queue.clone();
         let format = gfx.config.format;
-        let graphics = game.graphics;
+        let base_only = !self.menu_selected_ready;
+        let graphics = if base_only { startup_base_settings(game.graphics) } else { game.graphics };
         let render_mode = startup_selection(&graphics, &gfx.gpu).mode;
         let pipeline_cache = gfx.gpu.pipeline_cache.clone();
         let (sender, receiver) = mpsc::channel();
@@ -3510,7 +3666,9 @@ impl App {
                 game.start_background_simulation()?;
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
                 graphics.apply_to_renderer(&mut renderer);
+                renderer.startup_base_only = base_only;
                 renderer.render_mode = render_mode;
+                renderer.prepare_model_pipelines(&device);
                 #[cfg(any(debug_assertions, test))]
                 if game.cataclysm.is_some() {
                     game.configure_scenario_renderer(&mut renderer);
@@ -3531,20 +3689,181 @@ impl App {
         }
     }
 
+    /// Admit the EOS session immediately. Shader selection is presentation-only,
+    /// so slow GPUs must not stall canonical rounds or other players. The cheap
+    /// loading preview remains visible until a safe renderer can draw terrain.
+    fn admit_network_world(&mut self, mut game: Game) {
+        game.graphics_backend = self.game.graphics_backend;
+        game.sim_budget = self.game.sim_budget;
+        game.graphics = self.game.graphics;
+        game.set_arrival_visible(false);
+        if let Err(error) = game.start_background_simulation() {
+            if let Some(menu) = &mut self.main_menu {
+                menu.loading = None;
+                menu.error = Some(format!("Could not start world simulation: {error:#}"));
+            }
+            return;
+        }
+        self.loading_preview = None;
+        if let Some(gfx) = &mut self.gfx {
+            if let Some(renderer) = gfx.renderer.take() { std::thread::spawn(move || drop(renderer)); }
+            gfx.rt_entry_scale = Default::default();
+        }
+        self.console.reset_session();
+        let old = std::mem::replace(&mut self.game, game);
+        std::thread::spawn(move || drop(old));
+        self.stand_in = false;
+        self.worldgen.set_current(self.game.config.clone());
+        if let Some(autosave) = &mut self.autosave {
+            autosave.reset();
+            if self.game.is_multiplayer_host() { autosave.checkpoint_soon(); }
+        }
+        self.reset_frame_input();
+        self.set_grab(false);
+        self.network_renderer = Some(NetworkRendererPreparation { receiver: None, started: Instant::now() });
+        log::info!("multiplayer world admitted before local renderer; network ticks remain active");
+        self.poll_network_renderer();
+    }
+
+    fn poll_network_renderer(&mut self) {
+        if self.network_renderer.is_none() { return; }
+        if !self.game.is_multiplayer() { self.network_renderer = None; return; }
+        if self.network_renderer.as_ref().is_some_and(|job| job.receiver.is_none()) {
+            if self.isolated_preflight_pending() { return; }
+            if let Some(error) = &self.menu_preflight_error {
+                if let Some(menu) = &mut self.main_menu {
+                    menu.loading = None;
+                    menu.error = Some(format!("Renderer unavailable: {error}"));
+                }
+                // Do not tear down the shared game on a local graphics failure.
+                self.network_renderer = None;
+                return;
+            }
+            self.start_local_precompile();
+            let Some(gfx) = &self.gfx else { return };
+            let device = gfx.gpu.device.clone();
+            let queue = gfx.gpu.queue.clone();
+            let pipeline_cache = gfx.gpu.pipeline_cache.clone();
+            let format = gfx.config.format;
+            let base_only = !self.menu_selected_ready;
+            let graphics = if base_only { startup_base_settings(self.game.graphics) } else { self.game.graphics };
+            let render_mode = startup_selection(&graphics, &gfx.gpu).mode;
+            // Only immutable starting metadata/residency is consumed by construction.
+            // First live sync uses the current world and its still-unconsumed dirty queue.
+            let world = self.game.world.simulation_snapshot();
+            let (sender, receiver) = mpsc::channel();
+            let spawned = std::thread::Builder::new().name("network-world-renderer".into()).spawn(move || {
+                let prepared = background::run(|| {
+                    let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &world, pipeline_cache);
+                    graphics.apply_to_renderer(&mut renderer);
+                    renderer.startup_base_only = base_only;
+                    renderer.render_mode = render_mode;
+                    renderer.prepare_model_pipelines(&device);
+                    renderer.prepare_active_pipelines(&device);
+                    Ok(renderer)
+                });
+                let _ = sender.send(prepared);
+            });
+            match spawned {
+                Ok(_) => self.network_renderer.as_mut().unwrap().receiver = Some(receiver),
+                Err(error) => {
+                    self.network_renderer = None;
+                    if let Some(menu) = &mut self.main_menu { menu.loading = None; menu.error = Some(error.to_string()); }
+                }
+            }
+            return;
+        }
+        let job = self.network_renderer.as_ref().unwrap();
+        let prepared = match job.receiver.as_ref().unwrap().try_recv() {
+            Ok(prepared) => prepared,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("renderer worker stopped unexpectedly")),
+        };
+        let seconds = job.started.elapsed().as_secs_f32();
+        self.network_renderer = None;
+        match prepared {
+            Ok(renderer) => {
+                if let Some(gfx) = &mut self.gfx { gfx.renderer = Some(renderer); }
+                self.game.set_arrival_visible(true);
+                if let Some(menu) = &mut self.main_menu { menu.enter_game(); }
+                self.reset_frame_input();
+                self.set_grab(self.focused);
+                log::info!("multiplayer base renderer available after {seconds:.2}s; optional effects can prepare during play");
+            }
+            Err(error) => {
+                log::error!("local multiplayer renderer preparation failed: {error:#}");
+                if let Some(menu) = &mut self.main_menu { menu.loading = None; menu.error = Some(format!("Renderer unavailable: {error:#}")); }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn drive_staged_startup_smoke(&mut self) {
+        if self.staged_smoke.as_ref().is_none_or(|smoke| smoke.requested.is_some()) || !self.first_frame_logged { return; }
+        if !self.stand_in || self.main_menu.is_none() { return; }
+        let smoke = self.staged_smoke.as_mut().unwrap();
+        smoke.requested = Some(Instant::now());
+        smoke.requested_mode = self.gfx.as_ref().map(|gfx| startup_selection(&self.game.graphics, &gfx.gpu).mode);
+        smoke.requested_gi = self.game.graphics.gi;
+        let mut config = crate::worldgen::config_for_seed(12345);
+        config.radius_voxels = 2048;
+        config.heightmap_resolution = Some(crate::worldgen::heightmap_for_radius(config.radius_voxels));
+        log::info!("STAGED_SMOKE requesting ordinary New World action");
+        self.menu_action(crate::main_menu::Action::Create { name: "Staged startup smoke".into(), config });
+    }
+
+    #[cfg(debug_assertions)]
+    fn observe_staged_startup_smoke_frame(&mut self) {
+        let Some(smoke) = &mut self.staged_smoke else { return };
+        let Some(requested) = smoke.requested else { return };
+        let now = Instant::now();
+        if let Some(renderer) = self.gfx.as_ref().and_then(|gfx| gfx.renderer.as_ref())
+            .filter(|_| !self.stand_in && !self.main_menu.as_ref().is_some_and(|menu| menu.active)) {
+            let ticks = self.game.completed_ticks();
+            if smoke.first_world.is_none() {
+                smoke.first_world = Some(now);
+                smoke.base_visible = renderer.startup_base_only;
+                log::info!("STAGED_SMOKE first interactive world frame after {:.2}s, base_only={}, ticks={ticks}",
+                    requested.elapsed().as_secs_f32(), smoke.base_visible);
+            }
+            if renderer.startup_base_only { smoke.last_pending_tick = ticks; }
+            let rt_active = renderer.rt_status().active;
+            let rt_gi_active = renderer.rt_gi_active();
+            let requested_mode_drawn = smoke.requested_mode.is_none_or(|mode| renderer.render_mode == mode
+                && (mode != vi_render::RenderMode::Rt || (rt_active && (!smoke.requested_gi || rt_gi_active))));
+            if self.menu_selected_ready && !renderer.preparing() && !renderer.rt_pending() && requested_mode_drawn
+                && !self.gfx.as_ref().is_some_and(|gfx| gfx.shader_warmup.is_some()) && ticks >= 15 {
+                log::info!("STAGED_SMOKE full selected rendering after {:.2}s, base_visible={}, ticks_while_selected_pending={}, current_ticks={ticks}, mode={:?}, rt_active={rt_active}, rt_gi_active={rt_gi_active}",
+                    requested.elapsed().as_secs_f32(), smoke.base_visible, smoke.last_pending_tick, renderer.render_mode);
+                self.quit_requested = true;
+                return;
+            }
+        }
+        if requested.elapsed().as_secs() > 300 {
+            self.error = Some(anyhow::anyhow!("STAGED_SMOKE timed out before selected mode became ready"));
+        }
+    }
+
     /// Picks up a finished moon and swaps in a prepared one; cheap enough to call every frame.
     fn poll_background(&mut self) {
         self.poll_menu_preflight();
-        #[cfg(vi_eos)]
-        if let Some(worker) = &self.lobby_worker {
-            worker.shaders.store(match self.shader_gate() { ShaderGate::Preparing => 1, ShaderGate::Ready => 2, ShaderGate::Failed => 3 }, Ordering::Release);
-        }
-        if self.shader_gate() == ShaderGate::Ready {
-            if let Some(game) = self.deferred_shader_world.take() { self.begin_handover(game); }
-        } else if self.shader_gate() == ShaderGate::Failed {
-            if self.deferred_shader_world.take().is_some() {
-                if let Some(menu) = &mut self.main_menu { menu.loading = None; menu.error = Some("Shader preparation failed. Restart or change Graphics API.".into()); }
+        #[cfg(debug_assertions)]
+        self.drive_staged_startup_smoke();
+        self.poll_selected_cache();
+        // Consume completion once, not every frame: detailed reports copy all pipeline
+        // names. Keep failures render-local; a missing effect does not affect EOS.
+        if let Some(gfx) = &mut self.gfx {
+            if gfx.shader_warmup.as_ref().is_some_and(|warmup| !warmup.is_running()) {
+                let warmup = gfx.shader_warmup.take().unwrap();
+                gfx.shader_optional_failed = local_shader_failed(&warmup);
+                if gfx.shader_optional_failed { log::error!("local optional shader preparation failed: {:?}", warmup.details()); }
+                else { log::info!("selected local optional shaders prepared"); }
             }
         }
+        if !self.isolated_preflight_pending() {
+            if let Some(game) = self.deferred_shader_world.take() { self.begin_handover(game); }
+        }
+        self.poll_network_renderer();
         if let Some(job) = &self.menu_job {
             let result = match job {
                 MenuJob::Open(receiver) => match receiver.try_recv() {
@@ -3749,6 +4068,7 @@ impl App {
                 }
             }
         }
+        self.network_renderer = None;
         self.game.end_multiplayer();
         self.console.reset_session();
         #[cfg(vi_eos)]
@@ -3857,7 +4177,7 @@ impl App {
             || now.saturating_duration_since(self.last_game_update) < BACKGROUND_SIMULATION_INTERVAL {
             return Ok(());
         }
-        let menu_open = self.game.menu_open() || self.console_open();
+        let menu_open = self.main_menu.as_ref().is_some_and(|menu| menu.active) || self.game.menu_open() || self.console_open();
         let input = self.sample_frame_input(now, menu_open);
         let dt = self.multiplayer_update_dt(now);
         crate::diagnostics::main_stage(crate::diagnostics::StallStage::GameUpdate);
@@ -3876,6 +4196,14 @@ impl App {
         }
         crate::diagnostics::main_stage(crate::diagnostics::StallStage::GraphicsSettings);
         self.gpu_recovery_attempted = true;
+        self.menu_preflight = None;
+        self.menu_preflight_pending = false;
+        self.selected_cache = None;
+        self.selected_graphics = None;
+        self.network_renderer = None;
+        self.menu_base_ready = true;
+        self.menu_selected_ready = true;
+        self.menu_local_precompile_needed = false;
         log::warn!("runtime GPU recovery: creating fresh software-tracing device; retaining world and multiplayer session");
         self.set_grab(false);
         self.calibration = None;
@@ -3888,6 +4216,8 @@ impl App {
                 crate::gpu_grains::register_device(&gfx.gpu.device, &gfx.gpu.queue);
                 self.focused = gfx.window.has_focus();
                 self.gfx = Some(gfx);
+                self.game.set_arrival_visible(true);
+                if let Some(menu) = self.main_menu.as_mut().filter(|menu| menu.loading.is_some()) { menu.enter_game(); }
                 self.error = None;
                 self.reset_frame_input();
                 self.next_frame = Instant::now();
@@ -3984,7 +4314,7 @@ impl App {
         if std::mem::take(&mut self.save_graphics_soon) {
             self.save_graphics();
         }
-        let menu_open = self.game.menu_open() || console_open;
+        let menu_open = self.main_menu.as_ref().is_some_and(|menu| menu.active) || self.game.menu_open() || console_open;
         let input = self.sample_frame_input(now, menu_open);
         // A recording needs the F3 measurements even while the screen is off.
         let timing = self.profiling.gpu_timers() || self.recording_active() || self.replaying();
@@ -4067,7 +4397,8 @@ impl App {
             let adaptive = settings.adaptive_low && self.calibration.is_none()
                 && (settings.quality == Quality::Preset(Preset::Low)
                     || (settings.quality == Quality::Auto && settings.auto_preset == Some(Preset::Low)));
-            let mode = if gfx.software_recovery { vi_render::RenderMode::Standard }
+            let base_only = renderer.startup_base_only;
+            let mode = if gfx.software_recovery || base_only { vi_render::RenderMode::Standard }
                 else { self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing) };
             let large_rt_entry = cfg!(windows) && gfx.gpu.ray_tracing
                 && mode == vi_render::RenderMode::Rt && crate::quality::RtEntryScale::initial_ceiling(size) < 1.0;
@@ -4076,7 +4407,9 @@ impl App {
             let lap = timing.then(Instant::now);
             main_stage(StallStage::GpuUploads);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
-            self.game.graphics.apply_to_renderer(renderer);
+            let active_graphics = if base_only { startup_base_settings(self.game.graphics) } else { self.game.graphics };
+            active_graphics.apply_to_renderer(renderer);
+            renderer.defer_unready_effects = base_only || gfx.shader_optional_failed || gfx.shader_warmup.is_some();
             self.game.world.set_cache_budget_bytes(self.game.graphics.world_ram_bytes());
             renderer.render_mode = mode;
             renderer.rt_split = self.game.graphics.rt_split;
@@ -4089,18 +4422,18 @@ impl App {
             if let Some(lap) = lap {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
             }
-            renderer.wireframe = self.debug_view == DebugView::Wireframe;
-            renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
-            renderer.light_debug = self.debug_view.light_channel();
-            renderer.normals_debug = self.debug_view == DebugView::Normals || renderer.light_debug != 0;
-            renderer.structure_debug = match self.debug_view {
+            renderer.wireframe = !base_only && self.debug_view == DebugView::Wireframe;
+            renderer.surface_grid = !base_only && self.debug_view == DebugView::SurfaceGrid;
+            renderer.light_debug = if base_only { 0 } else { self.debug_view.light_channel() };
+            renderer.normals_debug = !base_only && (self.debug_view == DebugView::Normals || renderer.light_debug != 0);
+            renderer.structure_debug = if base_only { 0 } else { match self.debug_view {
                 #[cfg(any(debug_assertions, test))]
                 DebugView::TraversalTree => 1,
                 #[cfg(any(debug_assertions, test))]
                 DebugView::Residency => 2,
                 _ => 0,
-            };
-            renderer.hvic_debug = self.debug_view == DebugView::Hvic;
+            } };
+            renderer.hvic_debug = !base_only && self.debug_view == DebugView::Hvic;
             if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
                     &gfx.gpu.queue,
@@ -4148,7 +4481,7 @@ impl App {
                     self.game.graphics.scale_in_use, requested, size.0, size.1);
             }
             renderer.render_scale = self.game.graphics.scale_in_use;
-            renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
+            renderer.ray_cost = !base_only && self.debug_view == DebugView::RayTraversal;
             #[cfg(any(debug_assertions, test))]
             self.game.configure_scenario_renderer(renderer);
             let lap = timing.then(Instant::now);
@@ -4232,7 +4565,6 @@ impl App {
         self.hud.ranges = gfx.renderer.as_ref().map(VoxelRenderer::range_report).unwrap_or_default();
         self.hud.upload_prep = gfx.renderer.as_ref().map(|r| r.upload_prep).unwrap_or_default();
         self.hud.rt_build = gfx.renderer.as_ref().map(VoxelRenderer::rt_build_stats).unwrap_or_default();
-        let preparing_renderer = gfx.renderer.as_ref().is_some_and(VoxelRenderer::preparing);
         let mut actions = hud::HudActions::default();
         #[cfg(any(debug_assertions, test))]
         let live_recording = self.game.recorder.as_ref().map(|r| crate::recording::menu::Live {
@@ -4265,10 +4597,10 @@ impl App {
             .iter().any(|mode| gfx.present_modes.contains(mode));
         let mut close_graphics = false;
         let generating = if !self.stand_in {
-            if worldgen.generating() || self.handover.is_some() {
+            if worldgen.generating() || self.handover.is_some() || self.network_renderer.is_some() {
                 Some("Generating a new moon… [F2]".to_string())
             } else {
-                preparing_renderer.then(|| hud::PREPARING_RENDERER.to_string())
+                None
             }
         } else if let Some(handover) = &self.handover {
             Some(handover.progress.text().unwrap_or_else(|| format!("Готовим графику… {:.0} с", handover.started.elapsed().as_secs_f32())))
@@ -4298,23 +4630,11 @@ impl App {
                 phase: "Shader preparation".into(), compiler: ShaderCompilerStatus::phase("Waiting for first menu frame"),
                 elapsed_seconds: 0, failed: false,
             }));
-        let shader_progress = gfx.shader_warmup.as_ref().and_then(crate::main_menu::ShaderWarmup::progress)
-            .or_else(|| isolated_status.as_ref().map(|status| (status.compiler.done, status.compiler.total.max(1))));
-        let shader_details = gfx.shader_warmup.as_ref().map(crate::main_menu::ShaderWarmup::details);
-        let shader_running = isolated_status.is_some() || gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
-        let shader_failed = self.menu_preflight_error.is_some() || gfx.shader_warmup.as_ref().is_some_and(local_shader_failed);
-        #[cfg(vi_eos)]
-        if let Some(worker) = &self.lobby_worker {
-            let status = if shader_running { 1 } else if shader_failed { 3 } else { 2 };
-            worker.shaders.store(status, std::sync::atomic::Ordering::Relaxed);
-        }
         if let Some(menu) = main_menu.as_mut() {
             menu.network_active = game.is_multiplayer();
             menu.network_host = game.is_multiplayer_host();
             menu.live_rules = game.desired_world_rules();
             menu.live_physics = game.config.physics.clone();
-            menu.shader_wait = shader_progress.filter(|_| shader_running);
-            menu.shader_failed = shader_failed;
         }
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
@@ -4325,23 +4645,12 @@ impl App {
                 #[cfg(debug_assertions)]
                 { menu.playtime = game.playtime.elapsed(Instant::now()); }
                 menu_action = menu.draw(ui);
-                if let Some(status) = isolated_status.as_ref() {
+                // Status is informational only and disappears on completion.
+                // Admission controls never depend on this card.
+                if let Some(status) = isolated_status.as_ref().filter(|_| self.network_renderer.is_none() && !game.is_multiplayer()) {
                     draw_menu_preflight(&ctx, status, None);
-                } else if let Some(error) = self.menu_preflight_error.as_deref() {
-                    draw_menu_preflight(&ctx, &ShaderStartupStatus { phase: String::new(), compiler: ShaderCompilerStatus::default(), elapsed_seconds: 0, failed: true }, Some(error));
-                } else if shader_failed {
-                    let error = shader_details.as_ref().and_then(|d| d.error.as_deref().or_else(|| d.warnings.iter().find(|w| w.starts_with("RT self-test failed")).map(String::as_str)))
-                        .unwrap_or("Local shader preparation did not finish");
-                    draw_menu_preflight(&ctx, &ShaderStartupStatus { phase: String::new(), compiler: ShaderCompilerStatus::default(), elapsed_seconds: 0, failed: true }, Some(error));
-                } else if let (Some(counts), Some(details)) = (shader_progress, shader_details.as_ref()) {
-                    crate::main_menu::ShaderWarmup::draw(&ctx, counts, details, shader_running);
-                } else if self.menu_local_precompile_needed {
-                    egui::Area::new(egui::Id::new("verified_shader_cache"))
-                        .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
-                        .show(&ctx, |ui| { egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.colored_label(egui::Color32::LIGHT_GREEN, "World shaders prepared");
-                            ui.small("Final GPU setup runs when a world is opened.");
-                        }); });
+                } else if let Some(warmup) = gfx.shader_warmup.as_ref().filter(|w| w.is_running()) {
+                    if let Some(counts) = warmup.progress() { crate::main_menu::ShaderWarmup::draw(&ctx, counts, &warmup.details(), true); }
                 }
             } else {
                 actions = hud::draw(
@@ -4378,7 +4687,7 @@ impl App {
                 close_graphics = graphics::draw(
                     &ctx, &mut game.graphics, &graphics::MenuEnv {
                     calibration_status: calibration_status.as_deref(),
-                    shader_preparing: shader_running,
+                    shader_preparing: isolated_status.is_some() || self.selected_graphics.is_some() || self.selected_cache.is_some(),
                     window: size,
                     monitors: &monitors,
                     can_disable_vsync,
@@ -4508,6 +4817,8 @@ impl App {
             self.first_frame_logged = true;
             log::info!("first frame presented {:.0} ms after the window loop started", self.started.elapsed().as_secs_f32() * 1000.0);
         }
+        #[cfg(debug_assertions)]
+        self.observe_staged_startup_smoke_frame();
 
         #[cfg(any(debug_assertions, test))]
         {
@@ -4637,6 +4948,8 @@ impl ApplicationHandler for App {
                 crate::gpu_grains::register_device(&gfx.gpu.device,&gfx.gpu.queue);
                 // Do not invoke the expensive driver compiler before the first normal menu frame is presented.
                 self.menu_preflight_pending = menu_only;
+                self.menu_base_ready = !menu_only;
+                self.menu_selected_ready = !menu_only;
                 self.gfx = Some(gfx);
                 if self.focused && focused {
                     self.set_grab(true);

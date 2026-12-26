@@ -143,7 +143,7 @@ impl ShaderWarmup {
         Self { progress }
     }
 
-    /// Keep the report in the menu even after the worker finishes.
+    /// Retain the report for diagnostics, even after the worker finishes.
     pub fn progress(&self) -> Option<(u32, u32)> { Some(self.progress.counts()) }
 
     pub fn is_running(&self) -> bool { !self.progress.is_finished() }
@@ -151,6 +151,7 @@ impl ShaderWarmup {
     pub fn details(&self) -> vi_render::PrecompileDetails { self.progress.details() }
 
     pub fn draw(ctx: &egui::Context, (done, total): (u32, u32), details: &vi_render::PrecompileDetails, running: bool) {
+        if !running && details.error.is_none() { return; }
         use vi_render::{DriverCacheState as Cache, PipelinePreparation as Prep};
         let cache_reason = |offered: bool| -> &str {
             if !offered { return "Пайплайн запрошен без дискового кэша"; }
@@ -173,7 +174,7 @@ impl ShaderWarmup {
                     ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, width));
                     let popup_top = ui.cursor().top();
                     let heading = if details.error.is_some() { "Ошибка подготовки шейдеров" }
-                        else if running { "Подготовка шейдеров" } else { "Шейдеры готовы" };
+                        else { "Подготовка шейдеров" };
                     ui.strong(heading);
                     ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32)
                         .desired_width(300.0).text(format!("{done}/{total}")));
@@ -344,9 +345,6 @@ pub struct MainMenu {
     #[cfg(debug_assertions)]
     pub(crate) playtime: std::time::Duration,
     pub loading: Option<String>,
-    /// `(done, total)` of shader precompilation while it runs; world buttons stay disabled.
-    pub shader_wait: Option<(u32, u32)>,
-    pub shader_failed: bool,
     pub error: Option<String>,
     pub lobby_selection_pending: bool,
     screen: Screen,
@@ -395,8 +393,6 @@ impl MainMenu {
             #[cfg(debug_assertions)]
             playtime: std::time::Duration::ZERO,
             loading: None,
-            shader_wait: None,
-            shader_failed: false,
             error: None,
             lobby_selection_pending: false,
             screen: Screen::Main,
@@ -831,15 +827,13 @@ impl MainMenu {
                 };
                 ui.label(egui::RichText::new(status).color(muted));
             }
-            let shaders_ready = lobby.members.iter().all(|member| member.shaders == LobbyShaders::Ready);
             let can_start = is_owner && member_count >= 1 && ready_count == member_count
-                && lobby.save_verified && shaders_ready && self.shader_wait.is_none() && !self.shader_failed && !self.lobby_selection_pending;
+                && lobby.save_verified && !self.lobby_selection_pending;
             let play = egui::Button::new(if is_owner { "Играть" } else { "Ожидаем запуска создателем" })
                 .min_size(egui::vec2(ui.available_width(), 38.0));
             if ui.add_enabled(can_start, play).clicked() {
                 return Some(Action::StartLobbyGame);
             }
-            if is_owner && !shaders_ready { ui.label("Ожидаем готовности шейдеров всех игроков."); }
 
             // Keep the roster and readiness controls available below the bounded save list.
             ui.add_space(8.0);
@@ -857,13 +851,6 @@ impl MainMenu {
                     }
                     ui.colored_label(if member.ready { egui::Color32::LIGHT_GREEN } else { amber },
                         if member.ready { "Готов" } else { "Не готов" });
-                    let (shader_label, color) = match member.shaders {
-                        LobbyShaders::Unknown => ("Статус шейдеров неизвестен", muted),
-                        LobbyShaders::Preparing => ("Компиляция шейдеров…", amber),
-                        LobbyShaders::Ready => ("Шейдеры готовы", egui::Color32::LIGHT_GREEN),
-                        LobbyShaders::Failed => ("Ошибка подготовки шейдеров", egui::Color32::LIGHT_RED),
-                    };
-                    ui.colored_label(color, shader_label);
                     if member.id == lobby.local_id {
                         if ui.add_sized([140.0, 36.0], egui::Button::new(
                             if member.ready { "Снять готовность" } else { "Готов" }
@@ -1045,11 +1032,8 @@ impl MainMenu {
                                 }
                                 if ui
                                     .add_enabled(
-                                        !self.shader_failed && self.shader_wait.is_none()
-                                            && selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
-                                        egui::Button::new(if self.shader_failed { "Ошибка подготовки шейдеров".to_owned() } else { self.shader_wait.map_or_else(
-                                            || "Загрузить выбранное".to_owned(),
-                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")) })
+                                        selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
+                                        egui::Button::new("Загрузить выбранное")
                                             .min_size(egui::vec2(300.0, 40.0)),
                                     )
                                     .clicked()
@@ -1133,10 +1117,8 @@ impl MainMenu {
                                 let valid = seed.is_some();
                                 if ui
                                     .add_enabled(
-                                        valid && !self.shader_failed && self.shader_wait.is_none(),
-                                        egui::Button::new(if self.shader_failed { "Ошибка подготовки шейдеров".to_owned() } else { self.shader_wait.map_or_else(
-                                            || "Создать и начать".to_owned(),
-                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")) })
+                                        valid,
+                                        egui::Button::new("Создать и начать")
                                             .min_size(egui::vec2(form_width, 44.0)),
                                     )
                                     .clicked()
@@ -1561,7 +1543,7 @@ mod tests {
         assert!(!texts.contains(&"Сохранения (необязательно)"));
         assert!(!texts.contains(&"Обновить список"));
         assert!(texts.contains(&"Ожидаем запуска создателем"));
-        assert!(texts.contains(&"Компиляция шейдеров…"));
+        assert!(!texts.iter().any(|text| text.to_lowercase().contains("шейдер")));
         assert!(texts.contains(&"Готов"));
     }
 
@@ -1688,26 +1670,8 @@ mod tests {
     }
 
     #[test]
-    fn failed_shader_preparation_blocks_world_creation() {
-        let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-shader-error"), WorldConfig::default());
-        menu.screen = Screen::New;
-        menu.shader_failed = true;
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
-        let mut draw = || ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            assert!(menu.draw(ui).is_none());
-        });
-        draw().textures_delta.clear();
-        let mut output = draw();
-        output.textures_delta.clear();
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
-            if text.galley.text() == "Ошибка подготовки шейдеров")));
-    }
-
-    #[test]
     fn settings_can_be_opened_during_background_shader_compilation() {
         let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-settings-while-shaders"), WorldConfig::default());
-        menu.shader_wait = Some((3, 14));
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
         let mut draw = |events| {
@@ -1735,27 +1699,36 @@ mod tests {
     }
 
     #[test]
-    fn world_buttons_show_compilation_progress_while_shaders_build() {
-        let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-shader-wait"), WorldConfig::default());
-        menu.screen = Screen::New;
-        menu.shader_wait = Some((3, 11));
+    fn ready_lobby_starts_with_unknown_or_failed_shader_diagnostics() {
+        let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
+        menu.screen = Screen::Multiplayer;
+        menu.lobby = Some(LobbyView {
+            lobby_id: "test-lobby-id".into(), running: false,
+            code: "ABC123".into(), local_id: "owner".into(), owner_id: "owner".into(),
+            save_name: Some("Moon".into()), selected_save_path: None, save_verified: true,
+            members: vec![
+                LobbyMember { id: "owner".into(), name: "Host".into(), ready: true, shaders: LobbyShaders::Unknown },
+                LobbyMember { id: "guest".into(), name: "Guest".into(), ready: true, shaders: LobbyShaders::Failed },
+            ],
+        });
         let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
-        let mut action = None;
-        let mut draw = || ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui| action = menu.draw(ui),
-        );
-        draw().textures_delta.clear();
-        let mut output = draw();
-        output.textures_delta.clear();
-        assert!(action.is_none());
-        let texts: Vec<String> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+        let mut draw = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| action = menu.draw(ui));
+            output.textures_delta.clear();
+            (output, action)
+        };
+        draw(vec![]);
+        let (output, _) = draw(vec![]);
+        let pos = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Играть" => Some(t.pos + t.galley.size() * 0.5),
             _ => None,
-        }).collect();
-        assert!(texts.iter().any(|t| t == "Компиляция шейдеров 3/11"), "{texts:?}");
-        assert!(!texts.iter().any(|t| t == "Создать и начать"));
+        }).expect("ordinary lobby play button is visible");
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().to_lowercase().contains("шейдер"))));
+        draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let (_, action) = draw(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(matches!(action, Some(Action::StartLobbyGame)));
     }
 
     #[test]
