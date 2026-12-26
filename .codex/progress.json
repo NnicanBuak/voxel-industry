@@ -54,7 +54,8 @@
         "status": "pending",
         "evidence": []
       }
-    ]
+    ],
+    "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: “исследования должны быть обшими на сохранение, а не для каждого игрока, как и прокачки”. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded."
   },
   "backlog": [
     {
