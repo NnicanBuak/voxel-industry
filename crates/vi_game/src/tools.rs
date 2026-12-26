@@ -451,7 +451,6 @@ pub struct Toolbelt {
     #[cfg(any(debug_assertions, test))]
     pub(crate) debug_results: Vec<String>,
     campaign: CampaignProgress,
-    network_grant_all: bool,
     dynamite_energy_scale: f32,
     shovel_capacity: u32,
     /// Voxels pulled out of the world and still flying to a tool; they count on arrival only.
@@ -526,7 +525,7 @@ pub(crate) enum CarrySlot {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum InventoryAction {
-    Research { project: vi_machines::research::ResearchProject },
+    Research { project: vi_machines::research::ResearchProject, expected_level: u8 },
     Analyze { material: MaterialId },
     DroneFilter { material: MaterialId, allowed: bool },
     DroneTake { material: MaterialId, count: u32 },
@@ -635,11 +634,13 @@ impl Toolbelt {
                 campaign.research.analyzed.push(name.clone());
                 *campaign.research.spent.entry(material).or_default() += 1;
                 machines.set_campaign(campaign.clone());
-                self.set_actor_campaign(campaign);
+                self.campaign = campaign;
                 self.message = Some(format!("Образец изучен — {}", materials.get(material).display_name));
             }
-            InventoryAction::Research { project } => {
+            InventoryAction::Research { project, expected_level } => {
                 let mut campaign = machines.campaign().clone();
+                // A stale click must never buy a different tier at a different price.
+                if campaign.research_level(project) != expected_level { return; }
                 let mut inventory = self.backpack.clone();
                 for (&material, &count) in &self.shovel_load {
                     let entry = inventory.entry(material).or_default();
@@ -654,7 +655,7 @@ impl Toolbelt {
                             self.remove_carried(CarrySlot::Shovel, id, count - from_backpack);
                         }
                         machines.set_campaign(campaign.clone());
-                        self.set_actor_campaign(campaign);
+                        self.campaign = campaign;
                         self.message = Some("Исследование завершено".into());
                     }
                     Err(error) => {
@@ -875,27 +876,22 @@ impl Toolbelt {
         &self.campaign
     }
 
-    pub(crate) fn grant_network_upgrades(&mut self) {
-        self.network_grant_all = true;
-    }
-
+    /// Progression is world-owned. This digest only helps prediction detect
+    /// that its derived local capabilities/offer set must be refreshed.
     pub(crate) fn hash_network_progression(&self, h: &mut vi_core::determinism::StateHasher) {
-        h.write_bool(self.network_grant_all);
-    }
-
-    fn set_actor_campaign(&mut self, mut campaign: CampaignProgress) {
-        if self.network_grant_all {
-            campaign.grant_all_upgrades_and_buildings();
-            campaign.research.drone = 1;
-            campaign.research.suction = 4;
-            campaign.research.storage = 4;
-            campaign.research.drill = 4;
-        }
-        self.campaign = campaign;
+        let c = &self.campaign;
+        for level in [c.shovel, c.pickaxe, c.vacuum, c.drill, c.backpack, c.dynamite,
+            c.jetpack, c.light_cube, c.research.drone, c.research.suction,
+            c.research.storage, c.research.drill] { h.write_u8(level); }
+        for kind in MachineKind::ALL { h.write_u8(c.building_level(kind)); }
+        h.write_u64(c.research.analyzed.len() as u64);
+        for name in &c.research.analyzed { h.write_bytes(name.as_bytes()); }
+        h.write_u32(c.quota);
+        h.write_u32(c.credit_progress.pending);
     }
 
     pub fn sync_campaign(&mut self, campaign: CampaignProgress, _strength: [f32; 4], backpack: [u32; 4], shovel_capacity: [u32; 4], explosive_energy: [f32; 4]) {
-        self.set_actor_campaign(campaign);
+        self.campaign = campaign;
         let tier = |level: u8| (level.clamp(1, 4) - 1) as usize;
         // Levels widen the head and drive it deeper (more work per blow); the impact stays the same.
         // A heavier head per level: more rock per blow; the chip speed stays the same.
@@ -1017,7 +1013,6 @@ impl Toolbelt {
             #[cfg(any(debug_assertions, test))]
             debug_results: Vec::new(),
             campaign: CampaignProgress::default(),
-            network_grant_all: false,
             dynamite_energy_scale: 0.0,
             shovel_capacity: 100,
             pending: Vec::new(),
@@ -1483,7 +1478,7 @@ impl Toolbelt {
         self.line_start = None;
         let spec = plan.line;
         // The plan already clears local voxels; place exactly the previewed collider.
-        let (built, refused) = machines.place_line_exact_with_access(world, &spec, self.network_grant_all);
+        let (built, refused) = machines.place_line_exact(world, &spec);
         self.report_build(kind, built.len(), refused);
     }
 
@@ -2492,7 +2487,7 @@ mod tests {
         let mut campaign = machines.campaign().clone();
         campaign.research.analyzed.push("regolith".into());
         machines.set_campaign(campaign);
-        let action = InventoryAction::Research { project: ResearchProject::Building(vi_machines::BUILDING_ORDER[0]) };
+        let action = InventoryAction::Research { project: ResearchProject::Building(vi_machines::BUILDING_ORDER[0]), expected_level: 0 };
         tools.transfer_inventory(action, &mut machines, materials);
         assert_eq!(machines.campaign().building_level(vi_machines::BUILDING_ORDER[0]), 1);
         assert_eq!(tools.backpack.get(&material), None);
@@ -2511,7 +2506,7 @@ mod tests {
         let mut machines = MachineSystem::new(materials).unwrap();
         let mut tools = Toolbelt::new();
         tools.shovel_load.insert(material, 101);
-        let research = InventoryAction::Research { project: ResearchProject::Building(vi_machines::BUILDING_ORDER[0]) };
+        let research = InventoryAction::Research { project: ResearchProject::Building(vi_machines::BUILDING_ORDER[0]), expected_level: 0 };
         tools.transfer_inventory(research, &mut machines, materials);
         assert_eq!(tools.shovel_load[&material], 101);
         tools.transfer_inventory(InventoryAction::Analyze { material }, &mut machines, materials);
@@ -2551,7 +2546,7 @@ mod tests {
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         let eye = cell.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 20.0;
         tools.transfer_inventory(
-            InventoryAction::Research { project: vi_machines::research::ResearchProject::Drone },
+            InventoryAction::Research { project: vi_machines::research::ResearchProject::Drone, expected_level: 0 },
             &mut machines,
             world.materials(),
         );

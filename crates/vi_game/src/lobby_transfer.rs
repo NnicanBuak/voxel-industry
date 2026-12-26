@@ -341,7 +341,7 @@ mod tests {
             assert!(result.confirmed);
             assert_eq!(result.tick, TickId(round));
             assert_eq!(result.network_actors[0].tools.campaign().jetpack, 4);
-            assert!(result.network_actors[1].tools.campaign().jetpack < 4);
+            assert_eq!(result.network_actors[1].tools.campaign().jetpack, 4);
         }
         // Guest receives all grants before applying any, including correct
         // checkpoint and order validation. No duplicate action is applied.
@@ -361,7 +361,7 @@ mod tests {
             assert!(result.confirmed);
             assert_eq!(result.tick, TickId(round));
             assert_eq!(result.network_actors[0].tools.campaign().jetpack, 4);
-            assert!(result.network_actors[1].tools.campaign().jetpack < 4);
+            assert_eq!(result.network_actors[1].tools.campaign().jetpack, 4);
         }
         assert!(host.local_pending.is_empty() && guest.local_pending.is_empty());
         assert_eq!(hw.request_state_hashes().unwrap().recv().unwrap(),
@@ -567,7 +567,7 @@ mod tests {
             distance: 3.125, point: focus, material: 2,
         });
         request.inventory_actions.push(crate::tools::InventoryAction::Analyze { material: 2 });
-        request.reward_toggles.push(1);
+        request.reward_toggles.push((9, 1));
         request.reward_pickups.push(0x0102_FEDC_9876_5432);
         GameInput {
             confirmed_tick: 10,
@@ -599,7 +599,7 @@ mod tests {
         let input = input_fixture();
         // Old JSON included the protocol version on every command.
         let mut old = serde_json::to_value(&input).unwrap();
-        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire7", "wire6"));
+        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire8", "wire7"));
         let json = serde_json::to_vec(&old).unwrap();
         let encoded = input.encode().unwrap();
         let decoded = GameInput::decode(&encoded).unwrap();
@@ -611,6 +611,7 @@ mod tests {
         assert_eq!(pose.pitch.to_bits(), (-0.0f32).to_bits());
         assert_eq!(request.controls.rail_mode, vi_machines::rail_geometry::RailMode::Corner);
         assert_eq!(request.reward_pickups, input.command.reward_pickups);
+        assert_eq!(request.reward_toggles, input.command.reward_toggles);
         assert!(request.network_observations.is_some());
         assert!(encoded.len() < json.len() / 2);
         assert!(encoded.len() <= GAME_CHUNK);
@@ -840,8 +841,8 @@ use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
-const GAME_PREFIX: &[u8; 3] = b"VG5";
-const GRANT_PREFIX: &[u8; 3] = b"VR5";
+const GAME_PREFIX: &[u8; 3] = b"VG6";
+const GRANT_PREFIX: &[u8; 3] = b"VR6";
 // Text is session-scoped, but never part of deterministic simulation input.
 const CHAT_PREFIX: &[u8; 3] = b"VC1";
 const CHAT_HEADER: usize = 3 + 8;
@@ -985,7 +986,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire7");
+pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire8");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -1047,7 +1048,7 @@ impl PeerPose {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GameInput {
-    // The VG5/VR5 packet prefixes and EOS bucket identify wire7;
+    // The VG6/VR6 packet prefixes and EOS bucket identify wire8;
     // no repeated version string is needed inside every input.
     /// Latest fully applied canonical checkpoint, independent of proposal sequence.
     confirmed_tick: u64,

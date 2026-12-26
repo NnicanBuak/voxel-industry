@@ -1914,6 +1914,15 @@ impl MachineSystem {
         self.campaign.grant_all_upgrades_and_buildings();
     }
 
+    /// Grant all shared equipment and research tiers without changing a player's cargo or credits.
+    pub fn grant_all_world_progression(&mut self) {
+        self.campaign.grant_all_upgrades_and_buildings();
+        self.campaign.research.drone = 1;
+        self.campaign.research.suction = 4;
+        self.campaign.research.storage = 4;
+        self.campaign.research.drill = 4;
+    }
+
     pub fn building_unlocked(&self, kind: MachineKind) -> bool {
         self.campaign.unlocked(kind)
     }
@@ -1928,6 +1937,12 @@ impl MachineSystem {
     /// Selects or deselects a reward card in the current rocket offer set.
     pub fn toggle_reward(&mut self, index: usize) -> bool {
         self.campaign.choose_credit_reward(index)
+    }
+
+    /// A choice is tied to the exact offer set presented to the player. A late
+    /// click from a different peer must not spend the next queued credit reward.
+    pub fn choose_observed_reward(&mut self, quota: u32, index: usize) -> bool {
+        self.campaign.quota == quota && self.toggle_reward(index)
     }
 
     /// The order is fixed once the rocket starts closing; it can be changed while loading and

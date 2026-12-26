@@ -1104,6 +1104,57 @@ mod tests {
     }
 
     #[test]
+    fn guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster() {
+        use crate::sim_worker::{tests::{finish, request}, SimWorker};
+        use crate::tools::InventoryAction;
+        use vi_machines::research::ResearchProject;
+        let mut game = fresh();
+        let focus = game.world.center() + Vec3::Y * (game.world.radius() + 16.0);
+        let sand = game.materials.require("regolith").unwrap();
+        game.tools.backpack.insert(sand, 9);
+        let mut progress = game.machines.campaign().clone();
+        progress.record_credits(450.0);
+        let quota = progress.quota;
+        let mut expected = progress.clone();
+        assert!(expected.choose_credit_reward(0));
+        game.machines.set_campaign(progress);
+        let mut worker = SimWorker::new(game.world.simulation_snapshot(), vi_sim::GranularSim::new(&game.world),
+            game.machines.clone(), game.tools.clone(), crate::meteors::MeteorSystem::quiet(), 0).unwrap();
+        let mut guest = request(focus, false);
+        guest.inventory_actions.push(InventoryAction::Research { project: ResearchProject::Drone, expected_level: 0 });
+        guest.reward_toggles.push((quota, 0));
+        let receipt = worker.submit_network_batch(vec![(0, request(focus, false)), (1, guest)]).unwrap();
+        let result = finish(&mut worker);
+        let _ = receipt.recv().unwrap();
+        assert_eq!(result.machines.campaign().research.drone, 1);
+        assert_eq!(result.machines.campaign().credit_progress.pending, 1);
+        assert!(result.network_actors.iter().all(|actor| actor.tools.campaign().research.drone == 1));
+        let capture = worker.request_host_save(focus, Vec3::Z).unwrap().recv().unwrap();
+        let pending = PendingSave::new(PathBuf::from("unused"), SaveHeader::for_game(&game), Ok(capture),
+            game.player_save(), &game.tools, game.time, game.tutorial.clone());
+        let (_, header, saved) = pending.try_finish().unwrap().ok().unwrap();
+        let bytes = file::encode(&header, &saved).unwrap();
+        let restored = file::prepare_lobby_game(&bytes, game.materials.clone()).unwrap();
+        assert_eq!(restored.world_campaign().research.drone, 1);
+        assert_eq!(restored.world_campaign().credit_progress.pending, 1);
+        assert_eq!(restored.world_campaign().offers, expected.offers);
+        assert_eq!(restored.tools.backpack[&sand], 9);
+        let mut restarted = SimWorker::new(restored.world.simulation_snapshot(), vi_sim::GranularSim::new(&restored.world),
+            restored.machines.clone(), restored.tools.clone(), crate::meteors::MeteorSystem::quiet(), 0).unwrap();
+        let receipt = restarted.submit_network_batch((0..4).map(|id| (id, request(focus, false))).collect()).unwrap();
+        let result = finish(&mut restarted);
+        let _ = receipt.recv().unwrap();
+        assert!(result.network_actors.iter().all(|actor| actor.tools.campaign().research.drone == 1));
+        assert_eq!(result.network_actors[0].tools.backpack[&sand], 9);
+        assert!(result.network_actors[1..].iter().all(|actor| actor.tools.backpack.is_empty()));
+        for actor in &result.network_actors {
+            let c = actor.tools.campaign();
+            assert_eq!([c.shovel, c.pickaxe, c.jetpack, c.light_cube],
+                [expected.shovel, expected.pickaxe, expected.jetpack, expected.light_cube]);
+        }
+    }
+
+    #[test]
     fn a_round_trip_restores_edits_machines_inventory_and_mass() {
         let root = scratch("round-trip");
         let mut game = fresh();

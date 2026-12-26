@@ -129,7 +129,7 @@ pub struct TickCommand {
     pub ship_fraction: Option<f64>,
     pub send_rocket: bool,
     pub grant_progression: bool,
-    pub reward_toggles: Vec<usize>,
+    pub reward_toggles: Vec<(u32, usize)>,
     pub reward_pickups: Vec<u64>,
     pub inventory_actions: Vec<InventoryAction>,
     /// Granular work limit in 8³ storage units; `None` is unlimited.

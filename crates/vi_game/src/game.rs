@@ -1062,7 +1062,7 @@ pub struct Game {
     debug_send_rocket: bool,
     /// Grant all upgrades and unlock buildings on the next simulation tick (debug key).
     debug_grant_progression_pending: bool,
-    reward_toggles_pending: Vec<usize>,
+    reward_toggles_pending: Vec<(u32, usize)>,
     reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
     pub research_menu_open: bool,
@@ -1215,12 +1215,9 @@ impl Game {
         { false }
     }
 
-    pub(crate) fn player_campaign(&self) -> &vi_machines::CampaignProgress {
-        if self.is_multiplayer() {
-            self.tools.campaign()
-        } else {
-            self.machines.campaign()
-        }
+    /// Research and equipment tiers are properties of the world, not the actor.
+    pub(crate) fn world_campaign(&self) -> &vi_machines::CampaignProgress {
+        self.machines.campaign()
     }
 
     pub fn is_multiplayer_host(&self) -> bool {
@@ -1655,7 +1652,7 @@ impl Game {
 
     /// The drone's glTF model, upright at its position and facing the player's heading.
     fn drone_model(&self) -> Option<vi_render::ModelInstance> {
-        let position = self.tools.drone.position.filter(|_| self.player_campaign().research.drone > 0)?;
+        let position = self.tools.drone.position.filter(|_| self.world_campaign().research.drone > 0)?;
         let up = self.world.up_at(position);
         let heading = self.player.heading;
         let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
@@ -2264,7 +2261,7 @@ impl Game {
             self.machines.credits = DEBUG_MAX_CREDITS;
             self.tools.message = Some("Test: upgrades, buildings and maximum credits granted".into());
         }
-        for index in self.reward_toggles_pending.drain(..) { self.machines.toggle_reward(index); }
+        for (quota, index) in self.reward_toggles_pending.drain(..) { self.machines.choose_observed_reward(quota, index); }
         for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
         let (eye, look) = self.aim_eye_look();
         tool_input.player_capsule = (!self.player.noclip)
@@ -2390,7 +2387,7 @@ impl Game {
     }
 
     pub fn queue_reward_toggle(&mut self, index: usize) {
-        self.reward_toggles_pending.push(index);
+        self.reward_toggles_pending.push((self.machines.campaign().quota, index));
     }
 
     pub(crate) fn queue_inventory_action(&mut self, action: crate::tools::InventoryAction) { self.inventory_actions_pending.push(action); }
@@ -2398,7 +2395,7 @@ impl Game {
     pub fn menu_open(&self) -> bool { self.build_menu_open || self.rocket_menu_open || self.research_menu_open || self.drone_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
 
     pub fn drone_in_reach(&self) -> bool {
-        let Some(position) = self.tools.drone.position.filter(|_| self.player_campaign().research.drone > 0) else { return false };
+        let Some(position) = self.tools.drone.position.filter(|_| self.world_campaign().research.drone > 0) else { return false };
         let camera = self.camera();
         let delta = position - camera.position;
         let along = delta.dot(camera.forward);
@@ -2940,7 +2937,7 @@ impl Game {
 
     /// The jetpack of the current level, `None` until its card has been taken.
     fn jetpack(&self) -> Option<Jetpack> {
-        let level = self.player_campaign().jetpack;
+        let level = self.world_campaign().jetpack;
         let spec = self.machines.progression().jetpack.get((level as usize).checked_sub(1)?)?;
         Some(Jetpack { fill_s: spec.fill_s, lift_m_s2: spec.lift_m_s2, max_rise_m_s: spec.max_rise_m_s })
     }
@@ -3116,7 +3113,7 @@ impl Game {
             }
         }
         // Fallback: the cube, only when the drone model did not load.
-        if let Some(position) = self.tools.drone.position.filter(|_| self.player_campaign().research.drone > 0 && self.drone_model().is_none()) {
+        if let Some(position) = self.tools.drone.position.filter(|_| self.world_campaign().research.drone > 0 && self.drone_model().is_none()) {
             if let Some(material) = self.world.materials().id("drone_orange") {
                 let half = crate::drone::BODY_HALF_EXTENTS_M * vi_core::units::VOXELS_PER_METRE;
                 let up = self.world.up_at(position);

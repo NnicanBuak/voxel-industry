@@ -100,8 +100,8 @@ pub struct TickRequest {
     pub send_rocket: bool,
     /// Grant every upgrade and unlock every building (debug key).
     pub grant_progression: bool,
-    /// Reward cards selected by the player since the previous simulation tick.
-    pub reward_toggles: Vec<usize>,
+    /// Reward cards selected since the last tick, guarded by their observed offer-set quota.
+    pub reward_toggles: Vec<(u32, usize)>,
     pub reward_pickups: Vec<u64>,
     pub(crate) inventory_actions: Vec<InventoryAction>,
     /// None for singleplayer/replays. Network proposals always carry guards.
@@ -301,7 +301,7 @@ impl AuthoritativeSim {
             machines.credits = crate::game::DEBUG_MAX_CREDITS;
             tools.message = Some("Test: upgrades, buildings and maximum credits granted".into());
         }
-        for &index in &request.reward_toggles { machines.toggle_reward(index); }
+        for &(quota, index) in &request.reward_toggles { machines.choose_observed_reward(quota, index); }
         for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
         let progression = machines.progression().clone();
         tools.sync_campaign(
@@ -440,15 +440,13 @@ impl AuthoritativeSim {
                 if *actor == 0 { tools.clone() } else { Toolbelt::new() }
             });
         }
-        for (actor, request) in requests {
-            for &action in &request.inventory_actions {
-                if let InventoryAction::GrantAll { target } = action {
-                    let target = target.unwrap_or(*actor);
-                    if requests.binary_search_by_key(&target, |(id, _)| *id).is_ok() {
-                        actor_tools.get_mut(&target).unwrap().grant_network_upgrades();
-                    }
-                }
-            }
+        // The legacy optional actor target is accepted only if it exists. The
+        // grant itself always changes the shared, persisted world campaign.
+        if requests.iter().any(|(actor, request)| request.inventory_actions.iter().any(|action| {
+            matches!(action, InventoryAction::GrantAll { target }
+                if requests.binary_search_by_key(&target.unwrap_or(*actor), |(id, _)| *id).is_ok())
+        })) {
+            machines.grant_all_world_progression();
         }
         for (&actor, inventory) in actor_tools.iter_mut() {
             let Ok(index) = requests.binary_search_by_key(&actor, |(id, _)| *id) else {
@@ -463,7 +461,7 @@ impl AuthoritativeSim {
             #[cfg(any(debug_assertions, test))]
             inventory.debug_results.clear();
             if request.capsule_landed { machines.finish_capsule_descent(); }
-            for &index in &request.reward_toggles { machines.toggle_reward(index); }
+            for &(quota, index) in &request.reward_toggles { machines.choose_observed_reward(quota, index); }
             for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
             let progression = machines.progression().clone();
             inventory.sync_campaign(
@@ -954,7 +952,6 @@ fn network_hashes_cached(state:&AuthoritativeSim,actor_tools:&BTreeMap<u32,Toolb
         for (&actor, tools) in actor_tools {
             h.write_u32(actor);
             tools.hash_state(&mut h, true);
-            tools.hash_network_progression(&mut h);
             h.write_f32s(&actor_positions[&actor].to_array());
         }
         hashes.tools = h.finish();
@@ -1355,9 +1352,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn multiplayer_grant_all_is_actor_local_and_survives_campaign_sync() {
-        let world = small_world(640);
-        let focus = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 32.0);
+    fn multiplayer_grant_all_is_world_wide_and_survives_campaign_sync() {
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * (world.radius() + 16.0);
         let sim = GranularSim::new(&world);
         let machines = MachineSystem::new(world.materials()).unwrap();
         let initial_credits = machines.credits;
@@ -1366,31 +1363,96 @@ pub(crate) mod tests {
         let mut positions = BTreeMap::new();
         let mut batch = [0, 1, 2].map(|actor| (actor, request(focus, false)));
 
-        batch[1].1.inventory_actions.push(InventoryAction::GrantAll { target: None });
-        state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
-        let progress = actors[&1].campaign();
-        assert_eq!([
-            progress.shovel, progress.pickaxe, progress.vacuum, progress.drill,
-            progress.backpack, progress.dynamite, progress.jetpack, progress.light_cube,
-        ], [4; 8]);
-        assert_eq!([
-            progress.research.drone, progress.research.suction,
-            progress.research.storage, progress.research.drill,
-        ], [1, 4, 4, 4]);
-        assert!(MachineKind::ALL.into_iter().all(|kind| progress.unlocked(kind)));
-        assert_eq!(actors[&0].campaign().jetpack, state.machines.campaign().jetpack);
-        assert_eq!(actors[&2].campaign().jetpack, state.machines.campaign().jetpack);
-
-        batch[1].1.inventory_actions.clear();
-        batch[0].1.inventory_actions.push(InventoryAction::GrantAll { target: Some(2) });
+        // A stale actor target cannot grant anything.
         batch[0].1.inventory_actions.push(InventoryAction::GrantAll { target: Some(99) });
         state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
-        assert_eq!(actors[&2].campaign().jetpack, 4);
-        assert_eq!(actors[&1].campaign().jetpack, 4);
-        assert!(actors[&0].campaign().jetpack < 4);
-        assert!(!actors.contains_key(&99));
         assert!(state.machines.campaign().jetpack < 4);
+        assert!(!actors.contains_key(&99));
+        batch[0].1.inventory_actions.clear();
+        // A valid guest grant updates the single shared machine campaign.
+        batch[1].1.inventory_actions.push(InventoryAction::GrantAll { target: Some(2) });
+        state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        for progress in std::iter::once(state.machines.campaign()).chain(actors.values().map(Toolbelt::campaign)) {
+            assert_eq!([
+                progress.shovel, progress.pickaxe, progress.vacuum, progress.drill,
+                progress.backpack, progress.dynamite, progress.jetpack, progress.light_cube,
+            ], [4; 8]);
+            assert_eq!([
+                progress.research.drone, progress.research.suction,
+                progress.research.storage, progress.research.drill,
+            ], [1, 4, 4, 4]);
+            assert!(MachineKind::ALL.into_iter().all(|kind| progress.unlocked(kind)));
+        }
+        batch[1].1.inventory_actions.clear();
+        state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(actors[&0].campaign().jetpack, 4);
         assert_eq!(state.machines.credits, initial_credits);
+    }
+
+    #[test]
+    fn simultaneous_shared_research_and_upgrade_choices_do_not_buy_unseen_tiers() {
+        use vi_machines::research::ResearchProject;
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * (world.radius() + 16.0);
+        let a = world.materials().require("regolith").unwrap();
+        let b = world.materials().require("breccia_rubble").unwrap();
+        let c = world.materials().require("anorthosite_sand").unwrap();
+        let sim = GranularSim::new(&world);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut progress = machines.campaign().clone();
+        progress.research.analyzed.extend(["breccia_rubble".into(), "anorthosite_sand".into()]);
+        progress.record_credits(450.0);
+        let quota = progress.quota;
+        let mut expected = progress.clone();
+        assert!(expected.choose_credit_reward(0));
+        machines.set_campaign(progress);
+        let mut state = AuthoritativeSim::new(world, sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0);
+        let mut actors = BTreeMap::from([(0, Toolbelt::new()), (1, Toolbelt::new())]);
+        for inventory in actors.values_mut() {
+            inventory.backpack.extend([(a, 1000), (b, 1000), (c, 1000)]);
+        }
+        let mut positions = BTreeMap::new();
+        let mut batch = [0, 1].map(|actor| (actor, request(focus, false)));
+        for (_, request) in &mut batch {
+            request.inventory_actions.push(InventoryAction::Analyze { material: a });
+            request.reward_toggles.push((quota, 0));
+        }
+        let result = state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(actors[&0].backpack[&a], 999);
+        assert_eq!(actors[&1].backpack[&a], 1000);
+        let shared = result.machines.campaign();
+        assert_eq!(shared.research.spent[&a], 1);
+        assert_eq!(shared.credit_progress.pending, 1);
+        assert_eq!(shared.quota, expected.quota);
+        assert_eq!(shared.offers, expected.offers);
+        for actor in &result.network_actors {
+            let progress = actor.tools.campaign();
+            assert_eq!(progress.research, shared.research);
+            assert_eq!([progress.shovel, progress.pickaxe, progress.jetpack, progress.light_cube],
+                [expected.shovel, expected.pickaxe, expected.jetpack, expected.light_cube]);
+        }
+        for (_, request) in &mut batch { request.inventory_actions.clear(); request.reward_toggles.clear(); }
+        let kind = vi_machines::BUILDING_ORDER[0];
+        let project = ResearchProject::Building(kind);
+        // Only the guest purchases level one; the host sees the unlock instantly in the result.
+        batch[1].1.inventory_actions.push(InventoryAction::Research { project, expected_level: 0 });
+        let result = state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(actors[&0].backpack[&a], 999);
+        assert_eq!(actors[&1].backpack[&a], 900);
+        assert_eq!(result.machines.campaign().research.spent[&a], 101);
+        assert!(result.network_actors.iter().all(|actor| actor.tools.campaign().building_level(kind) == 1));
+        for (_, request) in &mut batch {
+            request.inventory_actions.clear();
+            request.inventory_actions.push(InventoryAction::Research { project, expected_level: 1 });
+        }
+        let result = state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        // Both could afford tier 2 and tier 3. Only one payment is accepted for the observed tier.
+        assert_eq!(actors[&0].backpack[&b], 800);
+        assert_eq!(actors[&1].backpack[&b], 1000);
+        assert_eq!(actors[&1].backpack[&c], 1000);
+        assert_eq!(result.machines.campaign().building_level(kind), 2);
+        assert_eq!(result.machines.campaign().research.spent[&b], 200);
+        assert!(result.network_actors.iter().all(|actor| actor.tools.campaign().building_level(kind) == 2));
     }
 
     #[test]

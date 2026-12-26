@@ -158,7 +158,7 @@ fn carried_research_material(game: &Game, id: MaterialId) -> u32 {
 
 fn research_objective(game: &Game, pinned: ResearchPin) -> Option<ResearchObjective> {
     research_objective_for(
-        game.player_campaign(),
+        game.world_campaign(),
         &game.materials,
         pinned,
         game.research_menu_open,
@@ -221,13 +221,13 @@ fn research_node(
     actions: &mut HudActions,
 ) {
     use ResearchProject as R;
-    let campaign = game.player_campaign();
+    let campaign = game.world_campaign();
     let level = campaign.research_level(project);
     let next = (level + 1).min(4);
     let max = if project == R::Drone { 1 } else { 4 };
     let (label, effect) = research_project_info(project, next);
     let research = if level == 0 { "Изучить" } else { "Улучшить" };
-    let purchase = Some(InventoryAction::Research { project });
+    let purchase = Some(InventoryAction::Research { project, expected_level: level });
     let (button, action, caption, detail, color) = match campaign.research_cost(project) {
         _ if level >= max => ("Готово", None, String::new(), "Максимальный уровень".to_owned(), MINT),
         Ok((_, 0)) => (research, purchase, "Бесплатно".to_owned(), "Материалы не расходуются.".to_owned(), MINT),
@@ -338,7 +338,7 @@ fn research_graph(
         origin + egui::vec2(pitch.x * column as f32, pitch.y * row as f32), node_size,
     );
     ui.painter().rect_filled(canvas, 8.0, Color32::from_rgb(18, 27, 35));
-    let campaign = game.player_campaign();
+    let campaign = game.world_campaign();
     for &(project, column, row, parent) in &nodes {
         if let Some(parent) = parent {
             let (_, source_column, source_row, _) = nodes[parent];
@@ -911,7 +911,7 @@ fn catalog_name(tool: Tool) -> &'static str {
 
 fn catalog_status(game: &Game, tool: Tool) -> (String, bool) {
     match tool {
-        Tool::Build(kind) if !game.player_campaign().unlocked(kind) => ("Закрыто".to_owned(), false),
+        Tool::Build(kind) if !game.world_campaign().unlocked(kind) => ("Закрыто".to_owned(), false),
         Tool::Build(kind) => game.machines.progression().building_price(kind)
             .map_or_else(|| ("Недоступно".to_owned(), false), |price| (format!("{} кр.", compact_number(price)), true)),
         _ => (String::new(), true),
@@ -1146,7 +1146,7 @@ fn goal_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
 fn player_objective(ui: &mut egui::Ui, game: &Game, rocket: Option<&RocketStatus>, pinned: ResearchPin) {
     production::draw(ui, game, pinned);
     ui.add_space(12.);
-    let campaign = game.player_campaign();
+    let campaign = game.world_campaign();
     let equipment_maxed = [
         campaign.pickaxe, campaign.shovel, campaign.vacuum, campaign.backpack,
         campaign.drill, campaign.dynamite, campaign.jetpack, campaign.light_cube,
@@ -1179,7 +1179,7 @@ fn cargo_ship_name(game: &Game) -> &'static str {
 }
 
 fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, actions: &mut HudActions) {
-    let campaign = game.player_campaign();
+    let campaign = game.world_campaign();
     ui.heading(cargo_ship_name(game));
     ui.colored_label(AMBER, format!("{} кр.", compact_number(game.machines.credits)));
     let credit = &campaign.credit_progress;
@@ -2181,7 +2181,7 @@ pub fn draw(
     }
 
     if let Some((project, level)) = hud.pinned {
-        let campaign = game.player_campaign();
+        let campaign = game.world_campaign();
         if campaign.research_level(project) != level || campaign.research_cost(project).is_err() {
             hud.pinned = None;
         }
@@ -2251,7 +2251,7 @@ pub fn draw(
                 egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 165.0).max(100.0))
                     .show(ui, |ui| {
                         research_tree(ui, game, &materials, &mut hud.pinned, &mut actions);
-                        let analyzed = &game.player_campaign().research.analyzed;
+                        let analyzed = &game.world_campaign().research.analyzed;
                         let mut candidates: Vec<_> = game.tools.backpack.iter().chain(game.tools.shovel_load.iter())
                             .filter(|&(&id, &count)| count > 0 && id != vi_core::AIR && !materials.is_machine(id)
                                 && !analyzed.contains(&materials.get(id).name))
@@ -2278,7 +2278,7 @@ pub fn draw(
 
     if game.drone_menu_open {
         let drone = &game.tools.drone;
-        let capacity = crate::drone::Drone::capacity(game.player_campaign().research.storage);
+        let capacity = crate::drone::Drone::capacity(game.world_campaign().research.storage);
         let total: u64 = drone.inventory.values().map(|&count| count as u64).sum();
         egui::Window::new("МУЛ — инвентарь").collapsible(false).resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -2456,7 +2456,7 @@ pub fn draw(
                         ui.label(RichText::new(text).strong().color(Color32::WHITE));
                         let affordable = cost <= game.machines.credits;
                         let colour = if affordable { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED };
-                        let note = if !game.player_campaign().unlocked(kind) {
+                        let note = if !game.world_campaign().unlocked(kind) {
                             " (locked)"
                         } else if !affordable {
                             " (not enough credits)"

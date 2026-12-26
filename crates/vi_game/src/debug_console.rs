@@ -392,6 +392,7 @@ impl Console {
                     let target = name.as_deref().map(|name| game.debug_resolve_player(name)).transpose()?;
                     if game.is_multiplayer() {
                         game.queue_inventory_action(InventoryAction::GrantAll { target });
+                        self.say("Улучшения и исследования общие для всего мира.");
                     } else {
                         game.debug_grant_all_upgrades_and_buildings();
                     }
@@ -439,7 +440,7 @@ impl Console {
                     "/tp [игрок] <x> <y> <z>  ·  /tp <игрок> <игрок>",
                     "/fly и /tp для других игроков доступны хосту. Команды доступны в debug-сборках.",
                     "Имена с пробелами — в кавычках; /players показывает #номер. Координаты ~ — относительно игрока.",
-                    "/grant all [игрок]  ·  /launch  ·  /ship  ·  /recordings",
+                    "/grant all (весь мир)  ·  /launch  ·  /ship  ·  /recordings",
                     "/puppet — сетевой манекен, RTT 90 мс (debug)",
                 ] {
                     self.say(line);
