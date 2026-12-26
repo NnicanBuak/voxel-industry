@@ -434,6 +434,60 @@ mod input_tests {
     }
 
     #[test]
+    fn resting_shovel_has_the_blade_ahead_of_the_handle_and_open_upward() {
+        let game = Game::new(load_config(96), load_materials()).unwrap();
+        let camera = game.view_camera();
+        let avatar = &game.scene.avatar().model;
+        let held = HeldTool { tool: Tool::Shovel, fill: 0.0, working: false, time: 0.0,
+            swing: None, visual_swing: None, level: 1, payload: None };
+        let pose = crate::player_model::ViewmodelPose::new(camera, held, 0.0, 0.0, 0.0, None, 0.0);
+        let model = avatar.viewmodel_instance(pose).unwrap();
+        let blade = avatar.shovel_blade_point(&model);
+        let handle = model.transform.transform_point3(Vec3::new(0.0, 0.12, 0.0));
+        assert!((blade - handle).dot(camera.forward) > VPM * 0.30);
+        let heap = avatar.shovel_heap(&model, 1, 0.7).unwrap();
+        let dish_up = glam::Quat::from_array(heap.rotation) * Vec3::Z;
+        assert!(dish_up.dot(camera.up) > 0.4, "dish normal: {dish_up:?}");
+    }
+
+    #[test]
+    fn active_mining_view_pose_contacts_real_surface_but_idle_and_vacuum_remain_foreground() {
+        use vi_render::ModelLayer;
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        game.skip_tutorial();
+        let (eye, look) = game.aim_eye_look();
+        let point = eye + look * (VPM * 0.9);
+        let cell = point.floor().as_ivec3();
+        let solid = game.world.materials().require("breccia").unwrap();
+        let sand = game.world.materials().require("regolith").unwrap();
+        for (tool, material, contact) in [(Tool::Shovel, sand, true), (Tool::Pickaxe, solid, true),
+            (Tool::HandDrill, solid, true), (Tool::DrillVacuum, solid, true),
+            (Tool::DrillVacuum, sand, false), (Tool::Vacuum, sand, false)] {
+            game.tools.tool = tool;
+            game.world.set(cell, material);
+            // Unlocking the combined tool is not needed to exercise a committed visual swing.
+            let held = HeldTool { tool, fill: 0.0, working: true, time: 0.0, swing: Some(0.0),
+                visual_swing: None, level: 1, payload: None };
+            game.target = Some(RayHit { cell, point, normal: glam::IVec3::Y, distance: VPM*0.9, material });
+            game.viewmodel_work = 1.0;
+            let posed = game.viewmodel_pose(held);
+            assert_eq!(posed.layer == ModelLayer::Player, contact, "{tool:?}");
+            if contact {
+                let (p,n) = game.tools.viewmodel_work_surface(&game.world, game.target.as_ref(), eye, look).unwrap();
+                let end = game.scene.avatar().model.viewmodel_work_point(posed);
+                assert!(end.distance(p+n.normalize()*0.025*VPM) < 0.01 * VPM, "{tool:?}: {end:?} vs {p:?}");
+                let mut models = Vec::new();
+                game.append_camera_tool_models(&mut models, posed);
+                assert!(models.iter().all(|m| m.layer == ModelLayer::Player && !m.shadow_only));
+            }
+            game.viewmodel_work = 0.0;
+            assert_eq!(game.viewmodel_pose(HeldTool { swing: None, working: false, ..held }).layer, ModelLayer::Viewmodel);
+            game.target = None;
+            assert_eq!(game.viewmodel_pose(held).layer, ModelLayer::Viewmodel);
+        }
+    }
+
+    #[test]
     fn third_person_aim_hits_the_point_under_the_screen_centre() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         crate::scenarios::run(&mut game, "tutorial-resource-natural", 0, 1).unwrap();
@@ -1161,6 +1215,7 @@ pub struct Game {
     box_models: vi_render::BoxModels,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
     arm_work: f32,
+    viewmodel_work: f32,
     hand_swing: tool_model::SwingPose,
     pub tools: Toolbelt,
     /// Voxel under the crosshair.
@@ -1299,6 +1354,7 @@ impl Game {
             tool_palette,
             box_models,
             arm_work: 0.0,
+            viewmodel_work: 0.0,
             hand_swing: tool_model::SwingPose::default(),
             tools,
             target: None,
@@ -1641,6 +1697,7 @@ impl Game {
         self.carry_pending = false;
         self.cancel_remove();
         self.arm_work = 0.0;
+        self.viewmodel_work = 0.0;
         self.hand_swing = Default::default();
         *self.scene.rig_mut() = crate::body_rig::BodyRig::new(self.player.heading);
         self.refresh_target();
@@ -1765,7 +1822,9 @@ impl Game {
         }
         let held = self.held_tool(self.tools.swing_phase(0.0));
         let tool = held.tool;
-        let world_tool_visible = intro_player.is_some() || !self.tools_hidden_in_air();
+        let view_tool = (!body_visible).then(|| self.viewmodel_pose(held));
+        let world_tool_visible = (intro_player.is_some() || !self.tools_hidden_in_air())
+            && view_tool.is_none_or(|view| view.layer == vi_render::ModelLayer::Viewmodel);
         // The actual avatar and held item remain on the existing world-space
         // rig in third person and for shadows. They never supply the visible
         // first-person tool's transform.
@@ -1788,10 +1847,10 @@ impl Game {
                 }));
             }
         }
-        if !body_visible {
-            // Purely camera-driven: even a flight/landing pose without a held
-            // item still shows the selected first-person tool. No glove mesh.
-            self.append_camera_tool_models(&mut models, self.viewmodel_pose(held));
+        if let Some(view) = view_tool {
+            // Idle tools use foreground depth; active contact tools use world
+            // projection and depth. Do not draw the original hand copy too.
+            self.append_camera_tool_models(&mut models, view);
         }
         models
     }
@@ -1803,7 +1862,7 @@ impl Game {
                 let heap = (tool == Tool::Shovel).then_some(view.held.payload).flatten()
                     .and_then(|(material, fill)| self.scene.avatar().model.shovel_heap(&model, material, fill));
                 models.extend(self.box_models.instances(heap).into_iter().map(|mut m| {
-                    m.layer = vi_render::ModelLayer::Viewmodel; m
+                    m.layer = view.layer; m
                 }));
                 models.extend(self.combo_attachment_models(&model, tool));
                 models.push(model);
@@ -1812,7 +1871,7 @@ impl Game {
             let mut boxes = Vec::new();
             self.tool_palette.append_held(&mut boxes, view.basis, view.held);
             models.extend(self.box_models.instances(boxes).into_iter().map(|mut m| {
-                m.layer = vi_render::ModelLayer::Viewmodel; m
+                m.layer = view.layer; m
             }));
         }
     }
@@ -2035,6 +2094,8 @@ impl Game {
         self.time += dt;
         let working = if (input.primary && self.tools.intake_available()) || input.secondary { 1.0 } else { 0.0 };
         self.arm_work += (working - self.arm_work) * (1.0 - (-10.0 * dt).exp());
+        let target_work = if input.primary && self.tools.intake_available() { 1.0 } else { 0.0 };
+        self.viewmodel_work += (target_work - self.viewmodel_work) * (1.0 - (-18.0 * dt).exp());
         // Do not use sim_acc for the hand: the async worker resets it before publishing a pose.
         let target = self.tools.swing_phase(0.0)
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
@@ -3146,8 +3207,27 @@ impl Game {
     }
 
     fn viewmodel_pose(&self, held: HeldTool) -> crate::player_model::ViewmodelPose {
-        crate::player_model::ViewmodelPose::new(self.view_camera(), held, self.arm_work,
-            self.player.walk_phase, self.player.walk_amount, self.tools.throw_phase(0.0), self.tools.shovel_thrust())
+        let camera = self.view_camera();
+        let idle = crate::player_model::ViewmodelPose::new(camera, held, self.arm_work,
+            self.player.walk_phase, self.player.walk_amount, self.tools.throw_phase(0.0), self.tools.shovel_thrust());
+        if self.tools.blowing() || (!self.tools.intake_available() && held.swing.is_none()) {
+            return idle;
+        }
+        let weight = if held.swing.is_some() { 1.0 } else { (self.viewmodel_work * 1.5).clamp(0.0, 1.0) };
+        if weight < 0.02 { return idle; }
+        let (eye, look) = self.aim_eye_look();
+        let Some((point, normal)) = self.tools.viewmodel_work_surface(&self.world, self.target.as_ref(), eye, look) else { return idle; };
+        let basis = idle.working_basis(normal);
+        let mut work = idle;
+        work.basis = basis;
+        let swing = work.held.visual_swing.unwrap_or_default();
+        // Keep the cutting end at the selected surface at impact; lift it
+        // out for recovery instead of allowing the head to clip into rock.
+        let clearance = (0.025 + swing.lift.max(0.0)) * VPM;
+        let contact = point + normal.normalize_or(basis.up) * clearance;
+        let end = self.scene.avatar().model.viewmodel_work_point(work);
+        work.basis.origin = contact - end;
+        idle.blend_to_work(camera, work.basis, weight)
     }
 
     /// Frame of the tool in the player's hand as the suit model shows it, which the simulation

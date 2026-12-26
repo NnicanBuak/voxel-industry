@@ -171,6 +171,13 @@ fn hammer_parts(level: u8) -> Vec<Part> {
     parts
 }
 
+/// Centre of the hammer's forward striking face in the rendered pose.
+pub(crate) fn hammer_work_point(basis: Basis, level: u8, pitch: f32) -> Vec3 {
+    let (hz, top) = hammer_head(level);
+    basis.pitched(HELD_PITCH + pitch).point(Vec3::new(0.0, (top+4.0)*0.5, hz+0.3)
+        * (HAMMER_MODEL_SCALE * WORLD_PER_MODEL_VOXEL))
+}
+
 /// Blade extents of the shovel (half width, far end along z), per level.
 const SHOVEL_BLADE: [(f32, f32); 4] = [(2.5, 15.0), (3.2, 16.5), (3.9, 18.0), (4.6, 19.5)];
 

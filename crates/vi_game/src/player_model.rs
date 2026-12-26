@@ -82,6 +82,9 @@ struct Grip {
 /// Shovel: blade at y = 0, shaft and D-handle up to y = 0.68; the right palm holds the handle,
 /// the blade dish (local Z) faces up.
 const SHOVEL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::Z, grip: Vec3::new(0.0, 0.62, 0.0), forward_bias: 0.0 };
+// The foreground asset is in its REST node pose, unlike the animated body
+// clips. The handle is at low Y and the dish is at high Y facing -Z.
+const VIEWMODEL_SHOVEL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::NEG_Z, grip: Vec3::new(0.0, 0.12, 0.0), forward_bias: 0.0 };
 /// Hand drill: bit tip at y = 0, auger to y = 0.33, motor body above it with the crossbar handle
 /// at y = 0.68. The bit points along -Y; the body (x offset 0.03) sits in the palm and the bit
 /// leans forward-down.
@@ -229,6 +232,7 @@ pub struct ModelPose {
 pub(crate) struct ViewmodelPose {
     pub basis: Basis,
     pub held: HeldTool,
+    pub layer: vi_render::ModelLayer,
 }
 
 impl ViewmodelPose {
@@ -280,7 +284,39 @@ impl ViewmodelPose {
         offset.z += walk_phase.cos()*walk*0.009 + 0.065*active + swing.reach;
         held.visual_swing = Some(swing);
         let origin = camera.position + (right*offset.x + up*offset.y + forward*offset.z)*VPM;
-        Self { basis: Basis { origin, right, up, forward }, held }
+        Self { basis: Basis { origin, right, up, forward }, held, layer: vi_render::ModelLayer::Viewmodel }
+    }
+
+    /// The work end follows the world action plane, using the normal for a
+    /// flat shovel and the original aim direction for a boring tool. The
+    /// foreground grip blends out, never supplying a simulation anchor.
+    pub(crate) fn working_basis(self, normal: Vec3) -> Basis {
+        let normal = normal.normalize_or(self.basis.up);
+        let forward = if self.held.tool == Tool::Shovel {
+            (self.basis.forward - normal * self.basis.forward.dot(normal))
+                .normalize_or((self.basis.up - normal * self.basis.up.dot(normal))
+                    .normalize_or(normal.any_orthonormal_vector()))
+        } else { self.basis.forward };
+        let up = if self.held.tool == Tool::Shovel { normal } else { self.basis.up };
+        let right = forward.cross(up).normalize_or(forward.any_orthonormal_vector());
+        Basis { origin: Vec3::ZERO, right, up: right.cross(forward).normalize(), forward }
+    }
+
+    pub(crate) fn blend_to_work(self, camera: vi_render::Camera, working: Basis, weight: f32) -> Self {
+        let weight = weight.clamp(0.0, 1.0);
+        let rot = |b: Basis| Quat::from_mat3(&glam::Mat3::from_cols(b.right, b.up, -b.forward));
+        let orientation = rot(self.basis).slerp(rot(working), weight);
+        // Keep the idle grip's apparent depth when switching to the world's
+        // lens, then blend to the actual metres of the contact pose.
+        let depth_ratio = (vi_render::VIEWMODEL_FOV_Y * 0.5).tan() / (camera.fov_y * 0.5).tan();
+        let delta = self.basis.origin - camera.position;
+        let idle_origin = self.basis.origin + self.basis.forward * delta.dot(self.basis.forward) * (depth_ratio - 1.0);
+        Self {
+            basis: Basis { origin: idle_origin.lerp(working.origin, weight), right: orientation * Vec3::X,
+                up: orientation * Vec3::Y, forward: orientation * Vec3::NEG_Z },
+            layer: vi_render::ModelLayer::Player,
+            ..self
+        }
     }
 }
 
@@ -663,7 +699,7 @@ impl PlayerModel {
     pub(crate) fn viewmodel_instance(&self, pose: ViewmodelPose) -> Option<ModelInstance> {
         let tool = pose.held.tool;
         let (asset, grip, idle_pitch) = match tool {
-            Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP, -0.14),
+            Tool::Shovel => (&self.tools.shovel, &VIEWMODEL_SHOVEL_GRIP, -0.14),
             Tool::HandDrill | Tool::DrillVacuum => (&self.tools.drill, &DRILL_GRIP, -0.08),
             Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, 0.02),
             _ => return None,
@@ -671,8 +707,8 @@ impl PlayerModel {
         let pitch = idle_pitch + pose.held.visual_swing.unwrap_or_default().pitch;
         let basis = pose.basis.pitched(pitch);
         let (axis, side) = match tool {
-            // Its authored positive Y points from blade to handle.
-            Tool::Shovel => (-basis.forward, basis.up),
+            // Rest pose positive Y runs from handle toward blade.
+            Tool::Shovel => (basis.forward, basis.up),
             Tool::HandDrill | Tool::DrillVacuum => (basis.forward, -basis.right),
             _ => (basis.forward, basis.up),
         };
@@ -684,9 +720,21 @@ impl PlayerModel {
             .then(|| asset.animation_index(DRILL_CLIP)).flatten();
         Some(ModelInstance {
             asset: asset.clone(), transform, animation, time: pose.held.time, looping: true,
-            shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, build: None,
+            shadow_only: false, layer: pose.layer, build: None,
             pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
+    }
+
+    pub(crate) fn viewmodel_work_point(&self, pose: ViewmodelPose) -> Vec3 {
+        if let Some(model) = self.viewmodel_instance(pose) {
+            match pose.held.tool {
+                Tool::Shovel => return self.shovel_blade_point(&model),
+                Tool::HandDrill | Tool::DrillVacuum => return model.transform.transform_point3(Vec3::new(0.027, 0.0, 0.0)),
+                _ => {}
+            }
+        }
+        let pitch = pose.held.visual_swing.unwrap_or_default().pitch;
+        crate::tool_model::hammer_work_point(pose.basis, pose.held.level, pitch)
     }
 
     /// The rendered nozzle; gameplay retains its existing world-space anchor.

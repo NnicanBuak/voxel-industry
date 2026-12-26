@@ -1184,6 +1184,26 @@ impl Toolbelt {
         }
     }
 
+    /// Cosmetic target selection follows the real mining path, not the
+    /// vacuum cone or an unrelated building hit. Does not mutate tool state.
+    pub(crate) fn viewmodel_work_surface(&self, world: &VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3)> {
+        let terrain = hit.filter(|h| world.get(h.cell) != AIR);
+        match self.tool {
+            Tool::Shovel => {
+                let h = terrain.filter(|h| h.distance <= self.beam().reach && world.materials().is_granular(world.get(h.cell)))?;
+                Some(smooth_surface(world, h, eye, look))
+            }
+            Tool::HandDrill | Tool::DrillVacuum | Tool::Pickaxe => match self.rock_target(world, terrain, eye, look)? {
+                RockTarget::Ground(h) if self.tool != Tool::DrillVacuum
+                    || world.materials().get(world.get(h.cell)).state == vi_core::MaterialState::Solid =>
+                    Some(smooth_surface(world, &h, eye, look)),
+                RockTarget::Fragment(h) => Some((h.point, h.normal)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Point the held tool works at (world voxels), as of the last tick.
     pub fn aim_target(&self) -> Vec3 {
         self.aim_target
