@@ -2361,7 +2361,13 @@ struct LightChannels {
 // Sky level behind the ambient term. Near the camera the exact light field answers; towards the far
 // distance it blends into the coarse lifted estimate that the far sun gate uses, so open ground reads
 // the same in both and caves stay dark in both. Never a constant 1.0 or 0.0.
-fn ambient_sky_level(p: vec3f, base: vec3f, exact_level: f32) -> f32 {
+fn ambient_sky_level(p: vec3f, base: vec3f, exact_level: f32, projected: bool) -> f32 {
+    // The primary LOD proxy is not the physical surface: its raw field sample can
+    // be inside rock. Once projection has proven a generated shell receiver,
+    // both sun and ambient use the same geometry-gated sky estimate, even in
+    // the near-to-far transition. Never blend that proxy's false underground
+    // sample back in. Other hits (including exact/edited/cave) retain the field.
+    if (projected) { return coarse_sky_level(base); }
     let fade = far_shadow_fade(length(frame.cam_pos.xyz - p));
     var level = exact_level;
     if (fade > 0.0) { level = mix(exact_level, coarse_sky_level(base), fade); }
@@ -2369,10 +2375,10 @@ fn ambient_sky_level(p: vec3f, base: vec3f, exact_level: f32) -> f32 {
 }
 
 fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
-    return light_channels_with_sky(p, n, n, ambient_scale, p + n * 0.05);
+    return light_channels_with_sky(p, n, n, ambient_scale, vec4f(p + n * 0.05, 0.0));
 }
 
-fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, ambient_scale: f32, sky_surface: vec3f) -> LightChannels {
+fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, ambient_scale: f32, sky_surface: vec4f) -> LightChannels {
     let sun = frame.sun_dir.xyz;
     let flags = u32(frame.cam_fwd.w + 0.5);
     let up = normalize(p - frame.world.xyz);
@@ -2391,7 +2397,7 @@ fn light_channels_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, ambient_scale: 
     var block_level = levels3.y;
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
     if ((flags & 1u) != 0u) { block_level = smooth_flash_level(p, block_level); }
-    let sky = ambient_sky_level(p, sky_surface, levels3.x);
+    let sky = ambient_sky_level(p, sky_surface.xyz, levels3.x, sky_surface.w > 0.0);
     c.sky_visibility = light_curve(sky);
     // Shadow-side fill: raised so unlit ground keeps readable relief.
     // The night tint never drops to zero: caves and unlit ground keep AMBIENT_FLOOR of it, the same
@@ -2441,7 +2447,7 @@ fn apply_light_channels(c: LightChannels, shadow: f32, ao: f32) -> vec3f {
     return sun_col * c.sun_diffuse * shadow + c.sky_ambient * ao + c.artificial;
 }
 
-fn terrain_lighting(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
+fn terrain_lighting(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, sky_surface: vec4f) -> vec3f {
     let c = light_channels_with_sky(p, n, ambient_n, 1.0 - 0.5 * gi_share, sky_surface);
     return cave_ambient_lift(apply_light_channels(c, shadow, ao), length(p - frame.cam_pos.xyz));
 }
@@ -2449,7 +2455,7 @@ fn terrain_lighting(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, 
 // Light-channel debug view (0 = off): 1 sun diffuse, 2 sky visibility, 3 cast shadow, 4 AO,
 // 5 sky ambient radiance (the indirect stand-in; the traced HVIC irradiance has its own view).
 fn light_channel() -> u32 { return (frame.dims.y >> 13u) & 7u; }
-fn light_channel_color_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, sky_surface: vec3f) -> vec3f {
+fn light_channel_color_with_sky(p: vec3f, n: vec3f, ambient_n: vec3f, shadow: f32, ao: f32, sky_surface: vec4f) -> vec3f {
     let c = light_channels_with_sky(p, n, ambient_n, 1.0, sky_surface);
     switch (light_channel()) {
         case 1u: { return vec3f(c.sun_diffuse); }

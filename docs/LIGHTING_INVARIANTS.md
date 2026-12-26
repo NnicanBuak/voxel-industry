@@ -132,3 +132,5 @@ before treating the hit as exact. The outward probe skips pristine coarse
 leaves only when the receiver already starts beyond the conservative generator surface. Edited and table-less
 proxies cannot establish open sky. Detail requests still treat coarse data
 as requiring refinement. No geometry, light flood or shadow origin changes.
+
+Follow-up: a proven generated LOD shell receiver uses the geometry-gated coarse sky estimate for ambient throughout the near/far transition. Sampling the primary proxy coordinate for the exact part of the blend can reintroduce the self-occlusion that projection removed. The proof flag accompanies the receiver into shared shading (combined, split DDA and RT); regular exact, edited and cave receivers keep their prior near/far blend. Artificial and block lights still sample the actual hit.

@@ -65,7 +65,7 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                         let receiver = select(p, sample.xyz, sample.w > 0.0);
                         let sun = sun_shadow_surface_with_sky(p, p, hit.t, 0.0, receiver);
                         let radial_normal = normalize(p - frame.world.xyz);
-                        let ambient = light_channels_with_sky(p, radial_normal, radial_normal, 1.0, receiver).sky_visibility;
+                        let ambient = light_channels_with_sky(p, radial_normal, radial_normal, 1.0, vec4f(receiver, sample.w)).sky_visibility;
                         answers[gid.x] = vec4f(sample.w, sun, ambient, coarse_sky_level(p));
                         return;
                     }
@@ -1077,6 +1077,8 @@ fn procedural_shell_projection_guard_shader() {
         // prove daylight here. The production sky gates must agree for
         // both signs of the light-window readiness flag.
         fn light_levels(p: vec3f) -> vec2f {{ return vec2f(0.0); }}
+        // Force a half-way near/far blend to reproduce a false dark raw proxy.
+        fn far_shadow_fade(distance_voxels: f32) -> f32 {{ return 0.5; }}
         fn world_size() -> i32 {{ return 1024; }}
         fn exact_voxels() -> bool {{ return scenario == 2u; }}
         fn surface_height(d: vec3f) -> f32 {{ return 191.0 + 0.25 * d.x; }}
@@ -1108,6 +1110,7 @@ fn procedural_shell_projection_guard_shader() {
             if (scenario == 26u) {{ word = PTR_FLAG | COARSE_FLAG | select(1u, 0u, p.y >= 704); }}
             return SvoCell(word, p & vec3i(-32), 32);
         }}
+        {}
         {}
         {}
         {}
@@ -1146,10 +1149,13 @@ fn procedural_shell_projection_guard_shader() {
             frame.light_far.w = 6;
             let settled = coarse_sky_level(receiver);
             let settled_sun = far_sun_access(receiver);
+            let blended_settled = ambient_sky_level(p, receiver, 0.0, projection.w > 0.0);
             frame.light_origin.w = -6;
             frame.light_far.w = -6;
             let pending = coarse_sky_level(receiver);
             let pending_sun = far_sun_access(receiver);
+            let blended_pending = ambient_sky_level(p, receiver, 0.0, projection.w > 0.0);
+            answers[id.x + 81u] = vec4f(blended_settled, blended_pending, 0.0, 0.0);
             answers[id.x + 27u] = vec4f(settled, settled_sun, pending, pending_sun);
             let top = vec3f(0.0, 1.0, 0.0);
             let side = vec3f(1.0, 0.0, 0.0);
@@ -1164,6 +1170,7 @@ fn procedural_shell_projection_guard_shader() {
         source_block("const FAR_SKY_LIFT:", "fn sun_shadow("),
         source_block("const SKY_PROBE_STEPS:", "// Share (0..1) of open sky at"),
         source_block("fn procedural_normal(", "// Far LOD shading normal"),
+        source_block("fn ambient_sky_level(", "fn light_channels("),
     );
     let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("orbital projection guard"),
@@ -1173,7 +1180,7 @@ fn procedural_shell_projection_guard_shader() {
         label: Some("orbital projection guard"), layout: None, module: &module, entry_point: Some("probe"),
         compilation_options: Default::default(), cache: None,
     });
-    let size = 81 * 16;
+    let size = 108 * 16;
     let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
     });
@@ -1203,6 +1210,8 @@ fn procedural_shell_projection_guard_shader() {
             "coarse exterior shell should project at case {index}: {:?}", answers[index]);
         assert!(answers[index + 27].iter().all(|v| *v > 0.95),
             "projected exterior must stay lit with a dark cascade, settled or pending, case {index}: {:?}", answers[index + 27]);
+        assert!(answers[index + 81][..2].iter().all(|v| *v > 0.95),
+            "projected exterior must not blend raw buried proxy sky back in, case {index}: {:?}", answers[index + 81]);
     }
     for index in [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 18, 19, 20, 21, 25, 26] {
         assert_eq!(answers[index][3], 0.0, "projection must be rejected at case {index}: {:?}", answers[index]);
@@ -1218,6 +1227,8 @@ fn procedural_shell_projection_guard_shader() {
     for index in [3, 4, 6, 12, 13, 15, 25, 26] {
         assert!(answers[index + 27].iter().all(|v| *v < 0.05),
             "an unproven/covered receiver cannot invent sky, case {index}: {:?}", answers[index + 27]);
+        assert!(answers[index + 81][..2].iter().all(|v| *v < 0.05),
+            "covered unprojected receiver must remain dark in the near/far blend, case {index}: {:?}", answers[index + 81]);
     }
     println!("projection guard on {}: {answers:?}", gpu.adapter.get_info().name);
 }

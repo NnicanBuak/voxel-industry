@@ -388,7 +388,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
 
     let sky_receiver = procedural_shell_sky_receiver(hit, p);
     let sun_sky_surface = select(p + n * 0.05, sky_receiver.xyz, sky_receiver.w > 0.0);
-    let ambient_sky_surface = select(p + ns * 0.05, sky_receiver.xyz, sky_receiver.w > 0.0);
+    let ambient_sky_surface = select(vec4f(p + ns * 0.05, 0.0), sky_receiver, sky_receiver.w > 0.0);
     let ambient_n = terrain_ambient_normal(hit, p, ns, footprint, sky_receiver);
     var shadow = 0.0;
     if (SHADOW_FROM_BUFFER) {

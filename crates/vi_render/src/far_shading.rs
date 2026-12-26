@@ -101,6 +101,10 @@ mod tests {
         assert_eq!(off.matches("sun_sky_access(sky_surface)").count(), 1);
         assert!(COMMON.contains("if (frame.params.w < 0.0) { return untraced_sun_sky_access(sky_surface, t_base); }"));
         let ambient = COMMON.split("fn ambient_sky_level(").nth(1).unwrap().split("fn light_channels(").next().unwrap();
+        assert!(ambient.contains("if (projected) { return coarse_sky_level(base); }"),
+            "a proven generated LOD receiver cannot blend its underground proxy sample back in");
+        assert!(COMMON.contains("ambient_sky_level(p, sky_surface.xyz, levels3.x, sky_surface.w > 0.0)"),
+            "the projected flag must follow the actual terrain receiver");
         assert!(!ambient.contains("params.w"), "ambient channels must not read the shadow mode");
     }
 }
