@@ -1,141 +1,31 @@
 {
   "schema": 1,
   "active": {
-    "id": "MULE-PICKUP",
-    "goal": "Fill soft shadow interiors on stepped terrain and soften only silhouettes. Improve monorail continuity, depots, warehouse and spawn. Restore Mule delivery, capsule intake and controlled vacuum launches",
-    "scope_change": "User requested continuous Mule collection and direct main integration after focused tests; preserve existing work and leave native visual acceptance pending.",
-    "status": "implemented",
+    "id": "SKY-VISIBILITY-STREAM",
+    "goal": "Remove transient black Sky Visibility patches on open terrain during camera movement without lighting edited roofs or caves.",
+    "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work.",
+    "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "blocker": null,
     "criteria": [
       {
-        "id": "SOFT-EDGE",
-        "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.",
+        "id": "PROVENANCE",
+        "requirement": "A pristine generated region preserves sky visibility across procedural, exact resident, and coarse pointer transitions; edited roof and missing provenance remain conservative.",
         "status": "pending",
-        "evidence": [
-          "Fresh main e5ebaad production world WGSL parsed and validated with Naga 30.0.1. Native stepped shadow GPU regression still unrun."
-        ]
+        "evidence": []
       },
       {
-        "id": "TRACK",
-        "requirement": "Continuous curved rail edges including joints",
-        "status": "passed",
-        "evidence": [
-          "Full profile seam test passed for both turn directions and straight joints. No in-game capture."
-        ]
-      },
-      {
-        "id": "SPAWN",
-        "requirement": "No initial ship; preserve later trading",
-        "status": "passed",
-        "evidence": [
-          "Sales tutorial passed including absence of decorative transporter."
-        ]
-      },
-      {
-        "id": "DEPOT",
-        "requirement": "One depot per supported non-container building",
-        "status": "passed",
-        "evidence": [
-          "Single drill and compressor depot and warehouse no-depot tests passed."
-        ]
-      },
-      {
-        "id": "WAREHOUSE",
-        "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow",
-        "status": "passed",
-        "evidence": [
-          "Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."
-        ]
-      },
-      {
-        "id": "NEW-WORLD-SIZE",
-        "requirement": "Let players select a new world radius in the release menu, default and minimum 2048, maximum 16384 voxels. Pass the selected radius and matching heightmap to creation without changing saved worlds.",
-        "status": "passed",
-        "evidence": [
-          "cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."
-        ]
-      },
-      {
-        "id": "MULE",
-        "requirement": "First unlock collects all by default, upgradable 500 capacity, return and unload when full or 40 m away without loss.",
+        "id": "GPU",
+        "requirement": "Run regression on actual WGSL for light windows settled and pending, including coarse proxy fallback and roof guards.",
         "status": "pending",
-        "evidence": [
-          "First unlock, filters, full and distant returns and overflow tests passed in vi_game before the reported stall. User observed one collected unit then no progress; full game recheck remains pending after fix."
-        ]
+        "evidence": []
       },
       {
-        "id": "MULE-PILE",
-        "requirement": "Repeated pickup from a multi-voxel pile with no manual target, release blocked target, no wall penetration or excess cargo.",
-        "status": "passed",
-        "evidence": [
-          "Isolated harness importing the actual drone.rs and vi_world/vi_machines/vi_core at rebased main: 6 drone tests passed, including repeated pile collection and blocked-target recovery. Rust 1.97.1; native game build and playtest not performed."
-        ]
-      },
-      {
-        "id": "INPUT",
-        "requirement": "E opens Mule inventory, LMB does not.",
-        "status": "passed",
-        "evidence": [
-          "Inspected KeyE routing and MouseButton::Left handler, updated HUD and production prompts. No manual input session."
-        ]
-      },
-      {
-        "id": "CAPSULE",
-        "requirement": "Cargo capsule collects from every side.",
-        "status": "passed",
-        "evidence": [
-          "Four capsule tests passed including 72 units from eight directions and unchanged fresh landing balance."
-        ]
-      },
-      {
-        "id": "VACUUM",
-        "requirement": "Bound launch speed at all vacuum tiers.",
-        "status": "passed",
-        "evidence": [
-          "Four-tier ejection cadence and volume test passed with 4 m/s launches. Frame time unmeasured."
-        ]
-      },
-      {
-        "id": "HANDS",
-        "requirement": "Keep shovel and hammer animations in first-person hands while targeting.",
-        "status": "passed",
-        "evidence": [
-          "only_the_drill_leaves_the_hands_at_a_reachable_target passed."
-        ]
-      },
-      {
-        "id": "VISOR",
-        "requirement": "Minimize F1 helmet rim and corners, retain glass effects.",
-        "status": "passed",
-        "evidence": [
-          "Vulkan helmet_preserves_the_view_and_disappears_when_disabled passed including corners, render scale, glints and toggle."
-        ]
-      },
-      {
-        "id": "DIG",
-        "requirement": "Halve max shovel diameter, preserve yield by digging deeper.",
-        "status": "passed",
-        "evidence": [
-          "Large pile swing test passed including tier IV radius, deeper centre, outside cell and 800 units."
-        ]
-      },
-      {
-        "id": "POUR",
-        "requirement": "Low forward shovel thrust with release at stop, responsive repeat and buffered clicks.",
-        "status": "passed",
-        "evidence": [
-          "Buffered scoop and pour, cadence, blocked blade and loaded shovel forward displacement tests passed."
-        ]
-      },
-      {
-        "id": "UPHILL",
-        "requirement": "Keep leg stride continuous while running uphill across voxel steps.",
-        "status": "passed",
-        "evidence": [
-          "Uphill sprint slowdown and stepped terrain physics tests passed."
-        ]
+        "id": "VISUAL",
+        "requirement": "Moving camera on orbital open terrain at native resolution: no temporary black patches; caves and edits remain correctly dark.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
@@ -2418,6 +2308,145 @@
           "status": "passed",
           "evidence": [
             "cargo test -p vi_render --lib: 202 passed. cargo test -p vi_world light::tests: 18 passed. Vulkan light_gpu_tests --ignored: 15 passed, final recheck of pending_light_uses_geometry, base_light_is_stable and shader_light_levels_match_cpu_field: 3 passed."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MULE-PICKUP",
+      "goal": "Fill soft shadow interiors on stepped terrain and soften only silhouettes. Improve monorail continuity, depots, warehouse and spawn. Restore Mule delivery, capsule intake and controlled vacuum launches",
+      "scope_change": "User requested continuous Mule collection and direct main integration after focused tests; preserve existing work and leave native visual acceptance pending.",
+      "status": "implemented",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "SOFT-EDGE",
+          "requirement": "Continuous soft shadow interiors over steps, gradual outer edge, unchanged hard and off modes.",
+          "status": "pending",
+          "evidence": [
+            "Fresh main e5ebaad production world WGSL parsed and validated with Naga 30.0.1. Native stepped shadow GPU regression still unrun."
+          ]
+        },
+        {
+          "id": "TRACK",
+          "requirement": "Continuous curved rail edges including joints",
+          "status": "passed",
+          "evidence": [
+            "Full profile seam test passed for both turn directions and straight joints. No in-game capture."
+          ]
+        },
+        {
+          "id": "SPAWN",
+          "requirement": "No initial ship; preserve later trading",
+          "status": "passed",
+          "evidence": [
+            "Sales tutorial passed including absence of decorative transporter."
+          ]
+        },
+        {
+          "id": "DEPOT",
+          "requirement": "One depot per supported non-container building",
+          "status": "passed",
+          "evidence": [
+            "Single drill and compressor depot and warehouse no-depot tests passed."
+          ]
+        },
+        {
+          "id": "WAREHOUSE",
+          "requirement": "Warehouse model with opposite direct input/output and dark gradient without added geometry or shadow",
+          "status": "passed",
+          "evidence": [
+            "Warehouse preview, direct ports, collider and cargo tests passed. GLB indices unchanged, texture center RGB 5/7/12 and edge 45/49/62. No in-game capture."
+          ]
+        },
+        {
+          "id": "NEW-WORLD-SIZE",
+          "requirement": "Let players select a new world radius in the release menu, default and minimum 2048, maximum 16384 voxels. Pass the selected radius and matching heightmap to creation without changing saved worlds.",
+          "status": "passed",
+          "evidence": [
+            "cargo test -p vi_game main_menu:: passed 17 tests including creation at both limits and 4096. cargo check --release -p vi_game passed. Load path unchanged."
+          ]
+        },
+        {
+          "id": "MULE",
+          "requirement": "First unlock collects all by default, upgradable 500 capacity, return and unload when full or 40 m away without loss.",
+          "status": "pending",
+          "evidence": [
+            "First unlock, filters, full and distant returns and overflow tests passed in vi_game before the reported stall. User observed one collected unit then no progress; full game recheck remains pending after fix."
+          ]
+        },
+        {
+          "id": "MULE-PILE",
+          "requirement": "Repeated pickup from a multi-voxel pile with no manual target, release blocked target, no wall penetration or excess cargo.",
+          "status": "passed",
+          "evidence": [
+            "Isolated harness importing the actual drone.rs and vi_world/vi_machines/vi_core at rebased main: 6 drone tests passed, including repeated pile collection and blocked-target recovery. Rust 1.97.1; native game build and playtest not performed."
+          ]
+        },
+        {
+          "id": "INPUT",
+          "requirement": "E opens Mule inventory, LMB does not.",
+          "status": "passed",
+          "evidence": [
+            "Inspected KeyE routing and MouseButton::Left handler, updated HUD and production prompts. No manual input session."
+          ]
+        },
+        {
+          "id": "CAPSULE",
+          "requirement": "Cargo capsule collects from every side.",
+          "status": "passed",
+          "evidence": [
+            "Four capsule tests passed including 72 units from eight directions and unchanged fresh landing balance."
+          ]
+        },
+        {
+          "id": "VACUUM",
+          "requirement": "Bound launch speed at all vacuum tiers.",
+          "status": "passed",
+          "evidence": [
+            "Four-tier ejection cadence and volume test passed with 4 m/s launches. Frame time unmeasured."
+          ]
+        },
+        {
+          "id": "HANDS",
+          "requirement": "Keep shovel and hammer animations in first-person hands while targeting.",
+          "status": "passed",
+          "evidence": [
+            "only_the_drill_leaves_the_hands_at_a_reachable_target passed."
+          ]
+        },
+        {
+          "id": "VISOR",
+          "requirement": "Minimize F1 helmet rim and corners, retain glass effects.",
+          "status": "passed",
+          "evidence": [
+            "Vulkan helmet_preserves_the_view_and_disappears_when_disabled passed including corners, render scale, glints and toggle."
+          ]
+        },
+        {
+          "id": "DIG",
+          "requirement": "Halve max shovel diameter, preserve yield by digging deeper.",
+          "status": "passed",
+          "evidence": [
+            "Large pile swing test passed including tier IV radius, deeper centre, outside cell and 800 units."
+          ]
+        },
+        {
+          "id": "POUR",
+          "requirement": "Low forward shovel thrust with release at stop, responsive repeat and buffered clicks.",
+          "status": "passed",
+          "evidence": [
+            "Buffered scoop and pour, cadence, blocked blade and loaded shovel forward displacement tests passed."
+          ]
+        },
+        {
+          "id": "UPHILL",
+          "requirement": "Keep leg stride continuous while running uphill across voxel steps.",
+          "status": "passed",
+          "evidence": [
+            "Uphill sprint slowdown and stepped terrain physics tests passed."
           ]
         }
       ]
