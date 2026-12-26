@@ -698,8 +698,10 @@ mod input_tests {
         for port in ports {
             assert!(!port.depot);
             let local = preview.transform.inverse().transform_point3(port.anchor.position);
-            let panel_z = if port.kind == vi_machines::PortKind::Input { -2.007 } else { 2.079 };
+            let (panel_z, opening_middle) = if port.kind == vi_machines::PortKind::Input { (-2.007, 0.948) } else { (2.079, 0.879) };
             assert!(local.x.abs() < 0.001 && (local.z - panel_z).abs() < 0.001);
+            assert!((local.y - 0.915).abs() < 0.001);
+            assert!((local.y - opening_middle).abs() < 0.04, "rail axis must be centred within half a voxel of the authored opening: {local:?}");
         }
     }
 

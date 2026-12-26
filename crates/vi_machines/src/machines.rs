@@ -2419,8 +2419,12 @@ impl MachineSystem {
     fn rail_ports_for(&self, rails: &crate::rail::RailSystem) -> Vec<crate::rail::RailPort> {
         use crate::rail::{RailEndpoint, RailPort};
         use crate::rail_geometry::RailAnchor;
-        // Recessed end panels in warehouse.glb.
+        // Recessed end panels in warehouse.glb. Centreline mesh sampling
+        // measures the input opening at y=0.430..1.466 and output at
+        // y=0.298..1.460. A shared axis at 0.915 m is within 4 cm of both
+        // centres and keeps level warehouses connectable by straight rails.
         const WAREHOUSE_PORTS_M: [f32; 2] = [-2.007, 2.079];
+        const WAREHOUSE_PORT_AXIS_M: f32 = 0.915;
         let mut out = Vec::new();
         for m in &self.machines {
             let legacy_output = RailEndpoint::Port { machine: m.id, kind: PortKind::Output };
@@ -2445,9 +2449,10 @@ impl MachineSystem {
                 } else {
                     side * (size.z * 0.5 + crate::rail_geometry::PORT_REACH_M)
                 };
+                let y = if warehouse { WAREHOUSE_PORT_AXIS_M } else { crate::rail_geometry::PORT_AXIS_M };
                 let rotation = m.placement.rotation;
                 let anchor = RailAnchor {
-                    position: m.placement.origin + rotation * Vec3::new(0.0, crate::rail_geometry::PORT_AXIS_M, z) / self.rates.voxel_m,
+                    position: m.placement.origin + rotation * Vec3::new(0.0, y, z) / self.rates.voxel_m,
                     outward: rotation * Vec3::Z * side,
                     up: rotation * Vec3::Y,
                 };

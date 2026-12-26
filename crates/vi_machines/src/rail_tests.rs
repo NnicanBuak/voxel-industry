@@ -236,6 +236,29 @@ fn opposing_cart_is_rejected_on_occupied_track() {
 }
 
 #[test]
+fn old_container_socket_heights_and_cart_cargo_survive_restore() {
+    use crate::rail_geometry::{RailPath, PORT_AXIS_M};
+    let mut l = line();
+    l.place_cart(RailLane::Lower, 0.0).unwrap();
+    let mut legacy = l.machines.rails().clone();
+    let section = &mut legacy.sections[0];
+    let from = section.from;
+    let to = section.to;
+    let origin_a = l.machines.placement_by_id(l.a).unwrap().origin;
+    let origin_b = l.machines.placement_by_id(l.b).unwrap().origin;
+    let voxel = l.world.body().voxel_m();
+    section.anchors.0.position.y = origin_a.y + PORT_AXIS_M / voxel;
+    section.anchors.1.position.y = origin_b.y + PORT_AXIS_M / voxel;
+    section.path = RailPath::between(section.anchors.0, section.anchors.1, section.mode, voxel).unwrap();
+    let old = section.anchors;
+    legacy.carts[0].cargo.insert(l.regolith,17);
+    l.machines.restore_rails(legacy.save()).unwrap();
+    assert_eq!(l.machines.rail_endpoint_anchor(from),Some(old.0));
+    assert_eq!(l.machines.rail_endpoint_anchor(to),Some(old.1));
+    assert_eq!(l.in_carts(),17);
+}
+
+#[test]
 fn legacy_rail_saves_resume_without_opposing_traffic_or_cargo_loss() {
     use RailCartPhase::{Entering, Travelling, Turnaround};
 

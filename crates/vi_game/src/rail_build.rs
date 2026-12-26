@@ -9,6 +9,8 @@ use crate::tools::{RailTool, Tool, ToolInput, Toolbelt};
 use crate::build_pose::BUILD_REACH_M;
 
 const SNAP_M: f32 = 0.30 * RAIL_SCALE;
+// Building connections are intentionally more forgiving than removal or cart aiming.
+const CONNECTION_SNAP_M: f32 = 0.45 * RAIL_SCALE;
 const AXIS_M: f32 = crate::rail_models::SUPPORT_AXIS_M;
 
 fn rotate_ground(end: RailEndpoint, pivot: Option<Vec3>, yaw: f32) -> RailEndpoint {
@@ -54,35 +56,60 @@ fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Opt
     (t >= 0.0 && t <= limit && (eye + look * t).distance(point) <= radius).then_some(t)
 }
 
-/// Select only points in front of the first opaque surface, including the surface itself.
+/// Select the closest connection to the reticle, respecting the nearest opaque surface.
+/// A warehouse socket sits inside its own coarse model collider: allow that
+/// *same* front face to be aimed through to its recessed connection plane.
 pub(crate) fn endpoint(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
-    let look = look.normalize_or_zero();
+    let look = look.try_normalize()?;
     let voxel_m = world.body().voxel_m();
-    let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
-    let radius = SNAP_M / voxel_m;
-    let mut best: Option<(f32, RailEndpoint)> = None;
-    let mut offer = |candidate: RailEndpoint, anchor: RailAnchor| {
-        if let Some(t) = ray_point(eye, look, anchor.position, limit, radius) {
-            if best.as_ref().is_none_or(|(distance, _)| t < *distance) { best = Some((t, candidate)); }
+    let reach = BUILD_REACH_M / voxel_m;
+    let limit = hit.map_or(reach, |h| h.distance + 0.1 / voxel_m).min(reach);
+    let radius = CONNECTION_SNAP_M / voxel_m;
+    let hit_machine = hit.filter(|h| world.materials().is_machine(h.material))
+        .and_then(|h| machines.target_machine(h.cell).map(|(id, _)| id));
+    let mut best: Option<(f32, f32, RailEndpoint)> = None;
+    let mut offer = |candidate: RailEndpoint, anchor: RailAnchor, recessed: bool| {
+        let t = if recessed {
+            // Evaluate the visible end face at its actual socket plane,
+            // not the box face that lies about half a metre in front of it.
+            let h = hit.expect("recessed offer has its own model hit");
+            let facing = -look.dot(anchor.outward);
+            let offset = (h.point - anchor.position).dot(anchor.outward);
+            if facing <= 0.15 || offset < -0.02 / voxel_m || offset > 0.60 / voxel_m { return; }
+            let t = h.distance + offset / facing;
+            if t < 0.0 || t > reach { return; }
+            t
+        } else {
+            let Some(t) = ray_point(eye, look, anchor.position, limit, radius) else { return; };
+            t
+        };
+        let error = (eye + look * t).distance_squared(anchor.position);
+        if error > radius * radius { return; }
+        // Larger spheres can overlap. Aiming exactly at an endpoint must
+        // beat another endpoint closer to the camera but off the reticle.
+        if best.as_ref().is_none_or(|(e, d, _)| error < *e || (error == *e && t < *d)) {
+            best = Some((error, t, candidate));
         }
     };
     for port in machines.rail_ports() {
-        offer(RailEndpoint::Port { machine: port.machine, kind: port.kind }, port.anchor);
+        let recessed = hit_machine == Some(port.machine) && machines.placement_by_id(port.machine)
+            .is_some_and(|p| p.kind == vi_machines::MachineKind::Container);
+        offer(RailEndpoint::Port { machine: port.machine, kind: port.kind }, port.anchor, recessed);
     }
     for support in machines.rails().supports() {
         if support.section.is_some() { continue; }
         // Both support connections occupy the same point; choose the face toward the camera.
         let end = if support.anchor.outward.dot(look) <= 0.0 { 0 } else { 1 };
         let candidate = RailEndpoint::Support { id: support.id, end };
-        if let Some(anchor) = machines.rail_endpoint_anchor(candidate) { offer(candidate, anchor); }
+        if let Some(anchor) = machines.rail_endpoint_anchor(candidate) { offer(candidate, anchor, false); }
     }
     for section in machines.rails().sections() {
         for end in 0..2 {
             let candidate = RailEndpoint::Free { section: section.id, end };
-            if let Some(anchor) = machines.rail_endpoint_anchor(candidate) { offer(candidate, anchor); }
+            if let Some(anchor) = machines.rail_endpoint_anchor(candidate) { offer(candidate, anchor, false); }
         }
     }
-    if let Some((_, candidate)) = best { return Some(candidate); }
+    if let Some((_, _, candidate)) = best { return Some(candidate); }
     let hit = hit?;
     let up = world.up_at(hit.point);
     let outward = (look - up * look.dot(up)).try_normalize().unwrap_or_else(|| up.any_orthonormal_vector());
@@ -531,6 +558,43 @@ mod tests {
             let hit = RayHit { cell: (target - up * 0.1).floor().as_ivec3(), normal: IVec3::Y, distance: 20.0, point: target, material: rock };
             let result = preview_result(&tools, &world, &machines, Some(&hit), eye, look);
             assert!(result.is_ok(), "turn {sign}: {:?}", result.err());
+        }
+    }
+
+    #[test]
+    fn warehouse_connection_selects_recessed_port_not_its_own_collider() {
+        use glam::Quat;
+        use vi_machines::{MachineKind, Placement, PortKind};
+        use vi_world::test_util::small_world;
+
+        for rotation in [Quat::IDENTITY, Quat::from_rotation_y(0.65) * Quat::from_rotation_z(0.22)] {
+            let mut world = small_world(256);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let origin = world.center() + Vec3::Y * (world.generator().radius() + 80.0);
+            let machine = machines.place(&mut world, Placement::new(MachineKind::Container, origin, rotation)).unwrap();
+            for kind in [PortKind::Input, PortKind::Output] {
+                let expected = RailEndpoint::Port { machine, kind };
+                let anchor = machines.rail_endpoint_anchor(expected).unwrap();
+                let voxel = world.body().voxel_m();
+                let look = -anchor.outward;
+                let right = anchor.up.cross(anchor.outward);
+                for offset_m in [0.0, 0.94, -0.94] {
+                    let eye = anchor.position + anchor.outward * (3.0/voxel) + right * (offset_m/voxel);
+                    let hit = machines.raycast_model(eye, look, 6.0/voxel).expect("hits the outer box");
+                    assert_eq!(machines.target_machine(hit.cell).map(|p| p.0), Some(machine));
+                    assert!(hit.distance < 2.9/voxel, "outer box stops the old aim before the recess");
+                    assert_eq!(endpoint(&world, &machines, Some(&hit), eye, look), Some(expected), "{rotation:?}, {kind:?}, offset={offset_m}");
+                }
+                // A genuine rock wall in front of this same socket must still block it.
+                let eye = anchor.position + anchor.outward * (3.0/voxel);
+                let rock = world.materials().require("anorthosite").unwrap();
+                let cell = (eye + look * (1.0/voxel)).floor().as_ivec3();
+                assert!(world.set(cell, rock));
+                let hit = vi_world::raycast(&world, eye, look, 6.0/voxel).expect("terrain occludes port");
+                assert_eq!(hit.material, rock);
+                assert!(!matches!(endpoint(&world, &machines, Some(&hit), eye, look), Some(RailEndpoint::Port { .. })));
+                assert!(world.set(cell, vi_core::AIR));
+            }
         }
     }
 

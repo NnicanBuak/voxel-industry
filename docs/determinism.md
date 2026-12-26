@@ -12,7 +12,7 @@ Replay rules 21 and network rules 25 let excavator wheels ignore machine hulls, 
 
 Replay rules 19 and network rules 22 let the Mule exchange unreachable targets for reachable ones and collect a bounded footprint of exposed granular cells in stable ray order. Terrain, filters and storage limits still apply.
 
-Replay rules 18 and network rules 21 use model colliders and opposing recessed rail ports for containers. Existing connected anchors retain their saved coordinates.
+Replay rules 24 and network rules 28 centre newly built container rail sockets at a shared height of 0.915 m, within half a voxel of both authored recessed opening centres. The rail axis is level between identical containers. Existing connected anchors retain their saved coordinates (including older routes using rules 18/21), so cargo, route geometry and supports are not silently moved.
 
 Single-player and replay rules version 17 and network rules version 20 enable base Mule collection and 500 units of storage. Full loads or a 40 m separation trigger delivery. The cargo capsule collects radially, vacuum launches use 4 m/s at every tier, and the tier IV shovel prioritizes a deeper 0.75 m radius cut. Shovel intake and pouring follow the held blade.
 
