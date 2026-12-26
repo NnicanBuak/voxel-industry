@@ -6,7 +6,7 @@
     "status": "implemented",
     "revision": "eb96e37329f508a14370c6d588b4dc5fc89d072f",
     "snapshot": "38da88ca23dfac7e00bdf8b73566b0923196c3adbe55f0f720563d2bdaa0a70d",
-    "blocker": "Live two/four-client EOS gameplay TPS and excavator machine cost have not been measured on this candidate; LIVE remains pending. Pre-existing historical v7 meteor baseline failure remains documented in the suspended shared-world research evidence (reproduced on prior binary); no baseline changed.",
+    "blocker": "Live multiplayer TPS pending; user authorized pre-live integration. Saves/generation remain compatible; clients must update to rules 31/network 35 together.",
     "criteria": [
       {
         "id": "CONTACT",
@@ -47,7 +47,7 @@
         "evidence": []
       }
     ],
-    "scope_change": "User additionally says a full excavator bucket prevents removal; remove this gate for the player, keep the construction refund, preserve dug materials without launching expensive particles, and leave unrelated nonempty storage/collector protections intact. Rebased onto published shared world campaign c691aeb, preserving its LIVE criterion and the earlier prediction LIVE criterion in suspended. Replay rules 31/network rules 35 are required for new authoritative demolition behavior; wire8 and compatible save schema/generation unchanged. No acceptance or integration authorized by this evidence commit."
+    "scope_change": "User additionally says a full excavator bucket prevents removal; remove this gate for the player, keep the construction refund, preserve dug materials without launching expensive particles, and leave unrelated nonempty storage/collector protections intact. Rebased onto published shared world campaign c691aeb, preserving its LIVE criterion and the earlier prediction LIVE criterion in suspended. Replay rules 31/network rules 35 are required for new authoritative demolition behavior; wire8 and compatible save schema/generation unchanged. No acceptance or integration authorized by this evidence commit. 18:32 Moscow: user explicitly authorizes fast-forward merge and push with 4/5 criteria; real multiplayer TPS verification remains pending."
   },
   "backlog": [
     {
