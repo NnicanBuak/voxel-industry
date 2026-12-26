@@ -15,7 +15,7 @@ mod gravity;
 
 mod footprint;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
@@ -103,6 +103,7 @@ struct Move {
     to: IVec3,
     material: MaterialId,
     displaced: MaterialId,
+    production: bool,
 }
 
 #[derive(Default)]
@@ -111,6 +112,8 @@ struct Outcome {
     has_granular: u64,
     /// Brick masks for neighbour chunks, indexed by `(dx+1) + 3(dy+1) + 9(dz+1)`.
     wake: [u64; 27],
+    /// Autonomous causal wakes from successful in-region production moves.
+    production_wake: [u64; 27],
     dirty: u64,
     deferred: Vec<Move>,
     /// In-chunk cells on a chunk face that turned into air.
@@ -126,6 +129,8 @@ struct Activity {
     ttl: [u8; 64],
     mask: u64,
     allowed: u64,
+    /// Actual production-caused activity, retained until the brick settles.
+    production: u64,
     last_step: u64,
     cursor: u32,
     /// Slowly varying part of this chunk's gravity (mass changes, spin), m/s², and the tick it
@@ -140,6 +145,7 @@ impl Activity {
             ttl: [0; 64],
             mask: 0,
             allowed: u64::MAX,
+            production: 0,
             last_step: tick,
             cursor: 0,
             deviation: Vec3::ZERO,
@@ -156,8 +162,10 @@ impl Activity {
         }
     }
 
+    fn eligible(&self) -> u64 { self.mask & (self.allowed | self.production) }
+
     fn select(&mut self, limit: usize) -> u64 {
-        let mut rotated = (self.mask & self.allowed).rotate_right(self.cursor);
+        let mut rotated = self.eligible().rotate_right(self.cursor);
         let mut selected = 0u64;
         for _ in 0..limit.min(rotated.count_ones() as usize) {
             let b = rotated.trailing_zeros();
@@ -222,6 +230,8 @@ pub struct GranularSim {
     props: Props,
     activity: HashMap<u32, Activity>,
     active: Vec<u32>,
+    /// Machine-phase wake requests become eligible at the next granular phase.
+    pending_production: Vec<(u32, u64)>,
     area: Option<SimulationArea>,
     tick: u64,
     pub stats: SimStats,
@@ -235,6 +245,7 @@ impl GranularSim {
             props: Props::new(world.materials()),
             activity: HashMap::new(),
             active: Vec::new(),
+            pending_production: Vec::new(),
             area: None,
             tick: 0,
             stats: SimStats::default(),
@@ -253,6 +264,11 @@ impl GranularSim {
     /// Feeds what decides future steps (awake bricks, sleep timers, scheduling cursors) into `h`,
     /// in chunk-index order. Gravity caches are derived and left out.
     pub fn hash_state(&self, h: &mut vi_core::determinism::StateHasher) {
+        self.hash_state_with_production(h, true);
+    }
+
+    /// Historical reference hashes predate autonomous work.
+    pub fn hash_state_with_production(&self, h: &mut vi_core::determinism::StateHasher, include_production: bool) {
         h.write_u64(self.tick);
         let mut indices: Vec<u32> = self.activity.keys().copied().collect();
         indices.sort_unstable();
@@ -262,9 +278,14 @@ impl GranularSim {
             h.write_u32(i);
             h.write_u64(a.mask);
             h.write_u64(a.allowed);
+            if include_production { h.write_u64(a.production); }
             h.write_u64(a.last_step);
             h.write_u32(a.cursor);
             h.write_bytes(&a.ttl);
+        }
+        if include_production {
+            h.write_u64(self.pending_production.len() as u64);
+            for &(index, mask) in &self.pending_production { h.write_u32(index); h.write_u64(mask); }
         }
     }
 
@@ -289,7 +310,7 @@ impl GranularSim {
         // determinism: ok — the active list is sorted and deduplicated before it is used
         for (&i, a) in &mut self.activity {
             a.allowed = area.mask(world, i);
-            if a.mask & a.allowed != 0 {
+            if a.eligible() != 0 {
                 self.active.push(i);
             }
         }
@@ -297,6 +318,19 @@ impl GranularSim {
     }
 
     fn wake(&mut self, world: &VoxelWorld, index: u32, bricks: u64) {
+        self.wake_kind(world, index, bricks, false);
+    }
+
+    /// Immediately after machines tick, consume the exact terrain wake requests
+    /// they generated. Normal player/meteor requests are drained before that phase.
+    /// Do not activate the theoretical work volume of a machine.
+    pub fn capture_production_wakes(&mut self, world: &mut VoxelWorld) {
+        debug_assert!(self.pending_production.is_empty(), "capture once after each granular phase");
+        self.pending_production = world.drain_wake_bricks();
+        self.pending_production.sort_unstable_by_key(|&(index, _)| index);
+    }
+
+    fn wake_kind(&mut self, world: &VoxelWorld, index: u32, bricks: u64, production: bool) {
         if bricks == 0 {
             return;
         }
@@ -307,9 +341,10 @@ impl GranularSim {
             activity.allowed = area.as_ref().map_or(u64::MAX, |a| a.mask(world, index));
             activity
         });
-        let was_active = activity.mask & activity.allowed != 0;
+        let was_active = activity.eligible() != 0;
         activity.wake(bricks);
-        if !was_active && activity.mask & activity.allowed != 0 {
+        if production { activity.production |= bricks; }
+        if !was_active && activity.eligible() != 0 {
             self.active.push(index);
         }
     }
@@ -392,6 +427,9 @@ impl GranularSim {
         obstacles: &[CollisionShape],
     ) {
         let started = Instant::now();
+        for (index, mask) in std::mem::take(&mut self.pending_production) {
+            self.wake_kind(world, index, mask, true);
+        }
         for (index, mask) in world.drain_wake_bricks() {
             self.wake(world, index, mask);
         }
@@ -403,7 +441,7 @@ impl GranularSim {
         let mut ordered = self.active.clone();
         let requested_bricks: usize = ordered
             .iter()
-            .map(|i| (self.activity[i].mask & self.activity[i].allowed).count_ones() as usize)
+            .map(|i| self.activity[i].eligible().count_ones() as usize)
             .sum();
         if let Some((focuses, _)) = budget {
             let priority = |index: u32| {
@@ -412,7 +450,11 @@ impl GranularSim {
                 let distance =
                     focuses.iter().map(|&focus| center.distance_squared(focus))
                         .min_by(f32::total_cmp).unwrap_or(0.0) as f64 / (CHUNK_SIZE * CHUNK_SIZE) as f64;
-                let age = self.tick.saturating_sub(self.activity[&index].last_step) as f64;
+                let a = &self.activity[&index];
+                let age = self.tick.saturating_sub(a.last_step) as f64;
+                // Out-of-radius production work competes as local work; it must not
+                // wait for hundreds of age ticks just because players are far away.
+                let distance = if a.mask & a.production & !a.allowed != 0 { 0.0 } else { distance };
                 distance - age * age
             };
             let mut ranked: Vec<_> = ordered.iter().map(|&index| (index, priority(index))).collect();
@@ -435,6 +477,7 @@ impl GranularSim {
         let mut total_moves = 0u64;
         let mut processed_bricks = 0;
         let mut to_wake = Vec::new();
+        let mut production_wakes = BTreeMap::<u32, u64>::new();
         let mut trail: Vec<Move> = Vec::new();
         let mut incoming: HashMap<u32, Vec<IVec3>> = HashMap::new();
         let mut remaining = budget.map_or(usize::MAX, |(_, b)| b.max_bricks);
@@ -500,6 +543,7 @@ impl GranularSim {
                     };
                     if activity.ttl[b] == 0 {
                         activity.mask &= !bit;
+                        activity.production &= !bit;
                     }
                 }
                 let c = world.chunk_coord(index as usize);
@@ -509,6 +553,8 @@ impl GranularSim {
                         let offset = IVec3::new(bit % 3 - 1, (bit / 3) % 3 - 1, bit / 9 - 1);
                         if let Some(n) = world.chunk_index(c + offset) {
                             to_wake.push((n as u32, mask));
+                            let autonomous = outcome.production_wake[bit as usize];
+                            if autonomous != 0 { *production_wakes.entry(n as u32).or_default() |= autonomous; }
                         }
                     }
                 }
@@ -520,6 +566,10 @@ impl GranularSim {
                     if world.get(mv.from) == mv.material && world.get(mv.to) == mv.displaced {
                         world.set(mv.to, mv.material);
                         world.set(mv.from, mv.displaced);
+                        if mv.production {
+                            production_wake_around(world, mv.from, &mut production_wakes);
+                            production_wake_around(world, mv.to, &mut production_wakes);
+                        }
                         trail.push(mv);
                         let to_index = world
                             .chunk_index(VoxelWorld::chunk_of(mv.to))
@@ -543,16 +593,17 @@ impl GranularSim {
         for (index, mask) in world.drain_wake_bricks() {
             self.wake(world, index, mask);
         }
+        for (index, mask) in production_wakes { self.wake_kind(world, index, mask, true); }
         self.activity.retain(|_, a| a.mask != 0);
-        self.active.retain(|i| self.activity.get(i).is_some_and(|a| a.mask & a.allowed != 0));
+        self.active.retain(|i| self.activity.get(i).is_some_and(|a| a.eligible() != 0));
         self.active.sort_unstable();
         self.active.dedup();
         let (active_bricks, frozen_bricks) = self
             .activity
             .values()
             .fold((0, 0), |(active, frozen), a| (
-                active + (a.mask & a.allowed).count_ones() as usize,
-                frozen + (a.mask & !a.allowed).count_ones() as usize,
+                active + a.eligible().count_ones() as usize,
+                frozen + (a.mask & !(a.allowed | a.production)).count_ones() as usize,
             ));
         let deferred_bricks = requested_bricks.saturating_sub(processed_bricks);
 
@@ -657,6 +708,7 @@ impl GranularSim {
             IVec3::splat(BRICK - 1),
         );
 
+        let production_mask = self.activity.get(&(index as u32)).map_or(0, |a| a.production);
         let mut ctx = ChunkCtx {
             sim: self,
             world,
@@ -668,6 +720,7 @@ impl GranularSim {
             obstacles: &obstacles,
             fall_line: FallLine::new(g),
             moved: [0u64; 512],
+            production: false,
             pending: FastSet::default(),
             out: &mut out,
         };
@@ -693,6 +746,7 @@ impl GranularSim {
                     if skip {
                         continue;
                     }
+                    ctx.production = production_mask & (1u64 << (bx + by * 4 + bz * 16)) != 0;
                     let base = IVec3::new(bx, by, bz) * BRICK;
                     for iz in 0..BRICK {
                         let z = base.z + start.z + iz * step.z;
@@ -720,6 +774,25 @@ fn obstacle_reaches_chunk(shape: CollisionShape, center: Vec3) -> bool {
 #[inline]
 fn chunk_center(world: &VoxelWorld, index: usize) -> Vec3 {
     (world.chunk_coord(index) * CHUNK_SIZE).as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5)
+}
+
+/// Authoritative wake footprint of a successful cross-region move.
+fn production_wake_around(world: &VoxelWorld, p: IVec3, wakes: &mut BTreeMap<u32, u64>) {
+    let brick = p.div_euclid(IVec3::splat(BRICK));
+    let local = p & IVec3::splat(BRICK - 1);
+    let lo = IVec3::select(local.cmpeq(IVec3::ZERO), IVec3::NEG_ONE, IVec3::ZERO);
+    let hi = IVec3::select(local.cmpeq(IVec3::splat(BRICK - 1)), IVec3::ONE, IVec3::ZERO);
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let q = (brick + IVec3::new(x, y, z)) * BRICK;
+                if !world.in_bounds(q) { continue; }
+                let index = world.chunk_index(VoxelWorld::chunk_of(q)).expect("in bounds") as u32;
+                let local = q & IVec3::splat(CHUNK_SIZE - 1);
+                *wakes.entry(index).or_default() |= 1u64 << vi_world::chunk::brick_index(local.x, local.y, local.z);
+            }
+        }
+    }
 }
 
 /// Lattice path of a grain falling straight along gravity.
@@ -800,6 +873,7 @@ struct ChunkCtx<'a> {
     fall_line: FallLine,
     /// One bit per chunk voxel: already moved this tick.
     moved: [u64; 512],
+    production: bool,
     /// Out-of-chunk cells claimed by deferred moves this pass.
     pending: FastSet,
     out: &'a mut Outcome,
@@ -850,7 +924,7 @@ impl ChunkCtx<'_> {
 
     /// Records the brick containing a change and the touching neighbour bricks.
     #[inline]
-    fn touch(&mut self, l: IVec3) {
+    fn touch(&mut self, l: IVec3, production: bool) {
         let local = l & IVec3::splat(BRICK - 1);
         let lo = IVec3::select(local.cmpeq(IVec3::ZERO), IVec3::NEG_ONE, IVec3::ZERO);
         let hi = IVec3::select(
@@ -866,7 +940,9 @@ impl ChunkCtx<'_> {
                     let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
                     let local = b & IVec3::splat(3);
                     let neighbour = ((c.x + 1) + 3 * (c.y + 1) + 9 * (c.z + 1)) as usize;
-                    self.out.wake[neighbour] |= 1u64 << (local.x + 4 * local.y + 16 * local.z);
+                    let bit = 1u64 << (local.x + 4 * local.y + 16 * local.z);
+                    self.out.wake[neighbour] |= bit;
+                    if production { self.out.production_wake[neighbour] |= bit; }
                 }
             }
         }
@@ -991,10 +1067,11 @@ impl ChunkCtx<'_> {
                 to,
                 material,
                 displaced,
+                production: self.production,
             });
             self.mark_moved(lt);
-            self.touch(lf);
-            self.touch(lt);
+            self.touch(lf, self.production);
+            self.touch(lt, self.production);
             let m = CHUNK_SIZE - 1;
             if displaced == AIR && (lf.cmpeq(IVec3::ZERO).any() || lf.cmpeq(IVec3::splat(m)).any())
             {
@@ -1007,8 +1084,9 @@ impl ChunkCtx<'_> {
                 to,
                 material,
                 displaced,
+                production: self.production,
             });
-            self.touch(lf);
+            self.touch(lf, false);
         }
     }
 }

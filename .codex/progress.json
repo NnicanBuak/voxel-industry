@@ -2034,6 +2034,40 @@
           ]
         }
       ]
+    },
+    {
+      "id": "REMOTE-PRODUCTION-GRAVITY",
+      "goal": "Continue authoritative autonomous production-induced granular work independently of player distance.",
+      "status": "implemented",
+      "criteria": [
+        {
+          "id": "WAKE",
+          "requirement": "Only actual machine-origin wake masks and granular changes they cause bypass player radius, expire after settling; unrelated distant terrain remains frozen.",
+          "status": "pending",
+          "evidence": [
+            "Reviewed exact machine-phase wake masks, successful-move causal propagation across region boundaries, existing sleep timer expiry, and preservation of ordinary frozen masks. Regression source added, native execution pending."
+          ]
+        },
+        {
+          "id": "PARITY",
+          "requirement": "Inline solo, worker solo and canonical multiplayer machine phases mark exact production wake masks and preserve deterministic order and replay versioning.",
+          "status": "pending",
+          "evidence": [
+            "Source inspection confirms identical capture calls in inline solo, worker solo and canonical multiplayer machine phases; current and pending masks included in deterministic hash, reference projection version-gated. Replay rules 35/network rules 39 reserved, integration coordinator may adjust."
+          ]
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Regression tests cover distant production, propagation and unrelated freeze; native live TPS is not claimed.",
+          "status": "pending",
+          "evidence": [
+            "git diff --check and generated code map check pass. Native tests queued then held while owner rebuilds target. New tests cover propagated falling across region boundaries, expiry, ordinary after-phase and distant frozen terrain, fork hash, actual solo/two-actor collector and existing rail cart delivery under remote budget."
+          ]
+        }
+      ],
+      "revision": "ed8cd47",
+      "snapshot": null,
+      "blocker": "Native target was removed for the owner's build. Grouped native regressions and live TPS/visual playtest are not yet run."
     }
   ],
   "model_baseline": {

@@ -2652,6 +2652,7 @@ impl Game {
                 self.machines.tick(&mut self.world);
                 timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             }
+            self.sim.capture_production_wakes(&mut self.world);
             self.meteors.set_observer(self.player.feet);
             if let Some(strike) = self.meteors.step(&mut self.world, dt).last() {
                 self.tools.message = Some(crate::meteors::strike_message(strike));

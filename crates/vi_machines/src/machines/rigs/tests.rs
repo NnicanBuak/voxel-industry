@@ -1213,11 +1213,13 @@ fn crusher_advances_and_lights_the_roof() {
 }
 
 #[test]
-fn collector_picks_up_loose_material_and_unloads_into_carts() {
+fn remote_collector_picks_up_loose_material_and_unloads_into_carts() {
     use crate::rail::{RailBuild, RailEndpoint, RailLane};
     use crate::rail_geometry::RailMode;
 
     let (mut world, mut m, origin, id) = scene(MachineKind::Collector);
+    let focus = world.center() - Vec3::Y * 480.0;
+    assert!(focus.distance(origin) > 500.0);
     let mat = world.materials().id("regolith").unwrap();
     let receiver_origin = origin + Vec3::Z * 150.0;
     let receiver = m
@@ -1230,7 +1232,7 @@ fn collector_picks_up_loose_material_and_unloads_into_carts() {
     let grain = origin.as_ivec3() + IVec3::Y * 60;
     world.set(grain, mat);
     for _ in 0..40 {
-        m.tick(&mut world);
+        m.tick_budgeted(&mut world, focus, crate::MachineBudget { max_machines: 1024 });
     }
     assert_eq!(world.get(grain), AIR);
 
@@ -1271,7 +1273,7 @@ fn collector_picks_up_loose_material_and_unloads_into_carts() {
     let mut travelled = false;
     let mut delivered = false;
     for _ in 0..600 {
-        m.tick(&mut world);
+        m.tick_budgeted(&mut world, focus, crate::MachineBudget { max_machines: 1024 });
         travelled |= m
             .rails()
             .carts()
