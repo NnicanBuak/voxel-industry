@@ -786,28 +786,8 @@ impl Rig {
             return Some(0);
         }
         let id = world.get(cell);
-        let materials = world.materials();
-        let m = materials.get(id);
-        let (product, amount) = match m.state {
-            MaterialState::Granular => (id, 1),
-            MaterialState::Solid if !loose_only && (ignore_hardness || m.hardness <= DRILL_MAX_HARDNESS) => {
-                let product = m.fracture_product;
-                if !materials.is_granular(product) {
-                    return Some(0);
-                }
-                let count = if materials.compressed_from(id) == Some(product) {
-                    3
-                } else {
-                    1
-                };
-                let output_density = materials.get(product).density * count as f32;
-                if (m.density - output_density).abs() <= m.density * 1e-6 {
-                    (product, count)
-                } else {
-                    (id, 1)
-                }
-            }
-            _ => return Some(0),
+        let Some((product, amount)) = Self::harvest_output(world.materials(), id, loose_only, ignore_hardness) else {
+            return Some(0);
         };
         if amount > room || items.get(&product).copied().unwrap_or(0).checked_add(amount).is_none() {
             return None;
@@ -817,6 +797,23 @@ impl Rig {
         }
         *items.entry(product).or_default() += amount;
         Some(amount)
+    }
+
+    /// A source voxel is indivisible: compressed material may produce three
+    /// loose units, so a nearly full scoop can lack room even before 100%.
+    fn harvest_output(materials: &MaterialRegistry, id: MaterialId, loose_only: bool, ignore_hardness: bool) -> Option<(MaterialId, u32)> {
+        let m = materials.get(id);
+        match m.state {
+            MaterialState::Granular => Some((id, 1)),
+            MaterialState::Solid if !loose_only && (ignore_hardness || m.hardness <= DRILL_MAX_HARDNESS) => {
+                let product = m.fracture_product;
+                if !materials.is_granular(product) { return None; }
+                let count = if materials.compressed_from(id) == Some(product) { 3 } else { 1 };
+                let output_density = materials.get(product).density * count as f32;
+                Some(if (m.density - output_density).abs() <= m.density * 1e-6 { (product, count) } else { (id, 1) })
+            }
+            _ => None,
+        }
     }
 
     fn excavate(
@@ -844,6 +841,7 @@ impl Rig {
         let initial_budget = budget;
         let mut room = capacity.saturating_sub(self.excavation.bucket.values().sum());
         if self.excavation.loads.len() >= BUCKETS as usize || !self.active_bucket_available() { room = 0; }
+        let full_at_start = room == 0;
         if room > 0 { self.excavation.unloading_clearance = false; }
         let spin = std::f32::consts::TAU * self.wheel_subticks().rem_euclid(REVOLUTION_SUBTICKS) as f32 / REVOLUTION_SUBTICKS as f32;
         // Preserve the local contact depth after the first surface voxel
@@ -1032,17 +1030,27 @@ impl Rig {
             false
         });
         contacts.sort_unstable_by_key(|&(cell,_)| contact_key(cell));
-        let rate=resisted_wheel_rate(contact_hardness);
+        // With no available scoop there is no cutting load: its tooth
+        // collision must not freeze the angular phase that carries it to the
+        // next slot/chute. A scoop that fills this tick retains the resisted
+        // rate already measured for the cutting work it performed.
+        let rate=if full_at_start { WHEEL_SUBTICKS } else { resisted_wheel_rate(contact_hardness) };
         let advance=wheel_step_angle(rate);
         let mut rotation_blocked=false;
+        let mut non_capacity_blocked=false;
         for (cell,local) in contacts {
             if !tooth_sweep_contains(local,scale,spin,advance) || !terrain(world,cell) { continue; }
             let mat=world.get(cell);
             let hardness=world.materials().get(mat).hardness.max(0.5);
-            if eligible(world,cell) && can_cut_in_place {
-                self.cut_contact(world,occupied,cell,mat,hardness,&mut budget,&mut room);
-            } else if !eligible(world,cell) && (can_cut_in_place || !diggable(world.materials(),mat,scale)) { hard_block=true; }
-            rotation_blocked |= terrain(world,cell);
+            let capacity_limited = if eligible(world,cell) && can_cut_in_place {
+                self.cut_contact(world,occupied,cell,mat,hardness,&mut budget,&mut room)
+            } else {
+                if !eligible(world,cell) && (can_cut_in_place || !diggable(world.materials(),mat,scale)) { hard_block=true; }
+                false
+            };
+            let remaining=terrain(world,cell);
+            rotation_blocked |= remaining;
+            non_capacity_blocked |= remaining && !capacity_limited;
         }
         if input.is_none() {
             if rotation_blocked && room==0 { self.excavation.unloading_clearance=true; }
@@ -1062,24 +1070,35 @@ impl Rig {
             self.excavation.cursor=self.excavation.cursor.saturating_add(1);
             self.excavation.had_target=true;
         }
-        // A stopped rotation still processes the changed chute pose and can
-        // discharge a loaded scoop crossed by an independent arm movement.
-        self.advance_wheel_by(if rotation_blocked {0}else{rate},self.working,scale);
+        // Rotation with full cargo is a non-cutting transfer step, even if a
+        // tooth overlaps terrain. A nearly full scoop unable to fit any of
+        // its remaining eligible source voxels may also leave the loading
+        // sector; real obstacles and budget-limited partial cutting still
+        // stop rotation. Arm/core movement remains independently blocked.
+        // A stopped rotation still processes changes to the chute pose.
+        let capacity_clearance = room == 0 || !non_capacity_blocked;
+        self.advance_wheel_by(if rotation_blocked && !capacity_clearance {0}else{rate},self.working,scale);
     }
 
+    /// Returns true only if an intact source cannot fit in the active scoop,
+    /// not because the tick's work budget is exhausted or terrain is blocked.
     fn cut_contact(&mut self, world:&mut VoxelWorld, occupied:&Occupancy, cell:IVec3, mat:MaterialId,
-        hardness:f32, budget:&mut u32, room:&mut u32) {
+        hardness:f32, budget:&mut u32, room:&mut u32) -> bool {
         let cost=(hardness*2.0).ceil() as u32;
         let available=(*budget/cost).min(*room);
-        if available==0 {return;}
-        if let Some(mined)=Self::harvest_into(&mut self.excavation.bucket,world,occupied,cell,false,true,available) {
-            *budget-=mined*cost;
-            *room-=mined;
-            if mined>0 {
-                self.excavation.bucket_visual_material=Some(mat); self.working=true;
-                if self.excavation.target == Some(cell) { self.excavation.settle_target=true; }
+        if *room==0 {return true;}
+        if available>0 {
+            if let Some(mined)=Self::harvest_into(&mut self.excavation.bucket,world,occupied,cell,false,true,available) {
+                *budget-=mined*cost;
+                *room-=mined;
+                if mined>0 {
+                    self.excavation.bucket_visual_material=Some(mat); self.working=true;
+                    if self.excavation.target == Some(cell) { self.excavation.settle_target=true; }
+                }
+                return false;
             }
         }
+        Self::harvest_output(world.materials(),mat,false,true).is_some_and(|(_,amount)|amount>*room)
     }
 
     fn wheel_subticks(&self) -> i128 {

@@ -4,6 +4,10 @@ Authoritative state (world, granules, machines, tools, meteors, player physics, 
 
 Prediction-first wire7 milestone: local speculative world steps do not wait for the owner grant or checkpoint reply. Keep the existing confirmed owner-mediated order/retirement until peer-region ownership and causal rollback are implemented. Queue bounded predicted and confirmed jobs; reuse exact matching single-round forecasts; hash modified regions incrementally and check full subsystem checksums every eight confirmed ticks. Local and confirmed TPS are logged separately. Native four-player 30 TPS is not yet measured.
 
+### Full excavator scoops
+
+Replay rules 33 and network rules 37 separate non-cutting full-scoop transport from excavation. A full or still-loaded active physical scoop advances at the nominal no-load speed despite rim overlap, without mining. A scoop that fills during a cutting tick finishes at the already measured hardness-resisted rate. If the remaining eligible source voxels cannot fit atomically (e.g. compressed rock requiring three units), that near-full scoop may also leave the loading sector. Partial scoops still stop when the work budget or unmineable material blocks the sweep. Arm/core movement and automatic clearance are unchanged; loads keep their physical slots and discharge only across the chute. Save and wire layouts are unchanged (wire9).
+
 ### Loaded excavator demolition
 
 Replay rules 31 and network rules 35 permit the acting player to remove either excavator even when it contains dug resources. Its output, active scoop, and loaded/queued scoops are transferred exactly once to the operator's saved, hashed backpack after existing rail-detach checks; the original construction price is refunded as before. This exceptional refund may exceed normal intake capacity (which still applies to subsequent mining and transfers). Non-player removal and other loaded storage/rig protections are unchanged. Terrain contact acceleration changes only the search traversal; the old z/y/x processing order, exact material and geometry predicates remain authoritative.

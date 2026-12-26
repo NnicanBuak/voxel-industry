@@ -611,6 +611,135 @@ fn full_scoop_lifts_to_unload_and_resumes_contact_without_losing_mass() {
 }
 
 #[test]
+fn full_scoop_spins_without_cutting_even_against_hard_terrain_after_restore() {
+    for kind in [MachineKind::MiniExcavator,MachineKind::Excavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let pose=machines.rig_pose(id).unwrap();
+        let cells=continuous_scoop_cells(kind,origin,pose.radius_m,voxel);
+        let sand=world.materials().require("regolith").unwrap();
+        let hard=world.materials().require("peridotite").unwrap();
+        assert!(world.set(cells[0],sand)); assert!(world.set(cells[1],hard));
+        let capacity=bucket_capacity(scale,voxel);
+        let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
+        r.excavation.bucket.insert(sand,capacity);
+        let mut crossed=false;
+        for step in 0..20 {
+            // Manual mode has no automatic retreat; the old full scoop jammed.
+            machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+            let current=machines.rig_pose(id).unwrap();
+            assert_eq!(current.clock,step+1,"{kind:?}: a loaded scoop must rotate without cutting");
+            assert_eq!(current.wheel_subtick,0);
+            assert_eq!(world.get(cells[0]),sand);
+            assert_eq!(world.get(cells[1]),hard);
+            assert_eq!(carried(&machines,id,sand),capacity);
+            assert_eq!(current.yaw,pose.yaw);
+            assert_eq!(current.depth_m,pose.depth_m);
+            if step==2 {
+                let saved=machines.save_state(); machines.restore_state(&mut world,saved);
+                assert_eq!(machines.rig_pose(id),Some(current));
+            }
+            if current.bucket_fill==0.0 {crossed=true;break;}
+        }
+        assert!(crossed,"{kind:?}: full scoop never reached the following sector");
+        // A new empty scoop resumes normal cutting. The unmineable contact
+        // still stops its phase (the full-scoop exception no longer applies).
+        let before=machines.rig_pose(id).unwrap();
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        assert_eq!(world.get(cells[0]),AIR);
+        assert_eq!(world.get(cells[1]),hard);
+        let after=machines.rig_pose(id).unwrap();
+        assert_eq!((after.clock,after.wheel_subtick),(before.clock,before.wheel_subtick));
+        assert_eq!(carried(&machines,id,sand),capacity+1);
+    }
+}
+
+#[test]
+fn nearly_full_scoop_with_indivisible_rock_and_scoop_filled_mid_tick_keep_rotating() {
+    for kind in [MachineKind::MiniExcavator,MachineKind::Excavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let pose=machines.rig_pose(id).unwrap();
+        let cells=continuous_scoop_cells(kind,origin,pose.radius_m,voxel);
+        let sand=world.materials().require("regolith").unwrap();
+        let compressed=world.materials().require("compressed_regolith").unwrap();
+        assert!(world.set(cells[0],compressed));
+        assert_eq!(Rig::harvest_output(world.materials(),compressed,false,true),Some((sand,3)));
+        let capacity=bucket_capacity(scale,voxel);
+        let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
+        r.excavation.bucket.insert(sand,capacity-1);
+        let rate=resisted_wheel_rate(world.materials().get(compressed).hardness);
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let first=machines.rig_pose(id).unwrap();
+        assert_eq!((first.clock,first.wheel_subtick),(0,rate as u16));
+        assert_eq!(world.get(cells[0]),compressed);
+        assert_eq!(carried(&machines,id,sand),capacity-1);
+        // One loose unit fits exactly. Filling the last slot must not freeze
+        // the phase even though the larger intact contact is still present.
+        assert!(world.set(cells[1],sand));
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let second=machines.rig_pose(id).unwrap();
+        assert_eq!(second.bucket_fill,1.0);
+        assert_eq!(second.clock*WHEEL_SUBTICKS as u64+u64::from(second.wheel_subtick),u64::from(rate)*2);
+        assert_eq!(world.get(cells[0]),compressed);
+        assert_eq!(world.get(cells[1]),AIR);
+        assert_eq!(carried(&machines,id,sand),capacity);
+        // A full-at-start scoop has no cutting resistance.
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let third=machines.rig_pose(id).unwrap();
+        assert_eq!(third.clock,second.clock+1);
+        assert_eq!(third.wheel_subtick,second.wheel_subtick);
+        assert_eq!(world.get(cells[0]),compressed);
+        assert_eq!(carried(&machines,id,sand),capacity);
+    }
+}
+
+#[test]
+fn all_retained_loaded_scoops_keep_spinning_until_chute_room_returns() {
+    let kind=MachineKind::MiniExcavator;
+    let (mut world,mut machines,origin,id)=scene(kind);
+    let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+    let radius=machines.rig_pose(id).unwrap().radius_m;
+    let cell=continuous_scoop_cells(kind,origin,radius,voxel)[0];
+    let sand=world.materials().require("regolith").unwrap();
+    assert!(world.set(cell,sand));
+    let capacity=bucket_capacity(scale,voxel);
+    let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
+    r.items.insert(sand,u32::MAX);
+    r.excavation.physical_buckets=true;
+    for slot in 0..BUCKETS as u8 {
+        r.excavation.loads.push_back(BucketLoad {release_sector:0,items:BTreeMap::from([(sand,capacity)]),slot:Some(slot),visual_material:Some(sand)});
+    }
+    let total=|machines:&MachineSystem| {
+        let State::Rig(r)=&machines.machines[0].state else {unreachable!()};
+        u64::from(r.items.get(&sand).copied().unwrap_or(0))+r.bucket_cargo().filter(|(m,_)|**m==sand).map(|(_,n)|u64::from(*n)).sum::<u64>()
+    };
+    let initial=total(&machines)+1;
+    for step in 0..WHEEL_TICKS {
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        assert_eq!(machines.rig_pose(id).unwrap().clock,step+1);
+        assert_eq!(world.get(cell),sand);
+        assert_eq!(total(&machines)+1,initial);
+    }
+    let saved=machines.save_state(); machines.restore_state(&mut world,saved);
+    let removed=machines.inventory_take(id,sand,capacity*BUCKETS as u32+1);
+    assert_eq!(removed,capacity*BUCKETS as u32+1);
+    let mut resumed=false;
+    for _ in 0..WHEEL_TICKS*3 {
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let solid=world.get(cell)!=AIR;
+        assert_eq!(total(&machines)+u64::from(removed)+u64::from(solid),initial);
+        if !solid {resumed=true;}
+        let State::Rig(r)=&machines.machines[0].state else {unreachable!()};
+        if resumed && r.excavation.loads.is_empty() && r.excavation.bucket.is_empty() {break;}
+    }
+    assert!(resumed,"available physical scoop did not resume cutting");
+    let State::Rig(r)=&machines.machines[0].state else {unreachable!()};
+    assert!(r.excavation.loads.is_empty() && r.excavation.bucket.is_empty());
+    assert_eq!(r.items[&sand],u32::MAX);
+}
+
+#[test]
 fn excavator_render_pose_interpolates_accepted_step_and_wraps_yaw() {
     let (mut world,mut machines,_,id)=scene(MachineKind::Excavator);
     let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
