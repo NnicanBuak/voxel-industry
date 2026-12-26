@@ -1,61 +1,45 @@
 {
   "schema": 1,
   "active": {
-    "id": "EXCAVATOR-WHEEL-CONTACT",
-    "goal": "Excavator teeth engage material to bucket depth, solid wheel body fits model and collides with players, real captured material rides buckets to discharge.",
-    "status": "implemented",
-    "revision": "2f2dbd7f8d3c34c313c5a23e89bee69aedae59b1",
-    "snapshot": "3eff34061e5f2cf8dc4fdddbf734b73c839cc56d1921fd854c43ff7a3e83c3f7",
+    "id": "PERF-PANEL-STABLE",
+    "goal": "Keep the F3 performance panel stable and make frame, GPU and simulation timings readable and correctly scoped.",
+    "scope_change": "User requested a separate F3 UI revision after the authorized excavator integration. Preserve all earlier pending visual criteria and unrelated work.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "CONTACT",
-        "requirement": "Derive wheel dimensions from model, keep collision within solid model; engage terrain down to actual core contact, cut full reachable bucket depth with no distant one-voxel strip.",
-        "status": "passed",
-        "evidence": [
-          "GLB authored mesh measured wheel tips r6.827, solid 16-sided ring r5.237, hub taper to r4.36. Core r5.10 and hub r4.30 with inscribed widths; cutter r6.70 and narrow tapered rim. Final Windows machine suite verifies 8/4 voxel scoop-depth slab, lowering to core contact before cutting, non-overlap and lifting. Game model pose test verifies both sizes and extreme arm poses."
-        ]
+        "id": "LAYOUT",
+        "requirement": "Panel bounds and text scale depend only on viewport, not changing numbers, paths or measurement availability; fixed slots and readable at 720/1080/1440.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "PLAYER",
-        "requirement": "Solid rotating wheel body collides with player movement while ignoring other building obstacles.",
-        "status": "passed",
-        "evidence": [
-          "Final vi_game input_tests::excavator_wheel_player_collision_follows_the_live_pose_in_both_sizes passed; core/physics cylinder side/cap/corner tests passed. Player-only cylinders track articulated pose and do not enter model_colliders or block other machines."
-        ]
+        "id": "TIMING",
+        "requirement": "Separate main-thread CPU per frame, GPU per frame and simulation worker per tick; show 60 FPS and 30 TPS reference budgets, honest missing samples and no misleading sums or bottleneck diagnosis.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "CARGO",
-        "requirement": "Visual cargo grows in the active bottom scoop and retains the actual last excavated source material texture for that physical slot until it reaches the articulated chute; preserve actual output, mass and save compatibility.",
-        "status": "passed",
-        "evidence": [
-          "Final 149-machine suite includes actual last successful source voxel vs mixed fracture-product counts, slot isolation, saved active and queued cargo, failure cases, articulated chute crossings both directions, blocked output, legacy migration and mass. Native model suite 10/10 covers 16 physical scoops, real fill, scale, axle and GLB chute direction; renderer terrain_cargo_texture_uses_voxel_material_look_mipmapped_uvs_and_source_color passed. Cargo textures use terrain PCG/fBm and source color, cached per scale/material, with approximated ice surface. GLB cavity parity check sampled 79,841 interior points across 33 axial slices with zero intersections; not a native gameplay screenshot."
-        ]
-      },
-      {
-        "id": "ORDER",
-        "requirement": "Retain top-down traversal, hardness caps, building protection, deterministic bounded work and save compatibility. Wheel angular speed is normal for sand and decreases proportionally for harder rock during actual excavation.",
-        "status": "passed",
-        "evidence": [
-          "Final vi_machines 149 passed, 1 intentionally ignored; top-down full slabs, deterministic residency scanner, both hardness limits, machine hull pass-through/protection, gradual filling. Speed regression excavator_rotation_really_slows_with_every_mineable_rock_hardness passed (0.5/1/2/3.5/5); actual rock contact test passes. Rules replay 22/network 26; old save fields default and migrate."
-        ]
+        "id": "DETAIL",
+        "requirement": "Keep GPU pass, upload breakdown and diagnostic counters accessible with keyboard while player cursor is captured; distinguish latest-frame detail from averages; preserve F4 system info.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Focused regressions, combined build, deterministic rule versions and source map.",
-        "status": "passed",
-        "evidence": [
-          "Windows candidate 2f2dbd7: cargo test --locked --offline -p vi_machines --lib 149 passed, 1 intentionally ignored; unaffected core and physics suites 41+42 passed on aacadbc; final renderer texture targeted test 1 passed; Windows EOS vi_game machine_models 10 passed and game input collision test 1 passed; total 244 relevant tests passed, zero failed. Native test target compiled 30 shader modules/200 portable SPIR-V stages; source index and diff check passed. No playable binary or live game observation claimed."
-        ]
+        "requirement": "Regression tests for fixed geometry, data/denominators, page navigation, compile and source map.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "VISUAL",
-        "requirement": "Observe actual wheel-depth, player collision and bucket cargo in live game.",
+        "requirement": "Verify actual GPU-rendered HUD appearance and key navigation in a live window.",
         "status": "pending",
         "evidence": []
       }
-    ],
-    "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
-    "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design. User further clarified that a continuous circular cutting envelope is acceptable, but the active bottom scoop must take the visual texture of the last actually excavated source material; harder rock must slow angular rotation, not merely increase dwell. User explicitly authorized merging and pushing this candidate into main on 2026-12-26 14:40 Moscow after disclosure that live in-game visual verification is pending. Preserve the pending VISUAL criterion."
+    ]
   },
   "backlog": [
     {
@@ -2661,6 +2645,63 @@
           ]
         }
       ]
+    },
+    {
+      "id": "EXCAVATOR-WHEEL-CONTACT",
+      "goal": "Excavator teeth engage material to bucket depth, solid wheel body fits model and collides with players, real captured material rides buckets to discharge.",
+      "status": "implemented",
+      "revision": "2f2dbd7f8d3c34c313c5a23e89bee69aedae59b1",
+      "snapshot": "3eff34061e5f2cf8dc4fdddbf734b73c839cc56d1921fd854c43ff7a3e83c3f7",
+      "criteria": [
+        {
+          "id": "CONTACT",
+          "requirement": "Derive wheel dimensions from model, keep collision within solid model; engage terrain down to actual core contact, cut full reachable bucket depth with no distant one-voxel strip.",
+          "status": "passed",
+          "evidence": [
+            "GLB authored mesh measured wheel tips r6.827, solid 16-sided ring r5.237, hub taper to r4.36. Core r5.10 and hub r4.30 with inscribed widths; cutter r6.70 and narrow tapered rim. Final Windows machine suite verifies 8/4 voxel scoop-depth slab, lowering to core contact before cutting, non-overlap and lifting. Game model pose test verifies both sizes and extreme arm poses."
+          ]
+        },
+        {
+          "id": "PLAYER",
+          "requirement": "Solid rotating wheel body collides with player movement while ignoring other building obstacles.",
+          "status": "passed",
+          "evidence": [
+            "Final vi_game input_tests::excavator_wheel_player_collision_follows_the_live_pose_in_both_sizes passed; core/physics cylinder side/cap/corner tests passed. Player-only cylinders track articulated pose and do not enter model_colliders or block other machines."
+          ]
+        },
+        {
+          "id": "CARGO",
+          "requirement": "Visual cargo grows in the active bottom scoop and retains the actual last excavated source material texture for that physical slot until it reaches the articulated chute; preserve actual output, mass and save compatibility.",
+          "status": "passed",
+          "evidence": [
+            "Final 149-machine suite includes actual last successful source voxel vs mixed fracture-product counts, slot isolation, saved active and queued cargo, failure cases, articulated chute crossings both directions, blocked output, legacy migration and mass. Native model suite 10/10 covers 16 physical scoops, real fill, scale, axle and GLB chute direction; renderer terrain_cargo_texture_uses_voxel_material_look_mipmapped_uvs_and_source_color passed. Cargo textures use terrain PCG/fBm and source color, cached per scale/material, with approximated ice surface. GLB cavity parity check sampled 79,841 interior points across 33 axial slices with zero intersections; not a native gameplay screenshot."
+          ]
+        },
+        {
+          "id": "ORDER",
+          "requirement": "Retain top-down traversal, hardness caps, building protection, deterministic bounded work and save compatibility. Wheel angular speed is normal for sand and decreases proportionally for harder rock during actual excavation.",
+          "status": "passed",
+          "evidence": [
+            "Final vi_machines 149 passed, 1 intentionally ignored; top-down full slabs, deterministic residency scanner, both hardness limits, machine hull pass-through/protection, gradual filling. Speed regression excavator_rotation_really_slows_with_every_mineable_rock_hardness passed (0.5/1/2/3.5/5); actual rock contact test passes. Rules replay 22/network 26; old save fields default and migrate."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Focused regressions, combined build, deterministic rule versions and source map.",
+          "status": "passed",
+          "evidence": [
+            "Windows candidate 2f2dbd7: cargo test --locked --offline -p vi_machines --lib 149 passed, 1 intentionally ignored; unaffected core and physics suites 41+42 passed on aacadbc; final renderer texture targeted test 1 passed; Windows EOS vi_game machine_models 10 passed and game input collision test 1 passed; total 244 relevant tests passed, zero failed. Native test target compiled 30 shader modules/200 portable SPIR-V stages; source index and diff check passed. No playable binary or live game observation claimed."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Observe actual wheel-depth, player collision and bucket cargo in live game.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
+      "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design. User further clarified that a continuous circular cutting envelope is acceptable, but the active bottom scoop must take the visual texture of the last actually excavated source material; harder rock must slow angular rotation, not merely increase dwell. User explicitly authorized merging and pushing this candidate into main on 2026-12-26 14:40 Moscow after disclosure that live in-game visual verification is pending. Preserve the pending VISUAL criterion."
     }
   ]
 }
