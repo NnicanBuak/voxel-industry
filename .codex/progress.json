@@ -3,11 +3,11 @@
   "active": {
     "id": "CAVE-ENTRY-SUPPORT",
     "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
-    "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved. User explicitly specified independent generation version 0.5.1 rather than game version 0.6.8; document independent generator versioning without changing game version or old-save rejection.",
+    "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved. User explicitly specified independent generation version 0.5.1 rather than game version 0.6.8; document independent generator versioning without changing game version or old-save rejection. User explicitly authorized merging and pushing and confirmed starting a new world on 2026-12-26 17:24 Moscow after being warned that existing generation 0.5.0 saves cannot load. Preserve the existing save files and keep VISUAL pending.",
     "status": "implemented",
-    "revision": "6f9d180f7f5de6de92144e8224ca56c1282b31c8",
-    "snapshot": "6c90e0a6f0c1d4f09bd820526b2e8c915bbed9a73ee655ca0ebd39404545bd15",
-    "blocker": "Generation 0.5.1 is intentionally incompatible with pre-alpha 0.5.0 worlds; do not merge until user explicitly accepts the new-world requirement. Live appearance not verified.",
+    "revision": "f8e75e54e81431304e49be119ee10aaec0c2247d",
+    "snapshot": "612e5f743f27ca2d50819082a9f3c29ebb331e543738b4aedab5c535fda98051",
+    "blocker": "Generation 0.5.1 is intentionally incompatible with pre-alpha 0.5.0 worlds; user explicitly approved the new-world requirement. Live appearance not verified.",
     "criteria": [
       {
         "id": "MOUTH",
@@ -54,7 +54,8 @@
         "requirement": "Regression tests for real horizontal and vertical mouths, nearby and distant terrain, streaming, native build.",
         "status": "passed",
         "evidence": [
-          "Broad native world/core: 144 world tests passed, four ignored; fingerprint guard initially linked stale 0.5.0/old hash due shared incremental target, actual produced fingerprint matched candidate 0x0f30f527d65a81da. Re-ran guard and all 4 version tests in new isolated target with final 0.5.1; all passed. 145 world +41 core distinct tests, native vi_game cargo check succeeded, source map/diff checks passed."
+          "Broad native world/core: 144 world tests passed, four ignored; fingerprint guard initially linked stale 0.5.0/old hash due shared incremental target, actual produced fingerprint matched candidate 0x0f30f527d65a81da. Re-ran guard and all 4 version tests in new isolated target with final 0.5.1; all passed. 145 world +41 core distinct tests, native vi_game cargo check succeeded, source map/diff checks passed.",
+          "After rebase onto 24989a4 (game 0.6.9 plus jetpack rules 29/33): fresh isolated target generation guard passed, all four entrance-specific world tests and four core version tests passed; native Windows EOS vi_game cargo check succeeded; source map and diff-check passed. All previously tested cave source unchanged."
         ]
       },
       {
