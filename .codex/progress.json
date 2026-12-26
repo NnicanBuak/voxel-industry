@@ -3515,7 +3515,7 @@
   "active": {
     "id": "FRAME-STALL-WATCHDOG",
     "goal": "Locate the stage of actual gameplay window hangs without affecting authoritative simulation or creating separate game logs.",
-    "scope_change": "Latest e483752 session 3da276e493a45379 at 18:22:34 Moscow: main and worker reports stop while EOS probe continues for 35 seconds; Windows 1002/AppHangB1 at 18:23:13, no panic or GPU loss report. User requests log analysis; add bounded main/worker stage diagnostics for subsequent sessions.",
+    "scope_change": "Latest e483752 session 3da276e493a45379 at 18:22:34 Moscow: main and worker reports stop while EOS probe continues for 35 seconds; Windows 1002/AppHangB1 at 18:23:13, no panic or GPU loss report. User requests log analysis; add bounded main/worker stage diagnostics for subsequent sessions. User explicitly authorized merge and push on 2026-12-26 18:59 Moscow with four of five criteria passed; LIVE remains pending and is not waived.",
     "status": "implemented",
     "criteria": [
       {
