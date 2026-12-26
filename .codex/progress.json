@@ -4,46 +4,58 @@
     "id": "EXCAVATOR-SMOOTH-CONTACT",
     "goal": "Smooth rendered excavator turret, reach, arm height and wheel phase. Control real swept scoop contacts: hard or unremoved terrain slows or stops teeth rather than clipping through, while respecting the selected local depth band and cargo constraints.",
     "scope_change": "User requested contact-aware wheel rotation and smooth turns/lift after previous full-depth fix. Previous verified depth behavior remains a requirement, with gradual physical clearing allowed instead of impossible instant penetration. Separate from depot work.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "eb9cabdeaf72544268c0c4e4ae5d2fb54cca1e42",
+    "snapshot": "19ddbb6bd89b03388db3c271fa2bce3cc4f0b52b5ae4fc52919fd28fbf4aa0ea",
+    "blocker": "Live gameplay, exact sub-voxel triangle intersection and performance measurement remain pending. The mesh-fitted swept cell-centre contact and render model behavior are tested.",
     "criteria": [
       {
         "id": "MOTION",
         "requirement": "Render interpolation of actual tick poses for turret, radius, depth and wheel phase, including angle wrap and stopped state without overshoot; physics remains authoritative.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native model_placements interpolation test verifies mid-tick yaw across wrap, reach, depth, wheel subticks and restore discontinuity. Interpolation only for accepted served tick, no saved/hash presentation state. 10 native actual machine model tests passed."
+        ]
       },
       {
         "id": "CONTACT",
         "requirement": "Swept actual scoop geometry does not rotate or translate through unremoved material; slow or hold until cleared, including hard/unmineable rock and full bucket.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Fitted polar contact from actual GLB mesh in 7 radial bands and angular gaps; midpoint+destination motion samples and angular swept step. Drive will not advance through remaining sampled eligible or unmineable cells. New dense-contact, actuator-block and full-bucket lift/discharge/recovery tests passed. Exact triangle-vs-voxel volume overlap remains unverified."
+        ]
       },
       {
         "id": "MIXED",
         "requirement": "Mixed material contacts use deterministic meaningful resistance, respect hardness tiers and never delete excess material. Preserve bucket fill and actual discharge.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Full contact scan for prospective free step selects maximum hardness independent of iteration budget; nonmineable contact stops phase. Cut using the existing hardness cost and actual room/cargo; tested mixed rock, blocked, gradual fill, source and physical discharge."
+        ]
       },
       {
         "id": "DEPTH",
         "requirement": "Reach core-contact depth on local surfaces through gradual material clearing, preserve top-down slab order and real solid collider; avoid oscillation and deadlock.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Original complete higher-band before lower-band scenario passes both sizes and tilted mini, dense full-depth, local two-height target and independent descent regressions. Local depth intent retained as leading tooth cuts target, allows outward escape of existing overlap and preserves mass."
+        ]
       },
       {
         "id": "PERF",
         "requirement": "Bound collision/harvest work and maintain deterministic replay, save and network rules. Test CPU and render pose paths; no claimed native TPS win without measurement.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Rebased to 0360d15; 161 native vi_machines passed plus 10 native game machine model tests = 171, one existing ignored. Portable WGSL 30/200 compiled. Bounded geometry work, early empty rejection; no new packets or saved render interpolation. Code map and diff-check pass. Rules 27/31; live TPS unmeasured."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Live visual verification in game remains pending if user is playing.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "No live game launch or orbital performance benchmark while user playing; geometry is approximate and minute edge overlap possible."
+        ]
       }
     ]
   },
