@@ -3730,7 +3730,7 @@
   "active": {
     "id": "CAMERA-TOOLS",
     "goal": "Dedicated camera-relative first-person tool presentation with unchanged authoritative action anchors and third-person holds.",
-    "scope_change": "User requested always-visible first-person tools without visible hands, separate rendering and independent action presentation. Keep prior pending visual criteria.",
+    "scope_change": "User requested always-visible first-person tools without visible hands, separate rendering and independent action presentation. Keep prior pending visual criteria. User explicitly authorized merge on 2026-12-26 21:30 Moscow with four of five criteria passed; VISUAL remains pending and is not waived.",
     "status": "implemented",
     "revision": "2e07e0446ceba9d617e50f26756dbd76bd3938e9",
     "snapshot": "add71392814cd042f99fca6b7d7534ea1ad9244f92767ac01ed38ef2fd74b7ce",
