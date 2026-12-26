@@ -1,54 +1,46 @@
 {
   "schema": 1,
   "active": {
-    "id": "FRAGMENT-LAUNCH",
-    "goal": "Freshly fractured rigid voxel fragments visibly fly upward immediately after a hammer impact instead of teleporting to the surface, sleeping, then moving later. Retain one-time anti-jitter recovery only for genuinely low-energy trapped fragments.",
-    "scope_change": "User reported visual launch regression after prior fragment settling optimization. Keep sand-ball behavior, mass, prior deterministic sleep/wake and unrelated work unchanged. User explicitly authorized merging and pushing into main on 2026-12-26 16:17 Moscow after disclosure that live in-game verification is pending. Rebased unchanged fragment patch onto independently verified F3/Sky integration. Preserve pending VISUAL criterion.",
-    "status": "implemented",
-    "revision": "58b5f8c8bb00a9790c6b0c17d7355ab738151cbf",
-    "snapshot": "e4cb6dff41304cebdb002fe271abff6e900fdee740ae725b8a1ca5f2b246be91",
-    "blocker": "Live impact trajectory in actual game pending; user explicitly authorized integration before that verification.",
+    "id": "MP-ENTRY-GPU-GUARD",
+    "goal": "Prevent runtime device-loss on NVIDIA 4K RT multiplayer entry where possible; keep network input and simulation moving during nonblocking GPU waits; recover once on actual device loss without destroying authoritative game state.",
+    "scope_change": "Two correlated 2-player sessions on 0.6.9/8825ed9: RTX 4070 Ti SUPER Vulkan device lost on both host and guest at 3840x2160; one fake glTF mapping symptom. The local Arc B580 guest hit the 8-tick window while waiting. Distinguish scheduler wait from actual worker hashing, no protocol/hash or generation changes.",
+    "status": "in_progress",
     "criteria": [
       {
-        "id": "LAUNCH",
-        "requirement": "Newly fractured/impulsed pieces show immediate physical upward movement, no premature teleport/sleep; real motion velocity conserved appropriately.",
-        "status": "passed",
-        "evidence": [
-          "Actual pickaxe fracture regression with four detached chunks: all awake for first four ticks, upward progress across successive ticks, no multi-voxel snap and conserved mass. Moving embedded low-velocity test and upward ballistic gravity integration pass. Tool strikes on sleeping rigid chunks impart normal fracture kick to offspring."
-        ]
-      },
-      {
-        "id": "TRAPPED",
-        "requirement": "Low-energy embedded resting pieces still settle once and stay fixed with actual wake events; no persistent jitter or tunneling.",
-        "status": "passed",
-        "evidence": [
-          "Only truly static fresh or woken sleepers or consecutive low-energy touching ticks use one-shot recovery; unsupported corrected bodies stay awake. Prior hard landing, deep-trapped pin, terrain-edit wake, slow pair and anti-jitter tests pass."
-        ]
-      },
-      {
-        "id": "MASS",
-        "requirement": "Preserve material/count/mass and rigid fragment collision; no change to unrelated sand-ball behavior.",
-        "status": "passed",
-        "evidence": [
-          "Tick and fracture tests verify cargo mass. Collision-only and grinding do not add tool kick; existing sand-ball behavior untouched."
-        ]
-      },
-      {
-        "id": "TEST",
-        "requirement": "Native regression for actual hammer/fracture and fresh embedded momentum, resting and wake, deterministic serialization/versioning; compile.",
-        "status": "passed",
-        "evidence": [
-          "46/46 vi_physics tests passed (four new regressions) after rebase to 01c8f03. Native Windows cargo check vi_game succeeded; code map and diff-check pass. Replay/network rules 28/32.",
-          "After authorization, clean rebase onto 4b02460 F3/Sky Visibility; physics source and rule versions unchanged from tested patch, renderer/HUD changes independently compiled and 42 tests passed. Source-map and diff checks on rebased snapshot passed."
-        ]
-      },
-      {
-        "id": "VISUAL",
-        "requirement": "Live upward trajectory check in actual game pending if user playing.",
+        "id": "GUARD",
+        "requirement": "Start large RT frames within a bounded pixel budget and increase resolution only with fresh successful GPU timing; no permanent preferences change.",
         "status": "pending",
-        "evidence": [
-          "No live game capture during play; trajectory behavior verified directly through fracture and step_fragments."
-        ]
+        "evidence": []
+      },
+      {
+        "id": "RECOVER",
+        "requirement": "Detect loss independently of presentation errors and recover once with a fresh non-RT device, retain live CPU world/session; bounded failure and no repeated retry.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "TICK",
+        "requirement": "Pump real held input/network/simulation during non-blocking focused GPU waits without double-counting wall time or requiring a frame.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "TRACE",
+        "requirement": "Log actual hash duration separately from scheduler wait; preserve existing packet format.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "CHECK",
+        "requirement": "Native tests and compile; preserve user main local version edit.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "LIVE",
+        "requirement": "Actual RTX 4070 Ti SUPER 4K two-player test of device-loss mitigation and TPS; no claim of stable 30 before live evidence.",
+        "status": "pending",
+        "evidence": []
       }
     ]
   },
@@ -3049,6 +3041,58 @@
           "status": "pending",
           "evidence": [
             "Actual native GPU regression and live orbital/cave movement not run because user playing. Exact cause of remaining screenshot unconfirmed."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FRAGMENT-LAUNCH",
+      "goal": "Freshly fractured rigid voxel fragments visibly fly upward immediately after a hammer impact instead of teleporting to the surface, sleeping, then moving later. Retain one-time anti-jitter recovery only for genuinely low-energy trapped fragments.",
+      "scope_change": "User reported visual launch regression after prior fragment settling optimization. Keep sand-ball behavior, mass, prior deterministic sleep/wake and unrelated work unchanged. User explicitly authorized merging and pushing into main on 2026-12-26 16:17 Moscow after disclosure that live in-game verification is pending. Rebased unchanged fragment patch onto independently verified F3/Sky integration. Preserve pending VISUAL criterion.",
+      "status": "implemented",
+      "revision": "58b5f8c8bb00a9790c6b0c17d7355ab738151cbf",
+      "snapshot": "e4cb6dff41304cebdb002fe271abff6e900fdee740ae725b8a1ca5f2b246be91",
+      "blocker": "Live impact trajectory in actual game pending; user explicitly authorized integration before that verification.",
+      "criteria": [
+        {
+          "id": "LAUNCH",
+          "requirement": "Newly fractured/impulsed pieces show immediate physical upward movement, no premature teleport/sleep; real motion velocity conserved appropriately.",
+          "status": "passed",
+          "evidence": [
+            "Actual pickaxe fracture regression with four detached chunks: all awake for first four ticks, upward progress across successive ticks, no multi-voxel snap and conserved mass. Moving embedded low-velocity test and upward ballistic gravity integration pass. Tool strikes on sleeping rigid chunks impart normal fracture kick to offspring."
+          ]
+        },
+        {
+          "id": "TRAPPED",
+          "requirement": "Low-energy embedded resting pieces still settle once and stay fixed with actual wake events; no persistent jitter or tunneling.",
+          "status": "passed",
+          "evidence": [
+            "Only truly static fresh or woken sleepers or consecutive low-energy touching ticks use one-shot recovery; unsupported corrected bodies stay awake. Prior hard landing, deep-trapped pin, terrain-edit wake, slow pair and anti-jitter tests pass."
+          ]
+        },
+        {
+          "id": "MASS",
+          "requirement": "Preserve material/count/mass and rigid fragment collision; no change to unrelated sand-ball behavior.",
+          "status": "passed",
+          "evidence": [
+            "Tick and fracture tests verify cargo mass. Collision-only and grinding do not add tool kick; existing sand-ball behavior untouched."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native regression for actual hammer/fracture and fresh embedded momentum, resting and wake, deterministic serialization/versioning; compile.",
+          "status": "passed",
+          "evidence": [
+            "46/46 vi_physics tests passed (four new regressions) after rebase to 01c8f03. Native Windows cargo check vi_game succeeded; code map and diff-check pass. Replay/network rules 28/32.",
+            "After authorization, clean rebase onto 4b02460 F3/Sky Visibility; physics source and rule versions unchanged from tested patch, renderer/HUD changes independently compiled and 42 tests passed. Source-map and diff checks on rebased snapshot passed."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Live upward trajectory check in actual game pending if user playing.",
+          "status": "pending",
+          "evidence": [
+            "No live game capture during play; trajectory behavior verified directly through fracture and step_fragments."
           ]
         }
       ]
