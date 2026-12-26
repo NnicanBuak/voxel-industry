@@ -42,11 +42,37 @@ fn result_offset(size: (u32, u32)) -> u32 {
     2 * quarter + 4 * pixels
 }
 
+// Matches RtComparison in frame.rs. Only the diagnostic hardware-vs-software
+// comparison uses this entry point. Production software rendering uses its own path.
+#[derive(Clone)]
+struct GiComparison {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    pipeline: std::sync::Arc<std::sync::OnceLock<wgpu::ComputePipeline>>,
+}
+
+impl GiComparison {
+    fn pipeline(&self) -> &wgpu::ComputePipeline {
+        self.pipeline.get_or_init(|| self.device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
+            label: Some("gi_trace_dda"),
+            layout: Some(&self.layout),
+            module: &self.shader,
+            entry_point: Some("gi_trace_dda"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("HARDWARE_TRAVERSAL", 0.0)], ..Default::default()
+            },
+            cache: self.cache.as_ref(),
+        }))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GiPipelines {
     layout: wgpu::BindGroupLayout,
     trace_rt: wgpu::ComputePipeline,
-    trace_dda: wgpu::ComputePipeline,
+    comparison: GiComparison,
     resolve: wgpu::ComputePipeline,
     spatial: wgpu::ComputePipeline,
 }
@@ -58,7 +84,7 @@ pub struct RtGi {
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
     trace_rt: wgpu::ComputePipeline,
-    trace_dda: wgpu::ComputePipeline,
+    comparison: GiComparison,
     resolve: wgpu::ComputePipeline,
     spatial: wgpu::ComputePipeline,
     frame_index: u32,
@@ -132,14 +158,17 @@ impl RtGi {
         GiPipelines {
             layout,
             trace_rt: pipeline("gi_trace_rt"),
-            trace_dda: pipeline("gi_trace_dda"),
+            comparison: GiComparison {
+                device: device.clone(), layout: pipeline_layout.clone(), shader: module.clone(),
+                cache: cache.cloned(), pipeline: Default::default(),
+            },
             resolve: pipeline("gi_resolve"),
             spatial: pipeline("gi_spatial"),
         }
     }
 
     pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), pipelines: GiPipelines) -> Self {
-        let GiPipelines { layout, trace_rt, trace_dda, resolve, spatial } = pipelines;
+        let GiPipelines { layout, trace_rt, comparison, resolve, spatial } = pipelines;
         let data = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rt gi state"),
             size: Self::bytes(size),
@@ -166,7 +195,7 @@ impl RtGi {
             params,
             group,
             trace_rt,
-            trace_dda,
+            comparison,
             resolve,
             spatial,
             frame_index: 0,
@@ -223,7 +252,7 @@ impl RtGi {
         pass.set_bind_group(0, scene_group, &[]);
         pass.set_bind_group(1, trace_group, &[]);
         pass.set_bind_group(2, &self.group, &[]);
-        pass.set_pipeline(if software { &self.trace_dda } else { &self.trace_rt });
+        pass.set_pipeline(if software { self.comparison.pipeline() } else { &self.trace_rt });
         pass.dispatch_workgroups(quarter.0, quarter.1, 1);
         pass.set_pipeline(&self.resolve);
         pass.dispatch_workgroups(full.0, full.1, 1);
