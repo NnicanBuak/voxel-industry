@@ -3613,35 +3613,43 @@
   "active": {
     "id": "CAVE-DRILL-COW",
     "goal": "Reduce redundant copies and comparisons of dense voxel storage during cave/drill gameplay prediction and reconciliation, preserving exact deterministic simulation, dirty masks, mass and saves.",
-    "scope_change": "User reports TPS drops to 15 drilling caves after prediction and machine improvements. Latest accessible guest session e5a3227f18b50c5e reports 3181 cumulative modified regions (~104 MB logical raw storage, not per-tick copy or traffic), canonical 11–12ms, reconciliation about 43–50ms and 54–77 suffix replays per two seconds near end. Current first write to a shared 32-cube region deep-copies all dense 8-cube blocks even when one cell changes. Introduce independent immutable block COW and exact shared-block comparison; do not change simulation rules, input/visual behavior, budgets, or wire format.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "scope_change": "User reports TPS drops to 15 drilling caves after prediction and machine improvements. Latest accessible guest session e5a3227f18b50c5e reports 3181 cumulative modified regions (~104 MB logical raw storage, not per-tick copy or traffic), canonical 11–12ms, reconciliation about 43–50ms and 54–77 suffix replays per two seconds near end. Current first write to a shared 32-cube region deep-copies all dense 8-cube blocks even when one cell changes. Introduce independent immutable block COW and exact shared-block comparison; do not change simulation rules, input/visual behavior, budgets, or wire format. Log analysis confirmed prior session was build 5d12a6316797/rules36, not current main. 650 worker windows: 46 at 10–16 TPS had median 14.78 confirmed TPS, canonical 12.54ms, prediction 12.55ms, reconciliation 46.73ms, fork 125.93ms/2s, replay 1082.30ms/2s, 87.5 replayed ticks; >=25 TPS 336 windows median 29.48 TPS, canonical 7.57ms, reconciliation 33.22ms, replay 609.44ms/2s, cumulative modified regions 422.5 vs 3078.5. No direct drill-only stage attribution in these logs. Prior live criteria preserved in suspended. No pre-live integration authorized by this evidence commit.",
+    "status": "implemented",
+    "revision": "231ebb4d93d63607df4b38685be2a89430109018",
+    "snapshot": "9d1f357ab8abbcaa6b13ca969fd4dae5695d08265ed3ddf68181cb26311783e4",
+    "blocker": "Live two/four-player cave drill TPS and worker timing on this candidate are not yet measured. Historical v7 meteor reference failure is inherited (documented in suspended prior shared world research evidence); no baseline changed and it was not rerun here.",
     "criteria": [
       {
         "id": "COW",
         "requirement": "A snapshot initially shares all dense blocks; writing one block detaches only that block while sibling storage remains shared. No-op writes retain sharing. Exact comparison short-circuits shared blocks, with content comparison for independent storage.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native chunk::tests::dense_region_fork_only_detaches_written_blocks_and_noop_keeps_sharing: a shared 32-cube region stays shared on a no-op; two cell changes in one dense 8-cube detach only its payload and metadata; all other 63 dense payload pointers remain identical. Exact changed_bricks mask is one bit. Independently allocated equal dense arrays compare by content and yield no correction. Existing correction mask tests pass."
+        ]
       },
       {
         "id": "EXACT",
         "requirement": "Fork edits, granular/drill rock release, archive/save roundtrip, modified-region hash/cache, mass/dirty/wake tracking and renderer CPU upload payload remain exact. No simulation or generation version bump for storage representation only.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native world::hash_tests::dense_cave_drill_fork_preserves_exact_edits_mass_wake_hash_and_archive: two actual drill-style source rock releases on a speculative fork vs an independently materialized reference produce equal raw edited regions, equal individual grain positions/velocities/materials, identical source conversion and ledger mass bits, matching dirty mask and wake list, exact one-region digest/cache invalidation, preserved original snapshot and identical cold/restored archive bytes/digests. Existing archive raw/RLE and 4 SVDAG roundtrip/shared-root tests passed; generation fingerprint unchanged. CPU renderer masked brick, RT occupancy, exact hidden-region block and incremental LOD all pass. End-to-end save roundtrip and guest checkpoint restoration pass. No rule, generation, save or wire change."
+        ]
       },
       {
         "id": "PERF",
         "requirement": "Benchmark comparable old deep region copy vs new per-block behavior on dense cave-like regions touched during prediction, report copy amount and CPU elapsed; no live TPS claim.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native chunk::tests::dense_cave_replay_copy_work_comparison: 2,048 shared fully dense 32-cube region forks each mutating one voxel; legacy Box per dense block detached 64 payloads, new COW exactly one. Old 67,108,864 payload bytes vs new 1,048,576 (64x lower), single-run elapsed 8.24ms vs 0.61ms (~13.5x). Metadata and atomic refcount work additional; this is a controlled CPU storage microbenchmark, not a 64x simulation/TPS promise. Cumulative raw edited size in logs is not per-tick copy or transmitted bytes."
+        ]
       },
       {
         "id": "REGRESSION",
         "requirement": "Native affected world, simulation, renderer, rig/drill, worker and transport targeted tests plus determinism/source-map checks pass.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native vi_world: 6 chunk,3 hash,2 archive,4 fracture,1 generation fingerprint,4 SVDAG =20. vi_sim:36 passed,1 pre-existing ignored. vi_machines mining::tests:8. vi_render CPU masked brick/RT occupancy/exact region/incremental LOD:10. Native EOS vi_game --locked --offline --no-run 1m32s; tests:22 sim_worker,21 lobby_transfer,3 checkpoint/save/demolition. vi_core determinism lint:2. Total 122 native passing, zero failures, no GPU launched. Source map and diff-check pass. Historical v7 meteor reference inherited and documented in suspended shared research; not rerun, no fixture/baseline modified."
+        ]
       },
       {
         "id": "LIVE",
