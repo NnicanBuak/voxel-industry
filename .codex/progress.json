@@ -4060,56 +4060,90 @@
           ]
         }
       ]
+    },
+    {
+      "id": "PARALLEL-RENDER",
+      "goal": "Accelerate runtime shader compilation and GPU preparation and rendering, improve material readability.",
+      "scope_change": "User requested this independent task. Previous live checks preserved in suspended. User explicitly authorized main integration and cold shader test on 2026-12-26 21:40 Moscow. Astra branch 9d6998f had native build and renderer tests (204 passed) but cold shader timings and appearance still pending; combined source needs verification. Preserve camera tools and recent world COW.",
+      "status": "in_progress",
+      "revision": null,
+      "snapshot": null,
+      "criteria": [
+        {
+          "id": "PAR",
+          "requirement": "Parallel independent startup pipelines on all vendors, maintain cache and self-test safety.",
+          "status": "pending",
+          "evidence": [
+            "Native Arc B580 Vulkan 101.9261 test on 260ceed: 4 workers versus VI_SERIAL_PIPELINES=1, same 34 pipeline receipt and 14/14 preflight steps, exited 0 both. Intel shader cache for this executable temporarily moved and fresh application cache each time; original 213 MB driver cache restored. Other vendors remain unverified."
+          ]
+        },
+        {
+          "id": "RETRY",
+          "requirement": "Two parallel failures then serial at unchanged settings, preserve recovery and cancellation.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "PERF",
+          "requirement": "Compare startup and heavy scene GPU, CPU preparation and frame timings on B580 1080p with matching quality and warmup. No first-use stalls.",
+          "status": "pending",
+          "evidence": [
+            "Ultra RT+GI+dust, TAA off, bloom on: cold app+identified native driver cache, parallel 102.7 s (103.38 s process), serial 134.0 s (134.48 s process), -23.4% elapsed. Fresh app cache with warmed Intel driver 15.1 s, warm app 0.6 s. Earlier 414 s was not controlled same-source comparison. Biggest cold pipeline rt light 32.885 s, debris resolve 15.486 s, glTF PBR 12.387/12.233 s, GI trace 10.657 s. First-use switch stalls not verified."
+          ]
+        },
+        {
+          "id": "RENDER",
+          "requirement": "Optimize rendering and GPU upload preparation without stale data or lighting regressions.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "LOOK",
+          "requirement": "Increase surface normal and material readability and tone down model PBR, verify visually.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "TEST",
+          "requirement": "Relevant tests, source index and independent review.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "active": {
-    "id": "PARALLEL-RENDER",
-    "goal": "Accelerate runtime shader compilation and GPU preparation and rendering, improve material readability.",
-    "scope_change": "User requested this independent task. Previous live checks preserved in suspended. User explicitly authorized main integration and cold shader test on 2026-12-26 21:40 Moscow. Astra branch 9d6998f had native build and renderer tests (204 passed) but cold shader timings and appearance still pending; combined source needs verification. Preserve camera tools and recent world COW.",
+    "id": "BACKGROUND-SHADER-MENU",
+    "goal": "Open the ordinary interactive main menu before expensive shader compilation; keep isolated compiler recovery, gate world entry until process-local required pipelines are ready.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
     "criteria": [
       {
-        "id": "PAR",
-        "requirement": "Parallel independent startup pipelines on all vendors, maintain cache and self-test safety.",
-        "status": "pending",
-        "evidence": [
-          "Native Arc B580 Vulkan 101.9261 test on 260ceed: 4 workers versus VI_SERIAL_PIPELINES=1, same 34 pipeline receipt and 14/14 preflight steps, exited 0 both. Intel shader cache for this executable temporarily moved and fresh application cache each time; original 213 MB driver cache restored. Other vendors remain unverified."
-        ]
-      },
-      {
-        "id": "RETRY",
-        "requirement": "Two parallel failures then serial at unchanged settings, preserve recovery and cancellation.",
+        "id": "MENU",
+        "requirement": "Only normal menu appears, is rendered and interactive while isolated compiler runs; no full renderer allocation before world entry.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "PERF",
-        "requirement": "Compare startup and heavy scene GPU, CPU preparation and frame timings on B580 1080p with matching quality and warmup. No first-use stalls.",
-        "status": "pending",
-        "evidence": [
-          "Ultra RT+GI+dust, TAA off, bloom on: cold app+identified native driver cache, parallel 102.7 s (103.38 s process), serial 134.0 s (134.48 s process), -23.4% elapsed. Fresh app cache with warmed Intel driver 15.1 s, warm app 0.6 s. Earlier 414 s was not controlled same-source comparison. Biggest cold pipeline rt light 32.885 s, debris resolve 15.486 s, glTF PBR 12.387/12.233 s, GI trace 10.657 s. First-use switch stalls not verified."
-        ]
-      },
-      {
-        "id": "RENDER",
-        "requirement": "Optimize rendering and GPU upload preparation without stale data or lighting regressions.",
+        "id": "RECOVERY",
+        "requirement": "Preserve child process isolation, retry/fallback, cancellation, receipt validation and fresh cache load on the menu device.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "LOOK",
-        "requirement": "Increase surface normal and material readability and tone down model PBR, verify visually.",
+        "id": "GATE",
+        "requirement": "Solo and EOS world entry remain blocked until both preparation phases finish; errors are visible but menu can still be used.",
         "status": "pending",
         "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Relevant tests, source index and independent review.",
+        "requirement": "Native tests and interactive startup timing/visual verification, with limitations stated.",
         "status": "pending",
         "evidence": []
       }
-    ]
+    ],
+    "blocker": null
   }
 }
