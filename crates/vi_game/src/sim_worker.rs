@@ -2167,7 +2167,7 @@ pub(crate) mod tests {
         assert!(world.set(upper, sand));
         assert!(world.set(unrelated, sand));
         let far = world.center() - Vec3::Y * (world.generator().surface_radius(Vec3::NEG_Y) + 35.0);
-        assert!(far.distance(lower.as_vec3()) > crate::graphics::DEFAULT_SIMULATION_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
+        assert!(far.distance(lower.as_vec3()) > world.rules().simulation_radius_m as f32 * vi_core::units::VOXELS_PER_METRE);
         let sim = GranularSim::new(&world);
         let mut solo = AuthoritativeSim::new(world, sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0);
         let mut multi = solo.fork_for_replay();

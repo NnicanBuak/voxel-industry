@@ -8,7 +8,7 @@
 
 ## Verification
 
-- Default: `python scripts/changed_tests.py` for affected crates and source-index verification. After committing, use `--base main` (or actual base). `--dry-run` displays planned commands. Select narrower tests when appropriate.
+- Default: `python scripts/changed_tests.py` for affected crates and source-index verification. After committing, use `--base origin/main` (or the recorded pre-task revision). `--dry-run` displays planned commands. Select narrower tests when appropriate.
 - Run full workspace tests before integrating code changes when not covered by equivalent evidence. Run GPU tests, visual captures, replays or stress tests when the affected subsystem warrants them. Never claim these passed without running them.
 - WGSL validation runs in the render crate build; compilation is not proof of correct images or performance. Read [performance rules](perf-rules.md) for measurements.
 - Run a debug game copy from a unique temporary directory with copied assets and isolated VI_ASSETS, VI_DATA and VI_LOG_DIR when the live executable or saves must be protected. Debug builds expose scenario, capture and benchmark flags; inspect CLI code for exact usage.
