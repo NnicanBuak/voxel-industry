@@ -1,10 +1,10 @@
 //! Underground cave network: varied chambers joined by winding tunnels, long lava tubes in the
 //! basalt, dead-end side passages, shafts between layers and a few surface openings.
 //!
-//! Every size is a share of the moon radius tuned on the reference moon of
+//! Internal cave sizes are shares of the moon radius tuned on the reference moon of
 //! [`REFERENCE_RADIUS`] voxels: a larger moon gets proportionally larger caves and the same
 //! number of them, so the build cost does not grow with the radius. Passages never get narrower
-//! than a person needs. Chambers lie entirely inside one rock layer and tunnels between chambers
+//! than a person needs. Surface entrance widths are fixed metre-based dimensions. Chambers lie entirely inside one rock layer and tunnels between chambers
 //! of one layer stay in it; only narrow shafts join layers. A grid indexes the primitives'
 //! boxes, so a voxel only tests the few that can reach it and nothing is stored per voxel.
 
@@ -112,7 +112,7 @@ struct Prim {
 #[derive(Clone, Copy, Debug)]
 pub struct Entrance {
     pub dir: Vec3,
-    /// Shaft radius, voxels.
+    /// Nominal entrance radius, voxels.
     pub radius: f32,
     /// Wide opening in the ceiling of a hall rather than a narrow shaft.
     pub skylight: bool,
@@ -124,10 +124,13 @@ pub struct Entrance {
 
 /// Cave size (see [`Entrance::cave_size`]) that gets the smallest and the largest entrance.
 const ENTRANCE_CAVE_SIZE: (f32, f32) = (0.02, 0.14);
-/// Entrance radius range, metres: the smallest caves get the first, the largest the second.
+/// Walk-in ramp radius range, metres: the smallest caves get the first, the largest the second.
 pub const ENTRANCE_RADIUS_M: (f32, f32) = (3.0, 6.0);
 
-/// Entrance radius in metres for a cave of `cave_size`: linear, clamped to [`ENTRANCE_RADIUS_M`].
+/// Nominal vertical shaft radius in metres, independent of world and chamber size.
+pub const SHAFT_RADIUS_M: f32 = 3.0;
+
+/// Walk-in ramp radius in metres for a cave of `cave_size`: linear, clamped to [`ENTRANCE_RADIUS_M`].
 pub fn entrance_radius_for(cave_size: f32) -> f32 {
     let (lo, hi) = ENTRANCE_CAVE_SIZE;
     let t = ((cave_size - lo) / (hi - lo)).clamp(0.0, 1.0);
@@ -176,8 +179,8 @@ const WALK_PULL: f32 = 1.2;
 /// Score taken off a leg that would continue straight on.
 const WALK_STRAIGHT_PENALTY: f32 = 0.6;
 const WALK_MAX_LEGS: usize = 96;
-/// Stone collar width around an entrance shaft, voxels.
-const COLLAR_WIDTH: f32 = 14.0;
+/// Cohesive transition around the actual entrance wall, in voxels.
+const SUPPORT_MAX_WIDTH: f32 = 10.0;
 /// Narrowest walkable tunnel and climbable shaft radius, metres.
 const MIN_TUNNEL_M: f32 = 1.3;
 const MIN_SHAFT_M: f32 = 0.8;
@@ -196,6 +199,8 @@ pub struct CaveNetwork {
     prims: Vec<Prim>,
     entrances: Vec<Entrance>,
     grid: GridIndex,
+    support_grid: GridIndex,
+    support_prims: Vec<usize>,
     nodes: Vec<Node>,
     ramps: Vec<Ramp>,
 }
@@ -886,7 +891,6 @@ impl CaveNetwork {
         // Entrance radius follows the size of the cave it leads to (3 m for the smallest, 6 m for
         // the largest); a pure function of the seeded chamber, never of any shared RNG.
         let cave_size = |node: &Node| node.reach / radius;
-        let entrance_radius = |node: &Node| entrance_radius_for(cave_size(node)) * voxels_per_metre;
         let entrance_clear = ENTRANCE_SPAWN_CLEAR_M * voxels_per_metre;
         // The shaft may rise from anywhere over the middle of the room: the first spot (of the
         // centre and six around it) with gentle ground above wins.
@@ -943,15 +947,26 @@ impl CaveNetwork {
             let top = dir * ((terrain.surface)(dir) + 6.0);
             let h = hash3(node.cell, seed ^ 0xca7e_0008);
             let skylight = matches!(node.kind, ChamberKind::Hall | ChamberKind::Dome) && unit_f32(h) < 0.5;
-            let shaft = entrance_radius(&node);
+            let shaft = SHAFT_RADIUS_M * voxels_per_metre;
+            // Fixed nominal opening cross section in metres at every planet size, retaining
+            // natural wall wobble but not the ordinary tunnel's radius-varying knots.
+            b.steady = true;
             b.path(start, top, shaft, 0.0, 1.0, (0, 0), h, 0.0, true, false);
+            b.steady = false;
             entrances.push(Entrance { dir, radius: shaft, skylight, ramp: false, cave_size: cave_size(&node) });
         }
 
         let prims = b.prims;
         let boxes: Vec<(Vec3, Vec3)> = prims.iter().map(|p| (p.min, p.max)).collect();
-        let grid = GridIndex::build(half_extent, (site * 0.25).max(32.0), &boxes);
-        Some(Self { prims, entrances, grid, nodes, ramps })
+        let grid_cell = (site * 0.25).max(32.0);
+        let grid = GridIndex::build(half_extent, grid_cell, &boxes);
+        // Preindex expanded boxes only for entrance segments. The per-sand-voxel hot path
+        // needs a single grid-cell lookup, not a scan of all entrances or neighbouring cells.
+        let support_prims: Vec<usize> = prims.iter().enumerate().filter(|(_, p)| p.entrance).map(|(i, _)| i).collect();
+        let margin = Vec3::splat(SUPPORT_MAX_WIDTH);
+        let support_boxes: Vec<_> = support_prims.iter().map(|&i| (prims[i].min - margin, prims[i].max + margin)).collect();
+        let support_grid = GridIndex::build(half_extent, grid_cell, &support_boxes);
+        Some(Self { prims, entrances, grid, support_grid, support_prims, nodes, ramps })
     }
 
     /// Whether any primitive may reach the grid cell holding `v` (position relative to the centre).
@@ -998,17 +1013,16 @@ impl CaveNetwork {
         })
     }
 
-    /// Whether a point at `depth` below the surface along `dir` lies in the collar of an
-    /// entrance (where sand must not rest): every kind, shafts, skylights and ramp mouths.
-    pub fn in_collar(&self, v: Vec3, dir: Vec3, depth: f32, depth_limit: f32) -> bool {
-        if self.entrances.is_empty() || depth > depth_limit {
-            return false;
-        }
-        let r = v.length();
-        self.entrances.iter().any(|e| {
-            let c = dir.dot(e.dir);
-            // Walls wobble outwards by up to about `WOBBLE` of the radius (1.5× as margin), so the collar starts beyond that.
-            c > 0.9 && (1.0 - c * c).max(0.0).sqrt() * r < e.radius * (1.0 + WOBBLE * 1.5) + COLLAR_WIDTH
+    /// Natural support follows the real entrance tubes (including sloping ramp roofs), not the
+    /// nominal surface direction of the last segment. Call only for loose surface material.
+    /// The pre-expanded support index includes the margin even across grid-cell boundaries;
+    /// unrelated cave primitives and deeper rock never need this check.
+    pub fn entrance_support(&self, v: Vec3) -> bool {
+        let margin = Vec3::splat(SUPPORT_MAX_WIDTH);
+        self.support_grid.at(v).iter().any(|&i| {
+            let p = &self.prims[self.support_prims[i as usize]];
+            p.entrance && v.cmpge(p.min - margin).all() && v.cmple(p.max + margin).all()
+                && inside_entrance_support(&p.shape, v)
         })
     }
 
@@ -1149,6 +1163,7 @@ impl CaveNetwork {
 
     pub fn heap_bytes(&self) -> usize {
         self.prims.len() * std::mem::size_of::<Prim>() + self.grid.heap_bytes() + self.nodes.len() * std::mem::size_of::<Node>()
+            + self.support_grid.heap_bytes() + self.support_prims.len() * std::mem::size_of::<usize>()
     }
 }
 
@@ -1184,6 +1199,30 @@ fn inside(shape: &Shape, p: Vec3) -> bool {
             dh2 / (radius * radius) + (dv / height).powi(2) < wobble * wobble
         }
     }
+}
+
+/// Expand the same wobbly tube cross section that carves the opening. The solid transition
+/// extends 6--10 voxels past the carved wall, including the floor and the end caps. Varying
+/// width with the wall's noise makes the boundary geological rather than a circular rim.
+fn inside_entrance_support(shape: &Shape, p: Vec3) -> bool {
+    let Shape::Tube { from, to, r0, r1, up, squash, floor, seed } = *shape else { return false };
+    let ab = to - from;
+    let t = ((p - from).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+    let d = p - (from + ab * t);
+    let radius = r0 + (r1 - r0) * t;
+    // Cheap bound before the noise lookup; entrance tubes have squash <= 1.
+    let bound = radius * squash.max(1.0) * (1.0 + WOBBLE) + SUPPORT_MAX_WIDTH;
+    if d.length_squared() >= bound * bound { return false; }
+    let noise = fbm(p * (1.0 / (radius * 3.0)), 2, seed);
+    let wobble = 1.0 + noise * WOBBLE;
+    let margin = 8.0 + noise.clamp(-1.0, 1.0) * 2.0;
+    let width = radius * wobble + margin;
+    if squash <= 0.0 { return d.length_squared() < width * width; }
+    let height = radius * squash;
+    let dv = d.dot(up);
+    if dv < -height * floor - margin { return false; }
+    let dh2 = (d.length_squared() - dv * dv).max(0.0);
+    dh2 / (width * width) + (dv / (height * wobble + margin)).powi(2) < 1.0
 }
 
 /// Share of floor columns of the chamber alone that have `need` voxels of free height.
@@ -1373,6 +1412,38 @@ mod tests {
         }
         assert!(rock_high * 25 > total, "teeth fill {rock_high} of {total} high points");
         assert_eq!(open_mid, total, "the middle of the room is open");
+    }
+
+    #[test]
+    fn entrance_support_expands_real_walls_and_crosses_grid_boundaries() {
+        // Both vertical shafts and shallow walkable tunnels, not an angular circle at a mouth.
+        for (from, to, up, squash, floor) in [
+            (Vec3::new(0.0, -50.0, 0.0), Vec3::new(0.0, 50.0, 0.0), Vec3::ZERO, 0.0, 1.0),
+            (Vec3::new(-50.0, -10.0, 0.0), Vec3::new(50.0, 10.0, 0.0), Vec3::new(-0.2, 1.0, 0.0).normalize(), 0.8, 0.85),
+        ] {
+            let shape = Shape::Tube { from, to, r0: 20.0, r1: 20.0, up, squash, floor, seed: 3 };
+            let reach = 20.0 * (1.0 + WOBBLE) + 1.0;
+            let min = from.min(to) - Vec3::splat(reach);
+            let max = from.max(to) + Vec3::splat(reach);
+            let prim = Prim { shape, layers: (0, 0), entrance: true, lava: false, min, max };
+            let mut network = CaveNetwork { prims: vec![prim], entrances: Vec::new(),
+                grid: GridIndex::build(128.0, 8.0, &[(min, max)]),
+                support_grid: GridIndex::build(128.0, 8.0, &[(min - Vec3::splat(SUPPORT_MAX_WIDTH), max + Vec3::splat(SUPPORT_MAX_WIDTH))]),
+                support_prims: vec![0], nodes: Vec::new(), ramps: Vec::new() };
+            for along in [0.2, 0.5, 0.8] {
+                let axis = from.lerp(to, along);
+                let axes = if squash > 0.0 { [Vec3::Z, up, -up] } else { [Vec3::X, Vec3::Z, -Vec3::X] };
+                for side in axes {
+                    let wall = (0..60).find(|&r| !inside(&shape, axis + side * r as f32)).unwrap() as f32;
+                    assert!(inside(&shape, axis));
+                    assert!(network.entrance_support(axis + side * (wall + 3.0)), "unprotected wall");
+                    assert!(!network.entrance_support(axis + side * (wall + 15.0)), "too-wide support");
+                }
+            }
+            // No support around ordinary underground cavities.
+            network.prims[0].entrance = false;
+            assert!(!network.entrance_support(from.lerp(to, 0.5)));
+        }
     }
 
     #[test]

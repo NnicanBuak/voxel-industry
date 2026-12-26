@@ -13,11 +13,11 @@ pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// MUST be set to the current game version in the same commit that changes generator output.
 /// The guard test `generation_guard` in `vi_world` fails until [`GENERATION_FINGERPRINT`] is
 /// refreshed too; see `docs/determinism.md`.
-pub const GENERATION_VERSION: &str = "0.5.0";
+pub const GENERATION_VERSION: &str = "0.6.8";
 
 /// Hash of the generator output on the reference seed (computed by `generation_guard`).
 /// Update only together with [`GENERATION_VERSION`].
-pub const GENERATION_FINGERPRINT: u64 = 0x42ba68591ba1707e;
+pub const GENERATION_FINGERPRINT: u64 = 0x0f30f527d65a81da;
 
 /// `(major, minor, patch)` of a `major.minor[.patch]` string (missing patch = 0); `None` when invalid.
 pub fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
