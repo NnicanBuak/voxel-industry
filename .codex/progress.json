@@ -1,35 +1,41 @@
 {
   "schema": 1,
   "active": {
-    "id": "SKY-VISIBILITY-STREAM",
-    "goal": "Remove transient black Sky Visibility patches on open terrain during camera movement without lighting edited roofs or caves.",
-    "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work. User explicitly authorized merging and pushing the GPU-checked candidate on 2026-12-26 after being informed that the live moving-camera verification remains pending; do not mark VISUAL passed. Astra committed renderer changes integrated on user request; prior validation remains evidence for its original revision, not acceptance of integration.",
-    "status": "implemented",
-    "revision": "b0a2d80261b5d87cde90f1ff7f09edb479d3d552",
-    "snapshot": "b9ca425727f0c0ed15774fb7f8b70a169dadd0cab98ddd886620a064dbec37c1",
-    "blocker": "Live moving-camera verification remains pending. User authorized integration before that verification; no acceptance claim. Repeat native integration checks where affected by Astra shader changes; live visual acceptance still required.",
+    "id": "EXCAVATOR-SURFACE-FOLLOW",
+    "goal": "Excavator and mini-excavator automatic bucket wheels follow uneven terrain without getting stuck on their core and pass through buildings without harvesting them.",
+    "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "PROVENANCE",
-        "requirement": "A pristine generated region preserves sky visibility across procedural, exact resident, and coarse pointer transitions; edited roof and missing provenance remain conservative.",
-        "status": "passed",
-        "evidence": [
-          "Source: voxel_buffers.rs update_chunk writes world.is_modified(index) to the LOD table header for both coarse/exact pointers; common.wgsl preserves this distinction and keeps detail requests conservative.",
-          "Native projection guard passed 27 scenarios including pristine coarse, LOD-0 fallback, procedural/coarse transitions, edited coarse roof and buried edited receiver."
-        ]
+        "id": "TERRAIN",
+        "requirement": "Both excavator sizes retain a solid terrain core, retreat/manual control, bounded deterministic lift and resume on a raised surface. Only the rim harvests; stopped motion does not prevent harvesting.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "GPU",
-        "requirement": "Run regression on actual WGSL for light windows settled and pending, including coarse proxy fallback and roof guards.",
-        "status": "passed",
-        "evidence": [
-          "Windows Intel Arc B580 Vulkan, cargo test --locked --offline -p vi_render --lib procedural_shell_projection_guard_shader -- --ignored --nocapture: 1 passed, 27 controlled scenarios, 0 failed.",
-          "cargo test --locked --offline -p vi_render --lib far_shading: 5 passed. Build-time Naga prepared 30 shader modules and 199 portable SPIR-V stages; python scripts/generate_code_map.py --check passed."
-        ]
+        "id": "BUILDINGS",
+        "requirement": "Model occupancy and machine hull voxels never block the wheel; buildings and material cargo remain intact.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "AUTOPILOT",
+        "requirement": "Preserve deterministic overlapping ring/layer sweeps on clear terrain, advance over reachable contours and avoid indefinite waiting on unreachable waypoints.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "CHECKS",
+        "requirement": "Run relevant machine and determinism tests; bump replay/network rules without changing save schema.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "VISUAL",
-        "requirement": "Moving camera on orbital open terrain at native resolution: no temporary black patches; caves and edits remain correctly dark.",
+        "requirement": "Verify actual wheel contact and autonomous motion over a real uneven scene in game.",
         "status": "pending",
         "evidence": []
       }
@@ -2535,6 +2541,41 @@
         {
           "id": "QUALITY",
           "requirement": "Preserve render scale, lighting and surface detail, check captures and tests.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
+    },
+    {
+      "id": "SKY-VISIBILITY-STREAM",
+      "goal": "Remove transient black Sky Visibility patches on open terrain during camera movement without lighting edited roofs or caves.",
+      "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work. User explicitly authorized merging and pushing the GPU-checked candidate on 2026-12-26 after being informed that the live moving-camera verification remains pending; do not mark VISUAL passed. Astra committed renderer changes integrated on user request; prior validation remains evidence for its original revision, not acceptance of integration.",
+      "status": "implemented",
+      "revision": "b0a2d80261b5d87cde90f1ff7f09edb479d3d552",
+      "snapshot": "b9ca425727f0c0ed15774fb7f8b70a169dadd0cab98ddd886620a064dbec37c1",
+      "blocker": "Live moving-camera verification remains pending. User authorized integration before that verification; no acceptance claim. Repeat native integration checks where affected by Astra shader changes; live visual acceptance still required.",
+      "criteria": [
+        {
+          "id": "PROVENANCE",
+          "requirement": "A pristine generated region preserves sky visibility across procedural, exact resident, and coarse pointer transitions; edited roof and missing provenance remain conservative.",
+          "status": "passed",
+          "evidence": [
+            "Source: voxel_buffers.rs update_chunk writes world.is_modified(index) to the LOD table header for both coarse/exact pointers; common.wgsl preserves this distinction and keeps detail requests conservative.",
+            "Native projection guard passed 27 scenarios including pristine coarse, LOD-0 fallback, procedural/coarse transitions, edited coarse roof and buried edited receiver."
+          ]
+        },
+        {
+          "id": "GPU",
+          "requirement": "Run regression on actual WGSL for light windows settled and pending, including coarse proxy fallback and roof guards.",
+          "status": "passed",
+          "evidence": [
+            "Windows Intel Arc B580 Vulkan, cargo test --locked --offline -p vi_render --lib procedural_shell_projection_guard_shader -- --ignored --nocapture: 1 passed, 27 controlled scenarios, 0 failed.",
+            "cargo test --locked --offline -p vi_render --lib far_shading: 5 passed. Build-time Naga prepared 30 shader modules and 199 portable SPIR-V stages; python scripts/generate_code_map.py --check passed."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Moving camera on orbital open terrain at native resolution: no temporary black patches; caves and edits remain correctly dark.",
           "status": "pending",
           "evidence": []
         }
