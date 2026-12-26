@@ -3516,31 +3516,39 @@
     "id": "FRAME-STALL-WATCHDOG",
     "goal": "Locate the stage of actual gameplay window hangs without affecting authoritative simulation or creating separate game logs.",
     "scope_change": "Latest e483752 session 3da276e493a45379 at 18:22:34 Moscow: main and worker reports stop while EOS probe continues for 35 seconds; Windows 1002/AppHangB1 at 18:23:13, no panic or GPU loss report. User requests log analysis; add bounded main/worker stage diagnostics for subsequent sessions.",
-    "status": "in_progress",
+    "status": "implemented",
     "criteria": [
       {
         "id": "MAIN",
         "requirement": "Record main thread stage including GPU poll, surface acquire, world/update, uploads, command recording, submit, present, autosave and background service. Signal idle on early return.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native EOS compile confirmed all frame and background stage calls; phase scope resets idle on return and marks shutdown. Stage token atomic contains sequence and phase."
+        ]
       },
       {
         "id": "WORKER",
         "requirement": "Record authoritative worker phase including prediction, canonical step, reconciliation, hashing, checkpoint capture and idle while awaiting jobs.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native 22 simulation-worker tests pass; phase marks predict, canonical, reconcile, hash, save, publish and idle between jobs; no authoritative rule change."
+        ]
       },
       {
         "id": "QUIET",
         "requirement": "Watchdog logs only actual prolonged stalls and recovery, bounded repeat cadence, no per-frame logging or separate files; no blocking on gameplay threads.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Two clock-driven stall tests pass: 1500 ms warning threshold, 5 s repeat and recovery; repeated same stage with progressing sequence does not warn; intentional idle does not warn. Reuse existing enabled F3 samples in main log every 2 s without new GPU queries. No separate logs."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Native test build, pure deterministic tests of stall detection, reset and cadence, existing gameplay regressions and source map check.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Combined Windows EOS cargo test build on main 5d12a63 with watchdog: 2 stall, 3 profiling, 22 worker, 21 transport, 6 build pose, 30 construction, 56 tools, 12 save = 152 passed / one pre-existing ignored / zero failures. Code map and diff-check pass."
+        ]
       },
       {
         "id": "LIVE",
@@ -3548,6 +3556,9 @@
         "status": "pending",
         "evidence": []
       }
-    ]
+    ],
+    "revision": "8e7de6d2f30a0becd72f81e9c0b5546f8099a8f9",
+    "snapshot": "a02e5e0b09fe6066736a1c15d5a077bb390575f02a6fbc89aec5de0bd443de1a",
+    "blocker": "Real gameplay hang remains unreplicated; the next stall log can show which main/worker phase stopped. No live hardware performance claim."
   }
 }
