@@ -4115,35 +4115,44 @@
   "active": {
     "id": "BACKGROUND-SHADER-MENU",
     "goal": "Open the ordinary interactive main menu before expensive shader compilation; keep isolated compiler recovery, gate world entry until process-local required pipelines are ready.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
+    "status": "implemented",
+    "revision": "afbeff6ef7d3b808cc1f4a2dd829f49fc16bc85e",
+    "snapshot": "4a1197060e7b6b12c7fee6f76bcf7002b92e38b279713632f2f2eacb8aae4a33",
     "criteria": [
       {
         "id": "MENU",
         "requirement": "Only normal menu appears, is rendered and interactive while isolated compiler runs; no full renderer allocation before world entry.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Native Windows Arc B580 Vulkan 101.9261 Ultra RT+GI/dust, cold app and both identified Intel driver cache files: first window frame 290 ms after event loop / 735 ms from first process log; child started 5 ms after first frame; only normal app window visible; child finished 34 pipelines in 115.1 s, verified driver cache ready after 116.7 s. No main watchdog stall or process-local compile while idle, including 8 s after readiness. Original Intel files restored, exits 0. AX click unavailable; UI navigation fixture authored."
+        ]
       },
       {
         "id": "RECOVERY",
         "requirement": "Preserve child process isolation, retry/fallback, cancellation, receipt validation and fresh cache load on the menu device.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Existing isolated retry/status/receipt/fallback flow reused through status sink; menu-only GPU opens no persistent world cache, worker verifies exact receipt and loads child output after exit. Seven native shader_preflight_tests passed before final defer refinement; full cold real child receipt and shutdown verified. No injected native driver failure tested."
+        ]
       },
       {
         "id": "GATE",
         "requirement": "Solo and EOS world entry remain blocked until both preparation phases finish; errors are visible but menu can still be used.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Native tests world_buttons_show_compilation_progress_while_shaders_build, failed_shader_preparation_blocks_world_creation, startup_and_back_do_not_enter_or_create_a_world passed. New patient gate defers world until main-process handles ready; host launch is gated by local + member shader readiness. Live world entry and EOS peers unverified."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Native tests and interactive startup timing/visual verification, with limitations stated.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Final Windows dev build succeeded in 1m39s; previous intermediate real cold run exposed 22.5 s gpu_present stall during duplicate local handle creation. Final cold idle run removed it; final source-map and git diff checks passed."
+        ]
       }
     ],
-    "blocker": null
+    "blocker": "Live two-peer EOS launch and actual world entry after deferred local handle preparation have not been verified; desktop AX access unavailable. Ordinary menu native cold run and first frame verified. NVIDIA/macOS remain untested.",
+    "scope_change": "User requested on 2026-12-26 22:16 Moscow: remove separate compiler window, immediately show interactive main menu and compile in background. Prior PARALLEL-RENDER work and unfinished criteria preserved in suspended ledger."
   }
 }
