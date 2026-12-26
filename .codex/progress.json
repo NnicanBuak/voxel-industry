@@ -21,13 +21,13 @@
       },
       {
         "id": "CARGO",
-        "requirement": "Show actual material and fill amount in physical buckets, with correct wheel phase and disappearance at discharge; preserve mass and delayed output.",
+        "requirement": "Visual cargo grows in the active bottom scoop and retains the actual last excavated source material texture for that physical slot until it reaches the articulated chute; preserve actual output, mass and save compatibility.",
         "status": "pending",
         "evidence": []
       },
       {
         "id": "ORDER",
-        "requirement": "Retain top-down traversal, hardness caps, building protection, deterministic bounded work and save compatibility.",
+        "requirement": "Retain top-down traversal, hardness caps, building protection, deterministic bounded work and save compatibility. Wheel angular speed is normal for sand and decreases proportionally for harder rock during actual excavation.",
         "status": "pending",
         "evidence": []
       },
@@ -45,7 +45,7 @@
       }
     ],
     "blocker": null,
-    "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design."
+    "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design. User further clarified that a continuous circular cutting envelope is acceptable, but the active bottom scoop must take the visual texture of the last actually excavated source material; harder rock must slow angular rotation, not merely increase dwell."
   },
   "backlog": [
     {
