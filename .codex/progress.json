@@ -3,40 +3,50 @@
   "active": {
     "id": "SHARED-WORLD-RESEARCH",
     "goal": "All research and upgrade tiers are owned by one authoritative world campaign and persist in its save. Personal cargo is not shared. Reject stale same-tier purchases and stale upgrade choices deterministically.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "70f441efd8bd9d79d355eadd060c01f93d99db08",
+    "snapshot": "dc3ea44be5539da71094dbb1d9cfe306145841977a8c550ac63347f15d9ae422",
+    "blocker": "Live two/four-client EOS verification is pending. Live hot-join and guest inventory persistence remain outside this task; reconnect from a committed host save tested. Existing independent v7 historical fixture fails before hash comparison on both the earlier 0.6.8 and this 0.6.9 test executable with one meteor impact; baseline untouched.",
     "criteria": [
       {
         "id": "SHARED",
         "requirement": "Normal research, samples, equipment and debug grant are visible to all peers and stored in the shared campaign; no actor-only unlocks.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native sim_worker::tests::multiplayer_grant_all_is_world_wide_and_survives_campaign_sync verifies valid guest grant and invalid target; all actor tool levels and MachineSystem shared unlocks agree. save::tests::guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster verifies normal guest purchase/reward on host and all actors. UI reads Game::world_campaign; no actor override."
+        ]
       },
       {
         "id": "RACE",
         "requirement": "Concurrent same-level purchases and same-offer upgrade selections pay only once and never consume the next tier or choice.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native sim_worker::tests::simultaneous_shared_research_and_upgrade_choices_do_not_buy_unseen_tiers: one sample consumed, one credit reward consumed, only observed research tier paid despite enough cargo for later tiers; ascending actor order. Research carries expected_level, reward commands observed quota."
+        ]
       },
       {
         "id": "SAVE",
         "requirement": "World campaign round trip and new actor initialization preserve research/upgrades; existing save decoding remains unchanged.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native save::tests::guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster uses canonical worker receipt, request_host_save, file::encode, file::prepare_lobby_game, then a new four-actor worker batch. Existing a_round_trip_restores and coherent_portions_survive legacy tests pass. Save schema and generation unchanged."
+        ]
       },
       {
         "id": "PERSONAL",
         "requirement": "Personal inventories and drone cargo stay actor-local; construction checks shared unlocks.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native shared_round_preserves_actor_inventories_cargo_and_one_flight_clock, race test, and checkpoint/new roster test verify distinct cargo and preserved host inventory. Toolbelt build now uses place_line_exact shared lock check. Drone filters/cargo remain actor-local."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Canonical worker, wire compatibility, replay and save regressions pass.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native EOS cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed (1m51s). Test executable: 22 sim_worker, 21 lobby_transfer, 1 guest checkpoint/restart, 3 research tools, 2 save/legacy, 1 deterministic lockstep replay tests = 50 passing. python scripts/generate_code_map.py --check and git diff --check pass. Replay rules 30, network rules 34, wire8 (+VG6/VR6); older clients must update, existing compatible-generation saves still load. Prior historical v7 baseline test bevy_replays_match_the_reference_ticks fails before hash comparison with 1 meteor impact at replay_tests.rs:385 on this candidate and existing earlier 0.6.8 binary voxel_industry-082278c38a50aec4.exe (26 Dec 17:16), proving inherited failure rather than new regression. No baseline data changed."
+        ]
       },
       {
         "id": "LIVE",
