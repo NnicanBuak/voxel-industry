@@ -62,6 +62,168 @@ pub struct ModelAsset {
     pub animations: Vec<AnimationClip>,
 }
 
+/// Small object-local texture atlas for excavated material meshes. Sample the
+/// same 3-D natural ground field as the voxel renderer, bake it once per mesh
+/// and physical scale, then color it from each actual source material. The
+/// existing glTF PBR pass consumes ordinary mipmapped sRGB textures; there are
+/// no new shader variants, GPU readbacks or per-frame texture regeneration.
+pub struct TerrainCargoAtlas {
+    positions: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    side: u32,
+    samples: Vec<CargoPattern>,
+}
+
+#[derive(Clone, Copy)]
+struct CargoPattern {
+    natural: f32,
+    stone: f32,
+    ice: f32,
+}
+
+// CPU mirror of common.wgsl pcg3/hash3f/value_noise/fbm3 and natural_blotch,
+// and material_detail.wgsl stone_albedo. Baking keeps cargo fixed to the
+// physical scoop rather than sliding a world-position noise field over it.
+fn cargo_hash(p: glam::IVec3) -> Vec3 {
+    let [mut x, mut y, mut z] = p.to_array().map(|v| (v as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+    x = x.wrapping_add(y.wrapping_mul(z));
+    y = y.wrapping_add(z.wrapping_mul(x));
+    z = z.wrapping_add(x.wrapping_mul(y));
+    x ^= x >> 16; y ^= y >> 16; z ^= z >> 16;
+    x = x.wrapping_add(y.wrapping_mul(z));
+    y = y.wrapping_add(z.wrapping_mul(x));
+    z = z.wrapping_add(x.wrapping_mul(y));
+    Vec3::new(x as f32, y as f32, z as f32) * (1.0 / 4_294_967_296.0)
+}
+
+fn cargo_smoothstep(lo: f32, hi: f32, v: f32) -> f32 {
+    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn cargo_value_noise(p: Vec3) -> f32 {
+    let floor = p.floor();
+    let i = floor.as_ivec3();
+    let f = p - floor;
+    let u = f * f * (Vec3::splat(3.0) - 2.0 * f);
+    let h = |x, y, z| cargo_hash(i + glam::IVec3::new(x,y,z)).x;
+    let mix = |a: f32,b: f32,t: f32| a + (b-a)*t;
+    mix(mix(mix(h(0,0,0),h(1,0,0),u.x),mix(h(0,1,0),h(1,1,0),u.x),u.y),
+        mix(mix(h(0,0,1),h(1,0,1),u.x),mix(h(0,1,1),h(1,1,1),u.x),u.y),u.z)
+}
+
+fn cargo_fbm(mut p: Vec3, octaves: u32) -> f32 {
+    let mut result = 0.0;
+    let mut amp = 0.5;
+    for _ in 0..octaves {
+        result += cargo_value_noise(p) * amp;
+        p = p * 2.03 + Vec3::new(17.1, 3.7, 9.2);
+        amp *= 0.5;
+    }
+    result
+}
+
+fn cargo_pattern(p: Vec3) -> CargoPattern {
+    let cell = p.floor();
+    let province = cargo_fbm(cell * 0.0017 + Vec3::new(31.7, 5.3, 12.9), 2);
+    let patches = cargo_fbm(cell * 0.009 + Vec3::new(4.1, 27.3, 8.6), 2);
+    let blotch = cargo_fbm(cell * 0.045, 3);
+    // Sample at the near-detail footprint. The glTF mipmapped texture performs
+    // the distance filtering instead of evaluating these fields every pixel.
+    let stops = 0.6 * (cargo_smoothstep(0.3,0.6,province)*2.0-1.0)
+        + 0.55 * (cargo_smoothstep(0.25,0.6,patches)*2.0-1.0)
+        + 0.3 * (cargo_smoothstep(0.25,0.65,blotch)*2.0-1.0);
+    let natural = stops.exp2().clamp(0.5, 1.9);
+    let stone = natural * (1.0 + 0.16 * (cargo_value_noise(p * 2.3) - 0.5));
+    // A material pile is opaque, not a ray-marched terrain volume. For ice use
+    // a frozen shallow sample of the actual ice_inclusion cloud/crack fields.
+    let zone = cargo_smoothstep(0.5,0.7,cargo_fbm(p * 0.05 + Vec3::new(3.0,8.0,1.0),2));
+    let crack = (1.0 - cargo_smoothstep(0.0,0.022,(cargo_value_noise(p * 0.33 + Vec3::new(1.0,4.0,9.0))-0.5).abs())) * zone;
+    let cloud = cargo_smoothstep(0.58,0.8,cargo_fbm(p * Vec3::new(0.42,0.42,0.1) + Vec3::new(6.0,1.0,3.0),2));
+    CargoPattern { natural, stone, ice: (crack * 0.7).max(cloud * 0.25) }
+}
+
+fn cargo_srgb(linear: f32) -> u8 {
+    let l = linear.clamp(0.0, 1.0);
+    let srgb = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    (srgb * 255.0).round() as u8
+}
+
+impl TerrainCargoAtlas {
+    /// `voxels_per_source_metre` includes the machine's authored scale, so
+    /// stone detail is sampled in the same units on the large and small wheel.
+    pub fn new(positions: &[[f32; 3]], origin: Vec3, voxels_per_source_metre: f32) -> Result<Self> {
+        ensure!(!positions.is_empty() && positions.len() % 3 == 0 && positions.len() / 3 <= 256,
+            "cargo texture needs a bounded triangle mesh");
+        ensure!(origin.is_finite() && voxels_per_source_metre.is_finite() && voxels_per_source_metre > 0.0
+            && positions.iter().flatten().all(|v| v.is_finite()), "invalid cargo texture geometry");
+        const TILE: u32 = 16;
+        const PAD: f32 = 2.0;
+        const SPAN: f32 = TILE as f32 - 1.0 - PAD * 2.0;
+        // Stable representative patch of the terrain's procedural field; the
+        // actual last source material selects its color and surface look.
+        const PATCH: Vec3 = Vec3::new(71.0, 90.0, 514.0);
+        let count = (positions.len() / 3) as u32;
+        let grid = (count as f32).sqrt().ceil() as u32;
+        let side = grid * TILE;
+        let mut samples = vec![CargoPattern { natural: 1.0, stone: 1.0, ice: 0.0 }; (side * side) as usize];
+        let mut uv = Vec::with_capacity(positions.len());
+        for (tri, p) in positions.chunks_exact(3).enumerate() {
+            let x0 = (tri as u32 % grid) * TILE;
+            let y0 = (tri as u32 / grid) * TILE;
+            for (s,t) in [(0.0,0.0),(1.0,0.0),(0.0,1.0)] {
+                uv.push([(x0 as f32 + 0.5 + PAD + s * SPAN) / side as f32,
+                         (y0 as f32 + 0.5 + PAD + t * SPAN) / side as f32]);
+            }
+            let a = Vec3::from_array(p[0]);
+            let b = Vec3::from_array(p[1]);
+            let c = Vec3::from_array(p[2]);
+            for y in 0..TILE {
+                for x in 0..TILE {
+                    let mut s = ((x as f32-PAD)/SPAN).max(0.0);
+                    let mut t = ((y as f32-PAD)/SPAN).max(0.0);
+                    // Dilate the closest triangle edge into the tile padding
+                    // so filtering never samples black/uninitialized pixels.
+                    let sum = (s+t).max(1.0); s /= sum; t /= sum;
+                    let point = (a + (b-a)*s + (c-a)*t - origin) * voxels_per_source_metre + PATCH;
+                    samples[((y0+y)*side+x0+x) as usize] = cargo_pattern(point);
+                }
+            }
+        }
+        Ok(Self { positions: positions.to_vec(), uv, side, samples })
+    }
+
+    /// One immutable PBR asset for a registry material. This is the real
+    /// source material's color and actual procedural look, not an arbitrary
+    /// random per-face tint or a generated copy per excavator tick.
+    pub fn model_for(&self, material: &vi_core::Material) -> Result<ModelAsset> {
+        use vi_core::SurfaceLook;
+        let base = Vec3::from_array(material.color);
+        let mut pixels = Vec::with_capacity(self.samples.len() * 4);
+        for s in &self.samples {
+            let mut color = base * if material.look == SurfaceLook::Stone { s.stone } else { s.natural };
+            if material.look == SurfaceLook::Ice {
+                color = color.lerp(Vec3::new(0.8,0.92,1.0), s.ice);
+            }
+            pixels.extend(color.to_array().map(cargo_srgb)); pixels.push(255);
+        }
+        // Match common.wgsl ore_emission/saturate_color for glowing source ore.
+        let gray = Vec3::splat(base.dot(Vec3::new(0.2126,0.7152,0.0722)));
+        let emission = if material.look == SurfaceLook::GlowOre { (gray+(base-gray)*1.6).max(Vec3::ZERO)*0.16 } else { Vec3::ZERO };
+        let json = serde_json::json!({"asset":{"version":"2.0"},"materials":[{
+            "name":"terrain_cargo", "pbrMetallicRoughness":{"metallicFactor":0.0,
+            "roughnessFactor": if material.look == SurfaceLook::Ice { 0.28 } else { 1.0 },
+            "baseColorTexture":{"index":0}}, "emissiveFactor": emission.to_array()}],
+            "textures":[{"source":0,"sampler":0}], "images":[{"uri":"generated-terrain-cargo.png"}],
+            "samplers":[{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}]});
+        let mut asset = ModelAsset::colored_triangles(&self.positions, &vec![[1.0;4]; self.positions.len()], false)?;
+        asset.document = gltf::Gltf::from_slice(&serde_json::to_vec(&json)?)?.document;
+        asset.images = vec![gltf::image::Data { pixels, format: gltf::image::Format::R8G8B8A8, width: self.side, height: self.side }];
+        for (vertex, &uv) in asset.meshes[0][0].vertices.iter_mut().zip(&self.uv) { vertex.uv0 = uv; }
+        Ok(asset)
+    }
+}
+
 impl ModelAsset {
     /// Turn a single rigid mesh into a three-joint strip. Its authored vertices must
     /// lie on the two ends or centre of the strip, with the axis along scene Z.
@@ -1033,6 +1195,47 @@ impl BuildFx {
 mod tests {
     use super::*;
     const FIXTURE: &[u8] = include_bytes!("../../../assets/models/animated_cube.gltf");
+
+    #[test]
+    fn terrain_cargo_texture_uses_voxel_material_look_mipmapped_uvs_and_source_color() {
+        let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let positions = [[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],
+                         [0.0,1.0,0.0],[1.0,0.0,0.0],[1.0,1.0,0.0]];
+        let atlas = TerrainCargoAtlas::new(&positions, Vec3::ZERO, 5.0).unwrap();
+        let sand = registry.get(registry.require("regolith").unwrap());
+        let rock = registry.get(registry.require("breccia").unwrap());
+        let ice = registry.get(registry.require("ice").unwrap());
+        let glow = registry.get(registry.require("kreep_ore").unwrap());
+        let mut same_color_plain = rock.clone(); same_color_plain.look = vi_core::SurfaceLook::Plain;
+        let ordinary = atlas.model_for(sand).unwrap();
+        let stone = atlas.model_for(rock).unwrap();
+        let plain_rock = atlas.model_for(&same_color_plain).unwrap();
+        let ice_model = atlas.model_for(ice).unwrap();
+        let glow_model = atlas.model_for(glow).unwrap();
+        let image = &ordinary.images[0];
+        assert_eq!((image.width, image.height), (32,32));
+        for asset in [&ordinary, &stone, &plain_rock, &ice_model, &glow_model] {
+            let material = asset.document.materials().next().unwrap();
+            let tex = material.pbr_metallic_roughness().base_color_texture().unwrap().texture();
+            assert_eq!(tex.sampler().min_filter(), Some(gltf::texture::MinFilter::LinearMipmapLinear));
+            assert_eq!(asset.meshes[0][0].vertices.iter().map(|v| v.uv0).collect::<Vec<_>>(), atlas.uv);
+            assert_eq!(asset.triangle_count(), 2);
+        }
+        assert!(atlas.uv[0][0] > 0.0 && atlas.uv[1][0] < 0.5 && atlas.uv[3][0] > 0.5);
+        let index = 2 * atlas.side as usize + 2; // first authored vertex's padded texel
+        let sample = atlas.samples[index];
+        let expected = sand.color.map(|c| cargo_srgb(c * sample.natural));
+        assert_eq!(&image.pixels[index*4..index*4+3], &expected);
+        // Real source color and the stone look both matter independently.
+        assert_ne!(ordinary.images[0].pixels, stone.images[0].pixels);
+        assert_ne!(stone.images[0].pixels, plain_rock.images[0].pixels);
+        assert!((cargo_pattern(Vec3::new(71.0,90.0,514.0)).natural - 1.095_883).abs() < 2e-4,
+            "CPU bake must match the terrain pcg3/fbm3 reference sample");
+        let center = atlas.samples[6 * atlas.side as usize + 6].natural;
+        assert!(atlas.samples[..16].iter().any(|s| (s.natural - center).abs() > 0.001), "sample the terrain's real mottling, not a flat color");
+        assert!(ice_model.document.materials().next().unwrap().pbr_metallic_roughness().roughness_factor() < 0.5);
+        assert!(glow_model.document.materials().next().unwrap().emissive_factor().iter().any(|&v| v > 0.0));
+    }
 
     #[test]
     fn compressor_glb_keeps_body_and_mechanism_but_contains_no_platform() {

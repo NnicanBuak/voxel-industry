@@ -3,7 +3,7 @@
 //! A new static machine needs one registry entry; animated drill attachments use the same
 //! loader and instance transform as the body, with their offsets derived from the rig state.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3};
@@ -11,7 +11,7 @@ use vi_machines::{
     platform_edge_m, MachineKind, MachineModelPlacement, Placement, RigPose, SiteModelPose,
     BLOCK_M, EXCAVATOR_BUCKET_COUNT, EXCAVATOR_INNER_RADIUS_M, EXCAVATOR_OUTER_RADIUS_M, LAUNCH_MODEL_SCALE, PLATFORM_HEIGHT_M,
 };
-use vi_render::{ModelAsset, ModelInstance, PoseTweak};
+use vi_render::{ModelAsset, ModelInstance, PoseTweak, TerrainCargoAtlas};
 
 use crate::tutorial::LandingCapsule;
 
@@ -39,15 +39,12 @@ const CARGO_PROFILE: [(f32, f32); 9] = [
     (6.45, 0.31), (6.25, 0.54), (5.95, 0.68), (5.56, 0.84), (5.38, 0.68),
 ];
 
-fn scoop_cargo_mesh(color: [f32; 3]) -> Result<ModelAsset> {
-    // Closed, faceted, tapered pile instead of a box crossing the scoop's curved
-    // shell. Scale from the back of the cavity by cube-root(fill), so the
-    // visible pile's volume is proportional to the actual carried amount.
+fn scoop_cargo_positions() -> Vec<[f32; 3]> {
+    // Closed, tapered pile, fitted to the actual scoop cavity. Scale from
+    // its back by cube-root(fill), so visible volume follows carried amount.
     let mut positions = Vec::new();
-    let mut colors = Vec::new();
-    let mut tri = |a: Vec3, b: Vec3, c: Vec3, shade: f32| {
+    let mut tri = |a: Vec3, b: Vec3, c: Vec3| {
         positions.extend([a.to_array(), b.to_array(), c.to_array()]);
-        colors.extend([[(color[0] * shade).clamp(0.0, 1.0), (color[1] * shade).clamp(0.0, 1.0), (color[2] * shade).clamp(0.0, 1.0), 1.0]; 3]);
     };
     let rings = [(-0.49, 0.75), (-0.32, 1.0), (0.32, 1.0), (0.49, 0.75)].map(|(x, taper)| {
         CARGO_PROFILE.map(|(y,z)| Vec3::new(x,
@@ -56,18 +53,33 @@ fn scoop_cargo_mesh(color: [f32; 3]) -> Result<ModelAsset> {
     });
     // The Y/Z profile is counter-clockwise looking down the +X axis.
     for i in 1..CARGO_PROFILE.len()-1 {
-        tri(rings[0][0], rings[0][i+1], rings[0][i], 0.94);
-        tri(rings[3][0], rings[3][i], rings[3][i+1], 0.94);
+        tri(rings[0][0], rings[0][i+1], rings[0][i]);
+        tri(rings[3][0], rings[3][i], rings[3][i+1]);
     }
     for strip in rings.windows(2) {
         for i in 0..CARGO_PROFILE.len() {
             let j = (i+1) % CARGO_PROFILE.len();
-            let shade = 0.92 + (i % 3) as f32 * 0.035;
-            tri(strip[0][i], strip[0][j], strip[1][j], shade);
-            tri(strip[0][i], strip[1][j], strip[1][i], shade);
+            tri(strip[0][i], strip[0][j], strip[1][j]);
+            tri(strip[0][i], strip[1][j], strip[1][i]);
         }
     }
-    ModelAsset::colored_triangles(&positions, &colors, false)
+    positions
+}
+
+fn cargo_scale_index(kind: MachineKind) -> usize { usize::from(kind == MachineKind::MiniExcavator) }
+
+fn scoop_cargo_atlases() -> Result<&'static [TerrainCargoAtlas; 2]> {
+    // Both size-correct procedural samples are generated only once per process;
+    // each world's registry then applies its real material colors/look to them.
+    static ATLASES: OnceLock<[TerrainCargoAtlas; 2]> = OnceLock::new();
+    if let Some(atlases) = ATLASES.get() { return Ok(atlases); }
+    let positions = scoop_cargo_positions();
+    let large = TerrainCargoAtlas::new(&positions, CARGO_ANCHOR,
+        MachineKind::Excavator.excavator_scale() * vi_core::units::VOXELS_PER_METRE)?;
+    let mini = TerrainCargoAtlas::new(&positions, CARGO_ANCHOR,
+        MachineKind::MiniExcavator.excavator_scale() * vi_core::units::VOXELS_PER_METRE)?;
+    let _ = ATLASES.set([large, mini]);
+    Ok(ATLASES.get().expect("cargo atlases initialized"))
 }
 
 struct ModelPart {
@@ -206,7 +218,7 @@ pub struct MachineModels {
     models: HashMap<MachineKind, MachineModel>,
     rigs: HashMap<MachineKind, ModelPart>,
     excavator: ExcavatorRig,
-    bucket_materials: Vec<Option<Arc<ModelAsset>>>,
+    bucket_materials: [Vec<Option<Arc<ModelAsset>>>; 2],
     tunnel_idle: usize,
     tunnel_pre_run: usize,
     /// The launch site: the rocket standing on the pad's circle, and the pad's deck.
@@ -267,9 +279,13 @@ impl MachineModels {
         };
         let tunnel = ModelPart::load(TUNNEL_DRILL, "tunnel_drill", &[], Some("Копать"))?;
         let excavator = ModelPart::load_baked(EXCAVATOR, "excavator")?;
-        let mut bucket_materials = vec![None; 256];
-        for material in materials.iter().filter(|m| m.id != vi_core::AIR && !m.invisible) {
-            bucket_materials[material.id as usize] = Some(Arc::new(scoop_cargo_mesh(material.color)?));
+        let mut bucket_materials = [vec![None; 256], vec![None; 256]];
+        let atlases = scoop_cargo_atlases()?;
+        for material in materials.iter().filter(|m| m.id != vi_core::AIR && !m.invisible
+            && matches!(m.state, vi_core::MaterialState::Granular | vi_core::MaterialState::Solid)) {
+            for (assets, atlas) in bucket_materials.iter_mut().zip(atlases) {
+                assets[material.id as usize] = Some(Arc::new(atlas.model_for(material)?));
+            }
         }
         Ok(Self {
             excavator: ExcavatorRig::new(&excavator.asset)?,
@@ -418,7 +434,7 @@ impl MachineModels {
             if let Some(model) = self.rig_instance(pose.placement, pose.rig, pose.build, time) {
                 if let Some(rig) = pose.rig.filter(|r| r.kind.is_excavator() && pose.build.is_none() && r.bucket_visuals.iter().any(|b| b.fill > 0.0)) {
                     out.push(model.clone());
-                    self.excavator.push_cargo(&model, rig, &self.bucket_materials, out);
+                    self.excavator.push_cargo(&model, rig, &self.bucket_materials[cargo_scale_index(rig.kind)], out);
                 } else {
                     out.push(model);
                 }
@@ -581,8 +597,8 @@ mod tests {
             let reference = Vec3::new(0.0, 5.9, 0.35);
             let active_radial = wheel.transform_vector3(reference).normalize();
             assert!(active_radial.abs_diff_eq(rotation * Vec3::NEG_Y, 1e-4), "active scoop is not under the cutter: {active_radial:?}");
-            assert!(Arc::ptr_eq(&sand_model.asset, registry.bucket_materials[sand as usize].as_ref().unwrap()));
-            assert!(Arc::ptr_eq(&rock_model.asset, registry.bucket_materials[rock as usize].as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&sand_model.asset, registry.bucket_materials[cargo_scale_index(kind)][sand as usize].as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&rock_model.asset, registry.bucket_materials[cargo_scale_index(kind)][rock as usize].as_ref().unwrap()));
             assert!(!Arc::ptr_eq(&sand_model.asset, &rock_model.asset));
             assert!(sand_model.transform.transform_point3(CARGO_ANCHOR).abs_diff_eq(wheel.transform_point3(CARGO_ANCHOR), 1e-4));
             let expected = wheel * Mat4::from_rotation_x(3.0 * SCOOP_ANGLE);
