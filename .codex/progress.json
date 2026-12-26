@@ -3781,9 +3781,9 @@
       "id": "CAMERA-TOOL-CONTACT",
       "goal": "Correct rest shovel orientation and transition first-person mining tools to their actual work surface, preserving independent idle grip and third-person simulation.",
       "scope_change": "User correction after camera-tools visual inspection: blade was backwards; during a reachable action tools should be fixed in front of the work zone, except vacuum (combined tool only anchors for solid drilling). Direct main, no new branches/worktrees per user. Previous camera and Astra criteria retained.",
-      "status": "in_progress",
-      "revision": null,
-      "snapshot": null,
+      "status": "implemented",
+      "revision": "69d81ae04049f6bcb4355f0b5f1cb37ef3210ef9",
+      "snapshot": "959b429c094c8cbf36f1177377ba1b3723be34d56d724f5e206bc740746b337e",
       "criteria": [
         {
           "id": "SHOVEL",
@@ -3807,7 +3807,9 @@
           "id": "TEST",
           "requirement": "Native geometry, layer and selection regression checks; no authoritative changes.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Static git diff --check and generate_code_map.py --check passed. Authored two native geometry/contact tests; not compiled or executed."
+          ]
         },
         {
           "id": "VISUAL",
@@ -3815,7 +3817,8 @@
           "status": "pending",
           "evidence": []
         }
-      ]
+      ],
+      "blocker": "Native compile, regression execution, and live visual confirmation are pending while the user is playing/rebuilding the shared target. No GPU or game launch by agent."
     }
   ],
   "active": {
