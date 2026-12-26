@@ -391,9 +391,19 @@ pub struct PrecompileProgress {
     finished: AtomicBool,
     details: Mutex<PrecompileDetails>,
     started: OnceLock<Instant>,
+    checkpoint_ms: AtomicU64,
 }
 
 impl PrecompileProgress {
+    // A warm startup used to extract and hash the entire driver blob at each
+    // stage. Keep checkpoints on long compiles, and always flush at completion.
+    fn checkpoint_due(&self, elapsed_ms: u64) -> bool {
+        let last = self.checkpoint_ms.load(Ordering::Relaxed);
+        if elapsed_ms.saturating_sub(last) < 3000 { return false; }
+        self.checkpoint_ms.store(elapsed_ms, Ordering::Relaxed);
+        true
+    }
+
     /// Progress fixture for UI tests.
     pub fn with_counts(done: u32, total: u32, finished: bool) -> Arc<Self> {
         let progress = Self::default();
@@ -809,7 +819,7 @@ impl ShaderCache {
                 }
                 step();
             }
-            cache.save();
+            cache.flush_cache();
             log::info!("shader precompilation finished in {:.1}s ({} pipelines)",
                 started.elapsed().as_secs_f32(), crate::pipelines_created());
             if selection.is_none() { crate::freeze_pipelines(); }
@@ -940,6 +950,15 @@ impl ShaderCache {
 
     /// Called by compilation workers; keep the previous file on a failed write.
     pub(crate) fn save(&self) {
+        if let Some(report) = active_report() {
+            if let Some(started) = report.started.get() {
+                if !report.checkpoint_due(started.elapsed().as_millis() as u64) { return; }
+            }
+        }
+        self.flush_cache();
+    }
+
+    fn flush_cache(&self) {
         let (Some(path), Some(pipeline)) = (&self.path, &self.pipeline) else { return };
         let Ok(mut saved) = self.saved.lock() else { return };
         if self.write_denied.load(Ordering::Relaxed) { return; }
@@ -1040,6 +1059,16 @@ impl Drop for CompileStage<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_stages_share_one_final_save_and_long_stages_checkpoint() {
+        let report = super::PrecompileProgress::default();
+        for ms in [0, 100, 500, 1400, 2999] { assert!(!report.checkpoint_due(ms)); }
+        assert!(report.checkpoint_due(3000));
+        assert!(!report.checkpoint_due(3100));
+        assert!(report.checkpoint_due(12000));
+        assert!(!report.checkpoint_due(12001));
+    }
+
     #[test]
     fn startup_selection_does_not_schedule_unselected_modes() {
         use super::PrecompileSelection;
