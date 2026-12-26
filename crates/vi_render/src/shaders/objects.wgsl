@@ -543,7 +543,11 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
     if (!smooth_normals) {
         shadow *= select(0.0, 1.0, dot(n, frame.sun_dir.xyz) > 0.0);
     }
-    var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+    // Ice reuses the same light field and cave lift as the opaque surface.
+    let channels = light_channels(p, ns, 1.0 - 0.5 * gi_share);
+    let camera_distance = length(p - frame.cam_pos.xyz);
+    let lit = cave_ambient_lift(apply_light_channels(channels, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term), camera_distance);
+    var col = albedo * lit;
     var emission = vec3f(0.0);
     if (mat.w > 0.5 && mat.w < 1.5) {
         emission = mat.rgb * 0.8;
@@ -556,8 +560,7 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
         let ice_detail = 1.0 - smoothstep(0.25, 0.7, footprint);
         if (ice_detail > 0.0) {
             let rd = normalize(p - frame.cam_pos.xyz);
-            let lit = lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
-            let dark = lighting(p, ns, 0.0, ao_term);
+            let dark = cave_ambient_lift(apply_light_channels(channels, 0.0, ao_term), camera_distance);
             col = mix(col, debris_ice(in, h, rd, ns, albedo, shadow, lit, dark, dist), ice_detail);
         }
     }

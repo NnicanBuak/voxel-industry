@@ -70,10 +70,13 @@ fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
         }
         index += 1u;
     }
-    if (best_index == 0u) { return reflection_radiance(ro,rd,t_base); }
-    // Compare the closest model triangle with the closest voxel, not with draw order.
-    let hit = trace(ro,rd,best,i32(f32(REFLECTION_STEPS)*scale),t_base,hulls_hidden(),false);
-    if (hit.hit && hit.t < best) { return reflection_voxel_radiance(ro,rd,t_base,hit); }
+    // With no triangle, best is the original reflection reach. Share the voxel
+    // traversal and its shadow ray across both cases, retaining triangle tie priority.
+    let hit = trace(ro, rd, best, i32(f32(REFLECTION_STEPS) * scale), t_base, hulls_hidden(), false);
+    if (hit.hit && (best_index == 0u || hit.t < best)) {
+        return reflection_voxel_radiance(ro, rd, t_base, hit);
+    }
+    if (best_index == 0u) { return sky(rd) * sky_miss_scale(ro); }
     let rec = model_reflection_bvh[best_index];
     if (rec.emission.w > 0.5) { return rec.base.rgb; }
     let pos = ro+rd*best;

@@ -471,15 +471,22 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
             // to extend into a second voxel so it does not collapse to a single pixel.
             let pulse = 1.5 + 0.5 * sin(frame.resolution.z * 3.14159265);
             let width = clamp(footprint, 0.65, 0.9) * pulse;
+            let directions = array<vec3i, 4>(-t_u, t_u, -t_v, t_v);
+            let low_edges = vec4f(uv.x, -uv.x, uv.y, -uv.y);
             var boundary = 0.0;
-            if (uv.x < width && !same_resource_surface(cell - t_u, up, material)) { boundary = 1.0; }
-            if (1.0 - uv.x < width && !same_resource_surface(cell + t_u, up, material)) { boundary = 1.0; }
-            if (uv.y < width && !same_resource_surface(cell - t_v, up, material)) { boundary = 1.0; }
-            if (1.0 - uv.y < width && !same_resource_surface(cell + t_v, up, material)) { boundary = 1.0; }
-            if (1.0 + uv.x < width && !same_resource_surface(cell - t_u * 2, up, material)) { boundary = 1.0; }
-            if (2.0 - uv.x < width && !same_resource_surface(cell + t_u * 2, up, material)) { boundary = 1.0; }
-            if (1.0 + uv.y < width && !same_resource_surface(cell - t_v * 2, up, material)) { boundary = 1.0; }
-            if (2.0 - uv.y < width && !same_resource_surface(cell + t_v * 2, up, material)) { boundary = 1.0; }
+            // Keep the column search at a single call site even when width spans two cells.
+            let reach = select(1u, 2u, width > 1.0);
+            for (var step = 0u; step < reach; step++) {
+                for (var edge_index = 0u; edge_index < 4u; edge_index++) {
+                    let distance = f32(step + (edge_index & 1u)) + low_edges[edge_index];
+                    if (distance < width
+                        && !same_resource_surface(cell + directions[edge_index] * i32(step + 1u), up, material)) {
+                        boundary = 1.0;
+                        break;
+                    }
+                }
+                if (boundary > 0.0) { break; }
+            }
             let gold = vec3f(1.0, 0.65, 0.04);
             col = mix(col, gold, boundary);
             emission = mix(emission, gold, boundary);
