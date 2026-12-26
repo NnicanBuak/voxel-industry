@@ -3,11 +3,11 @@
   "active": {
     "id": "SKY-VISIBILITY-STREAM",
     "goal": "Remove transient black Sky Visibility patches on open terrain during camera movement without lighting edited roofs or caves.",
-    "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work. User explicitly authorized merging and pushing the GPU-checked candidate on 2026-12-26 after being informed that the live moving-camera verification remains pending; do not mark VISUAL passed.",
+    "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work. User explicitly authorized merging and pushing the GPU-checked candidate on 2026-12-26 after being informed that the live moving-camera verification remains pending; do not mark VISUAL passed. Astra committed renderer changes integrated on user request; prior validation remains evidence for its original revision, not acceptance of integration.",
     "status": "implemented",
     "revision": "b0a2d80261b5d87cde90f1ff7f09edb479d3d552",
     "snapshot": "b9ca425727f0c0ed15774fb7f8b70a169dadd0cab98ddd886620a064dbec37c1",
-    "blocker": "Live moving-camera verification remains pending. User authorized integration before that verification; no acceptance claim.",
+    "blocker": "Live moving-camera verification remains pending. User authorized integration before that verification; no acceptance claim. Repeat native integration checks where affected by Astra shader changes; live visual acceptance still required.",
     "criteria": [
       {
         "id": "PROVENANCE",
@@ -2454,6 +2454,89 @@
           "evidence": [
             "Uphill sprint slowdown and stepped terrain physics tests passed."
           ]
+        }
+      ]
+    },
+    {
+      "id": "SHADER-START-60",
+      "goal": "Start full-quality gameplay promptly on the Arc B580 without shader compilation stalls.",
+      "scope_change": "User selected shader startup as the first task, requiring 60 seconds cold and 5 seconds warm. Keep pending Mule acceptance suspended intact. User explicitly authorized merging committed Astra changes while full cold/warm startup and visual quality remain unverified.",
+      "status": "in_progress",
+      "revision": "cb4cff6",
+      "snapshot": null,
+      "blocker": "User paused compilation work. Release preflight still exceeds one minute. Full playable startup and gameplay stalls remain unverified.",
+      "criteria": [
+        {
+          "id": "COLD",
+          "requirement": "Release Windows Vulkan B580 at native 1080p Ultra. From process launch with cold caches through first playable frame in the same representative world in <=60 s. Record cache state, driver and timings.",
+          "status": "failed",
+          "evidence": [
+            "Windows release ab4807c content, Arc B580 Vulkan RT Ultra, fresh VI_SHADER_CACHE_DIR, driver global cache not purged, concurrent tests. Internal --shader-preflight-child measured 275.71 s externally, 273.3 s for 33 pipelines. See %TEMP%/vi60-probe1/logs/game-1798278004626-13800.log. glTF PBR 48.025 + 42.690 s, debris 21.454 + 53.649 s, RT lighting 38.768 s.",
+            "Release B580 101.9261 Ultra Vulkan RT, empty game cache, driver cache retained, %TEMP%/vi60-probe5/logs: 120.94 s child, 118.3 s 34 pipelines. Debris 20.59 s, glTF 27.37 s, RT light 33.34 s, GI 18.44 s."
+          ]
+        },
+        {
+          "id": "WARM",
+          "requirement": "Repeat launch to playable frame <=5 s with compatible cache. Check unchanged shaders on Rust-only rebuild and safe invalidation after shader changes.",
+          "status": "pending",
+          "evidence": [
+            "Same preflight request with prepared cache 2.226 s externally, pipeline stage 0.5 s. See %TEMP%/vi60-probe1/logs/game-1798278279957-19156.log. Playable frame, rebuild and invalidation still pending.",
+            "Repeat release preflight 2.67 s, pipelines 0.6 s."
+          ]
+        },
+        {
+          "id": "QUALITY",
+          "requirement": "Keep full-quality settings, lighting, models, shadows, GI and effects. Validate equivalent output and GPU regressions.",
+          "status": "pending",
+          "evidence": [
+            "Shader build validation passed. GPU capture comparisons pending.",
+            "Native debris pose, overlap and removal passed. Light probe updated for separate ambient normal. Stable lighting and far cave tests passed."
+          ]
+        },
+        {
+          "id": "STALL",
+          "requirement": "Measure gameplay frame spikes on first use of effects including debris and models. No shader compilation stalls during play.",
+          "status": "pending",
+          "evidence": [
+            "No gameplay frame-time sample yet."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Pass focused tests, source map checks and relevant build checks; document reproduction and remaining risks.",
+          "status": "pending",
+          "evidence": [
+            "cargo build --release --locked -p vi_game --bin voxel-industry passed. cargo test --release --locked -p vi_render --lib 197 passed, 63 ignored. python scripts/generate_code_map.py --check passed. Integration pending."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "EMPTY-WORLD-LOD",
+      "goal": "Improve native 1080p Ultra empty world performance on B580 while preserving rendering quality.",
+      "scope_change": "User explicitly paused shader preparation for now and requested moving on to the earlier empty-world frame rate and Voxel Detail investigation. User authorized merging committed work; investigation remains unfinished, no performance acceptance.",
+      "status": "in_progress",
+      "revision": "cb4cff6",
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "LOD",
+          "requirement": "Compare matched 1, 2 and 4 detail factors, identify GPU passes and CPU costs.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "FPS",
+          "requirement": "Check stable 60 FPS at native Ultra with comparable workloads and frame tails.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "QUALITY",
+          "requirement": "Preserve render scale, lighting and surface detail, check captures and tests.",
+          "status": "pending",
+          "evidence": []
         }
       ]
     }
