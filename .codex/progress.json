@@ -4271,7 +4271,7 @@
   ],
   "active": {
     "id": "HAMMER-SHOVEL-CADENCE",
-    "goal": "Give the hammer the shovel digging cadence regardless of upgrade level.",
+    "goal": "Give the hammer the shovel digging cadence regardless of upgrade level. Remove world settings from the single-player save loading menu.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
@@ -4294,8 +4294,14 @@
         "requirement": "Bump compatible simulation/network rule versions and verify focused native tests for all levels, cadence and deterministic state.",
         "status": "pending",
         "evidence": []
+      },
+      {
+        "id": "SAVE-MENU",
+        "requirement": "Single-player save browser contains no editable world settings; selecting and loading a valid save uses its existing saved rules. World settings remain available in the creation, lobby and in-world menus.",
+        "status": "pending",
+        "evidence": []
       }
     ],
-    "scope_change": "2026-12-27 01:14 Moscow: user requested faster hammer cooldown equal to shovel independently of upgrades. Previous tutorial task retained under suspended."
+    "scope_change": "2026-12-27 01:14 Moscow: user requested faster hammer cooldown equal to shovel independently of upgrades. Previous tutorial task retained under suspended. 01:15 Moscow: user separately requested removal of world settings from the save-loading screen; normal loading must use the saved rules, creation/lobby/in-game controls remain."
   }
 }
