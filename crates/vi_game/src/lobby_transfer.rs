@@ -611,7 +611,7 @@ mod tests {
         let input = input_fixture();
         // Old JSON included the protocol version on every command.
         let mut old = serde_json::to_value(&input).unwrap();
-        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire10", "wire9"));
+        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire11", "wire10"));
         let json = serde_json::to_vec(&old).unwrap();
         let encoded = input.encode().unwrap();
         let decoded = GameInput::decode(&encoded).unwrap();
@@ -859,8 +859,8 @@ use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
-const GAME_PREFIX: &[u8; 3] = b"VG8";
-const GRANT_PREFIX: &[u8; 3] = b"VR8";
+const GAME_PREFIX: &[u8; 3] = b"VG9";
+const GRANT_PREFIX: &[u8; 3] = b"VR9";
 // Text is session-scoped, but never part of deterministic simulation input.
 const CHAT_PREFIX: &[u8; 3] = b"VC1";
 const CHAT_HEADER: usize = 3 + 8;
@@ -1004,7 +1004,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire10");
+pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire11");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -1066,7 +1066,7 @@ impl PeerPose {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GameInput {
-    // The VG8/VR8 packet prefixes and EOS bucket identify wire10;
+    // The VG9/VR9 packet prefixes and EOS bucket identify wire11;
     // no repeated version string is needed inside every input.
     /// Latest fully applied canonical checkpoint, independent of proposal sequence.
     confirmed_tick: u64,
@@ -1806,7 +1806,7 @@ impl GameSession {
             "Invalid tool or player geometry");
         request.paused = false;
         request.budget = Some(vi_sim::SimBudget::default());
-        request.day_night_cycle = true;
+        ensure!(request.world_rules.is_none_or(|rules| rules.valid()), "Invalid world rules");
         request.ship_fraction = None;
         request.send_rocket = false;
         request.grant_progression = false;

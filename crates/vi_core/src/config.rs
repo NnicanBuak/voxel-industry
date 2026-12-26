@@ -27,6 +27,9 @@ pub struct WorldConfig {
     /// Gravity, spin and orbit of the moon.
     #[serde(default)]
     pub physics: PhysicsConfig,
+    /// Authoritative gameplay rules, not client graphics preferences.
+    #[serde(default)]
+    pub rules: WorldRules,
     /// Frozen subsurface basins ("ice oceans") under the regolith.
     #[serde(default)]
     pub ice: IceOceanConfig,
@@ -65,6 +68,7 @@ impl Default for WorldConfig {
             // longitude (-120 degrees).
             spawn_direction: [-5.3e-17, 1.0, -3.06e-17],
             physics: PhysicsConfig::default(),
+            rules: WorldRules::default(),
             ice: IceOceanConfig::default(),
             caves: CaveConfig::default(),
         }
@@ -176,6 +180,30 @@ impl Default for IceOceanConfig {
             shore_taper: 0.35,
             spawn_clearance: 0.7,
         }
+    }
+}
+
+/// Mutable world rules. None for day length preserves the original physical clock of legacy
+/// worlds, including custom orbit/time-scale values. Explicit values use real seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorldRules {
+    pub day_night_cycle: bool,
+    pub day_length_s: Option<u32>,
+    pub simulation_radius_m: u32,
+}
+impl Default for WorldRules {
+    fn default() -> Self { Self { day_night_cycle: true, day_length_s: None, simulation_radius_m: 50 } }
+}
+impl WorldRules {
+    pub const DAY_LENGTH_RANGE: std::ops::RangeInclusive<u32> = 10..=86_400;
+    pub const SIMULATION_RADIUS_RANGE: std::ops::RangeInclusive<u32> = 1..=250;
+    pub fn valid(self) -> bool {
+        self.day_length_s.is_none_or(|v| Self::DAY_LENGTH_RANGE.contains(&v))
+            && Self::SIMULATION_RADIUS_RANGE.contains(&self.simulation_radius_m)
+    }
+    pub fn day_length(self, physics: &PhysicsConfig) -> f32 {
+        self.day_length_s.map_or_else(|| physics.orbit_period_s / physics.time_scale, |v| v as f32)
     }
 }
 

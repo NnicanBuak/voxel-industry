@@ -2099,7 +2099,7 @@ pub fn draw(
                     ));
                     ui.label(format!(
                         "Shadows {:.0}; streaming {:.0}; simulation {:.0}",
-                        m(r.shadow), m(r.streaming), game.graphics.ranges.simulation_radius()
+                        m(r.shadow), m(r.streaming), game.world.rules().simulation_radius_m as f32
                     ));
                 }
                 ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));

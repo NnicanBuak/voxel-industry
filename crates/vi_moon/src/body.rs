@@ -400,6 +400,14 @@ impl MoonBody {
         self.spin.step(self.inertia, dt as f64 * self.config.time_scale as f64);
     }
 
+    /// Advance celestial time with an explicit nominal day length without changing the
+    /// physical spin angular momentum or the generation configuration.
+    pub fn tick_with_day_length(&mut self, dt: f32, seconds: u32) {
+        self.refresh();
+        let scale = self.config.orbit_period_s as f64 / seconds.max(1) as f64;
+        self.spin.step(self.inertia, dt as f64 * scale);
+    }
+
     /// Rebuilds mass totals, centre of mass, inertia and the point sources.
     pub fn refresh(&mut self) {
         let m = self.ledger.moments();

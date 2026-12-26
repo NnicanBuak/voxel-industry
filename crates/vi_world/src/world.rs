@@ -290,6 +290,7 @@ pub struct VoxelWorld {
     /// Density by material id, g/cm³, for the mass ledger.
     densities: [f32; 256],
     pub(crate) body: MoonBody,
+    rules: vi_core::config::WorldRules,
 }
 
 impl VoxelWorld {
@@ -299,6 +300,7 @@ impl VoxelWorld {
         materials: Arc<MaterialRegistry>,
     ) -> Result<(Self, GenStats)> {
         let started = Instant::now();
+        ensure!(cfg.rules.valid(), "Invalid world rules");
         let generator = Arc::new(Generator::new(cfg, &materials)?);
         let dims = generator.dims_chunks() as i32;
         let count = (dims as usize).checked_pow(3).unwrap_or(usize::MAX);
@@ -378,6 +380,7 @@ impl VoxelWorld {
             fragments_version: 0,
             densities,
             body,
+            rules: cfg.rules,
         };
         Ok((world, stats))
     }
@@ -427,6 +430,14 @@ impl VoxelWorld {
     /// The moon as a physical body: mass ledger, gravity field, spin.
     pub fn body(&self) -> &MoonBody {
         &self.body
+    }
+
+    pub fn rules(&self) -> vi_core::config::WorldRules { self.rules }
+
+    pub fn set_rules(&mut self, rules: vi_core::config::WorldRules) -> bool {
+        if !rules.valid() { return false; }
+        self.rules = rules;
+        true
     }
 
     pub fn body_mut(&mut self) -> &mut MoonBody {
@@ -1433,6 +1444,7 @@ impl VoxelWorld {
             fragments_version: self.fragments_version,
             densities: self.densities,
             body: self.body.clone(),
+            rules: self.rules,
         }
     }
 

@@ -1729,6 +1729,7 @@ impl Gfx {
 #[cfg(vi_eos)]
 #[derive(Default)]
 struct LobbySaveTransfer {
+    rules_override: Option<vi_core::config::WorldRules>,
     selected: Option<std::path::PathBuf>,
     resume_host_checkpoint: bool,
     start_roster: Option<crate::eos::LobbySnapshot>,
@@ -1783,9 +1784,11 @@ impl LobbySaveTransfer {
     ) -> anyhow::Result<()> {
         let (sender, reply) = std::sync::mpsc::sync_channel(1);
         let materials = materials.clone();
+        let rules = self.rules_override.unwrap_or_default();
         std::thread::Builder::new().name("lobby-new-world".into()).spawn(move || {
             let config = vi_core::config::WorldConfig {
                 seed: crate::worldgen::random_seed(),
+                rules,
                 ..Default::default()
             };
             let result = crate::save::create_lobby_world(config, materials.clone())
@@ -1884,6 +1887,7 @@ impl LobbySaveTransfer {
                 let path = self.selected.as_ref().ok_or_else(|| anyhow::anyhow!("Путь к выбранному сохранению недоступен."))?;
                 let mut image = Vec::new();
                 std::fs::File::open(path)?.take(lobby_transfer::MAX_SAVE as u64 + 1).read_to_end(&mut image)?;
+                if let Some(rules) = self.rules_override { image = crate::save::rewrite_lobby_rules(&image, rules)?; }
                 std::sync::Arc::new(image)
             };
             let mut nonce = [0; 8];
@@ -2249,7 +2253,7 @@ impl LobbyWorker {
                 let completed_request = request.is_some();
                 let connect_requested = matches!(&request, Some(Action::CreateLobby(_) | Action::JoinLobby(_, _) | Action::ReconnectLobby(_, _)));
                 let start_requested = matches!(&request, Some(Action::StartLobbyGame));
-                let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_) | Action::SelectLobbyNewWorld));
+                let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_, _) | Action::SelectLobbyNewWorld(_)));
                 let result = (|| {
                     if let Some(request) = request {
                         if client.is_none() {
@@ -2310,13 +2314,15 @@ impl LobbyWorker {
                             }
                             Action::KickLobbyMember(id) => client.kick(&id)?,
                             Action::ToggleLobbyReady(ready) => client.ready(ready)?,
-                            Action::SelectLobbyNewWorld => {
+                            Action::SelectLobbyNewWorld(rules) => {
+                                anyhow::ensure!(rules.valid(), "Invalid world rules");
                                 client.select_new_world()?;
-                                transfer = LobbySaveTransfer::default();
+                                transfer = LobbySaveTransfer { rules_override: Some(rules), ..Default::default() };
                             }
-                            Action::SelectLobbySave(entry) => {
+                            Action::SelectLobbySave(entry, rules) => {
+                                anyhow::ensure!(rules.is_none_or(|r| r.valid()), "Invalid world rules");
                                 client.select_save(&entry.name)?;
-                                transfer = LobbySaveTransfer { selected: Some(entry.path), ..Default::default() };
+                                transfer = LobbySaveTransfer { selected: Some(entry.path), rules_override: rules, ..Default::default() };
                             }
                             // A queued action may outlive the gameplay session. It
                             // must never panic and kill the reusable EOS worker.
@@ -2453,7 +2459,7 @@ impl App {
             else if let Some(menu) = &mut self.main_menu { menu.error = Some("Сначала выйдите из текущей сетевой игры".into()); }
             return;
         }
-        let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_) | crate::main_menu::Action::SelectLobbyNewWorld);
+        let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_, _) | crate::main_menu::Action::SelectLobbyNewWorld(_));
         #[cfg(vi_eos)]
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(!self.eos_worker_failed, "Поток EOS аварийно завершился. Перезапустите игру.");
@@ -2476,7 +2482,7 @@ impl App {
                 Action::ProbeReconnect(ticket) => drop(ticket),
                 Action::ReconnectLobby(ticket, name) => drop((ticket, name)),
                 Action::ToggleLobbyReady(ready) => { let _ = ready; }
-                Action::SelectLobbySave(entry) => drop(entry),
+                Action::SelectLobbySave(entry, _) => drop(entry),
                 Action::ResumeLobbyFromCheckpoint { path, name } => drop((path, name)),
                 _ => {}
             }
@@ -2572,6 +2578,11 @@ impl App {
                 self.set_grab(self.focused);
             }
             Action::Settings => self.toggle_graphics_menu(),
+            Action::ChangeWorldRules(rules) => {
+                if let Err(error) = self.game.queue_world_rules(rules) {
+                    if let Some(menu) = &mut self.main_menu { menu.error = Some(error.to_string()); }
+                }
+            },
             Action::Exit => self.quit_requested = true,
             action @ (Action::CreateLobby(_)
             | Action::JoinLobby(_, _)
@@ -2583,8 +2594,8 @@ impl App {
             | Action::LeaveLobby
             | Action::ToggleLobbyReady(_)
             | Action::KickLobbyMember(_)
-            | Action::SelectLobbySave(_)
-            | Action::SelectLobbyNewWorld
+            | Action::SelectLobbySave(_, _)
+            | Action::SelectLobbyNewWorld(_)
             | Action::StartLobbyGame) => self.lobby_action(action),
             Action::Delete { root, entry } => {
                 if self.menu_job.is_some() || self.handover.is_some() {
@@ -2647,7 +2658,7 @@ impl App {
                     .spawn(move || {
                         let result = background::run(|| -> Result<Game> {
                             match action {
-                                Action::Load(entry) => crate::save::load_game(&entry, materials),
+                                Action::Load(entry, rules) => crate::save::load_game_with_rules(&entry, materials, rules),
                                 Action::Create { name, config } => {
                                     let mut game = Game::new(config, materials)?;
                                     game.save_name = name;
@@ -3916,6 +3927,8 @@ impl App {
         if let Some(menu) = main_menu.as_mut() {
             menu.network_active = game.is_multiplayer();
             menu.network_host = game.is_multiplayer_host();
+            menu.live_rules = game.desired_world_rules();
+            menu.live_physics = game.config.physics.clone();
             menu.shader_wait = shader_progress.filter(|_| shader_running);
             menu.shader_failed = shader_failed;
         }

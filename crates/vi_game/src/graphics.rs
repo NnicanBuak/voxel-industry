@@ -41,14 +41,10 @@ pub struct DrawRanges {
     pub far_lod_radius_m: Option<f32>,
     /// Caps the distance of object (model and building) shadows.
     pub shadow_radius_m: Option<f32>,
-    /// Granular simulation (sand) runs within this distance of the player; default 50 m.
-    pub simulation_radius_m: Option<f32>,
     /// Caps how far exact regions are streamed to the GPU (adaptive range shrinks below it).
     pub streaming_radius_m: Option<f32>,
 }
 
-/// Default radius of the granular simulation around the player, metres.
-pub const DEFAULT_SIMULATION_RADIUS_M: f32 = 50.0;
 
 impl DrawRanges {
     fn positive(value: Option<f32>) -> Option<f32> {
@@ -67,16 +63,12 @@ impl DrawRanges {
         }
     }
 
-    /// Simulation radius in metres.
-    pub fn simulation_radius(&self) -> f32 {
-        Self::positive(self.simulation_radius_m).unwrap_or(DEFAULT_SIMULATION_RADIUS_M)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
-    /// Absolute draw, shadow, simulation and streaming ranges, metres.
+    /// Absolute draw, shadow and streaming ranges, metres.
     pub ranges: DrawRanges,
     /// Smoothing of the lighting normal of voxel surfaces (voxels always have face normals); one
     /// choice instead of separate filter switches. Saved as `normals` by earlier versions.
@@ -211,8 +203,6 @@ pub struct GraphicsSettings {
     pub saturation: f32,
     /// Moving light: the player's glow and the flashlight. Old files lack it and get Low.
     pub dynamic_light: vi_render::DynamicLight,
-    /// Advance the lunar orbit, lunar spin and Earth rotation.
-    pub day_night_cycle: bool,
     /// Experimental GPU individual grain flights; all other simulation stays on CPU.
     pub gpu_grain_simulation: bool,
     pub player_model_visible: bool,
@@ -329,7 +319,6 @@ impl Default for GraphicsSettings {
             art_version: ART_VERSION,
             light_shafts: true,
             dust_motes: true,
-            day_night_cycle: true,
             gpu_grain_simulation: false,
             player_model_visible: true,
             sound_volume: 1.0,
@@ -564,7 +553,6 @@ impl GraphicsSettings {
             ranges.streaming = Some(ranges.streaming.map_or(cap, |radius| radius.min(cap)));
         }
         renderer.set_range_overrides(ranges);
-        crate::sim_worker::set_simulation_radius_m(self.ranges.simulation_radius());
         renderer.normals.set_settings(vi_render::NormalSettings {
             strength: self.smoothness.strength(),
             filter_radius: self.smoothness.filter_radius(),
@@ -1033,11 +1021,6 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
 
 fn game_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings) {
     grid.show(ui, |ui| {
-        ui.label("Day / night cycle");
-        ui.checkbox(&mut settings.day_night_cycle, "Enable")
-            .on_hover_text("Pause or resume the Moon and Earth at their current positions.");
-        ui.end_row();
-
         ui.label("Simulation (experimental)");
         ui.checkbox(&mut settings.gpu_grain_simulation, "GPU airborne grain flights")
             .on_hover_text("Single-player only: dense batches of individual airborne grains use GPU compute for movement and terrain contacts. CPU handles other simulation, buildings, small batches and GPU fallback. Multiplayer and recordings remain on CPU.");
@@ -1566,13 +1549,12 @@ mod tests {
     fn draw_ranges_are_optional_metres_and_convert_to_voxels() {
         let defaults = GraphicsSettings::from_ron("()").unwrap();
         assert_eq!(defaults.ranges, DrawRanges::default());
-        assert_eq!(defaults.ranges.simulation_radius(), DEFAULT_SIMULATION_RADIUS_M);
         let set = GraphicsSettings::from_ron(
             "(ranges: (exact_voxel_radius_m: Some(80.0), streaming_radius_m: Some(200.0), simulation_radius_m: Some(30.0), shadow_radius_m: Some(-1.0)))",
         ).unwrap();
         let o = set.ranges.renderer_overrides();
         assert_eq!((o.exact, o.streaming, o.shadow, o.near_lod), (Some(800.0), Some(2000.0), None, None));
-        assert_eq!(set.ranges.simulation_radius(), 30.0);
+        assert!(!ron::to_string(&set).unwrap().contains("simulation_radius_m"));
     }
 
     #[test]
@@ -1626,12 +1608,10 @@ mod tests {
     }
 
     #[test]
-    fn celestial_cycle_defaults_on_and_is_saved() {
-        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
-        assert!(old.day_night_cycle);
-        let settings = GraphicsSettings { day_night_cycle: false, ..Default::default() };
-        let saved = ron::to_string(&settings).unwrap();
-        assert!(!ron::from_str::<GraphicsSettings>(&saved).unwrap().day_night_cycle);
+    fn legacy_celestial_cycle_preference_is_not_persisted() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false, day_night_cycle: false)").unwrap();
+        let saved = ron::to_string(&old).unwrap();
+        assert!(!saved.contains("day_night_cycle"));
     }
 
     #[test]

@@ -68,7 +68,7 @@ fn command_with_clicks(tick: u64, focus: Vec3, budget: Option<SimBudget>, click:
         foot_pressure: FootPressure::default(),
         paused: false,
         capsule_landed: true,
-        day_night_cycle: true,
+        world_rules: None,
         ship_fraction: None,
         send_rocket: false,
         grant_progression: tick == 1,

@@ -1034,6 +1034,8 @@ pub struct Game {
     pub(crate) saved_playtime_ms: Option<u64>,
     pub legacy_save_source: Option<std::path::PathBuf>,
     pub config: WorldConfig,
+    world_rules_pending: Option<vi_core::config::WorldRules>,
+    world_rules_target: Option<vi_core::config::WorldRules>,
     pub graphics_backend: GraphicsBackend,
     pub graphics: crate::graphics::GraphicsSettings,
     pub materials: Arc<MaterialRegistry>,
@@ -1174,6 +1176,8 @@ impl Game {
             saved_playtime_ms: None,
             legacy_save_source: None,
             config: world_config,
+            world_rules_pending: None,
+            world_rules_target: None,
             graphics_backend: GraphicsBackend::Auto,
             graphics: crate::graphics::GraphicsSettings::default(),
             materials,
@@ -1252,6 +1256,70 @@ impl Game {
         { return self.network.is_some(); }
         #[cfg(not(vi_eos))]
         { false }
+    }
+
+    pub fn desired_world_rules(&self) -> vi_core::config::WorldRules {
+        self.world_rules_target.unwrap_or(self.config.rules)
+    }
+
+    /// The caller can queue changes only as owner/host. The worker independently accepts them
+    /// only from stable actor zero in a canonical network round.
+    pub fn queue_world_rules(&mut self, rules: vi_core::config::WorldRules) -> Result<()> {
+        anyhow::ensure!(!self.is_multiplayer() || self.is_multiplayer_host(), "Only the world host may change world rules");
+        anyhow::ensure!(rules.valid(), "World rule value is outside the permitted range");
+        if self.worker.is_none() {
+            self.world.set_rules(rules);
+            self.config.rules = rules;
+            self.world_rules_pending = None;
+            self.world_rules_target = None;
+        } else {
+            self.world_rules_pending = Some(rules);
+            self.world_rules_target = Some(rules);
+        }
+        Ok(())
+    }
+
+    /// Shared release/debug command entry point; a missing value queries the current rule.
+    pub fn world_rule_command(&mut self, line: &str) -> Option<String> {
+        let mut words = line.split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("/gamerule") { return None; }
+        let mut rules = self.desired_world_rules();
+        let Some(name) = words.next() else {
+            return Some(format!("doDaylightCycle = {}; dayLength = {:.0} s; simulationRadius = {} m", rules.day_night_cycle,
+                rules.day_length(&self.config.physics), rules.simulation_radius_m));
+        };
+        let value = words.next();
+        if words.next().is_some() { return Some("Usage: /gamerule <doDaylightCycle|dayLength|simulationRadius> [value]".into()); }
+        let field = name.to_ascii_lowercase();
+        let result = match field.as_str() {
+            "dodaylightcycle" => {
+                if let Some(value) = value {
+                    rules.day_night_cycle = match value.to_ascii_lowercase().as_str() { "true" | "on" => true, "false" | "off" => false, _ => return Some("Expected true or false".into()) };
+                }
+                format!("doDaylightCycle = {}", rules.day_night_cycle)
+            },
+            "daylength" => {
+                if let Some(value) = value {
+                    let Ok(seconds) = value.parse::<u32>() else { return Some("Expected day length in seconds".into()); };
+                    if !vi_core::config::WorldRules::DAY_LENGTH_RANGE.contains(&seconds) { return Some("Day length must be 10–86400 seconds".into()); }
+                    rules.day_length_s = Some(seconds);
+                }
+                format!("dayLength = {:.0} s", rules.day_length(&self.config.physics))
+            },
+            "simulationradius" => {
+                if let Some(value) = value {
+                    let Ok(metres) = value.parse::<u32>() else { return Some("Expected simulation radius in metres".into()); };
+                    if !vi_core::config::WorldRules::SIMULATION_RADIUS_RANGE.contains(&metres) { return Some("Simulation radius must be 1–250 metres".into()); }
+                    rules.simulation_radius_m = metres;
+                }
+                format!("simulationRadius = {} m", rules.simulation_radius_m)
+            },
+            _ => return Some("Unknown rule; /gamerule lists valid rules".into()),
+        };
+        if value.is_some() {
+            if let Err(error) = self.queue_world_rules(rules) { return Some(error.to_string()); }
+            Some(format!("{result} (world rule updated or queued for next tick)"))
+        } else { Some(result) }
     }
 
     /// Research and equipment tiers are properties of the world, not the actor.
@@ -2033,7 +2101,7 @@ impl Game {
                     },
                     paused: self.paused,
                     capsule_landed: self.tutorial.capsule_has_landed(),
-                    day_night_cycle: self.graphics.day_night_cycle,
+                    world_rules: self.world_rules_pending.take(),
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
                     grant_progression: std::mem::take(&mut self.debug_grant_progression_pending),
@@ -2139,6 +2207,10 @@ impl Game {
             else { break };
             #[cfg(any(debug_assertions, test))]
             if let Some(recorder) = &mut self.recorder { recorder.on_result(&result); }
+            if result.confirmed {
+                self.config.rules = result.confirmed_world_rules;
+                if self.world_rules_target == Some(self.config.rules) { self.world_rules_target = None; }
+            }
             if result.preserve_prediction {
                 // The worker has confirmed the head, not replaced the visible
                 // speculative suffix. Never overwrite local prediction with a
@@ -2166,6 +2238,7 @@ impl Game {
             self.world.set_flights(result.flights);
             self.world.set_fragments(result.fragments);
             self.world.set_body(result.body);
+            self.world.set_rules(result.world_rules);
             self.background_grains = result.grains;
             self.machines = result.machines;
             let local = if result.network_actors.is_empty() {
@@ -2387,7 +2460,6 @@ impl Game {
                 self.player.feet,
                 &mut self.generator_revision,
                 dt,
-                self.graphics.day_night_cycle,
             );
         }
         let progression = self.machines.progression().clone();
