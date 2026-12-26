@@ -2,6 +2,7 @@
 //! changes presentation only; work done out of order still counts.
 use super::{goal_bar, goal_line, objective_credits, research_objective, Game, ResearchPin, MINT};
 use egui::Color32;
+use vi_core::MaterialRegistry;
 use vi_machines::{research::ResearchProject, CampaignProgress, MachineKind};
 
 const DRILL_TARGET: u64 = 1_000;
@@ -86,6 +87,30 @@ impl Stage {
     }
 }
 
+fn foundation_resource_title(materials: &MaterialRegistry) -> String {
+    format!("Соберите {} для фундамента", materials.display_name_for_key("regolith"))
+}
+
+/// The guided text references specific resources, not independently localized aliases.
+fn resource_hint(
+    stage: Stage,
+    materials: &MaterialRegistry,
+    rubble_carried: bool,
+    rubble_allowed: bool,
+    fallback: &str,
+) -> String {
+    let name = |key: &'static str| materials.display_name_for_key(key);
+    match stage {
+        Stage::Site => format!("Наберите {} лопатой [ЛКМ]. Отнесите образец к столу у посадочной площадки.", name("regolith")),
+        Stage::Storage if rubble_carried => format!("Откройте МУЛа [E] и заберите {} для исследования.", name("breccia_rubble")),
+        Stage::Storage if rubble_allowed => format!("Разбейте {} киркой рядом с МУЛом. Заберите у него {} [E].", name("breccia"), name("breccia_rubble")),
+        Stage::Storage => format!("Откройте МУЛа [E], разрешите сбор {} и разбейте {} киркой.", name("breccia_rubble"), name("breccia")),
+        Stage::Mining => format!("Разбейте {} киркой и соберите {}.", name("anorthosite"), name("anorthosite_sand")),
+        Stage::Processing => format!("Разбейте {} и соберите {}.", name("ilmenite_ore"), name("ilmenite_ore_grit")),
+        _ => fallback.to_owned(),
+    }
+}
+
 fn meter(ui: &mut egui::Ui, label: &str, value: u64, target: u64) {
     goal_line(
         ui,
@@ -152,11 +177,11 @@ pub(super) fn draw(ui: &mut egui::Ui, game: &Game, pinned: ResearchPin) {
         if let Some(goal) = research_objective(game, focus) {
             let guided = pinned.is_none() && prerequisite.is_some();
             let title = if guided && stage == Stage::Site && goal.progress == 0. {
-                "Соберите реголит для фундамента"
+                foundation_resource_title(&game.materials)
             } else {
-                &goal.title
+                goal.title.clone()
             };
-            goal_line(ui, title, 19., Color32::WHITE);
+            goal_line(ui, &title, 19., Color32::WHITE);
             goal_line(
                 ui,
                 if guided {
@@ -171,26 +196,18 @@ pub(super) fn draw(ui: &mut egui::Ui, game: &Game, pinned: ResearchPin) {
             goal_line(ui, &goal.resource, 15., MINT);
             goal_bar(ui, goal.progress, MINT);
             let hint = if guided && goal.progress == 0. {
-                match stage {
-                    Stage::Site => "Наберите реголит лопатой [ЛКМ]. Отнесите образец к столу у посадочной площадки.",
-                    Stage::Storage => {
-                        let rubble = game.materials.id("breccia_rubble");
-                        if rubble.is_some_and(|id| game.tools.drone.inventory.contains_key(&id)) {
-                            "Откройте МУЛа [E] и заберите щебень для исследования."
-                        } else if rubble.is_some_and(|id| game.tools.drone.allowed.contains(&id)) {
-                            "Разбейте брекчию киркой рядом с МУЛом. Заберите у него щебень [E]."
-                        } else {
-                            "Откройте МУЛа [E], разрешите сбор щебня брекчии и разбейте брекчию киркой."
-                        }
-                    }
-                    Stage::Mining => "Разбейте анортозит киркой и соберите песок.",
-                    Stage::Processing => "Разбейте ильменитовую руду и соберите крошку.",
-                    _ => &goal.detail,
-                }
+                let rubble = game.materials.id("breccia_rubble");
+                resource_hint(
+                    stage,
+                    &game.materials,
+                    rubble.is_some_and(|id| game.tools.drone.inventory.contains_key(&id)),
+                    rubble.is_some_and(|id| game.tools.drone.allowed.contains(&id)),
+                    &goal.detail,
+                )
             } else {
-                &goal.detail
+                goal.detail.clone()
             };
-            goal_line(ui, hint, 14., Color32::WHITE);
+            goal_line(ui, &hint, 14., Color32::WHITE);
         } else {
             goal_line(ui, "Все исследования завершены", 16., MINT);
         }
@@ -256,8 +273,24 @@ pub(super) fn draw(ui: &mut egui::Ui, game: &Game, pinned: ResearchPin) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vi_core::MaterialRegistry;
     use vi_machines::Reward;
+
+    #[test]
+    fn guided_objectives_use_the_same_resource_labels_as_inventory() {
+        let materials = MaterialRegistry::from_ron_str(include_str!("../../../../assets/materials.ron")).unwrap();
+        assert_eq!(foundation_resource_title(&materials), "Соберите Regolith sand для фундамента");
+        assert!(resource_hint(Stage::Site, &materials, false, false, "").contains("Regolith sand"));
+        assert!(resource_hint(Stage::Storage, &materials, true, false, "").contains("Breccia rubble"));
+        for allowed in [false, true] {
+            let hint = resource_hint(Stage::Storage, &materials, false, allowed, "");
+            assert!(hint.contains("Breccia rubble"));
+            assert!(hint.contains("Разбейте Breccia") || hint.contains("разбейте Breccia"));
+            assert!(hint.contains("МУЛ"));
+        }
+        assert_eq!(resource_hint(Stage::Mining, &materials, false, false, ""), "Разбейте Anorthosite киркой и соберите Anorthosite sand.");
+        assert_eq!(resource_hint(Stage::Processing, &materials, false, false, ""), "Разбейте Ilmenite ore и соберите Ilmenite ore grit.");
+        assert_eq!(resource_hint(Stage::Assistant, &materials, false, false, "Откройте стол исследований [E]"), "Откройте стол исследований [E]");
+    }
 
     #[test]
     fn production_path_is_researchable_and_requires_real_output() {

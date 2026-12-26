@@ -346,6 +346,12 @@ impl MaterialRegistry {
         self.by_name.get(name).copied()
     }
 
+    /// Canonical user-facing label for a material key, with the original key
+    /// as a fallback for missing/custom configuration entries.
+    pub fn display_name_for_key<'a>(&'a self, name: &'a str) -> &'a str {
+        self.id(name).map_or(name, |id| self.get(id).display_name.as_str())
+    }
+
     /// Like [`Self::id`] but fails with a readable error.
     pub fn require(&self, name: &str) -> Result<MaterialId> {
         self.id(name)
@@ -389,6 +395,19 @@ impl MaterialRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn material_keys_resolve_to_the_registry_display_names() {
+        let registry = MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        for material in registry.iter() {
+            assert_eq!(registry.display_name_for_key(&material.name), material.display_name);
+        }
+        assert_eq!(registry.display_name_for_key("regolith"), "Regolith sand");
+        assert_eq!(registry.display_name_for_key("breccia_rubble"), "Breccia rubble");
+        assert_eq!(registry.display_name_for_key("unknown_resource"), "unknown_resource");
+        let custom = MaterialRegistry::from_ron_str(&SAMPLE.replace("display_name: \"Sand\"", "display_name: \"Custom dust\"")).unwrap();
+        assert_eq!(custom.display_name_for_key("sand"), "Custom dust");
+    }
 
     #[test]
     fn built_in_materials_get_their_surface_patterns() {

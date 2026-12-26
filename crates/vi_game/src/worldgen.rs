@@ -222,7 +222,7 @@ pub fn random_seed() -> u32 {
 }
 
 fn material_combo(ui: &mut egui::Ui, id: &str, materials: &MaterialRegistry, value: &mut String, granular: bool) -> bool {
-    let current = materials.id(value).map_or(value.clone(), |m| materials.get(m).display_name.clone());
+    let current = materials.display_name_for_key(value).to_owned();
     let mut changed = false;
     egui::ComboBox::from_id_salt(id).selected_text(current).show_ui(ui, |ui| {
         for mat in materials.iter() {
@@ -533,7 +533,7 @@ impl WorldGenPanel {
         let label = if stale { "геологический разрез · обновляется" } else { "геологический разрез" };
         painter.text(rect.left_top(), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
         ui.interact(rect, ui.id().with("section"), egui::Sense::hover())
-            .on_hover_text("Срез через центр и точку высадки: слои, пещеры (тёмные), лёд и руды");
+            .on_hover_text(format!("Срез через центр и точку высадки: слои, пещеры (тёмные), {} и руды", self.materials.display_name_for_key("ice")));
     }
 
     /// Layers to scale; the regolith blanket is drawn at least two pixels thick.
@@ -602,6 +602,7 @@ impl WorldGenPanel {
         });
 
         egui::CollapsingHeader::new("Рельеф").default_open(false).show(ui, |ui| {
+            let surface = materials.display_name_for_key(&d.regolith.material);
             let t = &mut d.terrain;
             changed |= slider(ui, "высота холмов", &mut t.hills_amplitude, 0.0..=0.03, "Амплитуда холмов, доля радиуса");
             changed |= log_slider(ui, "размер холмов", &mut t.hills_scale, 0.02..=1.0, "Размер холмов, доля радиуса");
@@ -619,7 +620,7 @@ impl WorldGenPanel {
             changed |= slider(ui, "радиус стартового кратера, м", &mut t.spawn_crater_radius_m, 0.0..=60.0, "Кратер у точки высадки; 0 — без кратера");
             changed |= slider(ui, "глубина стартового кратера, м", &mut t.spawn_crater_depth_m, 0.0..=20.0, "Глубина дна стартового кратера относительно окрестностей");
             changed |= slider(ui, "подъём слоёв", &mut t.mountain_uplift, 0.0..=1.0, "Какую часть высоты горы повторяют слои пород под ней");
-            changed |= slider(ui, "уклон реголита", &mut t.max_slope, 0.0..=1.5, "Самый крутой склон (подъём/пролёт), который покрывает реголит; круче остаётся голая порода. 0 — любой склон");
+            changed |= slider(ui, &format!("уклон слоя {surface}"), &mut t.max_slope, 0.0..=1.5, &format!("Самый крутой склон (подъём/пролёт), который покрывает {surface}; круче остаётся голая порода. 0 — любой склон"));
             ui.label(RichText::new("Кратеры, от крупных к мелким").strong());
             let mut remove = None;
             for (i, octave) in t.craters.iter_mut().enumerate() {
@@ -646,9 +647,9 @@ impl WorldGenPanel {
             }
         });
 
-        egui::CollapsingHeader::new("Реголит и слои").default_open(false).show(ui, |ui| {
+        egui::CollapsingHeader::new(format!("{} и слои", materials.display_name_for_key(&d.regolith.material))).default_open(false).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Реголит");
+                ui.label("Поверхностный материал");
                 changed |= material_combo(ui, "regolith", &materials, &mut d.regolith.material, true);
             });
             changed |= slider(ui, "толщина, м", &mut d.regolith.thickness_m, 0.0..=10.0, "Средняя толщина рыхлого слоя");
@@ -699,8 +700,10 @@ impl WorldGenPanel {
         });
 
         egui::CollapsingHeader::new("Ледяные бассейны").default_open(false).show(ui, |ui| {
+            let surface = materials.display_name_for_key(&d.regolith.material);
+            let ice_name = materials.display_name_for_key("ice");
             let ice = &mut d.ice;
-            changed |= ui.checkbox(&mut ice.enabled, "лёд под реголитом").changed();
+            changed |= ui.checkbox(&mut ice.enabled, format!("{ice_name} под слоем {surface}")).changed();
             ui.add_enabled_ui(ice.enabled, |ui| {
                 let mut count = ice.basin_count as f32;
                 if slider(ui, "число бассейнов", &mut count, 0.0..=24.0, "Сколько бассейнов пытаемся разместить; у точки высадки часть отбрасывается") {
@@ -709,11 +712,11 @@ impl WorldGenPanel {
                 }
                 changed |= slider(ui, "радиус от, рад", &mut ice.radius_min, 0.02..=0.6, "Наименьший угловой радиус бассейна");
                 changed |= slider(ui, "радиус до, рад", &mut ice.radius_max, 0.02..=0.8, "Наибольший угловой радиус бассейна");
-                changed |= slider(ui, "толщина от, м", &mut ice.thickness_min_m, 0.2..=10.0, "Толщина льда внутри бассейна");
-                changed |= slider(ui, "толщина до, м", &mut ice.thickness_max_m, 0.2..=15.0, "Толщина льда внутри бассейна");
-                changed |= slider(ui, "кровля, м", &mut ice.roof_gap_max_m, 0.0..=10.0, "Наибольший слой породы между реголитом и льдом");
+                changed |= slider(ui, "толщина от, м", &mut ice.thickness_min_m, 0.2..=10.0, &format!("Толщина слоя {ice_name} внутри бассейна"));
+                changed |= slider(ui, "толщина до, м", &mut ice.thickness_max_m, 0.2..=15.0, &format!("Толщина слоя {ice_name} внутри бассейна"));
+                changed |= slider(ui, "кровля, м", &mut ice.roof_gap_max_m, 0.0..=10.0, &format!("Наибольший слой породы между {surface} и {ice_name}"));
                 changed |= slider(ui, "к полюсам", &mut ice.polar_bias, 0.0..=1.0, "0 — где угодно, 1 — у полюсов");
-                changed |= slider(ui, "пологость берега", &mut ice.shore_taper, 0.05..=1.0, "Доля радиуса, на которой лёд истончается к берегу");
+                changed |= slider(ui, "пологость берега", &mut ice.shore_taper, 0.05..=1.0, &format!("Доля радиуса, на которой слой {ice_name} истончается к берегу"));
                 ice.radius_max = ice.radius_max.max(ice.radius_min);
                 ice.thickness_max_m = ice.thickness_max_m.max(ice.thickness_min_m);
             });

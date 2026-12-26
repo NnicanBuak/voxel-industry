@@ -151,16 +151,6 @@ fn research_project_info(project: ResearchProject, next: u8) -> (&'static str, S
     }
 }
 
-fn research_resource_name<'a>(name: &'a str, materials: &'a MaterialRegistry, id: Option<MaterialId>) -> &'a str {
-    match name {
-        "regolith" => "Реголитовый песок",
-        "breccia_rubble" => "Щебень брекчии",
-        "anorthosite_sand" => "Анортозитовый песок",
-        "ilmenite_ore_grit" => "Крошка ильменитовой руды",
-        _ => id.map_or(name, |id| materials.get(id).display_name.as_str()),
-    }
-}
-
 fn carried_research_material(game: &Game, id: MaterialId) -> u32 {
     [CarrySlot::Backpack, CarrySlot::Shovel].into_iter()
         .map(|slot| game.tools.carry_contents(slot).get(&id).copied().unwrap_or(0))
@@ -205,7 +195,7 @@ fn research_objective_for(
         let sample_needed = !campaign.research.analyzed.iter().any(|known| known == material);
         let required = count + u32::from(sample_needed);
         let have = id.map_or(0, carried);
-        let name = research_resource_name(material, materials, id);
+        let name = materials.display_name_for_key(material);
         let sample = if sample_needed { " · 1 ед. на анализ" } else { "" };
         let detail = if sample_needed && have > 0 {
             if at_table { "Нажмите «Анализ 1 ед.» в карточке проекта" } else { "Проанализируйте образец на столе исследований [E]" }
@@ -244,7 +234,7 @@ fn research_node(
         Ok((_, 0)) => (research, purchase, "Бесплатно".to_owned(), "Материалы не расходуются.".to_owned(), MINT),
         Ok((name, count)) => {
             let id = materials.id(name);
-            let resource = research_resource_name(name, materials, id);
+            let resource = materials.display_name_for_key(name);
             let have = id.map_or(0, |id| carried_research_material(game, id));
             let caption = format!("{resource} {have}/{count}");
             if campaign.research.analyzed.iter().any(|item| item == name) {
@@ -2000,7 +1990,7 @@ pub fn draw(
                         ui.label(format!("До столкновения: {:.1} с", crate::cataclysm::IMPACT_S - scene.elapsed));
                     } else {
                         ui.label("Планета раскололась — фрагменты разлетаются");
-                        ui.label("Песок выброшен с поверхности, сырное ядро остаётся целым");
+                        ui.label(format!("Песок выброшен с поверхности, ядро из {} остаётся целым", game.materials.display_name_for_key("cheese")));
                         ui.label(format!("Физическое время после удара: {:.2} с · замедленное воспроизведение", scene.physical_age()));
                     }
                     ui.label("Мышь / WASD — вращать камеру");
@@ -2283,7 +2273,7 @@ pub fn draw(
                         ui.strong("Груз");
                         for (&id, &count) in &drone.inventory {
                             ui.horizontal(|ui| {
-                                ui.label(format!("{}: {count}", research_resource_name(&materials.get(id).name, &materials, Some(id))));
+                                ui.label(format!("{}: {count}", materials.get(id).display_name));
                                 if ui.button("Забрать").clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::DroneTake { material: id, count: u32::MAX }); }
                             });
                         }
@@ -2291,7 +2281,7 @@ pub fn draw(
                         ui.strong("Разрешить сбор");
                         for material in materials.iter().filter(|material| materials.is_granular(material.id)) {
                             let mut allowed = drone.allowed.contains(&material.id);
-                            let name = research_resource_name(&material.name, &materials, Some(material.id));
+                            let name = material.display_name.as_str();
                             if ui.checkbox(&mut allowed, name).changed() {
                                 actions.inventory_actions.push(crate::tools::InventoryAction::DroneFilter { material: material.id, allowed });
                             }
@@ -2889,7 +2879,7 @@ mod research_objective_tests {
         campaign.research.drone = 1;
         let suction = research_objective_for(&campaign, &materials, None, false, |_| 0).unwrap();
         assert!(suction.title.contains("Сбор"));
-        assert_eq!(suction.resource, "Реголитовый песок · 0/101 ед. · 1 ед. на анализ");
+        assert_eq!(suction.resource, "Regolith sand · 0/101 ед. · 1 ед. на анализ");
     }
 
     #[test]
@@ -2908,7 +2898,7 @@ mod research_objective_tests {
         campaign.research.analyzed.push("regolith".into());
         let collect = research_objective_for(&campaign, &materials, None, false, |_| 99).unwrap();
         assert!(collect.detail.contains("Соберите материал"));
-        assert_eq!(collect.resource, "Реголитовый песок · 99/100 ед.");
+        assert_eq!(collect.resource, "Regolith sand · 99/100 ед.");
         let study = research_objective_for(&campaign, &materials, None, true, |_| 100).unwrap();
         assert!(study.detail.contains("Нажмите «Изучить»"));
         assert_eq!(study.progress, 1.0);
