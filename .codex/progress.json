@@ -4110,53 +4110,106 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "BACKGROUND-SHADER-MENU",
+      "goal": "Open the ordinary interactive main menu before expensive shader compilation; keep isolated compiler recovery, gate world entry until process-local required pipelines are ready.",
+      "status": "implemented",
+      "revision": "afbeff6ef7d3b808cc1f4a2dd829f49fc16bc85e",
+      "snapshot": "4a1197060e7b6b12c7fee6f76bcf7002b92e38b279713632f2f2eacb8aae4a33",
+      "criteria": [
+        {
+          "id": "MENU",
+          "requirement": "Only normal menu appears, is rendered and interactive while isolated compiler runs; no full renderer allocation before world entry.",
+          "status": "passed",
+          "evidence": [
+            "Native Windows Arc B580 Vulkan 101.9261 Ultra RT+GI/dust, cold app and both identified Intel driver cache files: first window frame 290 ms after event loop / 735 ms from first process log; child started 5 ms after first frame; only normal app window visible; child finished 34 pipelines in 115.1 s, verified driver cache ready after 116.7 s. No main watchdog stall or process-local compile while idle, including 8 s after readiness. Original Intel files restored, exits 0. AX click unavailable; UI navigation fixture authored.",
+            "Final native egui input test settings_can_be_opened_during_background_shader_compilation passed: pointer press and release produce Settings while 3/14 shaders pending."
+          ]
+        },
+        {
+          "id": "RECOVERY",
+          "requirement": "Preserve child process isolation, retry/fallback, cancellation, receipt validation and fresh cache load on the menu device.",
+          "status": "pending",
+          "evidence": [
+            "Existing isolated retry/status/receipt/fallback flow reused through status sink; menu-only GPU opens no persistent world cache, worker verifies exact receipt and loads child output after exit. Seven native shader_preflight_tests passed before final defer refinement; full cold real child receipt and shutdown verified. No injected native driver failure tested.",
+            "Final binary reran all 7 shader_preflight_tests successfully."
+          ]
+        },
+        {
+          "id": "GATE",
+          "requirement": "Solo and EOS world entry remain blocked until both preparation phases finish; errors are visible but menu can still be used.",
+          "status": "pending",
+          "evidence": [
+            "Native tests world_buttons_show_compilation_progress_while_shaders_build, failed_shader_preparation_blocks_world_creation, startup_and_back_do_not_enter_or_create_a_world passed. New patient gate defers world until main-process handles ready; host launch is gated by local + member shader readiness. Live world entry and EOS peers unverified.",
+            "Final all 20 main_menu tests passed, including unavailable lobby launch, progress, failure, and no-save navigation."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native tests and interactive startup timing/visual verification, with limitations stated.",
+          "status": "passed",
+          "evidence": [
+            "Final Windows dev build succeeded in 1m39s; previous intermediate real cold run exposed 22.5 s gpu_present stall during duplicate local handle creation. Final cold idle run removed it; final source-map and git diff checks passed.",
+            "Final native Windows EOS test binary built in 1m46s. All 7 shader preflight, 20 main menu, 41 graphics tests passed (68 total). Full cold real menu result above; visual click and peer entry limitations explicit."
+          ]
+        }
+      ],
+      "blocker": "Live two-peer EOS launch and actual world entry after deferred local handle preparation have not been verified; desktop AX access unavailable. Ordinary menu native cold run and simulated settings click verified. NVIDIA/macOS remain untested.",
+      "scope_change": "User requested on 2026-12-26 22:16 Moscow: remove separate compiler window, immediately show interactive main menu and compile in background. Prior PARALLEL-RENDER work and unfinished criteria preserved in suspended ledger."
     }
   ],
   "active": {
-    "id": "BACKGROUND-SHADER-MENU",
-    "goal": "Open the ordinary interactive main menu before expensive shader compilation; keep isolated compiler recovery, gate world entry until process-local required pipelines are ready.",
-    "status": "implemented",
-    "revision": "afbeff6ef7d3b808cc1f4a2dd829f49fc16bc85e",
-    "snapshot": "4a1197060e7b6b12c7fee6f76bcf7002b92e38b279713632f2f2eacb8aae4a33",
+    "id": "UNBLOCK-SHADERS-MULTIPLAYER-LANDING",
+    "goal": "Remove shader readiness barriers from game entry and implement distinct multiplayer onboarding and cinematic per-player landings.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "MENU",
-        "requirement": "Only normal menu appears, is rendered and interactive while isolated compiler runs; no full renderer allocation before world entry.",
-        "status": "passed",
-        "evidence": [
-          "Native Windows Arc B580 Vulkan 101.9261 Ultra RT+GI/dust, cold app and both identified Intel driver cache files: first window frame 290 ms after event loop / 735 ms from first process log; child started 5 ms after first frame; only normal app window visible; child finished 34 pipelines in 115.1 s, verified driver cache ready after 116.7 s. No main watchdog stall or process-local compile while idle, including 8 s after readiness. Original Intel files restored, exits 0. AX click unavailable; UI navigation fixture authored.",
-          "Final native egui input test settings_can_be_opened_during_background_shader_compilation passed: pointer press and release produce Settings while 3/14 shaders pending."
-        ]
-      },
-      {
-        "id": "RECOVERY",
-        "requirement": "Preserve child process isolation, retry/fallback, cancellation, receipt validation and fresh cache load on the menu device.",
+        "id": "SHADER-ENTRY",
+        "requirement": "Solo create/load, multiplayer lobby join/create/start and live join controls never gate on optional shader preparation; no player-facing ready badge.",
         "status": "pending",
-        "evidence": [
-          "Existing isolated retry/status/receipt/fallback flow reused through status sink; menu-only GPU opens no persistent world cache, worker verifies exact receipt and loads child output after exit. Seven native shader_preflight_tests passed before final defer refinement; full cold real child receipt and shutdown verified. No injected native driver failure tested.",
-          "Final binary reran all 7 shader_preflight_tests successfully."
-        ]
+        "evidence": []
       },
       {
-        "id": "GATE",
-        "requirement": "Solo and EOS world entry remain blocked until both preparation phases finish; errors are visible but menu can still be used.",
+        "id": "SHADER-PROGRESSIVE",
+        "requirement": "World and networking can initialize while pipelines are prepared asynchronously; rendering has a safe fallback until required handles exist, no false readiness or blocking gameplay solely on optional pipelines.",
         "status": "pending",
-        "evidence": [
-          "Native tests world_buttons_show_compilation_progress_while_shaders_build, failed_shader_preparation_blocks_world_creation, startup_and_back_do_not_enter_or_create_a_world passed. New patient gate defers world until main-process handles ready; host launch is gated by local + member shader readiness. Live world entry and EOS peers unverified.",
-          "Final all 20 main_menu tests passed, including unavailable lobby launch, progress, failure, and no-save navigation."
-        ]
+        "evidence": []
       },
       {
-        "id": "TEST",
-        "requirement": "Native tests and interactive startup timing/visual verification, with limitations stated.",
-        "status": "passed",
-        "evidence": [
-          "Final Windows dev build succeeded in 1m39s; previous intermediate real cold run exposed 22.5 s gpu_present stall during duplicate local handle creation. Final cold idle run removed it; final source-map and git diff checks passed.",
-          "Final native Windows EOS test binary built in 1m46s. All 7 shader preflight, 20 main menu, 41 graphics tests passed (68 total). Full cold real menu result above; visual click and peer entry limitations explicit."
-        ]
+        "id": "SHADER-RECOVERY",
+        "requirement": "Preserve safe driver failure/retry path, deterministic simulation and full selected graphics after preparation; verify native entry and failure paths where feasible.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "TUTORIAL",
+        "requirement": "Multiplayer new/loaded worlds do not start individual tutorial; remove tutorial selection for new multiplayer worlds while retaining correct solo behavior.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "LANDING-SITES",
+        "requirement": "Deterministic per-player platform and capsule for initial and new actors (up to four), no duplicate on reconnect; center shared recognizable enlarged research table; save compatibility.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "LANDING-CINEMA",
+        "requirement": "Third person entry, angled descent with atmospheric effect, upright rocket landing on own platform, approximately one-second stagger; other players see capsules instead of avatars before landing, actual avatar spawn after intro.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "NATIVE",
+        "requirement": "Build and targeted regression tests; verify visual/native multiplayer scenarios where feasible and explicitly record missing evidence.",
+        "status": "pending",
+        "evidence": []
       }
     ],
-    "blocker": "Live two-peer EOS launch and actual world entry after deferred local handle preparation have not been verified; desktop AX access unavailable. Ordinary menu native cold run and simulated settings click verified. NVIDIA/macOS remain untested.",
-    "scope_change": "User requested on 2026-12-26 22:16 Moscow: remove separate compiler window, immediately show interactive main menu and compile in background. Prior PARALLEL-RENDER work and unfinished criteria preserved in suspended ledger."
+    "scope_change": "2026-12-27 00:03 Moscow: user explicitly superseded mandatory shader entry gate and requested separate multiplayer tutorial and individual capsule landing task; preceding background-menu task and its unfinished evidence preserved under suspended."
   }
 }
