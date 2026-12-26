@@ -3,11 +3,11 @@
   "active": {
     "id": "EXCAVATOR-SURFACE-FOLLOW",
     "goal": "Excavator and mini-excavator automatic bucket wheels follow uneven terrain without getting stuck on their core and pass through buildings without harvesting them.",
-    "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact. User clarified: lift only to avoid physical core contact, mine top-down over the entire reachable area and descend only after the current height is exhausted; bucket filling/unloading and hardness-dependent wheel speed; Mini Excavator limit 2 (Breccia/Anorthosite), Excavator limit 5 (also Basalt/Ilmenite basalt). Resource-name correction was implemented independently in task/resource-english, then replayed as a separate code commit 9f83f5a; only material names use the English registry display_name.",
+    "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact. User clarified: lift only to avoid physical core contact, mine top-down over the entire reachable area and descend only after the current height is exhausted; bucket filling/unloading and hardness-dependent wheel speed; Mini Excavator limit 2 (Breccia/Anorthosite), Excavator limit 5 (also Basalt/Ilmenite basalt). Resource-name correction was implemented independently in task/resource-english, then replayed as a separate code commit 9f83f5a; only material names use the English registry display_name. User explicitly authorized merging and pushing both excavator and resource changes on 2026-12-26 after disclosure that live in-game observation remains pending. Keep VISUAL pending; do not mark acceptance complete.",
     "status": "implemented",
     "revision": "1c0b0f6a63cd357f36781dbe37075c3eb5c03e90",
     "snapshot": "3225771ac0194a62ca7b4491aca5c406d0fbee84abecbd84d33720935ce16abc",
-    "blocker": "Live gameplay observation on a real uneven moon is not yet verified. The integrated candidate is rebased onto b117cb1; main is unchanged until user authorizes integration after this disclosure.",
+    "blocker": "Live gameplay observation on a real uneven moon remains pending. Integration explicitly authorized before this verification.",
     "criteria": [
       {
         "id": "TERRAIN",
