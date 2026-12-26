@@ -4,52 +4,66 @@
     "id": "CAVE-ENTRY-SUPPORT",
     "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
     "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved. User explicitly specified independent generation version 0.5.1 rather than game version 0.6.8; document independent generator versioning without changing game version or old-save rejection.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "6f9d180f7f5de6de92144e8224ca56c1282b31c8",
+    "snapshot": "6c90e0a6f0c1d4f09bd820526b2e8c915bbed9a73ee655ca0ebd39404545bd15",
+    "blocker": "Generation 0.5.1 is intentionally incompatible with pre-alpha 0.5.0 worlds; do not merge until user explicitly accepts the new-world requirement. Live appearance not verified.",
     "criteria": [
       {
         "id": "MOUTH",
         "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5–10 voxels, retaining open air volume.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Preindexed expanded actual entrance tube AABBs and same floor/squash/wobble geometry. True 6–10 voxel expanded support applied only where generator would emit loose sand. Actual ramp/shaft samples, open shafts and grid-boundary tests pass."
+        ]
       },
       {
         "id": "SIZE",
         "requirement": "Retain horizontal/diagonal/vertical variation; physical cross-section of each entrance kind independent of world size, nominal vertical radius ~3 m, existing nonvertical nominal widths and traversability retained.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "3m fixed shaft nominal radius and existing 3–6m ramp ranges retained. Both types verified on 1024, 2048, 4096 and same seed deterministic. Full existing a_ramp_leads_from_the_surface_to_a_chamber_on_foot passes."
+        ]
       },
       {
         "id": "MATERIAL",
         "requirement": "Only generated granular material in the collar is converted to the authored compatible solid counterpart, not Breccia or a foreign geology.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Only loose generated Regolith sand becomes its authored compressed_regolith solid; natural rock, ore and ice unchanged; no fill inside cave void. Test compared cave-disabled material baseline against real entrance sample."
+        ]
       },
       {
         "id": "NATURAL",
         "requirement": "Support naturally follows cave shape and existing material strata with an irregular transition, no obvious manufactured ring.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "6–10 voxel width varies by actual tube noise, retains natural wobble, floor/roof and terrain geometry rather than circular cap. Three native procedural conceptual variants shown to user; not actual live render."
+        ]
       },
       {
         "id": "DETERMINISM",
         "requirement": "Coordinate-local deterministic generation with no new large per-cell search; CPU/procedural/render parity and explicit generator version preservation or compatibility.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Dedicated spatial support grid, exact/chunky streamed samples agree, distant surface material cube map uses generator sample. Fresh isolated target guard passed at requested GENERATION_VERSION 0.5.1 and fingerprint 0x0f30f527d65a81da; independent generator version documented. Old world rejection preserved, no save modified."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Regression tests for real horizontal and vertical mouths, nearby and distant terrain, streaming, native build.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Broad native world/core: 144 world tests passed, four ignored; fingerprint guard initially linked stale 0.5.0/old hash due shared incremental target, actual produced fingerprint matched candidate 0x0f30f527d65a81da. Re-ran guard and all 4 version tests in new isolated target with final 0.5.1; all passed. 145 world +41 core distinct tests, native vi_game cargo check succeeded, source map/diff checks passed."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Actual in-game sight check remains pending; conceptual visualization must be clearly distinguished.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Conceptual procedural render only. Runtime cave appearance and collapse/TPS improvement on actual new world not verified."
+        ]
       }
     ]
   },
