@@ -86,6 +86,7 @@ impl Tracker {
         let tool = if primary || secondary {
             match game.tools.tool {
                 Tool::HandDrill if game.target.is_some() => 0.8,
+                Tool::DrillVacuum => if primary && game.target.as_ref().is_some_and(|hit| game.world.materials().get(hit.material).state == vi_core::MaterialState::Solid) { 0.7 } else { 0.35 },
                 Tool::Vacuum => 0.35,
                 Tool::Build(_) if game.target.is_some() => 0.3,
                 _ => 0.0,
@@ -98,7 +99,7 @@ impl Tracker {
         let (dynamite, dynamite_position) = impact_event(&mut self.blast, game.tools.blast_count,
             game.tools.last_blast, listener, voxel_m);
         let tool_rate = match game.tools.tool {
-            Tool::HandDrill => 1.5, Tool::Pickaxe => 0.7, Tool::Shovel => 0.9,
+            Tool::HandDrill | Tool::DrillVacuum => 1.5, Tool::Pickaxe => 0.7, Tool::Shovel => 0.9,
             Tool::Vacuum => 1.15, Tool::Build(_) => 1.3, _ => 1.0,
         };
         let positions = [game.machines.vibration_origins(game.player.feet)[0], game.target.map(|hit| hit.point), meteor_position, None, None, None, None, dynamite_position];

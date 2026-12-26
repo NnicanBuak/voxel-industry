@@ -5,7 +5,7 @@
 //! glove. NOTE: no two parts may share a face plane facing the same way over a common area, or
 //! the depth test flickers between them (z-fighting); details stick out by a fraction of a voxel.
 
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use vi_core::MaterialRegistry;
 use vi_machines::Reward;
 use vi_render::ObjectInstance;
@@ -362,6 +362,7 @@ pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
 pub fn working_point(tool: Tool, level: u8) -> Vec3 {
     let point = match tool {
         Tool::Vacuum => Vec3::new(0.0, 2.5, VACUUM_TIP_Z[tier(level)]),
+        Tool::DrillVacuum => Vec3::new(0.0, 2.0, 18.0),
         Tool::Shovel => shovel_blade_centre(level),
         _ => Vec3::ZERO,
     };
@@ -377,6 +378,13 @@ pub fn held_basis(hand: Basis, tool: Tool, swing: Option<f32>) -> Basis {
 /// Radius of the visible vacuum opening, in world voxels, at the actual model scale.
 pub fn vacuum_mouth_radius(level: u8) -> f32 {
     VACUUM_MOUTH_HALF[tier(level)] * WORLD_PER_MODEL_VOXEL
+}
+
+/// Centre of the hollow intake collar in the authored drill model's metres.
+pub const COMBO_NOZZLE_CENTER_M: Vec3 = Vec3::new(0.027, 0.045, 0.0);
+pub fn suction_mouth_radius(tool: Tool, level: u8) -> f32 {
+    if tool == Tool::DrillVacuum { 0.10 * vi_core::units::VOXELS_PER_METRE }
+    else { vacuum_mouth_radius(level) }
 }
 
 pub fn held_mouth(hand: Basis, held: HeldTool) -> (Vec3, Vec3) {
@@ -453,11 +461,30 @@ impl ToolPalette {
         }
     }
 
+    /// Four-sided hollow collar around the authored drill bit, in model metres.
+    /// A separate part leaves the spinning bit visible and identifies the intake.
+    pub fn append_combo_nozzle(&self, out: &mut Vec<ObjectInstance>, transform: Mat4) {
+        let x = transform.x_axis.truncate(); let y = transform.y_axis.truncate(); let z = transform.z_axis.truncate();
+        let scale = Vec3::new(x.length(), y.length(), z.length());
+        let rotation = Quat::from_mat3(&Mat3::from_cols(x / scale.x, y / scale.y, z / scale.z));
+        for (center, half, paint) in [
+            (Vec3::new(-0.115, 0.06, 0.0), Vec3::new(0.025, 0.055, 0.14), Paint::Frame),
+            (Vec3::new(0.115, 0.06, 0.0), Vec3::new(0.025, 0.055, 0.14), Paint::Frame),
+            (Vec3::new(0.0, 0.056, -0.115), Vec3::new(0.089, 0.05, 0.025), Paint::Accent),
+            (Vec3::new(0.0, 0.056, 0.115), Vec3::new(0.089, 0.05, 0.025), Paint::Accent),
+        ] {
+            out.push(ObjectInstance { center: transform.transform_point3(COMBO_NOZZLE_CENTER_M + center).to_array(),
+                half_extents: (half * scale).to_array(), material: self.material(paint),
+                rotation: rotation.to_array(), block: 0.0 });
+        }
+    }
+
     /// Small, recognisable equipment models placed on the launch deck.
     pub fn append_reward(&self, out: &mut Vec<ObjectInstance>, reward: Reward, level: u8, position: Vec3, rotation: Quat) {
         let tool = match reward {
             Reward::Shovel => Some(Tool::Shovel), Reward::Pickaxe => Some(Tool::Pickaxe),
             Reward::Vacuum => Some(Tool::Vacuum), Reward::Drill => Some(Tool::HandDrill),
+            Reward::DrillVacuum => Some(Tool::DrillVacuum),
             Reward::Dynamite => Some(Tool::Dynamite), Reward::LightCube => Some(Tool::LightCube), _ => None,
         };
         let parts = if let Some(tool) = tool {
@@ -694,6 +721,16 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
     match held.tool {
         Tool::Empty => Vec::new(),
         Tool::HandDrill => drill_parts(level),
+        Tool::DrillVacuum => {
+            let mut parts = drill_parts(4);
+            parts.extend([
+                part([-2.3, 0.0, 15.4], [-1.6, 4.0, 17.6], Paint::Frame),
+                part([1.6, 0.0, 15.4], [2.3, 4.0, 17.6], Paint::Frame),
+                part([-1.59, 0.0, 15.44], [1.59, 0.4, 17.56], Paint::Accent),
+                part([-1.59, 3.6, 15.44], [1.59, 4.0, 17.56], Paint::Accent),
+            ]);
+            parts
+        },
         Tool::Pickaxe => hammer_parts(level),
         Tool::Shovel => {
             let mut parts = shovel_parts(level);

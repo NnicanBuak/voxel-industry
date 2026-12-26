@@ -621,14 +621,14 @@ impl AuthoritativeSim {
             machines.write_bytes(&bincode::serialize(&rails).expect("serializing rail state for replay"));
         }
         let campaign = self.machines.campaign();
-        crate::save::hash_campaign(campaign, &mut machines);
+        crate::save::hash_campaign(campaign, &mut machines, rules_version >= 34);
         if hash_production {
             machines.write_u64(campaign.production.drilled);
             machines.write_u64(campaign.production.delivered);
             machines.write_u64(campaign.production.compressed);
         }
         let mut tools = StateHasher::new();
-        self.tools.hash_state(&mut tools, rules_version >= 10);
+        self.tools.hash_state(&mut tools, rules_version >= 10, rules_version >= 34);
         let meteors = serialized(bincode::serialize(&self.meteors).unwrap_or_default());
         let parts = [voxels, granular.finish(), grains.finish(), body, machines.finish(), tools.finish(), meteors];
         let mut total = StateHasher::new();
@@ -770,7 +770,7 @@ impl NetworkPrediction {
     fn local_digest(result: &TickResult, actor: u32) -> Option<u64> {
         let tools = &result.network_actors.iter().find(|r| r.actor == actor)?.tools;
         let mut hash = StateHasher::new();
-        tools.hash_state(&mut hash, true);
+        tools.hash_state(&mut hash, true, true);
         tools.hash_network_progression(&mut hash);
         Some(hash.finish())
     }
@@ -951,7 +951,7 @@ fn network_hashes_cached(state:&AuthoritativeSim,actor_tools:&BTreeMap<u32,Toolb
         let mut h = StateHasher::new();
         for (&actor, tools) in actor_tools {
             h.write_u32(actor);
-            tools.hash_state(&mut h, true);
+            tools.hash_state(&mut h, true, true);
             h.write_f32s(&actor_positions[&actor].to_array());
         }
         hashes.tools = h.finish();
@@ -1395,6 +1395,30 @@ pub(crate) mod tests {
         state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
         assert_eq!(actors[&0].campaign().jetpack, 4);
         assert_eq!(state.machines.credits, initial_credits);
+    }
+
+    #[test]
+    fn simultaneous_final_drill_vacuum_choice_unlocks_once_for_all_four() {
+        let world = small_world(96);
+        let focus = world.center() + Vec3::Y * (world.radius() + 16.0);
+        let sim = GranularSim::new(&world);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut progress = machines.campaign().clone();
+        progress.drill = 4; progress.vacuum = 4;
+        progress.record_credits(450.0);
+        assert_eq!(progress.offers[0], vi_machines::progression::Reward::DrillVacuum);
+        let quota = progress.quota;
+        machines.set_campaign(progress);
+        let mut state = AuthoritativeSim::new(world, sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0);
+        let mut actors = BTreeMap::from([(0, Toolbelt::new()), (1, Toolbelt::new()), (2, Toolbelt::new()), (3, Toolbelt::new())]);
+        let mut positions = BTreeMap::new();
+        let mut batch = [0, 1, 2, 3].map(|actor| (actor, request(focus, false)));
+        for (_, request) in &mut batch { request.reward_toggles.push((quota, 0)); }
+        let result = state.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap();
+        assert!(result.machines.campaign().drill_vacuum);
+        assert_eq!(result.machines.campaign().credit_progress.pending, 1);
+        assert_eq!(result.network_actors.len(), 4);
+        assert!(result.network_actors.iter().all(|actor| actor.tools.campaign().drill_vacuum));
     }
 
     #[test]

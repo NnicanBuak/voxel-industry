@@ -632,7 +632,7 @@ impl BodyRig {
         } else if self.grip > 0.999 {
             self.grip = 1.0;
         }
-        self.two_hand = i.tool == Tool::HandDrill;
+        self.two_hand = matches!(i.tool, Tool::HandDrill | Tool::DrillVacuum);
         self.drilling = self.two_hand && i.working;
         self.throw = i.throw.filter(|p| *p < 1.0);
         self.main.time = match (want, self.dig) {
@@ -702,7 +702,7 @@ impl BodyRig {
             Tool::Empty if air.landing => Clip::Land,
             Tool::Shovel if run => Clip::ShovelRun,
             Tool::Shovel => Clip::ShovelIdle,
-            Tool::HandDrill if i.working => Clip::DrillWork,
+            Tool::HandDrill | Tool::DrillVacuum if i.working => Clip::DrillWork,
             _ if run => stride,
             _ => Clip::Idle,
         }

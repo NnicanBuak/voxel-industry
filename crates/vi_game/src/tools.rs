@@ -134,14 +134,17 @@ pub enum Tool {
     Build(MachineKind),
     Rail(RailTool),
     LightCube,
+    /// Final combined hand drill and vacuum: left click bores and collects, right ejects.
+    DrillVacuum,
 }
 
 impl Tool {
     /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
     #[cfg(test)]
-    pub const HOTBAR: [Tool; 7] = [
+    pub const HOTBAR: [Tool; 8] = [
         Tool::Pickaxe,
         Tool::HandDrill,
+        Tool::DrillVacuum,
         Tool::Shovel,
         Tool::Vacuum,
         Tool::Dynamite,
@@ -153,6 +156,7 @@ impl Tool {
         match self {
             Tool::Empty => "Empty hands",
             Tool::HandDrill => "Hand drill",
+            Tool::DrillVacuum => "Drill vacuum",
             Tool::Vacuum => "Vacuum",
             Tool::Pickaxe => "Pickaxe",
             Tool::Shovel => "Shovel",
@@ -546,7 +550,7 @@ pub(crate) enum InventoryAction {
 impl Toolbelt {
     /// Feeds the tool state that decides future ticks (inventory, transit, charges, cooldowns)
     /// into `h`. HUD-only fields (aim, hologram, messages) are excluded on purpose.
-    pub(crate) fn hash_state(&self, h: &mut vi_core::determinism::StateHasher, hash_pickaxe_cooldown: bool) {
+    pub(crate) fn hash_state(&self, h: &mut vi_core::determinism::StateHasher, hash_pickaxe_cooldown: bool, hash_drill_work: bool) {
         let v3 = |h: &mut vi_core::determinism::StateHasher, v: Vec3| h.write_f32s(&v.to_array());
         h.write_bytes(format!("{:?}", self.tool).as_bytes());
         self.drone.hash_state(h);
@@ -574,6 +578,7 @@ impl Toolbelt {
         h.write_u32(self.cooldown);
         h.write_u32(self.swing.map_or(u32::MAX, |s| s));
         if hash_pickaxe_cooldown { h.write_u32(self.pickaxe_cooldown); }
+        if hash_drill_work { h.write_f32(self.hand_drill.work_balance()); }
         h.write_u32(self.throw.map_or(u32::MAX, |s| s));
         h.write_bytes(format!("{:?}", self.throw_tool).as_bytes());
         h.write_f32(self.vacuum_carry);
@@ -883,6 +888,7 @@ impl Toolbelt {
         for level in [c.shovel, c.pickaxe, c.vacuum, c.drill, c.backpack, c.dynamite,
             c.jetpack, c.light_cube, c.research.drone, c.research.suction,
             c.research.storage, c.research.drill] { h.write_u8(level); }
+        h.write_bool(c.drill_vacuum);
         for kind in MachineKind::ALL { h.write_u8(c.building_level(kind)); }
         h.write_u64(c.research.analyzed.len() as u64);
         for name in &c.research.analyzed { h.write_bytes(name.as_bytes()); }
@@ -937,6 +943,7 @@ impl Toolbelt {
             (self.campaign.vacuum > 0, Tool::Vacuum),
             (self.campaign.pickaxe > 0, Tool::Pickaxe),
             (self.campaign.drill > 0, Tool::HandDrill),
+            (self.campaign.drill_vacuum && self.campaign.drill >= 4 && self.campaign.vacuum >= 4, Tool::DrillVacuum),
             (self.campaign.dynamite > 0, Tool::Dynamite),
             (self.campaign.light_cube > 0, Tool::LightCube),
         ].into_iter().filter_map(|(unlocked, tool)| unlocked.then_some(tool)).collect()
@@ -1062,7 +1069,7 @@ impl Toolbelt {
 
     /// The tool pours a selected resource (Alt + wheel picks it).
     pub fn pours(&self) -> bool {
-        matches!(self.tool, Tool::Vacuum | Tool::Shovel)
+        matches!(self.tool, Tool::Vacuum | Tool::Shovel | Tool::DrillVacuum)
     }
 
     /// Progress of the current blow or shovelful, 0..1, with `alpha` the elapsed fraction of the
@@ -1129,6 +1136,11 @@ impl Toolbelt {
         let hit = hit?;
         match self.tool {
             Tool::HandDrill if self.in_reach(hit.distance) => Some(self.sizes.drill_radius + 0.5),
+            Tool::DrillVacuum if !self.blowing => {
+                let beam = self.beam();
+                (hit.distance <= beam.reach).then(|| (beam.nozzle + beam.spread * hit.distance + 0.5)
+                    .max(if self.in_reach(hit.distance) { self.sizes.drill_radius + 0.5 } else { 0.0 }))
+            },
             Tool::Pickaxe if self.in_reach(hit.distance) => Some(self.sizes.pickaxe_radius as f32 + 0.5),
             Tool::Vacuum | Tool::Shovel if !self.blowing => {
                 let beam = self.beam();
@@ -1140,7 +1152,16 @@ impl Toolbelt {
 
     /// Dig area as a disc lying on the smoothed ground: (centre, normal, radius), voxels.
     pub fn dig_marker(&self, world: &VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3, f32)> {
-        let radius = self.dig_radius(hit)?;
+        let radius = if self.tool == Tool::DrillVacuum && !self.blowing {
+            let h = hit?;
+            if self.in_reach(h.distance) && world.materials().get(world.get(h.cell)).state == vi_core::MaterialState::Solid {
+                self.sizes.drill_radius + 0.5
+            } else {
+                let beam = self.beam();
+                if h.distance > beam.reach { return None; }
+                beam.nozzle + beam.spread * h.distance + 0.5
+            }
+        } else { self.dig_radius(hit)? };
         let (center, normal) = smooth_surface(world, hit?, eye, look);
         Some((center, normal, radius))
     }
@@ -1155,7 +1176,7 @@ impl Toolbelt {
         let ground = |h: RayHit| smooth_surface(world, &h, eye, look);
         match self.tool {
             Tool::Shovel => hit.filter(|h| h.distance <= self.beam().reach).copied().map(ground),
-            Tool::HandDrill | Tool::Pickaxe => match self.rock_target(world, hit, eye, look)? {
+            Tool::HandDrill | Tool::DrillVacuum | Tool::Pickaxe => match self.rock_target(world, hit, eye, look)? {
                 RockTarget::Ground(h) => Some(ground(h)),
                 RockTarget::Fragment(h) => Some((h.point, h.normal)),
             },
@@ -1629,6 +1650,17 @@ impl Toolbelt {
             return;
         }
         match self.tool {
+            Tool::DrillVacuum => {
+                let beam = self.beam();
+                let secondary = input.secondary || input.secondary_pressed;
+                self.blowing = !input.primary && secondary;
+                if input.primary {
+                    self.drill_vacuum(world, hit.as_ref(), eye, look, dt);
+                } else if secondary {
+                    self.blow(world, beam, false, input.player_capsule);
+                } else { self.vacuum_carry = 0.0; }
+                return;
+            }
             Tool::Vacuum => {
                 let beam = self.beam();
                 // A click shorter than a tick arrives as a press with the button already up.
@@ -1882,6 +1914,96 @@ impl Toolbelt {
         }
     }
 
+    /// Drill and vacuum in one bounded operation. Solid cuttings go directly
+    /// to reserved intake cargo; loose terrain uses the unchanged vacuum path.
+    fn drill_vacuum(&mut self, world: &mut VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3, dt: f32) {
+        let beam = self.beam();
+        let target = self.rock_target(world, hit, eye, look);
+        if !matches!(target, Some(RockTarget::Ground(h))
+            if world.materials().get(world.get(h.cell)).state == vi_core::MaterialState::Solid)
+            && !matches!(target, Some(RockTarget::Fragment(_))) {
+            self.collect(world, beam, false);
+            return;
+        }
+        self.vacuum_carry += beam.per_tick;
+        let budget = (self.vacuum_carry as usize).min(DRILL_MAX_VOXELS_PER_TICK);
+        if budget == 0 { return; }
+        let Some(target) = target else { return };
+        let mut captured = Vec::new();
+        match target {
+            RockTarget::Ground(h) => {
+                let product = world.materials().get(world.get(h.cell)).fracture_product;
+                if self.carry_room(CarrySlot::Backpack, product) == 0 {
+                    self.vacuum_carry = 0.0;
+                    self.message = Some("No room for cuttings in the backpack".into());
+                    return;
+                }
+                // Plan per-resource reservations before removing any voxel, then
+                // commit them only for the cuttings the drill actually removed.
+                let backpack = &self.backpack;
+                let reserved = &self.reserved;
+                let capacity = self.sizes.backpack;
+                let mixed = self.campaign.backpack > 0;
+                let mut locked = backpack.keys().next().copied().or_else(|| reserved.keys().next().copied());
+                let mut planned = BTreeMap::<MaterialId, u32>::new();
+                let accepts = |material: MaterialId| {
+                    let used = backpack.get(&material).copied().unwrap_or(0)
+                        .saturating_add(reserved.get(&material).copied().unwrap_or(0))
+                        .saturating_add(planned.get(&material).copied().unwrap_or(0));
+                    if used >= capacity || (!mixed && locked.is_some_and(|m| m != material)) { return false; }
+                    if !mixed { locked = Some(material); }
+                    *planned.entry(material).or_default() += 1;
+                    true
+                };
+                let spec = BoreSpec { radius: self.sizes.drill_radius, depth: self.sizes.drill_depth,
+                    max_voxels: budget, max_grains: DRILL_MAX_GRAINS_PER_TICK, chip_speed_m_s: HAND_DRILL_CHIP_SPEED_M_S };
+                let (out, cuttings) = self.hand_drill.bore_to_intake(world, eye, h.point,
+                    (h.point - eye).normalize_or(look), &spec, dt, accepts);
+                for (cell, material) in cuttings {
+                    if self.reserve(material, false) {
+                        captured.push((cell.as_vec3() + Vec3::splat(0.5), material));
+                    } else {
+                        // Defensive fallback: retain the exact cuttings on the moon.
+                        world.set(cell, material);
+                    }
+                }
+                if out.too_hard && out.broken == 0 { self.message = Some("Too hard for the drill vacuum".into()); }
+                else if captured.is_empty() && planned.is_empty() { self.message = Some("No room for cuttings in the backpack".into()); }
+            }
+            RockTarget::Fragment(f) => {
+                // Respect the fragment grinder's usual strength and work. Limit
+                // its crush energy to the capacity for its actual fracture product.
+                let Some(fragment) = world.fragments().get(f.index) else { self.vacuum_carry = 0.0; return; };
+                let material = fragment.shape.cells.iter().copied().find(|&m| m != AIR).unwrap_or(AIR);
+                let source = world.materials().get(material);
+                let product = source.fracture_product;
+                let room = self.carry_room(CarrySlot::Backpack, product).min(budget as u32);
+                if room != 0 && world.materials().is_granular(product) {
+                    let event = ImpactEvent { cell: f.point.floor().as_ivec3(), point: f.point,
+                        direction: look.normalize_or(Vec3::NEG_Y),
+                        energy: (self.hand_drill.power * dt).min(room as f32 * source.hardness.max(0.05)),
+                        radius: self.sizes.drill_radius, tool: 2, seed: self.blows,
+                        max_hardness: self.hand_drill.max_hardness, chip_speed_m_s: HAND_DRILL_CHIP_SPEED_M_S };
+                    let out = vi_physics::fracture::grind_fragment(world, f.index, &event);
+                    if out.too_hard { self.message = Some("Too hard for the drill vacuum".into()); }
+                    let radius = self.sizes.drill_radius + self.sizes.drill_depth + 1.0;
+                    captured = world.catch_grains_matching(budget, |position, material| {
+                        position.distance_squared(f.point) <= radius * radius && self.reserve(material, false)
+                    });
+                }
+            }
+        }
+        let count = captured.len();
+        let stride = count.div_ceil(VACUUM_PARTICLES_PER_TICK).max(1);
+        let origin = self.muzzle.0;
+        for (i, (from, material)) in captured.into_iter().enumerate() {
+            let duration = ((origin - from).length() / self.sizes.vacuum_grain_speed).ceil().clamp(2.0, 24.0) as u16;
+            self.pending.push(Pending { material, age: 0, duration, to_shovel: false });
+            if i % stride == 0 { world.fly_intake(from - Vec3::splat(0.5), origin - Vec3::splat(0.5), material, duration); }
+        }
+        self.vacuum_carry = (self.vacuum_carry - count as f32).min(1.0);
+    }
+
     /// Working end of the held tool this tick: its position (voxels) and the direction to the
     /// aim point. The position follows the tool model, swing included; without a model frame
     /// (scripted ticks) the tool is taken to sit just ahead of the eye.
@@ -1923,6 +2045,7 @@ impl Toolbelt {
             Tool::Pickaxe => self.campaign.pickaxe,
             Tool::Vacuum => self.campaign.vacuum,
             Tool::HandDrill => self.campaign.drill,
+            Tool::DrillVacuum => 4,
             Tool::Dynamite => self.campaign.dynamite,
             Tool::LightCube => self.campaign.light_cube,
             _ => 1,
@@ -1968,6 +2091,10 @@ impl Toolbelt {
     pub fn intake_available(&self) -> bool {
         match self.tool {
             Tool::Shovel => self.shovel_total() + self.shovel_reserved < self.shovel_capacity,
+            // The combined tool checks room for the actual fracture product, not
+            // the selected pour material (which can be an unrelated full slot).
+            Tool::DrillVacuum => self.campaign.drill_vacuum && (self.campaign.backpack > 0
+                || self.selected_material().or_else(|| self.reserved.keys().next().copied()).is_none_or(|m| self.has_room(m, false))),
             Tool::Vacuum => {
                 let material = self.selected_material().or_else(|| self.reserved.keys().next().copied());
                 material.is_none_or(|m| self.has_room(m, false))
@@ -2027,6 +2154,13 @@ impl Toolbelt {
             }
             false
         });
+    }
+
+    /// A save cannot retain the transient visual intake queue. Deliver all
+    /// already-reserved cargo exactly once; the cells were removed before flight.
+    pub(crate) fn finish_intake_for_save(&mut self) {
+        for p in &mut self.pending { p.age = p.duration.saturating_sub(1); }
+        self.advance_pending();
     }
 
     /// Releases up to a bounded batch of queued voxels; occupied spawn cells stay queued.
@@ -2778,6 +2912,38 @@ mod tests {
         assert_eq!(tools.backpack_room(sand),0);
         tools.apply(&mut world,&mut machines,None,eye,Vec3::X,ToolInput {remove:Some(id),..Default::default()},1.0/SIM_HZ);
         assert_eq!(tools.backpack[&sand],2);
+    }
+
+    #[test]
+    fn drill_vacuum_mines_into_reserved_inventory_and_stops_when_full() {
+        let mut world = vi_world::test_util::small_world(96);
+        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let product = world.materials().get(rock).fracture_product;
+        world.set(cell, rock); world.set(cell+IVec3::X, rock);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = full_kit();
+        tools.select(Tool::DrillVacuum);
+        assert_ne!(tools.tool, Tool::DrillVacuum);
+        tools.campaign.grant(vi_machines::progression::Reward::DrillVacuum);
+        tools.select(Tool::DrillVacuum);
+        assert_eq!(tools.tool, Tool::DrillVacuum);
+        tools.sizes.backpack=1;
+        let point = cell.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+        let hit = RayHit { cell, normal: IVec3::Y, point, distance: 1.0, material: rock };
+        tools.apply(&mut world, &mut machines, Some(hit), point+Vec3::Y, Vec3::NEG_Y,
+            ToolInput { primary:true, ..Default::default() }, 1.0/SIM_HZ);
+        assert_eq!(tools.reserved.get(&product), Some(&1));
+        assert_eq!(world.grain_count(), 0);
+        assert_eq!(world.get(cell), AIR);
+        assert_eq!(world.get(cell+IVec3::X), rock);
+        tools.finish_intake_for_save();
+        assert_eq!(tools.backpack.get(&product), Some(&1));
+        assert!(tools.reserved.is_empty());
+        let next = RayHit { cell:cell+IVec3::X, point:point+Vec3::X, ..hit };
+        tools.apply(&mut world, &mut machines, Some(next), next.point+Vec3::Y, Vec3::NEG_Y,
+            ToolInput { primary:true, ..Default::default() }, 1.0/SIM_HZ);
+        assert_eq!(world.get(next.cell), rock);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::game::Game;
 use crate::tools::InventoryAction;
 
 #[cfg(any(debug_assertions, test))]
-const UPGRADES: [(&str, Reward); 8] = [
+const UPGRADES: [(&str, Reward); 9] = [
     ("shovel", Reward::Shovel),
     ("pickaxe", Reward::Pickaxe),
     ("vacuum", Reward::Vacuum),
@@ -26,6 +26,7 @@ const UPGRADES: [(&str, Reward); 8] = [
     ("dynamite", Reward::Dynamite),
     ("jetpack", Reward::Jetpack),
     ("light_cube", Reward::LightCube),
+    ("drill_vacuum", Reward::DrillVacuum),
 ];
 #[cfg(any(debug_assertions, test))]
 const BUILDINGS: [(&str, MachineKind); 9] = [

@@ -205,6 +205,30 @@ impl Miner {
     /// rock). Only exposed rock in sight of `eye` is taken, front and centre first, and all of
     /// it becomes loose cuttings thrown back out of the hole; no solid pieces are made.
     pub fn bore(&mut self, world: &mut VoxelWorld, eye: Vec3, contact: Vec3, axis: Vec3, spec: &BoreSpec, dt: f32) -> MineOutcome {
+        let (mut outcome, taken) = self.bore_cuttings(world, eye, contact, axis, spec, dt, None);
+        outcome.broken = world.spawn_granular_from_voxels(&taken, spec.max_grains).voxels();
+        outcome
+    }
+
+    /// The same drill's visible, hardness-limited cut is accepted into an intake
+    /// instead of instantiating physics grains only to catch them again. A rejected
+    /// material or full intake does not spend work or alter that solid voxel.
+    pub fn bore_to_intake(&mut self, world: &mut VoxelWorld, eye: Vec3, contact: Vec3, axis: Vec3,
+        spec: &BoreSpec, dt: f32, mut accepts: impl FnMut(MaterialId) -> bool) -> (MineOutcome, Vec<(IVec3, MaterialId)>) {
+        let (mut outcome, taken) = self.bore_cuttings(world, eye, contact, axis, spec, dt, Some(&mut accepts));
+        let mut captured = Vec::with_capacity(taken.len());
+        for (cell, _) in taken {
+            let product = world.materials().get(world.get(cell)).fracture_product;
+            if world.set(cell, AIR) { captured.push((cell, product)); }
+        }
+        outcome.broken = captured.len() as u32;
+        (outcome, captured)
+    }
+
+    pub fn work_balance(&self) -> f32 { self.work }
+
+    fn bore_cuttings(&mut self, world: &VoxelWorld, eye: Vec3, contact: Vec3, axis: Vec3, spec: &BoreSpec, dt: f32,
+        mut intake: Option<&mut dyn FnMut(MaterialId) -> bool>) -> (MineOutcome, Vec<(IVec3, Vec3)>) {
         let mut outcome = MineOutcome::default();
         let axis = axis.normalize_or(Vec3::NEG_Y);
         let start = contact - axis * 0.5;
@@ -230,7 +254,7 @@ impl Miner {
         } } }
         if candidates.is_empty() {
             self.work = 0.0;
-            return outcome;
+            return (outcome, Vec::new());
         }
         candidates.sort_by_key(|c| (c.0, c.1, c.2.z, c.2.y, c.2.x));
         self.work += self.power * dt;
@@ -239,6 +263,10 @@ impl Miner {
         for (_, _, cell, hardness) in candidates {
             if taken.len() == spec.max_voxels || self.work < hardness { break; }
             if !in_sight(world, eye, cell) { continue; }
+            if let Some(accepts) = intake.as_deref_mut() {
+                let product = world.materials().get(world.get(cell)).fracture_product;
+                if !world.materials().is_granular(product) || !accepts(product) { continue; }
+            }
             self.work -= hardness;
             let p = cell.as_vec3() + Vec3::splat(0.5);
             let o = p - start;
@@ -246,10 +274,8 @@ impl Miner {
             let velocity = (-axis * 0.75 + radial * 0.45 + up * 0.3).normalize_or(-axis) * spec.chip_speed_m_s;
             taken.push((cell, velocity));
         }
-        let release = world.spawn_granular_from_voxels(&taken, spec.max_grains);
-        outcome.broken = release.voxels();
         self.work = self.work.min(self.power.max(self.max_hardness));
-        outcome
+        (outcome, taken)
     }
 }
 
@@ -464,6 +490,32 @@ mod tests {
         let top = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
         for x in -half..=half { for y in -depth..=0 { for z in -half..=half { world.set(top + IVec3::new(x, y, z), rock); } } }
         (top, rock)
+    }
+
+    #[test]
+    fn drill_intake_never_removes_more_than_reserved_and_respects_hardness() {
+        let mut world = small_world(160);
+        let (top, rock) = slab(&mut world, 2, 1);
+        let product = world.materials().get(rock).fracture_product;
+        let contact = top.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+        let eye = contact + Vec3::Y * 4.0;
+        let mut miner = Miner::new(500.0, 7.0);
+        let mut room = 1;
+        let (out, cuttings) = miner.bore_to_intake(&mut world, eye, contact, Vec3::NEG_Y, &bore_spec(3.0), 1.0, |m| {
+            assert_eq!(m, product);
+            if room == 0 { return false; } room -= 1; true
+        });
+        assert_eq!(out.broken, 1);
+        assert_eq!(cuttings.len(), 1);
+        assert_eq!(world.get(cuttings[0].0), AIR);
+        assert_eq!(world.grain_count(), 0);
+        let mut left = 0;
+        for x in -2..=2 { for y in -1..=0 { for z in -2..=2 { left += (world.get(top+IVec3::new(x,y,z)) == rock) as u32; } } }
+        assert_eq!(left, 49);
+        let mut weak = Miner::new(1000.0, 0.01);
+        let (out, cuttings) = weak.bore_to_intake(&mut world, eye, contact, Vec3::NEG_Y, &bore_spec(3.0), 1.0, |_| true);
+        assert!(out.too_hard);
+        assert!(cuttings.is_empty());
     }
 
     #[test]

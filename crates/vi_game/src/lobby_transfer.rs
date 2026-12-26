@@ -595,12 +595,23 @@ mod tests {
     }
 
     #[test]
+    fn drill_vacuum_roundtrips_with_the_regular_compact_command() {
+        let mut input = input_fixture();
+        let original_len = input.encode().unwrap().len();
+        input.command.controls.tool = crate::tools::Tool::DrillVacuum;
+        let encoded = input.encode().unwrap();
+        let (_, request) = GameSession::checked_input(&encoded).unwrap();
+        assert_eq!(request.controls.tool, crate::tools::Tool::DrillVacuum);
+        assert_eq!(original_len, encoded.len());
+    }
+
+    #[test]
     fn binary_command_roundtrip_preserves_every_serialized_bit_and_is_smaller_than_json() {
         use bincode::Options;
         let input = input_fixture();
         // Old JSON included the protocol version on every command.
         let mut old = serde_json::to_value(&input).unwrap();
-        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire9", "wire8"));
+        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire10", "wire9"));
         let json = serde_json::to_vec(&old).unwrap();
         let encoded = input.encode().unwrap();
         let decoded = GameInput::decode(&encoded).unwrap();
@@ -848,8 +859,8 @@ use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
-const GAME_PREFIX: &[u8; 3] = b"VG7";
-const GRANT_PREFIX: &[u8; 3] = b"VR7";
+const GAME_PREFIX: &[u8; 3] = b"VG8";
+const GRANT_PREFIX: &[u8; 3] = b"VR8";
 // Text is session-scoped, but never part of deterministic simulation input.
 const CHAT_PREFIX: &[u8; 3] = b"VC1";
 const CHAT_HEADER: usize = 3 + 8;
@@ -993,7 +1004,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire9");
+pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire10");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -1055,7 +1066,7 @@ impl PeerPose {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GameInput {
-    // The VG7/VR7 packet prefixes and EOS bucket identify wire9;
+    // The VG8/VR8 packet prefixes and EOS bucket identify wire10;
     // no repeated version string is needed inside every input.
     /// Latest fully applied canonical checkpoint, independent of proposal sequence.
     confirmed_tick: u64,

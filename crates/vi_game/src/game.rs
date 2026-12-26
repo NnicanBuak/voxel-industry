@@ -256,7 +256,7 @@ mod input_tests {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         // The body is the first player-layer model; idle is procedural, so it may have no clip.
         let is_body = |m: &vi_render::ModelInstance| m.layer == vi_render::ModelLayer::Player;
-        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe, Tool::Dynamite] {
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe, Tool::Dynamite, Tool::DrillVacuum] {
             game.tools.tool = tool;
             // Helmet setting (F1) no longer affects the first-person hands or tool.
             for helmet in [true, false] {
@@ -288,7 +288,7 @@ mod input_tests {
             cell: glam::IVec3::ZERO, normal: glam::IVec3::Y,
             distance: VPM, point: eye + look * VPM, material: 1,
         };
-        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Pickaxe] {
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Pickaxe, Tool::DrillVacuum] {
             game.tools.tool = tool;
             game.target = None;
             let idle = game.model_instances();
@@ -1638,6 +1638,7 @@ impl Game {
                                 let heap = held.payload.and_then(|(material,fill)| avatar.shovel_heap(&instance,material,fill));
                                 models.extend(self.box_models.instances(heap));
                             }
+                            models.extend(self.combo_attachment_models(&instance, held.tool));
                             models.push(instance);
                         }
                     } else {
@@ -1661,6 +1662,7 @@ impl Game {
             if PlayerModel::has_hand_model(tool) {
                 let model = self.scene.avatar().model.tool_instance(&body, &pose, tool, false);
                 models.extend(self.shovel_load_boxes(model.as_ref(), tool));
+                if let Some(instance) = &model { models.extend(self.combo_attachment_models(instance, tool)); }
                 models.extend(model);
             } else {
                 let mut boxes = Vec::new();
@@ -1672,7 +1674,10 @@ impl Game {
             if PlayerModel::has_hand_model(tool) {
                 if let Some(tool_model) = self.scene.avatar().model.tool_instance(&body, &pose, tool, true) {
                     models.extend(self.shovel_load_boxes(Some(&tool_model), tool).into_iter().map(|mut m| { m.layer = vi_render::ModelLayer::Viewmodel; m }));
-                    models.push(vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() });
+                    let visible = vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() };
+                    models.extend(self.combo_attachment_models(&visible, tool));
+                    models.extend(self.combo_attachment_models(&tool_model, tool));
+                    models.push(visible);
                     models.push(tool_model);
                 }
             } else {
@@ -1699,6 +1704,19 @@ impl Game {
 
     fn tools_hidden_in_air(&self) -> bool {
         self.scene.avatar().rig.airborne()
+    }
+
+    /// The final tool reuses the animated drill with a visibly distinct hollow
+    /// suction collar; the attachment follows the very same hand transform.
+    fn combo_attachment_models(&self, instance: &vi_render::ModelInstance, tool: Tool) -> Vec<vi_render::ModelInstance> {
+        if tool != Tool::DrillVacuum { return Vec::new(); }
+        let mut boxes = Vec::new();
+        self.tool_palette.append_combo_nozzle(&mut boxes, instance.transform);
+        self.box_models.instances(boxes).into_iter().map(|mut m| {
+            m.layer = instance.layer;
+            m.shadow_only = instance.shadow_only;
+            m
+        }).collect()
     }
 
     /// The portion lying on the shovel's blade, in the colour of its material.
@@ -1904,7 +1922,7 @@ impl Game {
         self.physics_acc += dt;
         let mut movement = input.movement;
         movement.using_tool = (input.primary || input.secondary)
-            && matches!(self.tools.tool, Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::LightCube);
+            && matches!(self.tools.tool, Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::DrillVacuum | Tool::Dynamite | Tool::LightCube);
         // A new key cannot move through the preceding stall. Split at its press time;
         // keys held earlier keep moving, while released keys never enter a catch-up queue.
         let timing = input.movement_timing.unwrap_or_default();
@@ -2800,11 +2818,11 @@ impl Game {
             pitch,
             tool: self.tools.tool,
             swing,
-            working: self.arm_work > 0.5,
+            working: self.arm_work > 0.5 && (self.tools.tool != Tool::DrillVacuum || !self.tools.blowing()),
             dashing: self.player.jet_dashing(),
             jetting: self.player.jetting(),
             throw: self.tools.throw_phase(0.0),
-            aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
+            aiming: matches!(self.tools.tool, Tool::Vacuum | Tool::DrillVacuum) && self.arm_work > 0.5,
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             crouch: self.player.is_crouching(),
             thrust: self.tools.shovel_thrust(),
@@ -3007,14 +3025,14 @@ impl Game {
     fn tool_anchor(&self) -> Option<Basis> {
         let held = self.held_tool(self.tools.swing_phase(0.0));
         let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
-        if held.tool == Tool::Vacuum {
+        if matches!(held.tool, Tool::Vacuum | Tool::DrillVacuum) {
             // The mouth is where the drawn model's nozzle is, so particles and the vortex meet there.
             if let Some((mouth, axis)) = self.vacuum_mouth() {
                 let up = self.player.up(&self.world);
                 let side = axis.cross(up).try_normalize().unwrap_or(axis.any_orthonormal_vector());
                 let basis_up = side.cross(axis).normalize();
                 let mut basis = Basis { origin: Vec3::ZERO, right: side, up: basis_up, forward: axis };
-                let point = tool_model::working_point(Tool::Vacuum, held.level);
+                let point = tool_model::working_point(held.tool, held.level);
                 basis.origin = mouth - basis.point(point);
                 return Some(basis);
             }
@@ -3042,7 +3060,9 @@ impl Game {
     fn vacuum_mouth(&self) -> Option<(Vec3, Vec3)> {
         let pose = self.scene.avatar().rig.pose();
         let body = self.scene.avatar().model.body_instance(&self.player, &self.world, &pose, true);
-        self.scene.avatar().model.vacuum_mouth(&body, &pose)
+        if self.tools.tool == Tool::DrillVacuum {
+            self.scene.avatar().model.drill_vacuum_mouth(&body, &pose)
+        } else { self.scene.avatar().model.vacuum_mouth(&body, &pose) }
     }
 
     /// Special-purpose boxes (markers and meteor rock/plasma) stay in the object pass.
@@ -3223,12 +3243,12 @@ impl Game {
             if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) {
                 held.visual_swing = Some(self.hand_swing);
             }
-            if held.tool == Tool::Vacuum && held.working {
+            if matches!(held.tool, Tool::Vacuum | Tool::DrillVacuum) && held.working {
                 let (mouth, axis) = self.vacuum_mouth().unwrap_or_else(|| {
                     let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
                     tool_model::held_mouth(self.scene.avatar().model.hand_basis(&self.player, &self.world, pose), held)
                 });
-                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
+                let mut funnel = Funnel::new(mouth, axis, tool_model::suction_mouth_radius(held.tool, held.level), settings.length, settings.far_radius);
                 funnel.id = 1;
                 for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE) {
                     let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
@@ -3240,9 +3260,9 @@ impl Game {
             }
         }
         for &(basis, held) in &self.showcase {
-            if held.tool == Tool::Vacuum && held.working {
+            if matches!(held.tool, Tool::Vacuum | Tool::DrillVacuum) && held.working {
                 let (mouth, axis) = tool_model::held_mouth(basis, held);
-                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
+                let mut funnel = Funnel::new(mouth, axis, tool_model::suction_mouth_radius(held.tool, held.level), settings.length, settings.far_radius);
                 funnel.id = 100 + funnels.len() as u64;
                 for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE
                     && (f.to + Vec3::splat(0.5)).distance_squared(mouth) < 4.0) {

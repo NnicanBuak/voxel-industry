@@ -555,7 +555,7 @@ impl PlayerModel {
 
     /// Whether the tool is drawn as its own model in the third-person hand.
     pub fn has_hand_model(tool: Tool) -> bool {
-        matches!(tool, Tool::Shovel | Tool::HandDrill | Tool::Vacuum)
+        matches!(tool, Tool::Shovel | Tool::HandDrill | Tool::DrillVacuum | Tool::Vacuum)
     }
 
     /// Tool model held in the hands of `body`, following the body's clip. `None` for tools drawn as boxes.
@@ -564,12 +564,12 @@ impl PlayerModel {
             return Some(self.shovel_instance(body, pose, shadow_only));
         }
         let (to_world, right, _, finger) = self.hands(body);
-        if tool == Tool::HandDrill && pose.two_hand {
+        if matches!(tool, Tool::HandDrill | Tool::DrillVacuum) && pose.two_hand {
             return Some(self.two_handed_drill(body, pose, shadow_only));
         }
         let (asset, grip, clip, _, axis_dir, side_dir) = match tool {
             // The bit points where the fingers point; the crossbar stays horizontal.
-            Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some(DRILL_CLIP), self.tools.drill_stray.clone(), finger, Vec3::X),
+            Tool::HandDrill | Tool::DrillVacuum => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some(DRILL_CLIP), self.tools.drill_stray.clone(), finger, Vec3::X),
             Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, None, vec![], finger, Vec3::Y),
             _ => return None,
         };
@@ -599,6 +599,14 @@ impl PlayerModel {
         let tool = self.tool_instance(body, pose, Tool::Vacuum, true)?;
         let axis = tool.transform.transform_vector3(VACUUM_GRIP.axis).normalize_or(Vec3::Z);
         Some((tool.transform.transform_point3(self.tools.vacuum_nozzle), axis))
+    }
+
+    /// The combined tool keeps the drill's handle and rotating bit, with a
+    /// suction collar around the bit tip facing the same direction.
+    pub fn drill_vacuum_mouth(&self, body: &ModelInstance, pose: &BodyPose) -> Option<(Vec3, Vec3)> {
+        let tool = self.tool_instance(body, pose, Tool::DrillVacuum, true)?;
+        let axis = tool.transform.transform_vector3(DRILL_GRIP.axis).normalize_or(Vec3::Z);
+        Some((tool.transform.transform_point3(crate::tool_model::COMBO_NOZZLE_CENTER_M), axis))
     }
 
     /// The shovel plays its own clip in step with the body's: the clips are authored together, so
@@ -712,7 +720,7 @@ impl PlayerModel {
     pub fn tool_on_ground(&self, tool: Tool, ground: Vec3, up: Vec3, forward: Vec3) -> Option<ModelInstance> {
         let (asset, grip) = match tool {
             Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP),
-            Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP),
+            Tool::HandDrill | Tool::DrillVacuum => (&self.tools.drill, &DRILL_GRIP),
             Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP),
             _ => return None,
         };
@@ -737,7 +745,7 @@ impl PlayerModel {
     /// Pose tweak that keeps a tool's own parts out of the way: the drill file's stray shovel
     /// collapsed and the rig's top bone pinned.
     fn tool_tweak(&self, tool: Tool) -> Option<vi_render::PoseTweak> {
-        (tool == Tool::HandDrill).then(|| vi_render::PoseTweak { hidden: self.tools.drill_stray.clone(), pinned: self.tools.drill_root_bone.clone(), ..Default::default() })
+        matches!(tool, Tool::HandDrill | Tool::DrillVacuum).then(|| vi_render::PoseTweak { hidden: self.tools.drill_stray.clone(), pinned: self.tools.drill_root_bone.clone(), ..Default::default() })
     }
 
     /// Frame of the right palm for tools drawn as boxes, taken from the animated body.

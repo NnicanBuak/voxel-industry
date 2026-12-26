@@ -522,6 +522,7 @@ fn card_accent(reward: Reward) -> Color32 {
         3 => Color32::from_rgb(250, 215, 70),
         5 => Color32::from_rgb(180, 130, 240),
         6 => Color32::from_rgb(70, 230, 100),
+        7 => Color32::from_rgb(90, 225, 210),
         _ => Color32::from_rgb(90, 200, 235),
     }
 }
@@ -562,6 +563,14 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
             p.rect_filled(rect(-0.85, -0.3, 0.15, 0.35), 5.0, steel);
             p.rect_filled(rect(-0.7, -0.15, -0.2, 0.05), 2.0, accent);
             p.add(egui::Shape::convex_polygon(vec![pt(0.15, -0.3), pt(0.95, 0.02), pt(0.15, 0.35)], accent, egui::Stroke::new(2.0_f32, steel)));
+            icon_bar(p, pt(-0.45, 0.3), pt(-0.45, 0.9), s * 0.2, dark);
+        }
+        Reward::DrillVacuum => {
+            p.rect_filled(rect(-0.85, -0.3, 0.15, 0.35), 5.0, steel);
+            p.rect_filled(rect(-0.67, -0.12, -0.18, 0.07), 2.0, accent);
+            p.add(egui::Shape::convex_polygon(vec![pt(0.13, -0.23), pt(0.9, 0.02), pt(0.13, 0.28)], accent, line(1.7)));
+            p.rect_stroke(rect(0.25, -0.51, 0.67, 0.55), 2.5, line(3.0), egui::StrokeKind::Inside);
+            p.line_segment([pt(0.07, -0.62), pt(0.77, -0.62)], line(2.0));
             icon_bar(p, pt(-0.45, 0.3), pt(-0.45, 0.9), s * 0.2, dark);
         }
         Reward::Backpack => {
@@ -613,6 +622,7 @@ fn reward_name(reward: Reward) -> &'static str {
         Reward::Pickaxe => "Молоток",
         Reward::Vacuum => "Пылесос",
         Reward::Drill => "Ручной бур",
+        Reward::DrillVacuum => "Бур-пылесос",
         Reward::Backpack => "Рюкзак",
         Reward::Jetpack => "Ранец",
         Reward::Dynamite => "Динамит",
@@ -716,6 +726,7 @@ fn tool_reward(tool: Tool) -> Option<Reward> {
         Tool::Shovel => Reward::Shovel,
         Tool::Pickaxe => Reward::Pickaxe,
         Tool::HandDrill => Reward::Drill,
+        Tool::DrillVacuum => Reward::DrillVacuum,
         Tool::Vacuum => Reward::Vacuum,
         Tool::Dynamite => Reward::Dynamite,
         Tool::LightCube => Reward::LightCube,
@@ -730,6 +741,7 @@ fn tool_hint(game: &Game) -> String {
         Tool::Shovel => "ЛКМ  Зачерпнуть    ПКМ  Высыпать".into(),
         Tool::Pickaxe => "ЛКМ  Разбить породу".into(),
         Tool::HandDrill => "ЛКМ  Бурить".into(),
+        Tool::DrillVacuum => "ЛКМ  Бурить и собрать    ПКМ  Высыпать    Alt + колесо  Ресурс".into(),
         Tool::Vacuum => "ЛКМ  Собрать    ПКМ  Высыпать    Alt + колесо  Ресурс".into(),
         Tool::Dynamite => format!("ЛКМ  Бросить    Активно  {}", game.tools.dynamites.len()),
         Tool::LightCube => "ЛКМ  Бросить световой куб".into(),
@@ -796,7 +808,9 @@ fn hand_toolbar(ui: &mut egui::Ui, game: &Game, actions: &mut HudActions) {
                     p.rect_filled(egui::Rect::from_center_size(pip, egui::vec2(slot * 0.17, 2.5)), 1.0,
                         if i < level { accent } else { Color32::from_gray(65) });
                 }
-                if response.on_hover_text(format!("{} · {level}/4", reward_name(reward))).clicked() {
+                let tooltip = if tool == Tool::DrillVacuum { "Бур-пылесос · Финальное улучшение".to_owned() }
+                    else { format!("{} · {level}/4", reward_name(reward)) };
+                if response.on_hover_text(tooltip).clicked() {
                     actions.select_tool = Some(if selected { Tool::Empty } else { tool });
                 }
             }
@@ -850,7 +864,7 @@ fn catalog_preview(ui: &mut egui::Ui, rect: egui::Rect, tool: Tool) {
         Tool::Rail(RailTool::Cart) => 11,
         Tool::Empty => 12,
         Tool::Vacuum => 13,
-        Tool::HandDrill => 14,
+        Tool::HandDrill | Tool::DrillVacuum => 14,
         Tool::Rail(RailTool::Turnaround) => 15,
         _ => return,
     };
@@ -1212,6 +1226,10 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
                 .map(|kind| (Reward::Building(kind), campaign.building_level(kind)))) {
                 ui.label(format!("{} {level}/4", reward_name(reward)));
             }
+            let combo = if campaign.drill_vacuum { "Разблокирован" }
+                else if campaign.drill_vacuum_available() { "Доступен в следующем выборе" }
+                else { "Требуются бур IV и пылесос IV" };
+            ui.label(format!("Бур-пылесос: {combo}"));
         });
     });
     if !campaign.parcels.is_empty() {
@@ -1304,7 +1322,7 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
             game.tools.shovel_total() as f32 / game.tools.shovel_capacity().max(1) as f32,
             game.tools.shovel_total(),
         ).into(),
-        Tool::Vacuum => Some((game.tools.backpack_fill(), game.tools.backpack_total())),
+        Tool::Vacuum | Tool::DrillVacuum => Some((game.tools.backpack_fill(), game.tools.backpack_total())),
         _ => None,
     };
     if tool_fill.is_none() && game.tools.backpack_level() == 0 && game.tools.backpack.is_empty() {

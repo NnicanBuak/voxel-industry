@@ -87,7 +87,7 @@ impl RewardParcel {
     pub fn label(&self) -> String {
         let name = match self.reward {
             Reward::Shovel => "Shovel", Reward::Pickaxe => "Pickaxe", Reward::Vacuum => "Vacuum",
-            Reward::Drill => "Hand drill", Reward::Backpack => "Backpack", Reward::Dynamite => "Dynamite",
+            Reward::Drill => "Hand drill", Reward::DrillVacuum => "Drill vacuum", Reward::Backpack => "Backpack", Reward::Dynamite => "Dynamite",
             Reward::Jetpack => "Jetpack", Reward::Building(kind) => kind.display_name(), Reward::LightCube => "Light cube",
         };
         self.level.map_or_else(|| name.to_string(), |level| format!("{name} {}", roman(level)))
@@ -129,6 +129,8 @@ pub enum Reward {
     Jetpack,
     Building(MachineKind),
     LightCube,
+    /// A one-time final tool after both Drill IV and Vacuum IV.
+    DrillVacuum,
 }
 
 /// Credit milestones are based on the highest balance reached, not repeated spending and earning.
@@ -153,6 +155,7 @@ impl Reward {
             Reward::Jetpack => 5,
             Reward::Building(_) => 4,
             Reward::LightCube => 6,
+            Reward::DrillVacuum => 7,
         }
     }
 }
@@ -174,6 +177,7 @@ pub struct CampaignProgress {
     pub pickaxe: u8,
     pub vacuum: u8,
     pub drill: u8,
+    pub drill_vacuum: bool,
     pub backpack: u8,
     pub dynamite: u8,
     /// 0: no jetpack.
@@ -196,7 +200,7 @@ impl Default for CampaignProgress {
         Self {
             parcels: Vec::new(),
             production: ProductionProgress::default(),
-            shovel: 1, pickaxe: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0, light_cube: 1,
+            shovel: 1, pickaxe: 1, vacuum: 0, drill: 0, drill_vacuum: false, backpack: 0, dynamite: 0, jetpack: 0, light_cube: 1,
             building_levels: Default::default(), research: Default::default(), credit_progress: Default::default(), buildings: HashSet::new(), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
         }
     }
@@ -220,6 +224,7 @@ impl CampaignProgress {
     pub fn choose_credit_reward(&mut self, index: usize) -> bool {
         if self.credit_progress.pending == 0 { return false; }
         let Some(&reward) = self.offers.get(index) else { return false };
+        if reward == Reward::DrillVacuum && !self.drill_vacuum_available() { return false; }
         self.grant(reward);
         self.credit_progress.pending -= 1;
         self.offers.clear();
@@ -233,6 +238,7 @@ impl CampaignProgress {
         self.pickaxe = 4;
         self.vacuum = 4;
         self.drill = 4;
+        self.drill_vacuum = true;
         self.backpack = 4;
         self.dynamite = 4;
         self.jetpack = 4;
@@ -241,12 +247,17 @@ impl CampaignProgress {
         for kind in BUILDING_ORDER { self.building_levels.insert(kind, 4); }
     }
 
+    pub fn drill_vacuum_available(&self) -> bool {
+        !self.drill_vacuum && self.drill >= 4 && self.vacuum >= 4
+    }
+
     /// Quotas offer equipment; buildings are unlocked at the research table.
     pub fn next_rewards(&self) -> Vec<Reward> {
         if !self.parcels.is_empty() {
             let mut rewards = self.projected().next_rewards();
             if self.shovel < 4 { rewards.retain(|reward| *reward != Reward::Vacuum); }
             if self.pickaxe < 4 { rewards.retain(|reward| *reward != Reward::Drill); }
+            if !self.drill_vacuum_available() { rewards.retain(|reward| *reward != Reward::DrillVacuum); }
             return rewards;
         }
         let mut rewards = Vec::new();
@@ -259,6 +270,7 @@ impl CampaignProgress {
         if (1..4).contains(&self.dynamite) { rewards.push(Reward::Dynamite); }
         if self.jetpack < 4 { rewards.push(Reward::Jetpack); }
         if self.light_cube < 4 { rewards.push(Reward::LightCube); }
+        if self.drill_vacuum_available() { rewards.push(Reward::DrillVacuum); }
         rewards
     }
 
@@ -269,6 +281,10 @@ impl CampaignProgress {
         let mut candidates = self.next_rewards();
         let mut seed = quota as u64 * 7919 + 17;
         self.offers.clear();
+        // The end-of-branch unlock is explicitly offered at the next available choice.
+        if let Some(index) = candidates.iter().position(|reward| *reward == Reward::DrillVacuum) {
+            self.offers.push(candidates.remove(index));
+        }
         while !candidates.is_empty() && self.offers.len() < 3 {
             seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
             self.offers.push(candidates.swap_remove(seed as usize % candidates.len()));
@@ -308,6 +324,7 @@ impl CampaignProgress {
     }
 
     fn apply_parcel(&mut self, parcel: &RewardParcel) {
+        if parcel.reward == Reward::DrillVacuum { self.grant(parcel.reward); return; }
         if let Some(level) = parcel.level {
             let current = match parcel.reward {
                 Reward::Shovel => &mut self.shovel, Reward::Pickaxe => &mut self.pickaxe,
@@ -320,6 +337,7 @@ impl CampaignProgress {
                     return;
                 },
                 Reward::LightCube => &mut self.light_cube,
+                Reward::DrillVacuum => unreachable!("one-time reward handled above"),
             };
             *current = (*current).max(level.min(4));
         } else { self.grant(parcel.reward); }
@@ -364,6 +382,7 @@ impl CampaignProgress {
             Reward::Pickaxe => format!("Pickaxe {}", roman((preview.pickaxe + 1).min(4))),
             Reward::Vacuum => format!("Vacuum {}", roman((preview.vacuum + 1).min(4))),
             Reward::Drill => format!("Hand drill {}", roman((preview.drill + 1).min(4))),
+            Reward::DrillVacuum => "Drill vacuum".into(),
             Reward::Backpack => format!("Backpack {}", roman((preview.backpack + 1).min(4))),
             Reward::Dynamite => format!("Dynamite {}", roman((preview.dynamite + 1).min(4))),
             Reward::Jetpack => format!("Jetpack {}", roman((preview.jetpack + 1).min(4))),
@@ -383,6 +402,7 @@ impl CampaignProgress {
             Reward::Pickaxe => preview.pickaxe,
             Reward::Vacuum => preview.vacuum,
             Reward::Drill => preview.drill,
+            Reward::DrillVacuum => return None,
             Reward::Backpack => preview.backpack,
             Reward::Dynamite => preview.dynamite,
             Reward::Jetpack => preview.jetpack,
@@ -404,6 +424,7 @@ impl CampaignProgress {
             Reward::Vacuum => format!("Collects up to {} voxels per second; holds {} units per resource before backpack upgrades.", VACUUM_RATES[tier], VACUUM_CAPACITIES[tier]),
             Reward::Drill if first => format!("New tool. Bores rock into sand, up to {} voxels per second at hardness 1. Maximum hardness: {}.", VACUUM_RATES[tier], MINING_HARDNESS[tier]),
             Reward::Drill => format!("Faster bit: grinds up to {} voxels per second at hardness 1. Maximum hardness: {}.", VACUUM_RATES[tier], MINING_HARDNESS[tier]),
+            Reward::DrillVacuum => "Combines Hand drill IV and Vacuum IV. Drills exposed rock at tier-IV power and collects the cuttings, vacuums loose material and ejects stored resources. Existing backpack capacity applies.".into(),
             Reward::Backpack => format!("Stores different resources; Alt + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
             Reward::Dynamite if first => format!("New tool. Throw a charge that shatters rock after its fuse."),
             Reward::Dynamite => format!("A bigger bundle: blast energy x{}.", cfg.dynamite_energy[tier]),
@@ -421,6 +442,7 @@ impl CampaignProgress {
             Reward::Pickaxe => "Pickaxe",
             Reward::Vacuum => "Vacuum",
             Reward::Drill => "Hand drill",
+            Reward::DrillVacuum => "Drill vacuum",
             Reward::Backpack => "Backpack",
             Reward::Dynamite => "Dynamite",
             Reward::Jetpack => "Jetpack",
@@ -440,6 +462,7 @@ impl CampaignProgress {
             Reward::Pickaxe => self.pickaxe = (self.pickaxe + 1).min(4),
             Reward::Vacuum => self.vacuum = (self.vacuum + 1).min(4),
             Reward::Drill => self.drill = (self.drill + 1).min(4),
+            Reward::DrillVacuum => { if self.drill_vacuum_available() { self.drill_vacuum = true; } },
             Reward::Backpack => self.backpack = (self.backpack + 1).min(4),
             Reward::Dynamite => self.dynamite = (self.dynamite + 1).min(4),
             Reward::Jetpack => self.jetpack = (self.jetpack + 1).min(4),
@@ -458,7 +481,7 @@ mod tests {
 
     fn max_levels(progress: &CampaignProgress) -> bool {
         progress.shovel == 4 && progress.pickaxe == 4 && progress.vacuum == 4 && progress.drill == 4
-            && progress.backpack == 4 && progress.dynamite == 4 && progress.jetpack == 4 && progress.light_cube == 4
+            && progress.backpack == 4 && progress.dynamite == 4 && progress.jetpack == 4 && progress.light_cube == 4 && progress.drill_vacuum
     }
 
     #[test]
@@ -466,6 +489,26 @@ mod tests {
         let start = CampaignProgress::default();
         assert_eq!((start.shovel, start.pickaxe, start.vacuum, start.drill, start.backpack, start.dynamite, start.jetpack), (1, 1, 0, 0, 0, 0, 0));
         assert!(start.buildings.is_empty());
+    }
+
+    #[test]
+    fn final_drill_vacuum_requires_both_maximum_tiers_and_only_one_choice() {
+        let mut p = CampaignProgress::default();
+        p.drill = 4; p.vacuum = 3;
+        p.grant(Reward::DrillVacuum);
+        assert!(!p.drill_vacuum && !p.next_rewards().contains(&Reward::DrillVacuum));
+        p.record_credits(450.0);
+        p.offers = vec![Reward::DrillVacuum];
+        assert!(!p.choose_credit_reward(0));
+        assert_eq!(p.credit_progress.pending, 2);
+        p.vacuum = 4;
+        p.refresh_offers(p.quota + 1);
+        assert_eq!(p.offers.first(), Some(&Reward::DrillVacuum));
+        assert!(p.choose_credit_reward(0));
+        assert!(p.drill_vacuum);
+        assert_eq!(p.credit_progress.pending, 1);
+        assert!(!p.next_rewards().contains(&Reward::DrillVacuum));
+        assert!(!p.offers.contains(&Reward::DrillVacuum));
     }
 
     #[test]

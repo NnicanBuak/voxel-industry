@@ -104,6 +104,7 @@ enum ToolSave {
     Dynamite,
     Build(MachineKind),
     LightCube,
+    DrillVacuum,
 }
 
 impl From<Tool> for ToolSave {
@@ -111,6 +112,7 @@ impl From<Tool> for ToolSave {
         match tool {
             Tool::Empty => Self::Empty,
             Tool::HandDrill => Self::HandDrill,
+            Tool::DrillVacuum => Self::DrillVacuum,
             Tool::Vacuum => Self::Vacuum,
             Tool::Pickaxe => Self::Pickaxe,
             Tool::Shovel => Self::Shovel,
@@ -127,6 +129,7 @@ impl From<ToolSave> for Tool {
         match tool {
             ToolSave::Empty => Self::Empty,
             ToolSave::HandDrill => Self::HandDrill,
+            ToolSave::DrillVacuum => Self::DrillVacuum,
             ToolSave::Vacuum => Self::Vacuum,
             ToolSave::Pickaxe => Self::Pickaxe,
             ToolSave::Shovel => Self::Shovel,
@@ -168,6 +171,7 @@ enum RewardSave {
     Jetpack,
     Building(MachineKind),
     LightCube,
+    DrillVacuum,
 }
 
 impl From<Reward> for RewardSave {
@@ -177,6 +181,7 @@ impl From<Reward> for RewardSave {
             Reward::Pickaxe => Self::Pickaxe,
             Reward::Vacuum => Self::Vacuum,
             Reward::Drill => Self::Drill,
+            Reward::DrillVacuum => Self::DrillVacuum,
             Reward::Backpack => Self::Backpack,
             Reward::Dynamite => Self::Dynamite,
             Reward::Jetpack => Self::Jetpack,
@@ -193,6 +198,7 @@ impl From<RewardSave> for Reward {
             RewardSave::Pickaxe => Self::Pickaxe,
             RewardSave::Vacuum => Self::Vacuum,
             RewardSave::Drill => Self::Drill,
+            RewardSave::DrillVacuum => Self::DrillVacuum,
             RewardSave::Backpack => Self::Backpack,
             RewardSave::Dynamite => Self::Dynamite,
             RewardSave::Jetpack => Self::Jetpack,
@@ -229,12 +235,15 @@ struct CampaignSave {
     production: ProductionProgress,
     #[serde(skip, default = "initial_light_level")]
     light_cube: u8,
+    // Stored in the versioned JSON player section, not the legacy binary layout.
+    #[serde(skip)]
+    drill_vacuum: bool,
 }
 
 fn initial_light_level() -> u8 { 1 }
 
 /// Feeds campaign progress into a state hash, including the parts the save format skips.
-pub(crate) fn hash_campaign(c: &CampaignProgress, h: &mut vi_core::determinism::StateHasher) {
+pub(crate) fn hash_campaign(c: &CampaignProgress, h: &mut vi_core::determinism::StateHasher, hash_combo: bool) {
     h.write_bytes(&bincode::serialize(&CampaignSave::from(c)).unwrap_or_default());
     let mut levels: Vec<(usize, u8)> = c.building_levels.iter()
         .map(|(kind, &level)| (MachineKind::ALL.iter().position(|k| k == kind).unwrap_or(usize::MAX), level))
@@ -251,6 +260,7 @@ pub(crate) fn hash_campaign(c: &CampaignProgress, h: &mut vi_core::determinism::
     h.write_bytes(&bincode::serialize(&c.credit_progress).unwrap_or_default());
     h.write_u8(c.light_cube);
     h.write_u64(c.parcels.len() as u64);
+    if hash_combo { h.write_bool(c.drill_vacuum); }
 }
 
 impl From<&CampaignProgress> for CampaignSave {
@@ -275,6 +285,7 @@ impl From<&CampaignProgress> for CampaignSave {
             credit_progress: c.credit_progress.clone(),
             production: c.production.clone(),
             light_cube: c.light_cube,
+            drill_vacuum: c.drill_vacuum,
         }
     }
 }
@@ -299,6 +310,7 @@ impl From<CampaignSave> for CampaignProgress {
             credit_progress: c.credit_progress,
             production: c.production,
             light_cube: c.light_cube,
+            drill_vacuum: c.drill_vacuum && c.drill >= 4 && c.vacuum >= 4,
             ..CampaignProgress::default()
         }
     }
@@ -365,11 +377,12 @@ pub(crate) fn capture_world(
     look: Vec3,
     meteors: &crate::meteors::MeteorSystem,
 ) -> WorldCapture {
-    // Only a suction tool keeps voxels in transit: switching tools already lets them go. With
-    // the button up, one tool step credits what arrived and drops the rest as loose grains.
-    if matches!(tools.tool, Tool::Vacuum | Tool::Shovel) {
+    // A suction tool advances once as before, but all reserved cargo must then
+    // be delivered before the transient intake queue is omitted from the save.
+    if matches!(tools.tool, Tool::Vacuum | Tool::Shovel | Tool::DrillVacuum) {
         tools.apply_tick(world, machines, None, eye, look, ToolInput::default(), 1.0 / crate::game::SIM_HZ, false);
     }
+    tools.finish_intake_for_save();
     WorldCapture {
         meteors: meteors.clone(),
         sand_balls: world.export_sand_balls(),
@@ -961,6 +974,38 @@ mod tests {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
         game
+    }
+
+    #[test]
+    fn final_drill_vacuum_unlock_and_selection_survive_save_reload() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let mut c = game.machines.campaign().clone();
+        c.drill=4; c.vacuum=4;
+        c.grant(Reward::DrillVacuum);
+        game.machines.set_campaign(c.clone());
+        let cfg=vi_machines::ProgressionConfig::load_default().unwrap();
+        game.tools.sync_campaign(c, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+        game.tools.select(Tool::DrillVacuum);
+        let pending=game.begin_save(Path::new("unused")).unwrap();
+        let (_,meta,state)=pending.try_finish().unwrap().ok().unwrap();
+        let bytes=encode(&meta,&state).unwrap();
+        let (_,state)=decode(&bytes).unwrap();
+        assert!(state.campaign.drill_vacuum);
+        let mut restored=Game::new(game.config.clone(),game.materials.clone()).unwrap();
+        restored.apply_save(state).unwrap();
+        assert!(restored.machines.campaign().drill_vacuum);
+        assert_eq!(restored.tools.tool,Tool::DrillVacuum);
+        // A pre-combo save with the same ordinary tool tiers has no new unlock.
+        let mut doc=crate::save_container::decode(&bytes).unwrap();
+        let mut player:serde_json::Value=serde_json::from_slice(&doc.sections[4]).unwrap();
+        player.as_object_mut().unwrap().remove("drill_vacuum");
+        player["tools"]["tool"]=serde_json::json!("HandDrill");
+        doc.sections[4]=serde_json::to_vec(&player).unwrap();
+        let sections:[Vec<u8>;5]=doc.sections.try_into().unwrap();
+        let old=crate::save_container::encode(doc.version,&doc.header,&sections).unwrap();
+        let (_,state)=decode(&old).unwrap();
+        assert!(!state.campaign.drill_vacuum);
+        assert_eq!((state.campaign.drill,state.campaign.vacuum),(4,4));
     }
 
     #[test]

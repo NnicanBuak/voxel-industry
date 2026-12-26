@@ -32,6 +32,7 @@ impl Captions {
             self.hear(match game.tools.tool {
                 Tool::Vacuum => "Работает пылесос",
                 Tool::HandDrill => "Работает ручной бур",
+                Tool::DrillVacuum => "Работает бур-пылесос",
                 Tool::Build(_) | Tool::Rail(_) => "Строительство",
                 _ => "Работает инструмент",
             }, None);

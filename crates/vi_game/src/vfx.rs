@@ -633,7 +633,8 @@ impl VfxCounters {
         if c.jump_count != prev.jump_count || c.landing_count != prev.landing_count {
             c.ground_material = ground_material(world, c.feet, up);
         }
-        if game.tools.tool == Tool::HandDrill && (primary || secondary) {
+        if (game.tools.tool == Tool::HandDrill && (primary || secondary)) || (game.tools.tool == Tool::DrillVacuum && primary
+            && game.target.as_ref().is_some_and(|hit| world.materials().get(hit.material).state == vi_core::MaterialState::Solid)) {
             if let Some(hit) = &game.target {
                 c.drilling = Some((hit.point, hit.normal.as_vec3(), hit.material));
             }
