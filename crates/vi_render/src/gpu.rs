@@ -95,6 +95,7 @@ pub struct Gpu {
     pub pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     /// The device was created with ray query and acceleration structures; see [`Gpu::with_ray_tracing`].
     pub ray_tracing: bool,
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Gpu {
@@ -173,10 +174,13 @@ impl Gpu {
             .await
             .context("request_device failed")?;
 
-        device.set_device_lost_callback(|reason, message| {
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_lost = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
             if reason == wgpu::DeviceLostReason::Destroyed {
                 log::info!("GPU device destroyed: {message}");
             } else {
+                callback_lost.store(true, std::sync::atomic::Ordering::Release);
                 log::error!("GPU device lost: {reason:?}: {message}");
             }
         });
@@ -185,7 +189,12 @@ impl Gpu {
         if pipeline_cache.as_ref().is_some_and(|cache| cache.recovery_exhausted()) {
             anyhow::bail!("Shader compilation repeatedly crashed in every recovery mode. See the diagnostic log; changing the GPU driver or shaders resets recovery. VI_SHADER_RECOVERY_RESET=1 retries the original mode.");
         }
-        Ok(Self { instance, adapter, device, queue, pipeline_cache, ray_tracing })
+        Ok(Self { instance, adapter, device, queue, pipeline_cache, ray_tracing, lost })
+    }
+
+    /// An actual device loss, not an ordinary surface/swapchain interruption.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Instance with the platform's preferred backends.

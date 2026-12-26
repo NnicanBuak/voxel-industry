@@ -995,7 +995,12 @@ impl SimWorker {
                             }
                         }
                         Job::Hash { reply } => {
-                            let _ = reply.send(network_hashes(&state, &actor_tools, &actor_positions));
+                            let started = Instant::now();
+                            let hashes = network_hashes(&state, &actor_tools, &actor_positions);
+                            log::info!("state hash worker: tick={} elapsed_ms={:.2} edited_regions={}",
+                                hashes.tick.0, started.elapsed().as_secs_f64()*1000.0,
+                                state.world.modified_region_count());
+                            let _ = reply.send(hashes);
                         }
                     }
                     idle_since = Instant::now();

@@ -398,7 +398,7 @@ impl MainMenu {
     }
     fn save_nickname(&mut self) -> String {
         let name = normalize_lobby_name(&self.nickname);
-        if let Err(error) = std::fs::write(self.root.join("nickname.txt"), &name) {
+        if let Err(error) = std::fs::create_dir_all(&self.root).and_then(|_| std::fs::write(self.root.join("nickname.txt"), &name)) {
             log::warn!("Failed to save the local nickname: {error}");
             self.error = Some("Не удалось сохранить ник на этом компьютере.".into());
         }
@@ -1207,8 +1207,9 @@ mod tests {
 
     #[test]
     fn nickname_is_restored_from_user_data() {
-        let root = std::env::temp_dir().join(format!("vi-nickname-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = std::env::temp_dir().join(format!("vi-nickname-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        assert!(!root.exists(), "first launch starts without a user-data directory");
         let mut menu = MainMenu::new(root.clone(), WorldConfig::default());
         menu.nickname = "  Лунный шахтёр ".into();
         menu.save_nickname();

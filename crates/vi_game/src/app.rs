@@ -268,6 +268,8 @@ fn run_with(
         graphics_path,
         frametimes_ms: VecDeque::with_capacity(FRAMETIME_HISTORY),
         last_frame: Instant::now(),
+        last_game_update: Instant::now(),
+        gpu_recovery_attempted: false,
         frame_interval,
         next_frame: Instant::now(),
         next_background_simulation: Instant::now(),
@@ -501,6 +503,15 @@ struct Gfx {
     window_occluded: bool,
     /// Monitor choice last applied to the window (`GraphicsSettings::monitor`).
     applied_monitor: u32,
+    rt_entry_scale: crate::quality::RtEntryScale,
+    software_recovery: bool,
+}
+
+/// Independent from presentation: consecutive simulation updates partition elapsed time.
+fn take_game_elapsed(last: &mut Instant, now: Instant) -> f32 {
+    let elapsed = now.saturating_duration_since(*last);
+    *last = (*last).max(now);
+    elapsed.as_secs_f32()
 }
 
 /// The `index`-th monitor of the system's list (1-based); zero and unknown indices mean "let the
@@ -575,6 +586,9 @@ struct App {
     graphics_path: PathBuf,
     frametimes_ms: VecDeque<FrameSample>,
     last_frame: Instant,
+    /// A simulation update can happen between two rendered frames.
+    last_game_update: Instant,
+    gpu_recovery_attempted: bool,
     /// Software pacing without VSync; `None` relies on presentation or runs uncapped.
     frame_interval: Option<Duration>,
     /// Deadline of the next capped redraw.
@@ -1522,7 +1536,7 @@ mod shader_preflight_tests {
 }
 
 impl Gfx {
-    fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool) -> Result<Self> {
+    fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool, recovering: bool) -> Result<Self> {
         let monitor = monitor_by_index(event_loop.available_monitors(), game.graphics.monitor);
         // On Windows retain the responsive status window until the real
         // renderer and its UI exist, rather than covering it with a blank window.
@@ -1542,7 +1556,9 @@ impl Gfx {
         let surface = instance.create_surface(window.clone())?;
         let instanced = started.elapsed();
         // Use precisely the same adapter selection policy as the preflight child.
-        let gpu = startup_gpu(instance, &surface, &game.graphics)?;
+        let gpu = if recovering {
+            pollster::block_on(Gpu::new(instance, Some(&surface)))?
+        } else { startup_gpu(instance, &surface, &game.graphics)? };
         log::info!(
             "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
             created.as_secs_f32() * 1000.0,
@@ -1552,7 +1568,7 @@ impl Gfx {
 
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = startup_surface_format(&gpu, &surface)?;
-        if let Some(expected) = SHADER_PREFLIGHT_RECEIPT.get() {
+        if let Some(expected) = SHADER_PREFLIGHT_RECEIPT.get().filter(|_| !recovering) {
             let current = ShaderPreflightReceipt::of(&gpu, format, &game.graphics);
             anyhow::ensure!(*expected == current,
                 "GPU or shader selection changed since preflight: expected {expected:?}; selected {current:?}");
@@ -1621,6 +1637,8 @@ impl Gfx {
             surface_recovery: SurfaceRecovery::default(),
             window_occluded: false,
             applied_monitor: game.graphics.monitor,
+            rt_entry_scale: Default::default(),
+            software_recovery: recovering,
         })
     }
 
@@ -1693,7 +1711,9 @@ impl Gfx {
     }
 
     fn frame_ready(&self) -> Result<bool> {
+        anyhow::ensure!(!self.gpu.is_lost(), "GPU device lost before frame");
         self.gpu.device.poll(wgpu::PollType::Poll).context("polling submitted frame")?;
+        anyhow::ensure!(!self.gpu.is_lost(), "GPU device lost while polling frame");
         Ok(self.frame_done.load(Ordering::Acquire))
     }
 }
@@ -2610,6 +2630,8 @@ impl App {
             return;
         }
         let Some(gfx) = &self.gfx else { return };
+        // Temporary software recovery must not replace the saved Auto preset.
+        if gfx.software_recovery { return; }
         let info = gfx.gpu.adapter.get_info();
         crate::quality::sync_calibration(
             &mut self.game.graphics,
@@ -3065,6 +3087,7 @@ impl App {
                 }
                 if let Some(gfx) = &mut self.gfx {
                     gfx.renderer = Some(renderer);
+                    gfx.rt_entry_scale = Default::default();
                 }
                 // Dropping a game joins its simulation worker; keep that wait off the frame.
                 if game.is_multiplayer() || self.game.is_multiplayer() {
@@ -3221,7 +3244,95 @@ impl App {
         self.primary = false;
         self.secondary = false;
         self.last_frame = Instant::now();
+        self.last_game_update = self.last_frame;
         self.fps_timer = (Instant::now(), 0, self.game.completed_ticks());
+    }
+
+    fn sample_frame_input(&mut self, now: Instant, menu_open: bool) -> FrameInput {
+        let fly = self.game.player.noclip;
+        let movement = PlayerInput {
+            forward: if menu_open { 0.0 } else { self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS) },
+            right: if menu_open { 0.0 } else { self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA) },
+            up: if fly {
+                if menu_open { 0.0 } else { self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft) }
+            } else {
+                0.0
+            },
+            jump: !menu_open && self.keys.contains(&KeyCode::Space),
+            sprint: !menu_open && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)),
+            crouch: !menu_open && (self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight)),
+            // Set by the game from the mouse and the held tool.
+            using_tool: false,
+            look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY * self.game.graphics.mouse_sensitivity },
+        };
+        self.mouse_delta = Vec2::ZERO;
+        self.game.tools.grid_align = !menu_open && self.keys.control_pressed();
+        FrameInput {
+            movement,
+            movement_timing: Some(self.keys.movement_timing(now)),
+            primary: self.grabbed && !menu_open && self.primary && !self.stand_in,
+            secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
+        }
+    }
+
+    fn multiplayer_update_dt(&mut self, now: Instant) -> f32 {
+        take_game_elapsed(&mut self.last_game_update, now)
+    }
+
+    /// Service the real held input and network while a submitted frame is still
+    /// running. The next rendered frame uses the same clock, not the elapsed
+    /// time since the last presentation (which would double-count the ticks).
+    fn tick_multiplayer_while_gpu_pending(&mut self, now: Instant) -> Result<()> {
+        if now < self.next_background_simulation { return Ok(()); }
+        self.next_background_simulation = now + BACKGROUND_SIMULATION_INTERVAL;
+        #[cfg(vi_eos)]
+        self.poll_lobby();
+        if !self.game.is_multiplayer() || self.stand_in || self.handover.is_some()
+            || self.replaying() || !self.focused
+            || now.saturating_duration_since(self.last_game_update) < BACKGROUND_SIMULATION_INTERVAL {
+            return Ok(());
+        }
+        let menu_open = self.game.menu_open() || self.console_open();
+        let input = self.sample_frame_input(now, menu_open);
+        let dt = self.multiplayer_update_dt(now);
+        self.game.update(dt, &input)
+    }
+
+    /// Actual device loss invalidates all GPU handles; a swapchain retry cannot
+    /// repair them. Keep the CPU game and EOS connection, recreate presentation
+    /// once on a fresh non-ray-query device, and never overwrite saved settings.
+    fn recover_multiplayer_gpu(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.gfx.as_ref().is_some_and(|gfx| gfx.gpu.is_lost()) { return false; }
+        if self.quit_requested || self.restart { return false; }
+        if self.gpu_recovery_attempted || !self.game.is_multiplayer() || self.handover.is_some() {
+            self.error = Some(anyhow::anyhow!("GPU device lost; recovery unavailable or already attempted"));
+            return false;
+        }
+        self.gpu_recovery_attempted = true;
+        log::warn!("runtime GPU recovery: creating fresh software-tracing device; retaining world and multiplayer session");
+        self.set_grab(false);
+        self.calibration = None;
+        let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.gfx = None;
+            Gfx::new(event_loop, &self.game, true, true)
+        }));
+        match recovered {
+            Ok(Ok(gfx)) => {
+                crate::gpu_grains::register_device(&gfx.gpu.device, &gfx.gpu.queue);
+                self.focused = gfx.window.has_focus();
+                self.gfx = Some(gfx);
+                self.error = None;
+                self.reset_frame_input();
+                self.next_frame = Instant::now();
+                self.next_background_simulation = self.next_frame;
+                self.set_grab(self.focused);
+                self.hud.notify("GPU device recreated: restarting renderer in software mode".to_owned(), self.game.time);
+                log::info!("runtime GPU recovery: new device ready");
+                true
+            }
+            Ok(Err(error)) => { self.error = Some(error.context("recreating lost GPU device")); false }
+            Err(_) => { self.error = Some(anyhow::anyhow!("GPU recovery failed during resource allocation")); false }
+        }
     }
 
     fn frame(&mut self) {
@@ -3301,31 +3412,8 @@ impl App {
         if std::mem::take(&mut self.save_graphics_soon) {
             self.save_graphics();
         }
-        let fly = self.game.player.noclip;
         let menu_open = self.game.menu_open() || console_open;
-        let movement = PlayerInput {
-            forward: if menu_open { 0.0 } else { self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS) },
-            right: if menu_open { 0.0 } else { self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA) },
-            up: if fly {
-                if menu_open { 0.0 } else { self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft) }
-            } else {
-                0.0
-            },
-            jump: !menu_open && self.keys.contains(&KeyCode::Space),
-            sprint: !menu_open && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)),
-            crouch: !menu_open && (self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight)),
-            // Set by the game from the mouse and the held tool.
-            using_tool: false,
-            look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY * self.game.graphics.mouse_sensitivity },
-        };
-        self.mouse_delta = Vec2::ZERO;
-        self.game.tools.grid_align = !menu_open && self.keys.control_pressed();
-        let input = FrameInput {
-            movement,
-            movement_timing: Some(self.keys.movement_timing(now)),
-            primary: self.grabbed && !menu_open && self.primary && !self.stand_in,
-            secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
-        };
+        let input = self.sample_frame_input(now, menu_open);
         // A recording needs the F3 measurements even while the screen is off.
         let timing = self.profiling.gpu_timers() || self.recording_active() || self.replaying();
         let mut frame_cpu = FrameCpu::default();
@@ -3342,7 +3430,8 @@ impl App {
             }
         }
         if !self.replaying() && self.focused && !self.stand_in && (self.game.is_multiplayer() || !self.main_menu.as_ref().is_some_and(|m| m.active)) {
-            if let Err(error) = self.game.update(dt, &input) {
+            let game_dt = if self.game.is_multiplayer() { self.multiplayer_update_dt(now) } else { dt };
+            if let Err(error) = self.game.update(game_dt, &input) {
                 if self.game.is_multiplayer() { self.end_multiplayer(format!("Сетевая игра остановлена: {error:#}")); }
                 else { self.error = Some(error); }
                 return;
@@ -3403,19 +3492,24 @@ impl App {
             let adaptive = settings.adaptive_low && self.calibration.is_none()
                 && (settings.quality == Quality::Preset(Preset::Low)
                     || (settings.quality == Quality::Auto && settings.auto_preset == Some(Preset::Low)));
-            renderer.track_frame_time = adaptive;
+            let mode = if gfx.software_recovery { vi_render::RenderMode::Standard }
+                else { self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing) };
+            let large_rt_entry = cfg!(windows) && gfx.gpu.ray_tracing
+                && mode == vi_render::RenderMode::Rt && crate::quality::RtEntryScale::initial_ceiling(size) < 1.0;
+            renderer.track_frame_time = adaptive || large_rt_entry;
             renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
             self.game.graphics.apply_to_renderer(renderer);
             self.game.world.set_cache_budget_bytes(self.game.graphics.world_ram_bytes());
-            renderer.render_mode = self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing);
+            renderer.render_mode = mode;
             renderer.rt_split = self.game.graphics.rt_split;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
             renderer.set_focus(camera.position);
             renderer.set_extra_lights(&self.game.light_cube_emitters());
             renderer.set_xray(xray_requested(debug_hotkeys(), self.game.player.noclip));
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
+            if gfx.gpu.is_lost() { return; }
             if let Some(lap) = lap {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
             }
@@ -3445,6 +3539,7 @@ impl App {
             renderer.set_debris(&gfx.gpu.queue, &self.game.debris_bodies());
             let lap = timing.then(Instant::now);
             if let Err(error) = renderer.set_models(&gfx.gpu.device, &gfx.gpu.queue, &self.game.model_instances()) {
+                if gfx.gpu.is_lost() { return; }
                 log::error!("glTF rendering: {error:#}");
                 self.game.scene.clear_imports();
             }
@@ -3462,6 +3557,19 @@ impl App {
                 self.adaptive = Default::default();
                 ceiling
             };
+            let requested = self.game.graphics.scale_in_use;
+            if large_rt_entry {
+                let timing = renderer.gpu_timings();
+                self.game.graphics.scale_in_use = gfx.rt_entry_scale.update(size, requested, timing.measured,
+                    timing.latest.filter(|_| !renderer.preparing() && !renderer.rt_pending()).map(|p| p.budget_ms()));
+            } else if gfx.software_recovery {
+                self.game.graphics.scale_in_use = requested.min(crate::quality::RtEntryScale::initial_ceiling(size));
+            } else { gfx.rt_entry_scale = Default::default(); }
+            let entry_scale_changed = large_rt_entry && (renderer.render_scale - self.game.graphics.scale_in_use).abs() > 0.0001;
+            if entry_scale_changed {
+                log::info!("RT entry resolution guard: scale {:.3}, requested {:.3}, surface {}x{}",
+                    self.game.graphics.scale_in_use, requested, size.0, size.1);
+            }
             renderer.render_scale = self.game.graphics.scale_in_use;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             #[cfg(any(debug_assertions, test))]
@@ -3483,7 +3591,9 @@ impl App {
                 // Lazy pipelines can still leave RT, GI, dust or other effects
                 // temporarily absent. Do not select a preset from those cheaper
                 // fallback frames, and restart this round's warmup if interrupted.
-                let preparing = renderer.rt_pending() || renderer.preparing();
+                // Restart the measurement window on a resolution change, not
+                // forever when safety deliberately keeps a lower resolution.
+                let preparing = renderer.rt_pending() || renderer.preparing() || entry_scale_changed;
                 if let Some(calibration) = self.calibration.as_mut().filter(|_| preparing) {
                     calibration.defer_until_ready(renderer.gpu_timings().measured);
                 }
@@ -3869,7 +3979,7 @@ impl ApplicationHandler for App {
             }
         }
         update_active_startup_splash("Запуск игры", "Создание графического устройства и игрового окна");
-        let result = Gfx::new(event_loop, &self.game, !self.stand_in);
+        let result = Gfx::new(event_loop, &self.game, !self.stand_in, false);
         let splash_result = startup_splash_alive();
         // Keep the splash until the actual game window and its UI exist, not
         // merely until the isolated compiler reports a successful cache warmup.
@@ -3932,7 +4042,8 @@ impl ApplicationHandler for App {
         self.sync_playtime();
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.gfx.as_ref().is_some_and(|gfx| gfx.window.id() != id) { return; }
         if let WindowEvent::KeyboardInput { event: key, is_synthetic, .. } = &event {
             // Menus can consume the release after a gameplay push-to-talk press.
             let talk = self.game.graphics.voice.key.code();
@@ -4101,7 +4212,18 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::RedrawRequested => {
+                // A wgpu mapped-at-creation allocation can panic after the driver
+                // loses its device. Do not mask unrelated programmer panics.
+                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame()));
+                if let Err(panic) = frame {
+                    if !self.gfx.as_ref().is_some_and(|gfx| gfx.gpu.is_lost()) {
+                        std::panic::resume_unwind(panic);
+                    }
+                    self.error = Some(anyhow::anyhow!("GPU device lost during frame allocation"));
+                }
+                self.recover_multiplayer_gpu(event_loop);
+            },
             _ => {}
         }
         #[cfg(debug_assertions)]
@@ -4117,6 +4239,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.recover_multiplayer_gpu(event_loop);
         if self.error.is_some() || self.restart || self.quit_requested {
             event_loop.exit();
             return;
@@ -4137,8 +4260,10 @@ impl ApplicationHandler for App {
             let now = Instant::now();
             if now >= self.next_background_simulation {
                 if !self.stand_in && self.handover.is_none() && !self.replaying() {
+                    let dt = if self.game.is_multiplayer() { self.multiplayer_update_dt(now) }
+                        else { BACKGROUND_SIMULATION_INTERVAL.as_secs_f32() };
                     if let Err(error) = self.game.update(
-                        BACKGROUND_SIMULATION_INTERVAL.as_secs_f32(),
+                        dt,
                         &FrameInput::default(),
                     ) {
                         if self.game.is_multiplayer() { self.end_multiplayer(format!("Сетевая игра остановлена: {error:#}")); }
@@ -4169,10 +4294,18 @@ impl ApplicationHandler for App {
             Ok(true) => {}
             Ok(false) => {
                 // Do not wait inside acquire/submit with stale keys or queue old camera frames.
+                // EOS simulation has an independent opportunity to advance while polling.
+                if let Err(error) = self.tick_multiplayer_while_gpu_pending(Instant::now()) {
+                    self.end_multiplayer(format!("Network game stopped: {error:#}"));
+                }
                 event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GPU_POLL_INTERVAL));
                 return;
             }
-            Err(error) => { self.error = Some(error); event_loop.exit(); return; }
+            Err(error) => {
+                self.error = Some(error);
+                if !self.recover_multiplayer_gpu(event_loop) { event_loop.exit(); }
+                return;
+            }
         }
         let Some(interval) = self.frame_interval else {
             event_loop.set_control_flow(ControlFlow::Poll);
@@ -4213,6 +4346,19 @@ mod input_tests {
 
         playtime.set_running(true, at(120));
         assert_eq!(playtime.elapsed(at(150)), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn gpu_wait_updates_and_rendered_frame_do_not_double_count_elapsed_time() {
+        let start = Instant::now();
+        let mut last = start;
+        let mut sum = 0.0;
+        for ms in [16, 32, 48, 64, 80, 96, 100] {
+            sum += take_game_elapsed(&mut last, start + Duration::from_millis(ms));
+        }
+        assert!((sum - 0.1).abs() < 0.000001);
+        assert_eq!(take_game_elapsed(&mut last, start + Duration::from_millis(100)), 0.0);
+        assert!((take_game_elapsed(&mut last, start + Duration::from_millis(116)) - 0.016).abs() < 0.000001);
     }
 
     #[test]

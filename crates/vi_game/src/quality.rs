@@ -69,6 +69,67 @@ fn adaptive_scale_rejects_stale_samples_spikes_and_unstable_recovery() {
     assert_eq!(s.update(0.35, 902, None), 0.35);
 }
 
+/// Bound the first large ray-query dispatch. A 4K frame has four times the
+/// pixels of 1080p: never submit it unmeasured straight out of world loading.
+/// The requested resolution is a ceiling, not a setting this guard rewrites.
+#[derive(Default)]
+pub(crate) struct RtEntryScale {
+    size: (u32, u32),
+    scale: f32,
+    measured: Option<u32>,
+    streak: u8,
+}
+
+impl RtEntryScale {
+    pub(crate) fn initial_ceiling(size: (u32, u32)) -> f32 {
+        let pixels = (f64::from(size.0) * f64::from(size.1)).max(1.0);
+        ((1920.0 * 1080.0 / pixels).sqrt() as f32).min(1.0)
+    }
+
+    pub(crate) fn update(&mut self, size: (u32, u32), ceiling: f32, measured: u32,
+        ms: Option<f32>) -> f32 {
+        let initial = ceiling.min(Self::initial_ceiling(size));
+        if self.size != size || self.scale <= 0.0 {
+            self.size = size;
+            self.scale = initial;
+            self.measured = Some(measured);
+            self.streak = 0;
+            return initial;
+        }
+        self.scale = self.scale.min(ceiling);
+        if self.measured.replace(measured) != Some(measured) {
+            let next = (self.scale + 0.125).min(ceiling);
+            if let Some(ms) = ms.filter(|t| t.is_finite() && *t > 0.0) {
+                // Leave substantial margin for a costly newly visible region.
+                // This is a conservative safety guard, not a 60 FPS guarantee.
+                if ms > 100.0 && self.scale > initial {
+                    self.scale = (self.scale - 0.125).max(initial);
+                    self.streak = 0;
+                } else if next > self.scale && ms * (next / self.scale).powi(2) < 70.0 {
+                    self.streak += 1;
+                    if self.streak == 8 { self.scale = next; self.streak = 0; }
+                } else { self.streak = 0; }
+            } else { self.streak = 0; }
+        }
+        self.scale
+    }
+}
+
+#[test]
+fn large_rt_entry_waits_for_fresh_fast_gpu_frames() {
+    let mut entry = RtEntryScale::default();
+    let size = (3840, 2160);
+    assert_eq!(entry.update(size, 1.0, 0, None), 0.5);
+    for _ in 0..100 { assert_eq!(entry.update(size, 1.0, 0, Some(1.0)), 0.5); }
+    for n in 1..8 { assert_eq!(entry.update(size, 1.0, n, Some(20.0)), 0.5); }
+    assert_eq!(entry.update(size, 1.0, 8, Some(20.0)), 0.625);
+    assert_eq!(entry.update(size, 1.0, 9, Some(120.0)), 0.5);
+    for n in 10..42 { entry.update(size, 1.0, n, Some(10.0)); }
+    assert_eq!(entry.update(size, 1.0, 42, None), 1.0);
+    assert_eq!(entry.update(size, 0.5, 43, Some(10.0)), 0.5);
+    assert_eq!(entry.update((1920, 1080), 1.0, 44, None), 1.0);
+}
+
 /// Maximum warm-up frames; slow frames use the wall-time limit instead.
 pub const CALIBRATION_WARMUP_FRAMES: u32 = 150;
 /// Target number of readings; slow trials can use MIN_SAMPLES after SAMPLE_TIME.
