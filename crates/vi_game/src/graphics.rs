@@ -649,6 +649,7 @@ impl GraphicsSettings {
 /// What the menu needs to know about the machine and the window.
 pub struct MenuEnv<'a> {
     pub calibration_status: Option<&'a str>,
+    pub shader_preparing: bool,
     /// Window size in pixels; the render resolution list is built from it.
     pub window: (u32, u32),
     /// Labels of the connected monitors, in the system's order.
@@ -710,6 +711,13 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
             .show(ui, |ui| {
                 let grid = egui::Grid::new(("settings grid", tab.label())).num_columns(2).spacing([20.0, 12.0]);
                 match tab {
+                    Tab::Display | Tab::Graphics if env.shader_preparing => {
+                        ui.label("Graphics settings will be editable after the selected shaders are prepared.");
+                        ui.add_enabled_ui(false, |ui| match tab {
+                            Tab::Display => display_tab(ui, grid, settings, env),
+                            _ => graphics_tab(ui, grid, settings, env),
+                        });
+                    }
                     Tab::Display => display_tab(ui, grid, settings, env),
                     Tab::Graphics => graphics_tab(ui, grid, settings, env),
                     Tab::Game => game_tab(ui, grid, settings),
@@ -722,7 +730,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("Defaults").clicked() {
+            if ui.add_enabled(!env.shader_preparing, egui::Button::new("Defaults")).clicked() {
                 // The API is not a live option: resetting it would restart the game.
                 *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
             }
@@ -1778,7 +1786,7 @@ mod tests {
 
     #[test]
     fn automatic_ray_tracing_names_what_it_chose() {
-        let env = |ray_tracing_support| MenuEnv { calibration_status: None, window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_support, backend: "Vulkan", current_monitor: None };
+        let env = |ray_tracing_support| MenuEnv { calibration_status: None, shader_preparing: false, window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_support, backend: "Vulkan", current_monitor: None };
         let mut settings = GraphicsSettings { ray_tracing: RayTracing::Auto, gi: false, ..Default::default() };
         assert_eq!(ray_tracing_name(&settings, &env(Some(true))), "Auto (On)");
         settings.gi = true;
@@ -2026,7 +2034,7 @@ mod tests {
             assert!(!saved.contains("particles:"));
             assert!(!saved.contains("smooth_voxels:"));
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { calibration_status: None, window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
+            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { calibration_status: None, shader_preparing: false, window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
 }

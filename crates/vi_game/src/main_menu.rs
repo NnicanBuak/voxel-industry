@@ -833,7 +833,7 @@ impl MainMenu {
             }
             let shaders_ready = lobby.members.iter().all(|member| member.shaders == LobbyShaders::Ready);
             let can_start = is_owner && member_count >= 1 && ready_count == member_count
-                && lobby.save_verified && shaders_ready && !self.lobby_selection_pending;
+                && lobby.save_verified && shaders_ready && self.shader_wait.is_none() && !self.shader_failed && !self.lobby_selection_pending;
             let play = egui::Button::new(if is_owner { "Играть" } else { "Ожидаем запуска создателем" })
                 .min_size(egui::vec2(ui.available_width(), 38.0));
             if ui.add_enabled(can_start, play).clicked() {

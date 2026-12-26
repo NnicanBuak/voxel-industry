@@ -180,7 +180,7 @@ fn run() -> Result<()> {
 
     // Probe and warm only ordinary interactive launches, before any main-process
     // GPU pipeline creation. Scripted captures and replay remain reproducible.
-    if saves.is_some() && !app::shader_preflight_startup(&mut graphics)? {
+    if saves.is_some() && !args.opens_before_world() && !app::shader_preflight_startup(&mut graphics)? {
         return Ok(());
     }
 

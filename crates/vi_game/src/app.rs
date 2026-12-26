@@ -298,6 +298,10 @@ fn run_with(
         #[cfg(vi_eos)]
         lobby_poll_error_visible: false,
         menu_job: None,
+        menu_preflight: None,
+        menu_preflight_pending: false,
+        menu_preflight_error: None,
+        deferred_shader_world: None,
         menu_paused: false,
         quit_requested: false,
     };
@@ -560,6 +564,10 @@ struct App {
     #[cfg(vi_eos)]
     lobby_poll_error_visible: bool,
     menu_job: Option<MenuJob>,
+    menu_preflight: Option<MenuPreflight>,
+    menu_preflight_pending: bool,
+    menu_preflight_error: Option<String>,
+    deferred_shader_world: Option<Game>,
     menu_paused: bool,
     quit_requested: bool,
     voice: crate::voice::VoiceChat,
@@ -1290,7 +1298,203 @@ fn preflight_interrupted(status: std::process::ExitStatus) -> bool {
     }
 }
 
-fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool, splash: &mut StartupSplash, phase: &str)
+/// A preflight coordinator never owns GUI resources; the optional legacy splash
+/// and the ordinary menu both supply only status publication and cancellation.
+trait PreflightStatus {
+    fn alive(&mut self) -> Result<bool>;
+    fn update(&mut self, phase: &str, compiler: ShaderCompilerStatus, failed: bool);
+    fn show_failure(&mut self, message: &str);
+}
+
+impl PreflightStatus for StartupSplash {
+    fn alive(&mut self) -> Result<bool> { StartupSplash::alive(self) }
+    fn update(&mut self, phase: &str, compiler: ShaderCompilerStatus, failed: bool) {
+        StartupSplash::update(self, phase, compiler, failed);
+    }
+    fn show_failure(&mut self, message: &str) { StartupSplash::show_failure(self, message); }
+}
+
+#[derive(Clone)]
+struct MenuPreflightStatus {
+    status: Arc<std::sync::Mutex<ShaderStartupStatus>>,
+    cancelled: Arc<AtomicBool>,
+    started: Instant,
+}
+
+impl MenuPreflightStatus {
+    fn new() -> Self {
+        Self {
+            status: Arc::new(std::sync::Mutex::new(ShaderStartupStatus {
+                phase: "Shader preparation".into(), compiler: ShaderCompilerStatus::phase("Starting isolated compiler"),
+                elapsed_seconds: 0, failed: false,
+            })),
+            cancelled: Arc::new(AtomicBool::new(false)), started: Instant::now(),
+        }
+    }
+}
+
+impl PreflightStatus for MenuPreflightStatus {
+    fn alive(&mut self) -> Result<bool> { Ok(!self.cancelled.load(Ordering::Acquire)) }
+    fn update(&mut self, phase: &str, compiler: ShaderCompilerStatus, failed: bool) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ShaderStartupStatus {
+            phase: phase.into(), compiler, elapsed_seconds: self.started.elapsed().as_secs(), failed,
+        };
+    }
+    fn show_failure(&mut self, message: &str) {
+        self.update("Shader preparation failed", ShaderCompilerStatus::phase(message), true);
+    }
+}
+
+struct MenuPreflightReady {
+    graphics: GraphicsSettings,
+    cache: Arc<vi_render::ShaderCache>,
+    progress: Arc<vi_render::PrecompileProgress>,
+}
+
+struct MenuPreflight {
+    shared: MenuPreflightStatus,
+    receiver: Receiver<Result<MenuPreflightReady>>,
+}
+
+impl MenuPreflight {
+    fn spawn(gfx: &Gfx, requested: GraphicsSettings) -> Result<Self> {
+        let shared = MenuPreflightStatus::new();
+        let mut status = shared.clone();
+        let (sender, receiver) = mpsc::channel();
+        let device = gfx.gpu.device.clone();
+        let queue = gfx.gpu.queue.clone();
+        let info = gfx.gpu.adapter.get_info();
+        let format = gfx.config.format;
+        let safe = shader_preflight_safe_settings(requested);
+        let requested_receipt = ShaderPreflightReceipt::of(&gfx.gpu, format, &requested);
+        let safe_receipt = ShaderPreflightReceipt::of(&gfx.gpu, format, &safe);
+        let requested_selection = startup_selection(&requested, &gfx.gpu);
+        let safe_selection = startup_selection(&safe, &gfx.gpu);
+        std::thread::Builder::new().name("menu-shader-preflight".into()).spawn(move || {
+            let result = (|| -> Result<MenuPreflightReady> {
+                let mut graphics = requested;
+                anyhow::ensure!(shader_preflight_run(&mut graphics, &mut status)?, "Shader preparation cancelled");
+                anyhow::ensure!(status.alive()?, "Shader preparation cancelled");
+                let fallback = ShaderPreflightRequest::new(graphics).scope() != ShaderPreflightRequest::new(requested).scope();
+                let (expected, selection) = if fallback { (safe_receipt, safe_selection) } else { (requested_receipt, requested_selection) };
+                anyhow::ensure!(SHADER_PREFLIGHT_RECEIPT.get() == Some(&expected), "GPU or shader selection changed since isolated preflight");
+                status.update("Shader preparation", ShaderCompilerStatus::phase("Loading verified cache on menu device"), false);
+                // The original menu device deliberately did not read or write the persistent
+                // world cache before the isolated compiler completed. Load its fresh output now.
+                let cache = vi_render::ShaderCache::load(&device, &info).context("Loading verified shader cache")?;
+                anyhow::ensure!(!cache.recovery_exhausted(), "Shader recovery exhausted");
+                let progress = cache.precompile_selected(&device, &queue, format, selection)
+                    .context("Starting process-local shader preparation")?;
+                log::info!("menu shader receipt matched; preparing process-local handles");
+                Ok(MenuPreflightReady { graphics, cache, progress })
+            })();
+            let _ = sender.send(result);
+        })?;
+        Ok(Self { shared, receiver })
+    }
+
+    fn status(&self) -> ShaderStartupStatus {
+        let mut value = self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        value.elapsed_seconds = self.shared.started.elapsed().as_secs();
+        value
+    }
+}
+
+impl Drop for MenuPreflight {
+    fn drop(&mut self) { self.shared.cancelled.store(true, Ordering::Release); }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShaderGate { Preparing, Ready, Failed }
+
+fn local_shader_failed(warmup: &crate::main_menu::ShaderWarmup) -> bool {
+    let details = warmup.details();
+    details.error.is_some() || details.warnings.iter().any(|w| w.starts_with("RT self-test failed"))
+        || (!warmup.is_running() && warmup.progress().is_none_or(|(done, total)| total == 0 || done != total))
+}
+
+fn shader_gate(isolated: bool, failed: bool, local_running: bool) -> ShaderGate {
+    if failed { ShaderGate::Failed }
+    else if isolated || local_running { ShaderGate::Preparing }
+    else { ShaderGate::Ready }
+}
+
+fn draw_menu_preflight(ctx: &egui::Context, status: &ShaderStartupStatus, error: Option<&str>) {
+    egui::Area::new(egui::Id::new("isolated_shader_warmup"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+        .order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.0).clamp(0.0, 360.0));
+                if let Some(error) = error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "Shader preparation failed");
+                    ui.label(error);
+                    ui.label("Restart the game or change Graphics API in Settings.");
+                } else {
+                    ui.strong(&status.phase);
+                    let total = status.compiler.total.max(1);
+                    ui.add(egui::ProgressBar::new(status.compiler.done as f32 / total as f32)
+                        .text(if status.compiler.total == 0 { "Preparing...".into() } else { format!("{}/{}", status.compiler.done, total) }));
+                    ui.label(format!("{} s | {}", status.elapsed_seconds, status.compiler.stage));
+                    if let Some(pipeline) = &status.compiler.pipeline { ui.label(pipeline); }
+                    ui.small("You can use the menu while shaders are prepared.");
+                }
+            });
+        });
+}
+
+impl App {
+    fn shader_gate(&self) -> ShaderGate {
+        let warmup = self.gfx.as_ref().and_then(|gfx| gfx.shader_warmup.as_ref());
+        shader_gate(self.menu_preflight_pending || self.menu_preflight.is_some(), self.menu_preflight_error.is_some()
+            || warmup.is_some_and(local_shader_failed),
+            warmup.is_some_and(crate::main_menu::ShaderWarmup::is_running))
+    }
+
+    fn poll_menu_preflight(&mut self) {
+        if self.menu_preflight_pending && self.first_frame_logged {
+            self.menu_preflight_pending = false;
+            if let Some(gfx) = &self.gfx {
+                match MenuPreflight::spawn(gfx, self.game.graphics) {
+                    Ok(preflight) => self.menu_preflight = Some(preflight),
+                    Err(error) => self.menu_preflight_error = Some(error.to_string()),
+                }
+            }
+        }
+        let Some(preflight) = &self.menu_preflight else { return };
+        let result = match preflight.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Shader preparation worker disconnected")),
+        };
+        self.menu_preflight = None;
+        match result {
+            Ok(ready) => {
+                // Preserve controls, audio and other non-shader settings changed in the menu.
+                let g = &mut self.game.graphics;
+                let verified = ready.graphics;
+                g.tracer = verified.tracer;
+                g.ray_tracing = verified.ray_tracing;
+                g.progressive = verified.progressive;
+                g.gi = verified.gi;
+                g.hvic = verified.hvic;
+                g.dust = verified.dust;
+                g.taa = verified.taa;
+                g.bloom = verified.bloom;
+                g.quality = verified.quality;
+                if let Some(gfx) = &mut self.gfx {
+                    gfx.gpu.pipeline_cache = Some(ready.cache);
+                    gfx.shader_warmup = Some(crate::main_menu::ShaderWarmup::new(ready.progress));
+                }
+            }
+            Err(error) => {
+                log::error!("menu shader preparation failed: {error:#}");
+                self.menu_preflight_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+}
+
+fn shader_preflight_attempt(request: &ShaderPreflightRequest, reset: bool, splash: &mut impl PreflightStatus, phase: &str)
     -> Result<ShaderPreflightOutcome>
 {
     if !splash.alive()? { return Ok(ShaderPreflightOutcome::Cancelled); }
@@ -1387,11 +1591,22 @@ fn shader_preflight_safe_settings(mut graphics: GraphicsSettings) -> GraphicsSet
 /// cannot unwind the main game and no known interrupted configuration is used
 /// unless a subsequent isolated preflight has completed successfully.
 pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Result<bool> {
+    if !menu_preflight_enabled() { return Ok(true); }
+    let Some(mut splash) = StartupSplash::start(settings.monitor)? else { return Ok(false); };
+    let success = shader_preflight_run(settings, &mut splash)?;
+    if success {
+        *ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(splash);
+    }
+    Ok(success)
+}
+
+fn menu_preflight_enabled() -> bool { std::env::var("VI_SHADER_PREFLIGHT").as_deref() != Ok("0") }
+
+fn shader_preflight_run(settings: &mut GraphicsSettings, splash: &mut impl PreflightStatus) -> Result<bool> {
     if std::env::var("VI_SHADER_PREFLIGHT").as_deref() == Ok("0") {
         log::warn!("shader preflight disabled by VI_SHADER_PREFLIGHT=0");
         return Ok(true);
     }
-    let Some(mut splash) = StartupSplash::start(settings.monitor)? else { return Ok(false); };
     let initial = ShaderPreflightRequest::new(*settings);
     let safe = ShaderPreflightRequest::new(shader_preflight_safe_settings(*settings));
     let mut requests = vec![initial];
@@ -1405,7 +1620,7 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
             } else {
                 format!("Режим совместимости — попытка {}/{}", attempt + 1, SHADER_PREFLIGHT_ATTEMPTS)
             };
-            let outcome = match shader_preflight_attempt(request, candidate == 0 && attempt == 0, &mut splash, &phase) {
+            let outcome = match shader_preflight_attempt(request, candidate == 0 && attempt == 0, splash, &phase) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     splash.show_failure(&error.to_string());
@@ -1427,7 +1642,6 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
                     let _ = SHADER_PREFLIGHT_RECEIPT.set(receipt);
                     if !splash.alive()? { return Ok(false); }
                     splash.update("Проверка завершена", ShaderCompilerStatus::phase("Подготовка игрового окна"), false);
-                    *ACTIVE_STARTUP_SPLASH.lock().unwrap_or_else(|e| e.into_inner()) = Some(splash);
                     return Ok(true);
                 }
                 ShaderPreflightOutcome::Interrupted(message) => {
@@ -1457,6 +1671,26 @@ pub(crate) fn shader_preflight_startup(settings: &mut GraphicsSettings) -> Resul
 #[cfg(test)]
 mod shader_preflight_tests {
     use super::*;
+
+    #[test]
+    fn menu_shader_gate_requires_isolated_and_local_preparation() {
+        assert_eq!(shader_gate(true, false, false), ShaderGate::Preparing);
+        assert_eq!(shader_gate(false, false, true), ShaderGate::Preparing);
+        assert_eq!(shader_gate(false, true, true), ShaderGate::Failed);
+        assert_eq!(shader_gate(false, false, false), ShaderGate::Ready);
+    }
+
+    #[test]
+    fn menu_shader_progress_is_shared_and_cancelled_without_a_window() {
+        let mut status = MenuPreflightStatus::new();
+        let reader = status.clone();
+        status.update("test", ShaderCompilerStatus { stage: "world".into(), pipeline: Some("lighting".into()), done: 3, total: 14 }, false);
+        assert_eq!(reader.status.lock().unwrap().compiler.done, 3);
+        assert!(status.alive().unwrap());
+        reader.cancelled.store(true, Ordering::Release);
+        assert!(!status.alive().unwrap());
+    }
+
 
     #[test]
     fn startup_window_title_reports_real_stages_and_attempt() {
@@ -1569,7 +1803,7 @@ mod shader_preflight_tests {
 }
 
 impl Gfx {
-    fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool, recovering: bool) -> Result<Self> {
+    fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool, recovering: bool, menu_only: bool) -> Result<Self> {
         let monitor = monitor_by_index(event_loop.available_monitors(), game.graphics.monitor);
         // On Windows retain the responsive status window until the real
         // renderer and its UI exist, rather than covering it with a blank window.
@@ -1591,6 +1825,12 @@ impl Gfx {
         // Use precisely the same adapter selection policy as the preflight child.
         let gpu = if recovering {
             pollster::block_on(Gpu::new(instance, Some(&surface)))?
+        } else if menu_only {
+            let settings = game.graphics;
+            let (forced, setting) = (settings.tracer != vi_render::RenderMode::Standard, settings.ray_tracing);
+            pollster::block_on(Gpu::menu_device(instance, Some(&surface), |info| {
+                forced || setting == graphics::RayTracing::On || graphics::gpu_may_support_ray_tracing(info.device_type)
+            }))?
         } else { startup_gpu(instance, &surface, &game.graphics)? };
         log::info!(
             "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
@@ -1637,8 +1877,10 @@ impl Gfx {
             log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
             Some(renderer)
         } else {
-            shader_warmup = precompile_startup(&gpu, format, &game.graphics)
-                .map(crate::main_menu::ShaderWarmup::new);
+            if !menu_only {
+                shader_warmup = precompile_startup(&gpu, format, &game.graphics)
+                    .map(crate::main_menu::ShaderWarmup::new);
+            }
             log::info!("deferring hidden stand-in renderer until the generated moon is ready");
             None
         };
@@ -2550,7 +2792,10 @@ impl App {
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(!self.eos_worker_failed, "Поток EOS аварийно завершился. Перезапустите игру.");
             if self.lobby_worker.is_none() {
-                self.lobby_worker = Some(LobbyWorker::spawn(self.game.materials.clone())?);
+                let worker = LobbyWorker::spawn(self.game.materials.clone())?;
+                let status = match self.shader_gate() { ShaderGate::Preparing => 1, ShaderGate::Ready => 2, ShaderGate::Failed => 3 };
+                worker.shaders.store(status, std::sync::atomic::Ordering::Release);
+                self.lobby_worker = Some(worker);
             }
             if self.lobby_worker.as_ref().unwrap().send(action).is_err() {
                 self.eos_worker_failed = true;
@@ -2663,6 +2908,8 @@ impl App {
 
     fn menu_action(&mut self, action: crate::main_menu::Action) {
         use crate::main_menu::Action;
+        if matches!(&action, Action::Load(..) | Action::Create { .. } | Action::StartLobbyGame)
+            && self.stand_in && self.shader_gate() != ShaderGate::Ready { return; }
         match action {
             Action::Resume => {
                 if let Some(menu) = &mut self.main_menu {
@@ -3215,6 +3462,10 @@ impl App {
     /// builds its renderer (pipelines and terrain upload). All of that is slow, so the
     /// window keeps drawing the current moon until [`Self::finish_handover`] swaps the result in.
     fn begin_handover(&mut self, mut game: Game) {
+        if self.stand_in && self.main_menu.is_some() && self.shader_gate() != ShaderGate::Ready {
+            self.deferred_shader_world = Some(game);
+            return;
+        }
         let Some(gfx) = &self.gfx else { return };
         self.loading_preview = Some(LoadingPreview {
             camera: game.camera(),
@@ -3262,6 +3513,14 @@ impl App {
 
     /// Picks up a finished moon and swaps in a prepared one; cheap enough to call every frame.
     fn poll_background(&mut self) {
+        self.poll_menu_preflight();
+        if self.shader_gate() == ShaderGate::Ready {
+            if let Some(game) = self.deferred_shader_world.take() { self.begin_handover(game); }
+        } else if self.shader_gate() == ShaderGate::Failed {
+            if self.deferred_shader_world.take().is_some() {
+                if let Some(menu) = &mut self.main_menu { menu.loading = None; menu.error = Some("Shader preparation failed. Restart or change Graphics API.".into()); }
+            }
+        }
         if let Some(job) = &self.menu_job {
             let result = match job {
                 MenuJob::Open(receiver) => match receiver.try_recv() {
@@ -3598,7 +3857,7 @@ impl App {
         self.calibration = None;
         let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.gfx = None;
-            Gfx::new(event_loop, &self.game, true, true)
+            Gfx::new(event_loop, &self.game, true, true, false)
         }));
         match recovered {
             Ok(Ok(gfx)) => {
@@ -4010,10 +4269,16 @@ impl App {
                 calibration.progress()
             }
         });
-        let shader_progress = gfx.shader_warmup.as_ref().and_then(crate::main_menu::ShaderWarmup::progress);
+        let isolated_status = self.menu_preflight.as_ref().map(MenuPreflight::status)
+            .or_else(|| self.menu_preflight_pending.then(|| ShaderStartupStatus {
+                phase: "Shader preparation".into(), compiler: ShaderCompilerStatus::phase("Waiting for first menu frame"),
+                elapsed_seconds: 0, failed: false,
+            }));
+        let shader_progress = gfx.shader_warmup.as_ref().and_then(crate::main_menu::ShaderWarmup::progress)
+            .or_else(|| isolated_status.as_ref().map(|status| (status.compiler.done, status.compiler.total.max(1))));
         let shader_details = gfx.shader_warmup.as_ref().map(crate::main_menu::ShaderWarmup::details);
-        let shader_running = gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
-        let shader_failed = shader_details.as_ref().is_some_and(|d| d.error.is_some());
+        let shader_running = isolated_status.is_some() || gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
+        let shader_failed = self.menu_preflight_error.is_some() || gfx.shader_warmup.as_ref().is_some_and(local_shader_failed);
         #[cfg(vi_eos)]
         if let Some(worker) = &self.lobby_worker {
             let status = if shader_running { 1 } else if shader_failed { 3 } else { 2 };
@@ -4036,7 +4301,15 @@ impl App {
                 #[cfg(debug_assertions)]
                 { menu.playtime = game.playtime.elapsed(Instant::now()); }
                 menu_action = menu.draw(ui);
-                if let (Some(counts), Some(details)) = (shader_progress, shader_details.as_ref()) {
+                if let Some(status) = isolated_status.as_ref() {
+                    draw_menu_preflight(&ctx, status, None);
+                } else if let Some(error) = self.menu_preflight_error.as_deref() {
+                    draw_menu_preflight(&ctx, &ShaderStartupStatus { phase: String::new(), compiler: ShaderCompilerStatus::default(), elapsed_seconds: 0, failed: true }, Some(error));
+                } else if shader_failed {
+                    let error = shader_details.as_ref().and_then(|d| d.error.as_deref().or_else(|| d.warnings.iter().find(|w| w.starts_with("RT self-test failed")).map(String::as_str)))
+                        .unwrap_or("Local shader preparation did not finish");
+                    draw_menu_preflight(&ctx, &ShaderStartupStatus { phase: String::new(), compiler: ShaderCompilerStatus::default(), elapsed_seconds: 0, failed: true }, Some(error));
+                } else if let (Some(counts), Some(details)) = (shader_progress, shader_details.as_ref()) {
                     crate::main_menu::ShaderWarmup::draw(&ctx, counts, details, shader_running);
                 }
             } else {
@@ -4074,6 +4347,7 @@ impl App {
                 close_graphics = graphics::draw(
                     &ctx, &mut game.graphics, &graphics::MenuEnv {
                     calibration_status: calibration_status.as_deref(),
+                    shader_preparing: shader_running,
                     window: size,
                     monitors: &monitors,
                     can_disable_vsync,
@@ -4289,7 +4563,8 @@ impl ApplicationHandler for App {
             }
         }
         update_active_startup_splash("Запуск игры", "Создание графического устройства и игрового окна");
-        let result = Gfx::new(event_loop, &self.game, !self.stand_in, false);
+        let menu_only = self.stand_in && self.main_menu.is_some() && menu_preflight_enabled();
+        let result = Gfx::new(event_loop, &self.game, !self.stand_in, false, menu_only);
         let splash_result = startup_splash_alive();
         // Keep the splash until the actual game window and its UI exist, not
         // merely until the isolated compiler reports a successful cache warmup.
@@ -4329,6 +4604,8 @@ impl ApplicationHandler for App {
                     }
                 }
                 crate::gpu_grains::register_device(&gfx.gpu.device,&gfx.gpu.queue);
+                // Do not invoke the expensive driver compiler before the first normal menu frame is presented.
+                self.menu_preflight_pending = menu_only;
                 self.gfx = Some(gfx);
                 if self.focused && focused {
                     self.set_grab(true);

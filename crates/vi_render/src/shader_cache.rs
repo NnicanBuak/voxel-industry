@@ -742,7 +742,7 @@ impl ShaderCache {
         }))
     }
 
-    pub(crate) fn recovery_exhausted(&self) -> bool { self.recovery_mode == RecoveryMode::Exhausted }
+    pub fn recovery_exhausted(&self) -> bool { self.recovery_mode == RecoveryMode::Exhausted }
 
     /// Prepare just the initial view without compiling optional render modes.
     pub fn warm_base(&self, device: &wgpu::Device, format: wgpu::TextureFormat) {

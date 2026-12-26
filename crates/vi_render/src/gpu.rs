@@ -102,13 +102,13 @@ impl Gpu {
     /// Picks a high-performance adapter. Requests the adapter's own limits because the
     /// brick pool needs storage bindings far above the WebGPU defaults (128 MiB).
     pub async fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
-        Self::create(instance, surface, |_| false).await
+        Self::create(instance, surface, |_| false, true).await
     }
 
     /// Like [`Gpu::new`], and also enables ray query when the adapter offers it (`ray_tracing` tells
     /// whether it did). The feature is experimental in wgpu and stays off for the regular device.
     pub async fn with_ray_tracing(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
-        Self::create(instance, surface, |_| true).await
+        Self::create(instance, surface, |_| true, true).await
     }
 
     /// Like [`Gpu::with_ray_tracing`], but asks `wanted` about the chosen adapter first, so the
@@ -118,13 +118,20 @@ impl Gpu {
         surface: Option<&wgpu::Surface<'_>>,
         wanted: impl FnOnce(&wgpu::AdapterInfo) -> bool,
     ) -> Result<Self> {
-        Self::create(instance, surface, wanted).await
+        Self::create(instance, surface, wanted, true).await
+    }
+
+    /// Create a menu-only device without opening or writing the world pipeline cache.
+    pub async fn menu_device(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>,
+        wanted: impl FnOnce(&wgpu::AdapterInfo) -> bool) -> Result<Self> {
+        Self::create(instance, surface, wanted, false).await
     }
 
     async fn create(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         wanted: impl FnOnce(&wgpu::AdapterInfo) -> bool,
+        load_cache: bool,
     ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -185,7 +192,7 @@ impl Gpu {
             }
         });
 
-        let pipeline_cache = crate::ShaderCache::load(&device, &info);
+        let pipeline_cache = if load_cache { crate::ShaderCache::load(&device, &info) } else { None };
         if pipeline_cache.as_ref().is_some_and(|cache| cache.recovery_exhausted()) {
             anyhow::bail!("Shader compilation repeatedly crashed in every recovery mode. See the diagnostic log; changing the GPU driver or shaders resets recovery. VI_SHADER_RECOVERY_RESET=1 retries the original mode.");
         }
