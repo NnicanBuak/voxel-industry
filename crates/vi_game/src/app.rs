@@ -3162,7 +3162,7 @@ impl App {
                     .spawn(move || {
                         let result = background::run(|| -> Result<Game> {
                             match action {
-                                Action::Load(entry, rules) => crate::save::load_game_with_rules(&entry, materials, rules),
+                                Action::Load(entry) => crate::save::load_game(&entry, materials),
                                 Action::Create { name, config } => {
                                     let mut game = Game::new(config, materials)?;
                                     game.save_name = name;

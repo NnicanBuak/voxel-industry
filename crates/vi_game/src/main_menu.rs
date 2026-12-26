@@ -111,7 +111,7 @@ pub enum Action {
     Resume,
     Settings,
     Exit,
-    Load(SaveEntry, Option<WorldRules>),
+    Load(SaveEntry),
     ChangeWorldRules(WorldRules),
     Delete { root: PathBuf, entry: SaveEntry },
     Create { name: String, config: WorldConfig },
@@ -355,7 +355,6 @@ pub struct MainMenu {
     seed: String,
     radius_voxels: u32,
     new_rules: WorldRules,
-    save_rules: Option<(PathBuf, WorldRules)>,
     lobby_rules: Option<(Option<PathBuf>, WorldRules)>,
     lobby_tutorial_enabled: bool,
     pub live_rules: WorldRules,
@@ -404,7 +403,6 @@ impl MainMenu {
             seed: config.seed.to_string(),
             radius_voxels: 2048,
             new_rules: WorldRules::default(),
-            save_rules: None,
             lobby_rules: None,
             lobby_tutorial_enabled: true,
             live_rules: config.rules,
@@ -517,7 +515,6 @@ impl MainMenu {
             Ok(entries) => {
                 self.entries = entries;
                 self.selected = None;
-                self.save_rules = None;
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Не удалось прочитать сохранения: {e:#}")),
@@ -1023,25 +1020,16 @@ impl MainMenu {
                                     ui.label("Сохранений пока нет. Создайте новую Луну.");
                                 }
                                 egui::ScrollArea::vertical()
-                                    .max_height((viewport.height() - 540.0).clamp(40.0, 640.0))
+                                    .max_height((viewport.height() - 420.0).clamp(40.0, 760.0))
                                     .show(ui, |ui| {
                                         for (i, entry) in self.entries.iter().enumerate() {
                                             if draw_save_card(ui, entry, self.selected == Some(i), true) {
                                                 self.selected = Some(i);
-                                                self.save_rules = entry.config.as_ref().map(|config| (entry.path.clone(), config.rules));
                                             }
                                         }
                                     });
                                 ui.add_space(10.0);
                                 let selected = self.selected.and_then(|i| self.entries.get(i));
-                                if let Some(entry) = selected {
-                                    if let Some(config) = &entry.config {
-                                        if self.save_rules.as_ref().is_none_or(|(path, _)| path != &entry.path) {
-                                            self.save_rules = Some((entry.path.clone(), config.rules));
-                                        }
-                                        egui::CollapsingHeader::new("Правила загружаемого мира").default_open(true).show(ui, |ui| draw_world_rules(ui, &mut self.save_rules.as_mut().unwrap().1, &config.physics));
-                                    }
-                                }
                                 if ui
                                     .add_enabled(
                                         selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
@@ -1050,7 +1038,7 @@ impl MainMenu {
                                     )
                                     .clicked()
                                 {
-                                    action = selected.cloned().map(|entry| { let rules = self.save_rules.as_ref().filter(|(path, rules)| path == &entry.path && entry.config.as_ref().is_some_and(|c| c.rules != *rules)).map(|(_, rules)| *rules); Action::Load(entry, rules) });
+                                    action = selected.cloned().map(Action::Load);
                                 }
                                 if ui
                                     .add_enabled(
@@ -1592,6 +1580,45 @@ mod tests {
         assert!(texts.contains(&"Ожидаем запуска создателем"));
         assert!(!texts.iter().any(|text| text.to_lowercase().contains("шейдер")));
         assert!(texts.contains(&"Готов"));
+    }
+
+    #[test]
+    fn save_browser_loads_saved_rules_without_world_settings_controls() {
+        let mut config = WorldConfig::default();
+        config.rules.day_night_cycle = false;
+        config.rules.day_length_s = Some(90);
+        let mut menu = MainMenu::new(std::env::temp_dir(), config.clone());
+        menu.screen = Screen::Saves;
+        let header = serde_json::from_value(serde_json::json!({
+            "version": 6, "seed": config.seed, "radius_voxels": config.radius_voxels,
+            "voxel_m": vi_core::units::WORLD_VOXEL_SIZE_M, "ticks": 0, "time_s": 0.0,
+            "save_id": "00000000000000000000000000000000", "name": "Moon",
+            "created_unix": 0, "updated_unix": 0, "generation_version": vi_core::version::GENERATION_VERSION,
+        })).unwrap();
+        let entry = SaveEntry { path: "moon.sav".into(), name: "Moon".into(), config: Some(config.clone()),
+            header: Some(header), error: None, legacy: false };
+        menu.entries.push(entry);
+        menu.selected = Some(0);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+        let mut draw = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| action = menu.draw(ui));
+            output.textures_delta.clear();
+            (output, action)
+        };
+        draw(vec![]);
+        let (output, _) = draw(vec![]);
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if ["Правила загружаемого мира", "Смена дня и ночи", "Сутки, сек", "Радиус симуляции, м"].contains(&t.galley.text()))));
+        let pos = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Загрузить выбранное" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("ordinary load button is visible");
+        draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let (_, action) = draw(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let Some(Action::Load(entry)) = action else { panic!("selected world should load") };
+        assert_eq!(entry.config.unwrap().rules, config.rules);
     }
 
     #[test]

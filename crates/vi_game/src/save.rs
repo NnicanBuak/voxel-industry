@@ -36,7 +36,6 @@ mod file;
 pub use file::{delete_save, list_saves, load_game, SaveEntry, SaveHeader, SaveId};
 #[cfg(any(test, vi_eos))]
 pub use file::prepare_lobby_game;
-pub(crate) use file::load_game_with_rules;
 #[cfg(vi_eos)]
 pub(crate) use file::rewrite_lobby_settings;
 pub(crate) fn file_time() -> u64 {

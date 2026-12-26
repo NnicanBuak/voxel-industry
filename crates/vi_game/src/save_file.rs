@@ -550,11 +550,6 @@ pub fn load_game(
     entry: &SaveEntry,
     materials: std::sync::Arc<vi_core::MaterialRegistry>,
 ) -> Result<Game> {
-    load_game_with_rules(entry, materials, None)
-}
-
-pub(crate) fn load_game_with_rules(entry: &SaveEntry, materials: std::sync::Arc<vi_core::MaterialRegistry>,
-    rules: Option<vi_core::config::WorldRules>) -> Result<Game> {
     anyhow::ensure!(
         entry.error.is_none(),
         "{}",
@@ -571,9 +566,6 @@ pub(crate) fn load_game_with_rules(entry: &SaveEntry, materials: std::sync::Arc<
     })?;
     if entry.legacy {
         header.config = entry.config.clone();
-    }
-    if let Some(rules) = rules {
-        header.config.as_mut().context("No world configuration")?.rules = rules;
     }
     header.validate()?;
     // Re-check against the freshly read header: the catalog entry may be stale.
