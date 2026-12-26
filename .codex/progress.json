@@ -1996,34 +1996,42 @@
     {
       "id": "GPU-GRAIN-ADAPTIVE",
       "goal": "Keep optional single-player GPU airborne grain computation available across transient CPU/GPU saturation, with bounded candidate scan and visible backend diagnostics.",
-      "status": "in_progress",
-      "revision": null,
+      "status": "implemented",
+      "revision": "b1d71340cf1c1ed74bcead618b78c526f802dd1f",
       "snapshot": null,
-      "blocker": "Native game and hardware performance measurements pending.",
+      "blocker": "Native hardware execution and comparative full-loop FPS/TPS measurements pending; real GPU test intentionally not run.",
       "criteria": [
         {
           "id": "GPU-CPU-FALLBACK",
           "requirement": "Transient timeouts fall back to CPU without permanent disable; actual device errors disable safely.",
-          "status": "pending",
-          "evidence": []
+          "status": "passed",
+          "evidence": [
+            "Windows cargo test --offline --locked -j2 -p vi_game --bin voxel-industry gpu_grains::tests: 2 passed, 1 ignored real-device test. Pure policy tests cover 0.5–8s recovery/backoff, sparse delay, window growth and cap. vi_world mock failed accelerator reproduces original CPU tick exactly. True device errors retain disable-for-world path."
+          ]
         },
         {
           "id": "GPU-DENSE-SCAN",
           "requirement": "Bound GPU candidate prep and rotate candidates; unchanged deterministic CPU/replay/multiplayer.",
-          "status": "pending",
-          "evidence": []
+          "status": "passed",
+          "evidence": [
+            "Windows cargo test --offline --locked -j2 -p vi_world --lib debris::tests: 16 passed, 0 failed. New offset-window test verifies only selected indices are changed and CPU-only particles match reference. Native Rust determinism source lint: 2 passed. GPU path remains interactive single-player only; current multiplayer remains CPU."
+          ]
         },
         {
           "id": "GPU-OBSERVABILITY",
           "requirement": "Settings and main log identify eligibility and actual GPU work, cooldown and fallback.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Source and native game compilation verified Game tooltip and info/warn log instrumentation for selected/scanned/actual grain counts, fallback reason and retry delay. User-side game log and visible UI not directly observed."
+          ]
         },
         {
           "id": "GPU-NATIVE",
           "requirement": "Representative native GPU-combined simulation/render measurement against CPU.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Native real-GPU test explicitly ignored per no unattended GPU/game launch. No speedup claimed."
+          ]
         }
       ]
     }
