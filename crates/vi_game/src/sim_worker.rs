@@ -38,7 +38,7 @@ pub(crate) fn simulation_radius_m() -> f32 {
     f32::from_bits(PLAYER_SIM_RADIUS_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Shared by inline and worker ticks. Buildings cannot extend the player's gravity area.
+/// Shared by inline and worker ticks. Player area is independent of production wakes.
 pub(crate) fn configure_simulation_area(
     sim: &mut GranularSim,
     world: &VoxelWorld,
@@ -353,6 +353,7 @@ impl AuthoritativeSim {
                 machines.tick(world);
                 timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             }
+            sim.capture_production_wakes(world);
             meteors.set_observer(request.focus);
             if let Some(strike) = meteors.step(world, 1.0 / SIM_HZ).last() {
                 tools.message = Some(crate::meteors::strike_message(strike));
@@ -510,6 +511,8 @@ impl AuthoritativeSim {
         machines.tick_budgeted_with_focuses(world, &focuses, MachineBudget { max_machines: 1024 });
         timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
 
+        sim.capture_production_wakes(world);
+
         // A single global meteor event stream; rotate the observer through
         // active stable actor IDs using the shared tick, not wall time.
         let observer = focuses[((tick.0 - 1) % focuses.len() as u64) as usize];
@@ -593,7 +596,7 @@ impl AuthoritativeSim {
             h.finish()
         });
         let mut granular = StateHasher::new();
-        self.sim.hash_state(&mut granular);
+        self.sim.hash_state_with_production(&mut granular, rules_version >= 35);
         let mut grains = StateHasher::new();
         let individual = self.world.export_individual_grains();
         grains.write_u64(individual.len() as u64);
@@ -2121,6 +2124,48 @@ pub(crate) mod tests {
             p.as_vec3() + Vec3::X * (49.0 * vi_core::units::VOXELS_PER_METRE));
         sim.step(&mut world);
         assert_eq!(world.get(p), AIR, "saved activity at 49 metres must resume");
+    }
+
+    #[test]
+    fn distant_collector_wakes_material_in_solo_and_multiplayer() {
+        let mut world = small_world(320);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let sand = world.materials().require("regolith").unwrap();
+        let origin = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 35.0)).floor();
+        let id = machines.place(&mut world, Placement::new(MachineKind::Collector, origin, Quat::IDENTITY)).unwrap();
+        let lower = origin.as_ivec3() + IVec3::Y * 60;
+        let upper = lower + IVec3::Y;
+        let unrelated = lower + IVec3::X * 150;
+        assert!(world.set(lower, sand));
+        assert!(world.set(upper, sand));
+        assert!(world.set(unrelated, sand));
+        let far = world.center() - Vec3::Y * (world.generator().surface_radius(Vec3::NEG_Y) + 35.0);
+        assert!(far.distance(lower.as_vec3()) > crate::graphics::DEFAULT_SIMULATION_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
+        let sim = GranularSim::new(&world);
+        let mut solo = AuthoritativeSim::new(world, sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0);
+        let mut multi = solo.fork_for_replay();
+        let mut actors = BTreeMap::new();
+        let mut positions = BTreeMap::new();
+        let mut req = request(far, false);
+        req.player_noclip = true;
+        req.capsule_landed = false;
+        req.budget = Some(SimBudget::default());
+        let mut other = req.clone();
+        other.focus += Vec3::X * 32.0;
+        other.eye = other.focus;
+        let batch = [(0, req.clone()), (1, other)];
+        let mut moved = [0u64; 2];
+        for _ in 0..24 {
+            moved[0] += solo.tick(&req, 0.0).stats.moves;
+            moved[1] += multi.network_round(&batch, &mut actors, &mut positions, 0.0).unwrap().stats.moves;
+            assert_eq!(solo.world.get(unrelated), sand);
+            assert_eq!(multi.world.get(unrelated), sand);
+        }
+        for (i, state) in [&mut solo, &mut multi].into_iter().enumerate() {
+            assert!(moved[i] > 0, "machine-induced granular activity must run beyond all player spheres");
+            assert_eq!(state.world.get(upper), AIR, "upper grain falls once the collector removes its support");
+            assert!(state.machines.inventory_take(id, sand, 1) == 1, "remote collector must retain its gathered resource");
+        }
     }
 
     #[test]

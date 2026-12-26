@@ -32,6 +32,10 @@ Replay rules 30, network rules 34 and wire8 make all research and equipment upgr
 
 Replay rules 29 and network rules 33 allow an unarmed, airborne jetpack request above 2 m of clearance along local gravity: Space lifts without a synthetic jump, Shift with movement dashes, and Ctrl descends. Held flight inputs can arm while falling from a ledge; a real jump retains the separate-press latch, even under weak gravity. A bounded terrain ray and the actual model box/cylinder colliders determine clearance. Heat/cooldown and the ground jump behavior remain unchanged.
 
+### Autonomous production gravity
+
+Replay rules 35 and network rules 39 retain the player-centred gravity limit for ordinary terrain. Exact wake masks created during the autonomous machine phase are instead eligible regardless of observer distance, starting at the next granular phase. A sparse per-brick production bit follows successful material moves to touching neighbouring bricks (including across region boundaries); it expires with the existing sleep timer. The budget counts the same 8³ bricks and remote production competes as local work. No machine proximity sphere, render residency or idle theoretical work volume creates activity. Pending masks and current production bits are included in deterministic hashes and speculative snapshots; the historical v7 hash projection excludes these new fields. Ballistic loose matter already advances globally; general world save encoding is unchanged.
+
 ### Production progress
 
 Replay rules 28 and network rules 32 preserve the impulse of newly fractured rigid voxel fragments: one-shot embedded recovery now requires a genuinely static new/woken body or consecutive low-energy contact ticks. Unsupported corrected bodies stay awake instead of sleeping in air. A tool strike on a resting fragment adds the same bounded fracture kick to its children as a terrain fracture; collision-only and grinding breaks add no kick. Resting anti-jitter recovery, material conservation and sand-ball behavior are preserved.

@@ -72,6 +72,7 @@ fn player_shape_is_a_solid_target_for_grains() {
         obstacles: &obstacles,
         fall_line: FallLine::new(Vec3::NEG_Y),
         moved: [0; 512],
+        production: false,
         pending: FastSet::default(),
         out: &mut outcome,
     };
@@ -782,4 +783,56 @@ fn loading_saved_sand_does_not_trigger_gravity() {
     restored.wake_around(p);
     sim.step(&mut restored);
     assert_eq!(restored.get(p), AIR);
+}
+
+#[test]
+fn autonomous_production_wakes_follow_falling_grains_and_expire() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("regolith").unwrap();
+    let rock = world.materials().require("breccia").unwrap();
+    let center = world.center().as_ivec3();
+    let p = IVec3::new(center.x, ((center.y + 170) / CHUNK_SIZE) * CHUNK_SIZE + 3, center.z);
+    let rest = p - IVec3::Y * 19;
+    let unrelated = p + IVec3::X * 12;
+    let later = p + IVec3::Z * 48;
+    for y in rest.y - 1..=p.y + 1 {
+        for z in -3i32..=3 {
+            for x in -3i32..=3 {
+                if x.abs() == 3 || z.abs() == 3 || y == rest.y - 1 {
+                    world.set(IVec3::new(p.x+x, y, p.z+z), rock);
+                }
+            }
+        }
+    }
+    world.set(p - IVec3::Y, rock);
+    world.set(p, sand);
+    world.set(unrelated, sand);
+    let focus = Vec3::ZERO;
+    let mut sim = GranularSim::new(&world);
+    sim.set_simulation_area(&world, focus, 1.0);
+    sim.step_budgeted(&mut world, focus, SimBudget::default());
+    assert_eq!(world.get(p), sand);
+    // Represents a machine removing a supporting voxel after the granular phase.
+    world.set(p - IVec3::Y, AIR);
+    sim.capture_production_wakes(&mut world);
+    // E.g. an unrelated meteor edit later in the same logical tick is ordinary work.
+    world.set(later, sand);
+    let mut fork_world = world.simulation_snapshot();
+    let mut fork_sim = sim.clone();
+    for _ in 0..80 {
+        sim.step_budgeted(&mut world, focus, SimBudget::default());
+        assert_eq!(world.get(unrelated), sand);
+        assert_eq!(world.get(later), sand);
+        fork_sim.step_budgeted(&mut fork_world, focus, SimBudget::default());
+    }
+    let mut hash = vi_core::determinism::StateHasher::new();
+    let mut fork_hash = vi_core::determinism::StateHasher::new();
+    sim.hash_state(&mut hash);
+    fork_sim.hash_state(&mut fork_hash);
+    assert_eq!(hash.finish(), fork_hash.finish(), "production pending masks survive deterministic fork/replay");
+    assert_eq!(world.get(p), AIR);
+    let settled = (-2..=2).flat_map(|x| (-2..=2).map(move |z| rest + IVec3::new(x, 0, z))).filter(|&cell| world.get(cell) == sand).count();
+    assert_eq!(settled, 1, "autonomous fall crossed a region boundary and moved beyond the original machine wake");
+    assert_eq!(sim.stats.active_bricks, 0, "settled production wakes must expire");
+    assert!(sim.stats.frozen_bricks > 0, "ordinary distant activity remains saved and frozen");
 }

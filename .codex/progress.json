@@ -1992,6 +1992,31 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "REMOTE-PRODUCTION-GRAVITY",
+      "goal": "Continue authoritative autonomous production-induced granular work independently of player distance.",
+      "status": "in_progress",
+      "criteria": [
+        {
+          "id": "WAKE",
+          "requirement": "Only actual machine-origin wake masks and granular changes they cause bypass player radius, expire after settling; unrelated distant terrain remains frozen.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "PARITY",
+          "requirement": "Inline solo, worker solo and canonical multiplayer machine phases mark exact production wake masks and preserve deterministic order and replay versioning.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Regression tests cover distant production, propagation and unrelated freeze; native live TPS is not claimed.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "model_baseline": {
