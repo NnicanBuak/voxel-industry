@@ -2053,7 +2053,8 @@
           "requirement": "Inline solo, worker solo and canonical multiplayer machine phases mark exact production wake masks and preserve deterministic order and replay versioning.",
           "status": "pending",
           "evidence": [
-            "Source inspection confirms identical capture calls in inline solo, worker solo and canonical multiplayer machine phases; current and pending masks included in deterministic hash, reference projection version-gated. Replay rules 35/network rules 39 reserved, integration coordinator may adjust."
+            "Source inspection confirms identical capture calls in inline solo, worker solo and canonical multiplayer machine phases; current and pending masks included in deterministic hash, reference projection version-gated. Replay rules 35/network rules 39 reserved, integration coordinator may adjust.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): distant_collector_wakes_material_in_solo_and_multiplayer passed."
           ]
         },
         {
@@ -2081,13 +2082,17 @@
           "id": "PERSIST",
           "requirement": "Legacy saves default to prior behavior; new and edited rules survive save/reload and lobby image.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): world_rules_round_trip_and_lobby_override_preserve_original passed."
+          ]
         },
         {
           "id": "AUTHORITY",
           "requirement": "Only host/solo owner can change rules; canonical tick, prediction and world hashes include rules.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): world_rules_apply_only_from_host_and_persist_across_network_ticks passed."
+          ]
         },
         {
           "id": "UI",
@@ -2105,7 +2110,9 @@
           "id": "VERIFY",
           "requirement": "Native focused tests and EOS visual/interaction verification distinguished.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): three world rules and two celestial cycle tests passed; real EOS session pending."
+          ]
         }
       ]
     }
@@ -3904,27 +3911,34 @@
         {
           "id": "SHOVEL",
           "requirement": "Rest shovel blade is farther from eye than grip; dish opens up using actual authored rest geometry.",
-          "status": "pending",
-          "evidence": []
+          "status": "passed",
+          "evidence": [
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): resting_shovel_has_the_blade_ahead_of_the_handle_and_open_upward passed."
+          ]
         },
         {
           "id": "CONTACT",
           "requirement": "Active reachable mining tools align working end with real surface and use its normal; idle/no target and vacuum retain camera grip.",
-          "status": "pending",
-          "evidence": []
+          "status": "passed",
+          "evidence": [
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): active_mining_view_pose_contacts_real_surface_but_idle_and_vacuum_remain_foreground passed."
+          ]
         },
         {
           "id": "LAYERS",
           "requirement": "World-depth target rendering, smooth entry/exit, no duplicate render and third-person unchanged.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): camera_tools_are_invariant_to_look_pitch_flight_and_body_rig and camera_tools_keep_action_strokes_nozzles_and_blade_payload_visible passed; live transition and appearance still unverified."
+          ]
         },
         {
           "id": "TEST",
           "requirement": "Native geometry, layer and selection regression checks; no authoritative changes.",
-          "status": "pending",
+          "status": "passed",
           "evidence": [
-            "Static git diff --check and generate_code_map.py --check passed. Authored two native geometry/contact tests; not compiled or executed."
+            "Static git diff --check and generate_code_map.py --check passed. Authored two native geometry/contact tests; not compiled or executed.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): all four targeted camera model/pose tests passed; visual verification remains pending."
           ]
         },
         {
@@ -3948,9 +3962,10 @@
         {
           "id": "CLOCK",
           "requirement": "Async interpolation phase follows published displayed snapshots, not worker submission; monotonic and bounded between publications under irregular render/sim cadence.",
-          "status": "pending",
+          "status": "passed",
           "evidence": [
-            "Existing flight GPU path interpolates from/to with age + alpha; Game now advances a publication-only adaptive render clock, not the worker submission accumulator. Authored high/low FPS and irregular publication tests; not run yet."
+            "Existing flight GPU path interpolates from/to with age + alpha; Game now advances a publication-only adaptive render clock, not the worker submission accumulator. Authored high/low FPS and irregular publication tests; not run yet.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): four presentation::tests passed, including jittered publication, high/low FPS and monotonic phase."
           ]
         },
         {
@@ -3958,7 +3973,8 @@
           "requirement": "Cart bodies and cargo share cached interpolated pose keyed by stable cart id; no index pairing, teleport/reappear safe, path orientation preserved.",
           "status": "pending",
           "evidence": [
-            "Two reused compact sorted pose vectors keyed by cart id, one sample per displayed result; identical interpolated body/cargo pose, fallback exact current for direct edits, snap on large corrections/lane changes/reappear. Authored real monorail fixture and early-arrival/identity tests; not run yet."
+            "Two reused compact sorted pose vectors keyed by cart id, one sample per displayed result; identical interpolated body/cargo pose, fallback exact current for direct edits, snap on large corrections/lane changes/reappear. Authored real monorail fixture and early-arrival/identity tests; not run yet.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): cart_motion_keeps_identity_across_early_arrival_and_reordering passed; live visual path unverified."
           ]
         },
         {
@@ -3966,7 +3982,8 @@
           "requirement": "Thrown/glowing objects retain individual previous pose, light cube mesh and emitted light align, flight segments use same frame clock; no extra deep world copies.",
           "status": "pending",
           "evidence": [
-            "Light cube, meteor and dynamite prior pose lives with each object through retain/swap removal. Non-persistent and excluded from existing hash; light emitter uses same interpolated position as mesh. Drone singleton and existing flight/fragment/reward interpolation share displayed alpha. Authored old bincode/hash compatibility and emitter geometry tests; not run yet."
+            "Light cube, meteor and dynamite prior pose lives with each object through retain/swap removal. Non-persistent and excluded from existing hash; light emitter uses same interpolated position as mesh. Drone singleton and existing flight/fragment/reward interpolation share displayed alpha. Authored old bincode/hash compatibility and emitter geometry tests; not run yet.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): throwable and meteor visual endpoint tests passed; no live verification."
           ]
         },
         {
@@ -4001,7 +4018,8 @@
           "requirement": "Vacuum and compatible loose-intake fallback collect flying grains and coherent portions inside visible muzzle cone/range even without surface hit. One shared rate, capacity/filter reservations and bounded visuals; blocked/out-of-range/full remain world matter; shovel/rigid fragments unaffected.",
           "status": "pending",
           "evidence": [
-            "World-level 100000-unit coherent portion intake test accepts seven units with one visibility check, preserves 99993 remaining; exact capacity rejection and occlusion. Native Toolbelt input and shared-air/surface rate tests compiled but game linking blocked; full entry-point criterion remains pending."
+            "World-level 100000-unit coherent portion intake test accepts seven units with one visibility check, preserves 99993 remaining; exact capacity rejection and occlusion. Native Toolbelt input and shared-air/surface rate tests compiled but game linking blocked; full entry-point criterion remains pending.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): airborne_and_surface_intake_share_one_budget_and_shovel_stays_surface_only and vacuum_captures_visible_airborne_loose_matter_without_surface_aim passed."
           ]
         },
         {
@@ -4025,7 +4043,8 @@
           "requirement": "Native affected world, tool/worker/transport/renderer CPU checks pass; rule bump only for new intake behavior; no save/wire format change.",
           "status": "pending",
           "evidence": [
-            "Native world 27 and renderer 1 pass; source index and git diff check clean. Game compile reaches linker but fails LNK1181 (vi_eos_native.lib missing in shared target); native tool/worker/transport not run. Rule versions 35/39 for new intake, save/wire format unchanged."
+            "Native world 27 and renderer 1 pass; source index and git diff check clean. Game compile reaches linker but fails LNK1181 (vi_eos_native.lib missing in shared target); native tool/worker/transport not run. Rule versions 35/39 for new intake, save/wire format unchanged.",
+            "Native Windows EOS test binary at 7363770 (source integration 8568977): native combined game test build passed; both new airborne tool regression tests passed."
           ]
         },
         {
@@ -4051,7 +4070,9 @@
         "id": "PAR",
         "requirement": "Parallel independent startup pipelines on all vendors, maintain cache and self-test safety.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Native Arc B580 Vulkan 101.9261 test on 260ceed: 4 workers versus VI_SERIAL_PIPELINES=1, same 34 pipeline receipt and 14/14 preflight steps, exited 0 both. Intel shader cache for this executable temporarily moved and fresh application cache each time; original 213 MB driver cache restored. Other vendors remain unverified."
+        ]
       },
       {
         "id": "RETRY",
@@ -4063,7 +4084,9 @@
         "id": "PERF",
         "requirement": "Compare startup and heavy scene GPU, CPU preparation and frame timings on B580 1080p with matching quality and warmup. No first-use stalls.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Ultra RT+GI+dust, TAA off, bloom on: cold app+identified native driver cache, parallel 102.7 s (103.38 s process), serial 134.0 s (134.48 s process), -23.4% elapsed. Fresh app cache with warmed Intel driver 15.1 s, warm app 0.6 s. Earlier 414 s was not controlled same-source comparison. Biggest cold pipeline rt light 32.885 s, debris resolve 15.486 s, glTF PBR 12.387/12.233 s, GI trace 10.657 s. First-use switch stalls not verified."
+        ]
       },
       {
         "id": "RENDER",
