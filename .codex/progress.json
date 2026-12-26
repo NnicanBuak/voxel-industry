@@ -3,11 +3,11 @@
   "active": {
     "id": "SKY-VISIBILITY-STREAM",
     "goal": "Remove transient black Sky Visibility patches on open terrain during camera movement without lighting edited roofs or caves.",
-    "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work.",
+    "scope_change": "Independent user-reported rendering defect; retain suspended main criteria, do not integrate over concurrent shader work. User explicitly authorized merging and pushing the GPU-checked candidate on 2026-12-26 after being informed that the live moving-camera verification remains pending; do not mark VISUAL passed.",
     "status": "implemented",
     "revision": "b0a2d80261b5d87cde90f1ff7f09edb479d3d552",
     "snapshot": "b9ca425727f0c0ed15774fb7f8b70a169dadd0cab98ddd886620a064dbec37c1",
-    "blocker": "Native gameplay motion capture is still pending. The main and concurrent shader optimization worktree were left unchanged to prevent overlapping changes.",
+    "blocker": "Live moving-camera verification remains pending. User authorized integration before that verification; no acceptance claim.",
     "criteria": [
       {
         "id": "PROVENANCE",
