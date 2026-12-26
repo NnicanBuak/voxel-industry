@@ -85,7 +85,10 @@ mod tests {
         assert!(COMMON.contains("mix(exact_level, coarse_sky_level(base), fade)"),
             "far ambient must use the shared coarse sky estimate");
         assert!(!COMMON.contains("mix(levels.x, 1.0,"), "far ambient must not be forced to open sky");
-        assert!(COMMON.contains("return model * far_sun_access(sky_surface);"),
+        let shadow = COMMON.split("fn resolve_sun_shadow(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert_eq!(shadow.matches("far_sun_access(sky_surface)").count(), 1);
+        assert!(shadow.contains("let far = far_sun_access(sky_surface);")
+            && shadow.contains("if (fade >= 1.0) { return model * far; }"),
             "a fully faded far surface keeps the sky gate");
     }
 
@@ -94,7 +97,8 @@ mod tests {
         // The Shadows Off branch must keep the far blend of the sky gate and never touch ambient.
         let off = COMMON.split("fn untraced_sun_sky_access(").nth(1).expect("shadows-off sky gate");
         let off = off.split("fn sun_shadow_surface_with_sky(").next().unwrap();
-        assert!(off.contains("far_sun_access(sky_surface)") && off.contains("sun_sky_access(sky_surface)"));
+        assert_eq!(off.matches("far_sun_access(sky_surface)").count(), 1);
+        assert_eq!(off.matches("sun_sky_access(sky_surface)").count(), 1);
         assert!(COMMON.contains("if (frame.params.w < 0.0) { return untraced_sun_sky_access(sky_surface, t_base); }"));
         let ambient = COMMON.split("fn ambient_sky_level(").nth(1).unwrap().split("fn light_channels(").next().unwrap();
         assert!(!ambient.contains("params.w"), "ambient channels must not read the shadow mode");

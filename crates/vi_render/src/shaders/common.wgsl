@@ -1599,9 +1599,12 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
 // no geometry-model shadow or exact shadow ray reads the projected sample.
 fn untraced_sun_sky_access(sky_surface: vec3f, t_base: f32) -> f32 {
     let fade = far_shadow_fade(t_base);
-    if (fade <= 0.0) { return sun_sky_access(sky_surface); }
-    if (fade >= 1.0) { return far_sun_access(sky_surface); }
-    return mix(sun_sky_access(sky_surface), far_sun_access(sky_surface), fade);
+    var near = 1.0;
+    if (fade < 1.0) { near = sun_sky_access(sky_surface); }
+    if (fade <= 0.0) { return near; }
+    let far = far_sun_access(sky_surface);
+    if (fade >= 1.0) { return far; }
+    return mix(near, far, fade);
 }
 
 fn sun_shadow_surface_with_sky(surface: vec3f, voxel_start: vec3f, t_base: f32, margin: f32, sky_surface: vec3f) -> f32 {
@@ -1621,11 +1624,19 @@ fn sun_shadow_with_model(model: f32, voxel_start: vec3f, t_base: f32, sky_surfac
     let fade = far_shadow_fade(t_base);
     // Fully faded: the sky gate still applies, so a far cave mouth stays dark exactly as it does
     // inside the fade band (returning `model` here made the gate vanish at the band's end).
-    if (fade >= 1.0) { return model * far_sun_access(sky_surface); }
-    let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
-        SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
+    var traced = 1.0;
+    if (fade < 1.0) {
+        traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
+            SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
+    }
+    return resolve_sun_shadow(model, traced, fade, sky_surface);
+}
+
+fn resolve_sun_shadow(model: f32, traced: f32, fade: f32, sky_surface: vec3f) -> f32 {
     if (fade <= 0.0) { return model * traced; }
-    return model * mix(traced, far_sun_access(sky_surface), fade);
+    let far = far_sun_access(sky_surface);
+    if (fade >= 1.0) { return model * far; }
+    return model * mix(traced, far, fade);
 }
 
 // 0 inside the detailed zone, 1 from the far distance on; smooth in between (camera distance, voxels).
@@ -1951,21 +1962,50 @@ const REFLECTION_STEPS: i32 = 160;
 fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
     // Building hulls are invisible: with a triangle model drawn over them they are skipped, as for shadows.
     let scale = select(0.5, select(1.0, 1.5, frame.helmet.z >= 3.0), frame.helmet.z >= 2.0);
-    let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH * scale), i32(f32(REFLECTION_STEPS) * scale), t_base,
-        hulls_hidden(), false);
-    if (!hit.hit) { return sky(rd) * sky_miss_scale(ro); }
-    return reflection_voxel_radiance(ro, rd, t_base, hit);
-}
-
-fn reflection_voxel_radiance(ro: vec3f, rd: vec3f, t_base: f32, hit: Hit) -> vec3f {
-    let q = ro + rd * hit.t;
-    let n = secondary_normal(rd, hit.axis, q, hit.t);
-    // Natural ground skips the first part of its shadow ray like the primary view, so grain-sized
-    // bumps do not speckle the reflection.
-    let surface = q + n * 0.35;
-    let natural = materials[hit.mat].w < -0.5;
-    let shadow = sun_shadow_surface(surface, select(surface, natural_shadow_start(surface), natural), t_base + hit.t);
-    return secondary_lit(hit.mat, hit.cell, q, n, shadow, t_base + hit.t);
+    // The second pass asks only for occlusion. Share the traversal body with the
+    // first pass without storing intermediate hits in a fullscreen texture.
+    var origin = ro;
+    var direction = rd;
+    var reach = min(frame.lod_distances.w, REFLECTION_REACH * scale);
+    var steps = i32(f32(REFLECTION_STEPS) * scale);
+    var distance = t_base;
+    var reflected: Hit;
+    var q: vec3f;
+    var n: vec3f;
+    var surface: vec3f;
+    var shadow = 0.0;
+    var model = 1.0;
+    var fade = 0.0;
+    var traced = 1.0;
+    loop {
+        let hit = trace(origin, direction, reach, steps, distance, hulls_hidden(), false);
+        if (reflected.hit) {
+            traced = select(1.0, 0.0, hit.hit);
+            break;
+        }
+        if (!hit.hit) { return sky(rd) * sky_miss_scale(ro); }
+        reflected = hit;
+        q = ro + rd * hit.t;
+        n = secondary_normal(rd, hit.axis, q, hit.t);
+        surface = q + n * 0.35;
+        distance = t_base + hit.t;
+        if (frame.params.w < 0.0) {
+            shadow = untraced_sun_sky_access(surface, distance);
+            break;
+        }
+        model = model_shadow_visibility_margin(surface, 0.0);
+        if (model <= 0.0) { break; }
+        fade = far_shadow_fade(distance);
+        if (fade >= 1.0) { break; }
+        origin = select(surface, natural_shadow_start(surface), materials[hit.mat].w < -0.5);
+        direction = frame.sun_dir.xyz;
+        reach = frame.lod_distances.w;
+        steps = SHADOW_STEPS;
+    }
+    if (frame.params.w >= 0.0 && model > 0.0) {
+        shadow = resolve_sun_shadow(model, traced, fade, surface);
+    }
+    return secondary_lit(reflected.mat, reflected.cell, q, n, shadow, distance);
 }
 
 // Shading of a hit found by a secondary ray (reflection, indirect light): cheaper than the primary
