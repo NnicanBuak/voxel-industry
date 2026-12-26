@@ -3,11 +3,11 @@
   "active": {
     "id": "FRAGMENT-LAUNCH",
     "goal": "Freshly fractured rigid voxel fragments visibly fly upward immediately after a hammer impact instead of teleporting to the surface, sleeping, then moving later. Retain one-time anti-jitter recovery only for genuinely low-energy trapped fragments.",
-    "scope_change": "User reported visual launch regression after prior fragment settling optimization. Keep sand-ball behavior, mass, prior deterministic sleep/wake and unrelated work unchanged.",
+    "scope_change": "User reported visual launch regression after prior fragment settling optimization. Keep sand-ball behavior, mass, prior deterministic sleep/wake and unrelated work unchanged. User explicitly authorized merging and pushing into main on 2026-12-26 16:17 Moscow after disclosure that live in-game verification is pending. Rebased unchanged fragment patch onto independently verified F3/Sky integration. Preserve pending VISUAL criterion.",
     "status": "implemented",
-    "revision": "cd336ae3d3c0b1bf6209a7cce41e4a558c28f6ac",
-    "snapshot": "bbf746fcbcf1b1697ebdbad06a9aea0765112138980d633d9f4c51e0eff8574e",
-    "blocker": "Live impact trajectory in actual game pending; native physics tests and game compile passed.",
+    "revision": "58b5f8c8bb00a9790c6b0c17d7355ab738151cbf",
+    "snapshot": "e4cb6dff41304cebdb002fe271abff6e900fdee740ae725b8a1ca5f2b246be91",
+    "blocker": "Live impact trajectory in actual game pending; user explicitly authorized integration before that verification.",
     "criteria": [
       {
         "id": "LAUNCH",
@@ -38,7 +38,8 @@
         "requirement": "Native regression for actual hammer/fracture and fresh embedded momentum, resting and wake, deterministic serialization/versioning; compile.",
         "status": "passed",
         "evidence": [
-          "46/46 vi_physics tests passed (four new regressions) after rebase to 01c8f03. Native Windows cargo check vi_game succeeded; code map and diff-check pass. Replay/network rules 28/32."
+          "46/46 vi_physics tests passed (four new regressions) after rebase to 01c8f03. Native Windows cargo check vi_game succeeded; code map and diff-check pass. Replay/network rules 28/32.",
+          "After authorization, clean rebase onto 4b02460 F3/Sky Visibility; physics source and rule versions unchanged from tested patch, renderer/HUD changes independently compiled and 42 tests passed. Source-map and diff checks on rebased snapshot passed."
         ]
       },
       {
