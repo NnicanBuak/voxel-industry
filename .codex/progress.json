@@ -3,11 +3,11 @@
   "active": {
     "id": "EXCAVATOR-SMOOTH-CONTACT",
     "goal": "Smooth rendered excavator turret, reach, arm height and wheel phase. Control real swept scoop contacts: hard or unremoved terrain slows or stops teeth rather than clipping through, while respecting the selected local depth band and cargo constraints.",
-    "scope_change": "User requested contact-aware wheel rotation and smooth turns/lift after previous full-depth fix. Previous verified depth behavior remains a requirement, with gradual physical clearing allowed instead of impossible instant penetration. Separate from depot work.",
+    "scope_change": "User requested contact-aware wheel rotation and smooth turns/lift after previous full-depth fix. Previous verified depth behavior remains a requirement, with gradual physical clearing allowed instead of impossible instant penetration. Separate from depot work. User explicitly authorized merging and pushing into main on 2026-12-26 16:09 Moscow after disclosure that live in-game and TPS verification are pending. Preserve the pending VISUAL criterion.",
     "status": "implemented",
     "revision": "eb9cabdeaf72544268c0c4e4ae5d2fb54cca1e42",
     "snapshot": "19ddbb6bd89b03388db3c271fa2bce3cc4f0b52b5ae4fc52919fd28fbf4aa0ea",
-    "blocker": "Live gameplay, exact sub-voxel triangle intersection and performance measurement remain pending. The mesh-fitted swept cell-centre contact and render model behavior are tested.",
+    "blocker": "Live gameplay, exact sub-voxel triangle intersection and performance measurement remain pending; user explicitly authorized integration before that verification.",
     "criteria": [
       {
         "id": "MOTION",
