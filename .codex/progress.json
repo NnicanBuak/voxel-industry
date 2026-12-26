@@ -3,7 +3,7 @@
   "active": {
     "id": "MP-ENTRY-GPU-GUARD",
     "goal": "Prevent runtime device-loss on NVIDIA 4K RT multiplayer entry where possible; keep network input and simulation moving during nonblocking GPU waits; recover once on actual device loss without destroying authoritative game state.",
-    "scope_change": "Two correlated 2-player sessions on 0.6.9/8825ed9: RTX 4070 Ti SUPER Vulkan device lost on both host and guest at 3840x2160; one fake glTF mapping symptom. The local Arc B580 guest hit the 8-tick window while waiting. Distinguish scheduler wait from actual worker hashing, no protocol/hash or generation changes.",
+    "scope_change": "Two correlated 2-player sessions on 0.6.9/8825ed9: RTX 4070 Ti SUPER Vulkan device lost on both host and guest at 3840x2160; one fake glTF mapping symptom. The local Arc B580 guest hit the 8-tick window while waiting. Distinguish scheduler wait from actual worker hashing, no protocol/hash or generation changes. User explicitly authorized merge and push on 2026-12-26 17:01 Moscow after being told the native RTX recovery and 30 TPS remain unverified. Keep both pending criteria open.",
     "status": "implemented",
     "criteria": [
       {
@@ -57,7 +57,7 @@
     ],
     "revision": "8e1edb680820e0a46f6c1d011a4282dafd2c2182",
     "snapshot": "86fbab01e19ba249998981d06e5ce210f273bcd3cc6a24f6a176f5f05a651011",
-    "blocker": "Live reproduction on remote RTX 4070 Ti SUPER Windows Vulkan 3840x2160 not available; the initial 9 s scheduler hash-wait is not proof of actual hash duration. The existing eight-tick prediction window/host grants remain. User main version edit 0.6.9 untouched."
+    "blocker": "Live reproduction on remote RTX 4070 Ti SUPER Windows Vulkan 3840x2160 not available; the initial 9 s scheduler hash-wait is not proof of actual hash duration. The existing eight-tick prediction window/host grants remain. User main version edit 0.6.9 untouched. Integration authorized despite outstanding live verification."
   },
   "backlog": [
     {
