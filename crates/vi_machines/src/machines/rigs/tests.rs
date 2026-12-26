@@ -335,6 +335,24 @@ fn excavator_bucket_has_a_gradual_volume_scaled_fill_rate() {
 }
 
 #[test]
+fn excavator_rotation_really_slows_with_every_mineable_rock_hardness() {
+    for kind in [MachineKind::MiniExcavator,MachineKind::Excavator] {
+        let scale=kind.excavator_scale();
+        let mut previous=i128::MAX;
+        for hardness in [0.5_f32,1.0,2.0,3.5,5.0] {
+            if hardness>hardness_limit(scale) { continue; }
+            let mut r=Rig::new(kind);
+            for _ in 0..WHEEL_TICKS { r.advance_wheel(hardness,true,scale); }
+            let phase=r.wheel_subticks();
+            let expected=(WHEEL_TICKS as f64*WHEEL_SUBTICKS as f64*0.5/f64::from(hardness)).round() as i128;
+            assert!((phase-expected).abs() <= WHEEL_TICKS as i128, "{kind:?}, {hardness}: {phase} vs {expected}");
+            assert!(phase>0 && phase<previous);
+            previous=phase;
+        }
+    }
+}
+
+#[test]
 fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
     for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
         let (mut world,mut machines,origin,id)=scene(kind);
