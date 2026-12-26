@@ -1,61 +1,50 @@
 {
   "schema": 1,
   "active": {
-    "id": "MP-RECONCILE-BUDGET",
-    "goal": "Remove repeated speculative suffix replay from the confirmed-grant path while preserving canonical deterministic results and immediate local conflict correction. The actual two-peer gameplay logs exhibit 10–15 TPS during high reconciliation cost.",
-    "scope_change": "18:01 Moscow user reports gameplay TPS drops to 15. Session 4146ea905b503de2 on e483752: 334 windows, median 25.74 confirmed TPS, 185.5 replayed ticks/window, 24.41 ms median reconciliation, 49–64 ms during low TPS and 1.6 s spike. RTT ~75 ms and no failed sends. Keep authoritative commands and packet formats unchanged, preserve all predicted local input and accepted effects. 18:16 Moscow: user explicitly authorizes fast-forward merge and push of candidate with 5/6 criteria; live TPS measurement remains pending and is not waived as an acceptance claim.",
-    "status": "implemented",
+    "id": "SHARED-WORLD-RESEARCH",
+    "goal": "All research and upgrade tiers are owned by one authoritative world campaign and persist in its save. Personal cargo is not shared. Reject stale same-tier purchases and stale upgrade choices deterministically.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "REUSE",
-        "requirement": "Exact head match with multiple pending predictions reuses speculative suffix, never recomputes merely because a tick has confirmed.",
-        "status": "passed",
-        "evidence": [
-          "Native sim_worker exact_head_reuses_multiple_predictions_without_replaying_suffix: four exact confirmations, zero suffix replays."
-        ]
+        "id": "SHARED",
+        "requirement": "Normal research, samples, equipment and debug grant are visible to all peers and stored in the shared campaign; no actor-only unlocks.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "COALESCE",
-        "requirement": "When safe, coalesce remote divergence correction over at most two confirmations; immediate rebase on local command/inventory or conflicting touched brick and roster change; empty suffix always corrected. Preserve accepted effects and canonical hashes.",
-        "status": "passed",
-        "evidence": [
-          "Native coalesces_harmless_remote_pose_drift_but_corrects_at_bound and future_overlap_checks_actual_8_cube_brick_content; five predicted rounds with two deferred receipts and two suffix replays on the third confirm; local rollback and roster tests pass."
-        ]
+        "id": "RACE",
+        "requirement": "Concurrent same-level purchases and same-offer upgrade selections pay only once and never consume the next tier or choice.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "DELTA",
-        "requirement": "On actual correction compare previous displayed and corrected regions; mark only changed 8-cube bricks, skip byte-identical regions; preserve edited marker.",
-        "status": "passed",
-        "evidence": [
-          "Native vi_world hash_tests (2), chunk delta_tests (1), archive tests (2): shared immutable cold snapshots, unchanged region skipped, changed brick only; native rollback tests."
-        ]
+        "id": "SAVE",
+        "requirement": "World campaign round trip and new actor initialization preserve research/upgrades; existing save decoding remains unchanged.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "METRICS",
-        "requirement": "Record actual replays rather than presumed suffix, matched/deferred receipts, fork/replay/delta cost. Test quantitative replay reduction with multiple predictions.",
-        "status": "passed",
-        "evidence": [
-          "Profiler counts actual suffix replays, matched heads, deferred receipts and fork/replay/delta timing; worker regression measures replay reduction."
-        ]
+        "id": "PERSONAL",
+        "requirement": "Personal inventories and drone cargo stay actor-local; construction checks shared unlocks.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Native tests, including earlier network matrix and worker rejection/rollback; model test output preserves local state and exactly-once canonical effects.",
-        "status": "passed",
-        "evidence": [
-          "Windows native EOS cargo check and optimized debug test build, 21 sim_worker + 21 lobby_transfer + 5 vi_world tests (47), all passed; code map and diff check passed."
-        ]
+        "requirement": "Canonical worker, wire compatibility, replay and save regressions pass.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "LIVE",
-        "requirement": "Actual two/four-player gameplay with same build, 30 real TPS and visual correction/packet statistics; do not claim until measured.",
+        "requirement": "Actual two/four-player session verifies shared purchases and reconnect from a saved world.",
         "status": "pending",
         "evidence": []
       }
-    ],
-    "revision": "74a67de353a5c86f4bfdf4772a5fd3d928a6745a",
-    "snapshot": "8b7341b49ce3acd3647aedbf4488c460bbd6012ea588b9e4b57e97d4f184320f",
-    "blocker": "Live two/four-player TPS verification pending; pre-live main integration explicitly authorized by user. Confirmed-grant host ordering and eight-tick prediction window remain."
+    ]
   },
   "backlog": [
     {
@@ -3347,6 +3336,63 @@
           ]
         }
       ]
+    },
+    {
+      "id": "MP-RECONCILE-BUDGET",
+      "goal": "Remove repeated speculative suffix replay from the confirmed-grant path while preserving canonical deterministic results and immediate local conflict correction. The actual two-peer gameplay logs exhibit 10–15 TPS during high reconciliation cost.",
+      "scope_change": "18:01 Moscow user reports gameplay TPS drops to 15. Session 4146ea905b503de2 on e483752: 334 windows, median 25.74 confirmed TPS, 185.5 replayed ticks/window, 24.41 ms median reconciliation, 49–64 ms during low TPS and 1.6 s spike. RTT ~75 ms and no failed sends. Keep authoritative commands and packet formats unchanged, preserve all predicted local input and accepted effects. 18:16 Moscow: user explicitly authorizes fast-forward merge and push of candidate with 5/6 criteria; live TPS measurement remains pending and is not waived as an acceptance claim.",
+      "status": "implemented",
+      "criteria": [
+        {
+          "id": "REUSE",
+          "requirement": "Exact head match with multiple pending predictions reuses speculative suffix, never recomputes merely because a tick has confirmed.",
+          "status": "passed",
+          "evidence": [
+            "Native sim_worker exact_head_reuses_multiple_predictions_without_replaying_suffix: four exact confirmations, zero suffix replays."
+          ]
+        },
+        {
+          "id": "COALESCE",
+          "requirement": "When safe, coalesce remote divergence correction over at most two confirmations; immediate rebase on local command/inventory or conflicting touched brick and roster change; empty suffix always corrected. Preserve accepted effects and canonical hashes.",
+          "status": "passed",
+          "evidence": [
+            "Native coalesces_harmless_remote_pose_drift_but_corrects_at_bound and future_overlap_checks_actual_8_cube_brick_content; five predicted rounds with two deferred receipts and two suffix replays on the third confirm; local rollback and roster tests pass."
+          ]
+        },
+        {
+          "id": "DELTA",
+          "requirement": "On actual correction compare previous displayed and corrected regions; mark only changed 8-cube bricks, skip byte-identical regions; preserve edited marker.",
+          "status": "passed",
+          "evidence": [
+            "Native vi_world hash_tests (2), chunk delta_tests (1), archive tests (2): shared immutable cold snapshots, unchanged region skipped, changed brick only; native rollback tests."
+          ]
+        },
+        {
+          "id": "METRICS",
+          "requirement": "Record actual replays rather than presumed suffix, matched/deferred receipts, fork/replay/delta cost. Test quantitative replay reduction with multiple predictions.",
+          "status": "passed",
+          "evidence": [
+            "Profiler counts actual suffix replays, matched heads, deferred receipts and fork/replay/delta timing; worker regression measures replay reduction."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native tests, including earlier network matrix and worker rejection/rollback; model test output preserves local state and exactly-once canonical effects.",
+          "status": "passed",
+          "evidence": [
+            "Windows native EOS cargo check and optimized debug test build, 21 sim_worker + 21 lobby_transfer + 5 vi_world tests (47), all passed; code map and diff check passed."
+          ]
+        },
+        {
+          "id": "LIVE",
+          "requirement": "Actual two/four-player gameplay with same build, 30 real TPS and visual correction/packet statistics; do not claim until measured.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "revision": "74a67de353a5c86f4bfdf4772a5fd3d928a6745a",
+      "snapshot": "8b7341b49ce3acd3647aedbf4488c460bbd6012ea588b9e4b57e97d4f184320f",
+      "blocker": "Live two/four-player TPS verification pending; pre-live main integration explicitly authorized by user. Confirmed-grant host ordering and eight-tick prediction window remain."
     }
   ]
 }
