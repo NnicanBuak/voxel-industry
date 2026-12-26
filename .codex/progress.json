@@ -6,7 +6,7 @@
     "status": "implemented",
     "revision": "70f441efd8bd9d79d355eadd060c01f93d99db08",
     "snapshot": "dc3ea44be5539da71094dbb1d9cfe306145841977a8c550ac63347f15d9ae422",
-    "blocker": "Live two/four-client EOS verification is pending. Live hot-join and guest inventory persistence remain outside this task; reconnect from a committed host save tested. Existing independent v7 historical fixture fails before hash comparison on both the earlier 0.6.8 and this 0.6.9 test executable with one meteor impact; baseline untouched.",
+    "blocker": "Live EOS validation pending; pre-live main integration expressly authorized. Existing saves compatible; all peers must update because wire/replay/network versions changed.",
     "criteria": [
       {
         "id": "SHARED",
@@ -55,7 +55,7 @@
         "evidence": []
       }
     ],
-    "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: “исследования должны быть обшими на сохранение, а не для каждого игрока, как и прокачки”. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded."
+    "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: “исследования должны быть обшими на сохранение, а не для каждого игрока, как и прокачки”. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded. 18:24 Moscow: user authorized merge and push with 5/6 criteria; live EOS validation remains outstanding."
   },
   "backlog": [
     {
