@@ -619,8 +619,12 @@ impl Rig {
         let base_transform=x;
         x=wheel;
         self.working = moving || input.is_none();
-        let initial_budget=budget;
         let capacity=bucket_capacity(scale,voxel);
+        // Fill over a bucket's rotation sector, not all at once. The smaller
+        // wheel's physically smaller bucket also fills at a lower rate.
+        let sector_rate=(u64::from(capacity)*BUCKETS).div_ceil(WHEEL_TICKS).max(1) as u32;
+        budget=budget.min(sector_rate);
+        let initial_budget=budget;
         let mut room=capacity.saturating_sub(self.excavation.bucket.values().sum());
         if self.excavation.loads.len() >= BUCKETS as usize { room=0; }
         // Only the active highest height band is mined automatically, including

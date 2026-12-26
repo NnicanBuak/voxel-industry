@@ -254,6 +254,35 @@ fn excavator_scan_progress_is_independent_of_region_residency() {
 }
 
 #[test]
+fn excavator_bucket_has_a_gradual_volume_scaled_fill_rate() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let radius=machines.rig_pose(id).unwrap().radius_m;
+        let outer=wheel_radius(scale); let inner=outer-EXCAVATOR_BUCKET_DEPTH_M*scale;
+        let width=EXCAVATOR_CUTTER_HALF_M*scale;
+        let centre=Vec3::new(0.0,5.94*scale,-radius);
+        let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+        let half=Vec3::new(width,outer,outer);
+        let loose=world.materials().require("regolith").unwrap();
+        let capacity=bucket_capacity(scale,voxel);
+        let rate=(u64::from(capacity)*BUCKETS).div_ceil(WHEEL_TICKS) as u32;
+        let mut placed=0;
+        for c in iter_obb_cells(&x.obb(centre-half,centre+half)) {
+            let q=x.to_local(c.as_vec3()+Vec3::splat(0.5))-centre;
+            if q.x.abs()<=width && q.y*q.y+q.z*q.z>=inner*inner && q.y*q.y+q.z*q.z<=outer*outer && world.set(c,loose) {
+                placed+=1; if placed>=rate*3 {break;}
+            }
+        }
+        assert!(placed>rate);
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        assert_eq!(carried(&machines,id,loose),rate);
+        assert!(machines.rig_pose(id).unwrap().bucket_fill<0.1);
+        assert_eq!(machines.inventory_take(id,loose,rate),0);
+    }
+}
+
+#[test]
 fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
     for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
         let (mut world,mut machines,origin,id)=scene(kind);
