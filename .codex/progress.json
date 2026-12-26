@@ -3564,35 +3564,43 @@
   "active": {
     "id": "EXCAVATOR-FULL-ROTATION",
     "goal": "When an excavator scoop is full or the current physical scoop is unavailable, the wheel continues rotating and unloading without mining or dropping cargo; partial scoops retain existing rock and core collision rules.",
-    "scope_change": "User reports 100% scoop fill jams rotation and requests that a filled bucket can still rotate, simply without digging. Preserve all prior pending live validation, and do not weaken arm/core collisions or partial-scoop excavation semantics.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "scope_change": "User reports 100% scoop fill jams rotation and requests that a filled bucket can still rotate, simply without digging. Preserve all prior pending live validation, and do not weaken arm/core collisions or partial-scoop excavation semantics. Replay rules 33/network rules 37; save and wire9 layouts unchanged. Effectively full partial scoop may advance only when remaining eligible intact source output exceeds actual room, never because a work allowance ran out. Prior live criteria preserved in suspended. No pre-live integration authorized by this evidence commit.",
+    "status": "implemented",
+    "revision": "67d686141fbd446b991a003e25dea78fe52eb432",
+    "snapshot": "60688045d578c8028bdea95220abdd1f9f0232b18b0ee98184fb99e63f647741",
+    "blocker": "Live excavator behavior not yet verified by the player. Historical v7 meteor reference failure is inherited (documented in suspended prior shared world research evidence); no baseline changed and it was not rerun here.",
     "criteria": [
       {
         "id": "FULL",
         "requirement": "A full or unavailable scoop spins at no-load speed even with actual terrain contacts, does not remove any resource, and reaches the next sector/chute.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native machines::rigs::tests::full_scoop_spins_without_cutting_even_against_hard_terrain_after_restore verifies both sizes in manual mode advance one full wheel tick despite actual sand and unmineable hard terrain, no material removed or arm/core movement, and next sector becomes available. all_retained_loaded_scoops_keep_spinning_until_chute_room_returns verifies nominal rotation despite all 16 physical scoops occupied and an output stack saturated at u32::MAX. Existing automatic full_scoop_lifts_to_unload_and_resumes_contact_without_losing_mass passes."
+        ]
       },
       {
         "id": "PARTIAL",
         "requirement": "Existing hardness-dependent speed and stop-until-cut behavior remain when room exists; a scoop filled during a tick may finish advancing at that tick’s resisted rate. Arm/core movement still respects terrain.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native nearly_full_scoop_with_indivisible_rock_and_scoop_filled_mid_tick_keep_rotating verifies compressed Regolith (3-unit yield) does not fit into the final one unit of room and remains intact, a loose unit then fills that room, current tick continues at prior resisted rate, following full tick advances at no-load speed. Existing excavator_holds_phase_until_swept_contact_is_removed, excavator_mixed_hardness_contact_slows_or_blocks_the_same_tick, excavator_rejects_arm_step_into_undug_tooth_contact and excavator_core_blocks_a_lateral_sweep_and_can_retreat all pass."
+        ]
       },
       {
         "id": "CARGO",
         "requirement": "Full and retained physical loads survive save/reload, release only across the chute, and resume excavation when capacity returns, with exact material conservation.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native full/manual test saves and restores while full, retains exact cargo, reaches new physical sector and resumes eligible excavation while hard material restores normal blocking. All-16-load test holds full loads for an entire wheel revolution at MAX output, save/restores, frees output space and verifies exact u64 cargo census every tick through chute discharge, mining restart, and all cargo reaching output with no duplicates/loss. Existing chute crossing, partial scale, legacy load restore, and demolition salvage tests pass."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Native rigs and deterministic/canonical network regression checks, rule and save compatibility reviewed.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native vi_machines --locked --offline machines::rigs::tests: 38 passed, 0 failed (25.64 s compile, 7.43 s tests). Native vi_game --bin voxel-industry --locked --offline --no-run passed (1m27s, existing warnings), test executable sim_worker::tests 22 passed, lobby_transfer::tests 21 passed, demolition_action_salvages_the_loaded_excavator_into_full_backpack 1 passed; vi_core determinism_lint 2 passed. Total 84 native, zero failures. Code map and git diff --check pass. Replay 33/network 37 prevent mixed rule execution; generation and save/wire format unchanged. Historical v7 meteor reference failure inherited and recorded on previous binary in suspended shared research; not rerun, no fixture/baseline modified."
+        ]
       },
       {
         "id": "LIVE",
