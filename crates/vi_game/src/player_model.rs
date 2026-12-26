@@ -558,25 +558,6 @@ impl PlayerModel {
         matches!(tool, Tool::Shovel | Tool::HandDrill | Tool::Vacuum)
     }
 
-    /// First-person working pose at a world surface. The working end stays near the aim point.
-    pub fn aimed_drill(&self, held: HeldTool, surface: Basis) -> ModelInstance {
-        debug_assert_eq!(held.tool, Tool::HandDrill);
-        let axis = (surface.forward * 0.45 - surface.up).normalize();
-        let rotation = frame(axis, surface.right) * frame(DRILL_GRIP.axis, DRILL_GRIP.side).transpose();
-        let origin = surface.origin + surface.up * (0.04 * VPM);
-        let asset = &self.tools.drill;
-        let animation = held.working.then(|| asset.animation_index(DRILL_CLIP)).flatten();
-        ModelInstance {
-            asset: asset.clone(),
-            transform: Mat4::from_cols(
-                (rotation.x_axis * VPM).extend(0.0), (rotation.y_axis * VPM).extend(0.0),
-                (rotation.z_axis * VPM).extend(0.0), origin.extend(1.0),
-            ),
-            animation, time: held.time, looping: true, shadow_only: false,
-            layer: vi_render::ModelLayer::World, build: None, pose_tweak: self.tool_tweak(held.tool).map(Arc::new),
-        }
-    }
-
     /// Tool model held in the hands of `body`, following the body's clip. `None` for tools drawn as boxes.
     pub fn tool_instance(&self, body: &ModelInstance, pose: &BodyPose, tool: Tool, shadow_only: bool) -> Option<ModelInstance> {
         if tool == Tool::Shovel {
@@ -1080,10 +1061,6 @@ mod tests {
             assert!(scales(&held.transform).iter().all(|length| (*length - 1.0).abs() < 1e-3), "{tool:?}");
             assert!(scales(&flat.transform).iter().all(|length| (*length - VPM).abs() < 1e-3), "{tool:?}");
         }
-        let surface = Basis { origin: Vec3::new(1.0, 2.0, 3.0), right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
-        let held = HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time: 0.0, swing: None, visual_swing: None, level: 1, payload: None };
-        let aimed = model.aimed_drill(held, surface);
-        assert!(scales(&aimed.transform).iter().all(|length| (*length - VPM).abs() < 1e-3));
     }
 
     fn drill_dir(yaw_deg: f32, pitch_deg: f32) -> Vec3 {

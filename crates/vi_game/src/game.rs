@@ -278,7 +278,7 @@ mod input_tests {
     }
 
     #[test]
-    fn only_the_drill_leaves_the_hands_at_a_reachable_target() {
+    fn tools_stay_in_the_hands_at_a_reachable_target() {
         use vi_render::ModelLayer;
 
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
@@ -297,9 +297,11 @@ mod input_tests {
 
             game.target = Some(target);
             let aimed = game.model_instances();
-            let drill = tool == Tool::HandDrill;
-            assert_eq!(aimed.iter().any(|m| m.layer == ModelLayer::Viewmodel), !drill);
-            assert_eq!(aimed.iter().filter(|m| m.layer == ModelLayer::World).count() > world_models, drill);
+            assert!(aimed.iter().any(|m| m.layer == ModelLayer::Viewmodel));
+            assert_eq!(aimed.iter().filter(|m| m.layer == ModelLayer::World).count(), world_models);
+            let idle_tool = idle.iter().find(|m| m.layer == ModelLayer::Viewmodel).unwrap();
+            let aimed_tool = aimed.iter().find(|m| m.layer == ModelLayer::Viewmodel).unwrap();
+            assert!(idle_tool.transform.abs_diff_eq(aimed_tool.transform, 1e-4));
 
             game.target = Some(RayHit { distance: 4.0 * VPM, point: eye + look * (4.0 * VPM), ..target });
             assert!(game.model_instances().iter().any(|m| m.layer == ModelLayer::Viewmodel));
@@ -1665,8 +1667,6 @@ impl Game {
                 self.append_held_tool(&mut boxes, Some(&body));
                 models.extend(self.box_models.instances(boxes));
             }
-        } else if let Some(surface) = self.drill_surface() {
-            models.push(self.scene.avatar().model.aimed_drill(held, surface));
         } else {
             // In the hands the tool uses the foreground pass. The hidden body casts its shadow.
             if PlayerModel::has_hand_model(tool) {
@@ -1695,16 +1695,6 @@ impl Game {
         let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
         let (motion, time) = self.tools.drone.animation(self.time);
         self.machine_models.drone_instance(position, rotation, motion, time)
-    }
-
-    fn drill_surface(&self) -> Option<Basis> {
-        if self.tools.tool != Tool::HandDrill { return None; }
-        let (eye, look) = self.aim_eye_look();
-        let (origin, normal) = self.tools.working_surface(&self.world, self.target.as_ref(), eye, look)?;
-        let up = normal.normalize_or(self.player.up(&self.world));
-        let tangent = |v: Vec3| (v - up * v.dot(up)).try_normalize();
-        let forward = tangent(look).or_else(|| tangent(self.player.heading)).unwrap_or_else(|| up.any_orthonormal_vector());
-        Some(Basis { origin, right: forward.cross(up), up, forward })
     }
 
     fn tools_hidden_in_air(&self) -> bool {
