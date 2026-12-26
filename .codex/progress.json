@@ -1,62 +1,5 @@
 {
   "schema": 1,
-  "active": {
-    "id": "WORLD-STABLE-BUILD-HEADING",
-    "goal": "Keep a selected construction preview oriented in world space; camera yaw/pitch moves the aim but does not rotate the preview. Orientation follows planetary gravity and explicit rotate controls; intended snapping and ghost/actual consistency remain intact.",
-    "status": "implemented",
-    "revision": "56f0b9403305f030d96a177215012aa25892c3cd",
-    "snapshot": "6ce7e31adfd8af1cfdb2d61731bd6f64522a1d3f06f609016dd1d1f76f7bb7a4",
-    "blocker": "Live visual gameplay verification pending; pre-live main integration expressly authorized. Save-compatible, all clients need wire9/network36.",
-    "scope_change": "User requested an independent gameplay change: “когда я выбираю постройку, она не должна вращаться что бы сохранить свой поворот, вместе с камерой”. The prior EXCAVATOR task was authorized for integration and all unresolved live criteria remain preserved in suspended; no previous requirement is discarded. 18:41 Moscow: user explicitly authorizes fast-forward merge and push with 5/6 criteria; live visual verification remains pending.",
-    "criteria": [
-      {
-        "id": "HEADING",
-        "requirement": "Catalog selection captures a player-heading tangent frame once; rotating view at the same target preserves free-building and free rail support yaw; manual rotations still apply.",
-        "status": "passed",
-        "evidence": [
-          "Native game::input_tests::selecting_construction_latches_heading_and_camera_motion_never_turns_it tests actual Game selection entry and same target despite four camera directions and vertical pitch, manual 45-degree yaw, same-tool reselect and fresh selection. rail_build::tests::free_rail_support_keeps_selected_heading_but_respects_manual_yaw verifies fixed ground support orientation. App catalog calls Game::select_tool."
-        ]
-      },
-      {
-        "id": "TANGENT",
-        "requirement": "Preview remains upright along local gravity as aim crosses the planetary surface; finite deterministic orientation near poles, tunnel drill inclination and frozen hologram remain correct.",
-        "status": "passed",
-        "evidence": [
-          "Native build_pose::tests::latched_heading_transport_stays_tangent_across_poles_and_antipodes verifies finite normalized tangent frames across near-pole movement and six radial axes incl antipode; tools::tests::tunnel_drill_pivots_at_the_surface_and_preserves_pitch_in_controls verifies held incline, camera-turn invariance, saved/replayed controls and exact placed drill pose. Existing hold, height and grid tests pass."
-        ]
-      },
-      {
-        "id": "SNAP",
-        "requirement": "Explicit grid, foundation neighbor and rail socket/route snapping remain controlled by existing constraints; click commits the displayed pose.",
-        "status": "passed",
-        "evidence": [
-          "Native build::tests::one_click_places_a_foundation applies real click after camera movement and compares actual origin/rotation to ghost. selected_heading_yields_to_an_existing_foundation_grid verifies existing rotated foundation override. 30 build/rail tests passed, including grid, rows, ports, corners, fixed supports, track obstacles, container recessed sockets."
-        ]
-      },
-      {
-        "id": "WIRE-SAVE",
-        "requirement": "Captured orientation survives immutable request encoding/worker replay and current save/load, old sectioned/legacy saves compatible; invalid network quaternion rejected.",
-        "status": "passed",
-        "evidence": [
-          "Native binary_command_roundtrip_preserves_every_serialized_bit_and_is_smaller_than_json verifies carried heading bits; binary_command_rejects_malformed_oversized_trailing_and_nonfinite_data rejects zero/NaN quaternion. construction_heading_survives_save_reload_after_camera_turn verifies sectioned save/reload and missing-field older section schema. All 12 save tests pass, including old v4 legacy migration. Wire9, replay32/network36; unchanged generation, legacy binary layout, optional JSON field."
-        ]
-      },
-      {
-        "id": "TEST",
-        "requirement": "Compile native EOS and run targeted construction, rail, save and transport regressions; no extra per-tick packets.",
-        "status": "passed",
-        "evidence": [
-          "Native EOS cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed (1m45s), exact executable 587 test entries. 149 unique focused/combined tests passed: build_pose 6, build including rail 30 (11 rail also independently rerun, not double counted), actual Game UI 1, tools 56 (1 existing ignored vacuum load), save 12, lobby_transfer 21, sim_worker 22, deterministic lockstep replay 1. User packet-load constraint: existing command path, no new messages; binary fixture with captured frame = 220-byte command and 900-byte four-player grant, both one reliable packet. Source map and git diff checks passed. Historical v7 failure is documented from earlier unchanged task and not rerun here."
-        ]
-      },
-      {
-        "id": "LIVE",
-        "requirement": "Actual visual verification turning camera and walking on spherical terrain, including foundation and rail attachment.",
-        "status": "pending",
-        "evidence": []
-      }
-    ]
-  },
   "backlog": [
     {
       "id": "BEVY-APP-SHELL",
@@ -3510,6 +3453,101 @@
         }
       ],
       "scope_change": "User additionally says a full excavator bucket prevents removal; remove this gate for the player, keep the construction refund, preserve dug materials without launching expensive particles, and leave unrelated nonempty storage/collector protections intact. Rebased onto published shared world campaign c691aeb, preserving its LIVE criterion and the earlier prediction LIVE criterion in suspended. Replay rules 31/network rules 35 are required for new authoritative demolition behavior; wire8 and compatible save schema/generation unchanged. No acceptance or integration authorized by this evidence commit. 18:32 Moscow: user explicitly authorizes fast-forward merge and push with 4/5 criteria; real multiplayer TPS verification remains pending."
+    },
+    {
+      "id": "WORLD-STABLE-BUILD-HEADING",
+      "goal": "Keep a selected construction preview oriented in world space; camera yaw/pitch moves the aim but does not rotate the preview. Orientation follows planetary gravity and explicit rotate controls; intended snapping and ghost/actual consistency remain intact.",
+      "status": "implemented",
+      "revision": "56f0b9403305f030d96a177215012aa25892c3cd",
+      "snapshot": "6ce7e31adfd8af1cfdb2d61731bd6f64522a1d3f06f609016dd1d1f76f7bb7a4",
+      "blocker": "Live visual gameplay verification pending; pre-live main integration expressly authorized. Save-compatible, all clients need wire9/network36.",
+      "scope_change": "User requested an independent gameplay change: “когда я выбираю постройку, она не должна вращаться что бы сохранить свой поворот, вместе с камерой”. The prior EXCAVATOR task was authorized for integration and all unresolved live criteria remain preserved in suspended; no previous requirement is discarded. 18:41 Moscow: user explicitly authorizes fast-forward merge and push with 5/6 criteria; live visual verification remains pending.",
+      "criteria": [
+        {
+          "id": "HEADING",
+          "requirement": "Catalog selection captures a player-heading tangent frame once; rotating view at the same target preserves free-building and free rail support yaw; manual rotations still apply.",
+          "status": "passed",
+          "evidence": [
+            "Native game::input_tests::selecting_construction_latches_heading_and_camera_motion_never_turns_it tests actual Game selection entry and same target despite four camera directions and vertical pitch, manual 45-degree yaw, same-tool reselect and fresh selection. rail_build::tests::free_rail_support_keeps_selected_heading_but_respects_manual_yaw verifies fixed ground support orientation. App catalog calls Game::select_tool."
+          ]
+        },
+        {
+          "id": "TANGENT",
+          "requirement": "Preview remains upright along local gravity as aim crosses the planetary surface; finite deterministic orientation near poles, tunnel drill inclination and frozen hologram remain correct.",
+          "status": "passed",
+          "evidence": [
+            "Native build_pose::tests::latched_heading_transport_stays_tangent_across_poles_and_antipodes verifies finite normalized tangent frames across near-pole movement and six radial axes incl antipode; tools::tests::tunnel_drill_pivots_at_the_surface_and_preserves_pitch_in_controls verifies held incline, camera-turn invariance, saved/replayed controls and exact placed drill pose. Existing hold, height and grid tests pass."
+          ]
+        },
+        {
+          "id": "SNAP",
+          "requirement": "Explicit grid, foundation neighbor and rail socket/route snapping remain controlled by existing constraints; click commits the displayed pose.",
+          "status": "passed",
+          "evidence": [
+            "Native build::tests::one_click_places_a_foundation applies real click after camera movement and compares actual origin/rotation to ghost. selected_heading_yields_to_an_existing_foundation_grid verifies existing rotated foundation override. 30 build/rail tests passed, including grid, rows, ports, corners, fixed supports, track obstacles, container recessed sockets."
+          ]
+        },
+        {
+          "id": "WIRE-SAVE",
+          "requirement": "Captured orientation survives immutable request encoding/worker replay and current save/load, old sectioned/legacy saves compatible; invalid network quaternion rejected.",
+          "status": "passed",
+          "evidence": [
+            "Native binary_command_roundtrip_preserves_every_serialized_bit_and_is_smaller_than_json verifies carried heading bits; binary_command_rejects_malformed_oversized_trailing_and_nonfinite_data rejects zero/NaN quaternion. construction_heading_survives_save_reload_after_camera_turn verifies sectioned save/reload and missing-field older section schema. All 12 save tests pass, including old v4 legacy migration. Wire9, replay32/network36; unchanged generation, legacy binary layout, optional JSON field."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Compile native EOS and run targeted construction, rail, save and transport regressions; no extra per-tick packets.",
+          "status": "passed",
+          "evidence": [
+            "Native EOS cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed (1m45s), exact executable 587 test entries. 149 unique focused/combined tests passed: build_pose 6, build including rail 30 (11 rail also independently rerun, not double counted), actual Game UI 1, tools 56 (1 existing ignored vacuum load), save 12, lobby_transfer 21, sim_worker 22, deterministic lockstep replay 1. User packet-load constraint: existing command path, no new messages; binary fixture with captured frame = 220-byte command and 900-byte four-player grant, both one reliable packet. Source map and git diff checks passed. Historical v7 failure is documented from earlier unchanged task and not rerun here."
+          ]
+        },
+        {
+          "id": "LIVE",
+          "requirement": "Actual visual verification turning camera and walking on spherical terrain, including foundation and rail attachment.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
-  ]
+  ],
+  "active": {
+    "id": "FRAME-STALL-WATCHDOG",
+    "goal": "Locate the stage of actual gameplay window hangs without affecting authoritative simulation or creating separate game logs.",
+    "scope_change": "Latest e483752 session 3da276e493a45379 at 18:22:34 Moscow: main and worker reports stop while EOS probe continues for 35 seconds; Windows 1002/AppHangB1 at 18:23:13, no panic or GPU loss report. User requests log analysis; add bounded main/worker stage diagnostics for subsequent sessions.",
+    "status": "in_progress",
+    "criteria": [
+      {
+        "id": "MAIN",
+        "requirement": "Record main thread stage including GPU poll, surface acquire, world/update, uploads, command recording, submit, present, autosave and background service. Signal idle on early return.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "WORKER",
+        "requirement": "Record authoritative worker phase including prediction, canonical step, reconciliation, hashing, checkpoint capture and idle while awaiting jobs.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "QUIET",
+        "requirement": "Watchdog logs only actual prolonged stalls and recovery, bounded repeat cadence, no per-frame logging or separate files; no blocking on gameplay threads.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "TEST",
+        "requirement": "Native test build, pure deterministic tests of stall detection, reset and cadence, existing gameplay regressions and source map check.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "LIVE",
+        "requirement": "Next real-session log confirms exact stalled stage if a hang recurs; cause not claimed until then.",
+        "status": "pending",
+        "evidence": []
+      }
+    ]
+  }
 }
