@@ -1705,6 +1705,36 @@ mod tests {
     }
 
     #[test]
+    fn settings_can_be_opened_during_background_shader_compilation() {
+        let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-settings-while-shaders"), WorldConfig::default());
+        menu.shader_wait = Some((3, 14));
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let mut draw = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                action = menu.draw(ui);
+            });
+            output.textures_delta.clear();
+            (output, action)
+        };
+        draw(vec![]);
+        let (output, _) = draw(vec![]);
+        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "\u{041d}\u{0430}\u{0441}\u{0442}\u{0440}\u{043e}\u{0439}\u{043a}\u{0438}" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("settings button visible while compiling");
+        let (_, press) = draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        assert!(press.is_none());
+        let (_, release) = draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default(),
+        }]);
+        assert!(matches!(release, Some(Action::Settings)));
+    }
+
+    #[test]
     fn world_buttons_show_compilation_progress_while_shaders_build() {
         let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-shader-wait"), WorldConfig::default());
         menu.screen = Screen::New;

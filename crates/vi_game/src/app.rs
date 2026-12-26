@@ -300,6 +300,7 @@ fn run_with(
         menu_job: None,
         menu_preflight: None,
         menu_preflight_pending: false,
+        menu_local_precompile_needed: false,
         menu_preflight_error: None,
         deferred_shader_world: None,
         menu_paused: false,
@@ -566,6 +567,7 @@ struct App {
     menu_job: Option<MenuJob>,
     menu_preflight: Option<MenuPreflight>,
     menu_preflight_pending: bool,
+    menu_local_precompile_needed: bool,
     menu_preflight_error: Option<String>,
     deferred_shader_world: Option<Game>,
     menu_paused: bool,
@@ -1348,7 +1350,6 @@ impl PreflightStatus for MenuPreflightStatus {
 struct MenuPreflightReady {
     graphics: GraphicsSettings,
     cache: Arc<vi_render::ShaderCache>,
-    progress: Arc<vi_render::PrecompileProgress>,
 }
 
 struct MenuPreflight {
@@ -1362,31 +1363,29 @@ impl MenuPreflight {
         let mut status = shared.clone();
         let (sender, receiver) = mpsc::channel();
         let device = gfx.gpu.device.clone();
-        let queue = gfx.gpu.queue.clone();
         let info = gfx.gpu.adapter.get_info();
         let format = gfx.config.format;
         let safe = shader_preflight_safe_settings(requested);
         let requested_receipt = ShaderPreflightReceipt::of(&gfx.gpu, format, &requested);
         let safe_receipt = ShaderPreflightReceipt::of(&gfx.gpu, format, &safe);
-        let requested_selection = startup_selection(&requested, &gfx.gpu);
-        let safe_selection = startup_selection(&safe, &gfx.gpu);
         std::thread::Builder::new().name("menu-shader-preflight".into()).spawn(move || {
             let result = (|| -> Result<MenuPreflightReady> {
                 let mut graphics = requested;
                 anyhow::ensure!(shader_preflight_run(&mut graphics, &mut status)?, "Shader preparation cancelled");
                 anyhow::ensure!(status.alive()?, "Shader preparation cancelled");
                 let fallback = ShaderPreflightRequest::new(graphics).scope() != ShaderPreflightRequest::new(requested).scope();
-                let (expected, selection) = if fallback { (safe_receipt, safe_selection) } else { (requested_receipt, requested_selection) };
+                let expected = if fallback { safe_receipt } else { requested_receipt };
                 anyhow::ensure!(SHADER_PREFLIGHT_RECEIPT.get() == Some(&expected), "GPU or shader selection changed since isolated preflight");
                 status.update("Shader preparation", ShaderCompilerStatus::phase("Loading verified cache on menu device"), false);
                 // The original menu device deliberately did not read or write the persistent
                 // world cache before the isolated compiler completed. Load its fresh output now.
                 let cache = vi_render::ShaderCache::load(&device, &info).context("Loading verified shader cache")?;
                 anyhow::ensure!(!cache.recovery_exhausted(), "Shader recovery exhausted");
-                let progress = cache.precompile_selected(&device, &queue, format, selection)
-                    .context("Starting process-local shader preparation")?;
-                log::info!("menu shader receipt matched; preparing process-local handles");
-                Ok(MenuPreflightReady { graphics, cache, progress })
+                // Do not compile handles on the menu device now. A cold Intel driver
+                // can serialize queue.present for over twenty seconds at RT self-test/cache flush.
+                // The expensive selected shader set was already compiled by the isolated child.
+                log::info!("menu shader receipt matched; verified driver cache ready for world loading");
+                Ok(MenuPreflightReady { graphics, cache })
             })();
             let _ = sender.send(result);
         })?;
@@ -1451,7 +1450,7 @@ impl App {
     }
 
     fn poll_menu_preflight(&mut self) {
-        if self.menu_preflight_pending && self.first_frame_logged {
+        if self.menu_preflight_pending && self.first_frame_logged && !self.quit_requested && !self.restart {
             self.menu_preflight_pending = false;
             if let Some(gfx) = &self.gfx {
                 match MenuPreflight::spawn(gfx, self.game.graphics) {
@@ -1483,7 +1482,7 @@ impl App {
                 g.quality = verified.quality;
                 if let Some(gfx) = &mut self.gfx {
                     gfx.gpu.pipeline_cache = Some(ready.cache);
-                    gfx.shader_warmup = Some(crate::main_menu::ShaderWarmup::new(ready.progress));
+                    self.menu_local_precompile_needed = true;
                 }
             }
             Err(error) => {
@@ -3462,9 +3461,30 @@ impl App {
     /// builds its renderer (pipelines and terrain upload). All of that is slow, so the
     /// window keeps drawing the current moon until [`Self::finish_handover`] swaps the result in.
     fn begin_handover(&mut self, mut game: Game) {
-        if self.stand_in && self.main_menu.is_some() && self.shader_gate() != ShaderGate::Ready {
-            self.deferred_shader_world = Some(game);
-            return;
+        if self.stand_in && self.main_menu.is_some() {
+            if self.shader_gate() != ShaderGate::Ready {
+                self.deferred_shader_world = Some(game);
+                return;
+            }
+            if self.menu_local_precompile_needed {
+                // World entry was explicitly requested. Only now materialize the precompiled
+                // driver pipelines on the menu device, with the world loading screen active.
+                self.menu_local_precompile_needed = false;
+                if let Some(menu) = &mut self.main_menu { menu.loading = Some("Preparing renderer...".into()); }
+                let progress = self.gfx.as_ref().and_then(|gfx| precompile_startup(&gfx.gpu, gfx.config.format, &self.game.graphics));
+                match progress {
+                    Some(progress) => {
+                        if let Some(gfx) = &mut self.gfx { gfx.shader_warmup = Some(crate::main_menu::ShaderWarmup::new(progress)); }
+                        log::info!("world entry requested; preparing process-local shader handles");
+                        self.deferred_shader_world = Some(game);
+                    }
+                    None => {
+                        self.menu_preflight_error = Some("Could not prepare process-local world shaders".into());
+                        if let Some(menu) = &mut self.main_menu { menu.loading = None; }
+                    }
+                }
+                return;
+            }
         }
         let Some(gfx) = &self.gfx else { return };
         self.loading_preview = Some(LoadingPreview {
@@ -3514,6 +3534,10 @@ impl App {
     /// Picks up a finished moon and swaps in a prepared one; cheap enough to call every frame.
     fn poll_background(&mut self) {
         self.poll_menu_preflight();
+        #[cfg(vi_eos)]
+        if let Some(worker) = &self.lobby_worker {
+            worker.shaders.store(match self.shader_gate() { ShaderGate::Preparing => 1, ShaderGate::Ready => 2, ShaderGate::Failed => 3 }, Ordering::Release);
+        }
         if self.shader_gate() == ShaderGate::Ready {
             if let Some(game) = self.deferred_shader_world.take() { self.begin_handover(game); }
         } else if self.shader_gate() == ShaderGate::Failed {
@@ -4311,6 +4335,13 @@ impl App {
                     draw_menu_preflight(&ctx, &ShaderStartupStatus { phase: String::new(), compiler: ShaderCompilerStatus::default(), elapsed_seconds: 0, failed: true }, Some(error));
                 } else if let (Some(counts), Some(details)) = (shader_progress, shader_details.as_ref()) {
                     crate::main_menu::ShaderWarmup::draw(&ctx, counts, details, shader_running);
+                } else if self.menu_local_precompile_needed {
+                    egui::Area::new(egui::Id::new("verified_shader_cache"))
+                        .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+                        .show(&ctx, |ui| { egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.colored_label(egui::Color32::LIGHT_GREEN, "World shaders prepared");
+                            ui.small("Final GPU setup runs when a world is opened.");
+                        }); });
                 }
             } else {
                 actions = hud::draw(
