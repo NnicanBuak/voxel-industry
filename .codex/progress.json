@@ -1,69 +1,50 @@
 {
   "schema": 1,
   "active": {
-    "id": "EXCAVATOR-SURFACE-FOLLOW",
-    "goal": "Excavator and mini-excavator automatic bucket wheels follow uneven terrain without getting stuck on their core and pass through buildings without harvesting them.",
-    "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact. User clarified: lift only to avoid physical core contact, mine top-down over the entire reachable area and descend only after the current height is exhausted; bucket filling/unloading and hardness-dependent wheel speed; Mini Excavator limit 2 (Breccia/Anorthosite), Excavator limit 5 (also Basalt/Ilmenite basalt). Resource-name correction was implemented independently in task/resource-english, then replayed as a separate code commit 9f83f5a; only material names use the English registry display_name. User explicitly authorized merging and pushing both excavator and resource changes on 2026-12-26 after disclosure that live in-game observation remains pending. Keep VISUAL pending; do not mark acceptance complete.",
-    "status": "implemented",
-    "revision": "1c0b0f6a63cd357f36781dbe37075c3eb5c03e90",
-    "snapshot": "3225771ac0194a62ca7b4491aca5c406d0fbee84abecbd84d33720935ce16abc",
-    "blocker": "Live gameplay observation on a real uneven moon remains pending. Integration explicitly authorized before this verification.",
+    "id": "EXCAVATOR-WHEEL-CONTACT",
+    "goal": "Excavator teeth engage material to bucket depth, solid wheel body fits model and collides with players, real captured material rides buckets to discharge.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
     "criteria": [
       {
-        "id": "TERRAIN",
-        "requirement": "Terrain-only core collision, automatic bounded lift, manual retreat and continued rim harvesting; machine structures remain intact.",
-        "status": "passed",
-        "evidence": [
-          "Windows full vi_machines suite: 141 passed, 1 intentionally ignored. Both sizes lift around a new rock step, retain core/retreat, mine with blocked movement, preserve ownership/model hulls."
-        ]
-      },
-      {
-        "id": "TOPDOWN",
-        "requirement": "Scan entire reachable annulus using bounded deterministic work, locate highest eligible material, exhaust/verify that layer before descending; no skipped reachable rock.",
-        "status": "passed",
-        "evidence": [
-          "vi_machines::machines::rigs::tests::excavators_complete_all_high_points_before_cutting_a_lower_band passed for big, mini and rotated mini; scan_progress_is_independent_of_region_residency passed. Scanner slices use fixed geometric budgets (32 inspected bricks/1,024 candidates per tick), no clock."
-        ]
-      },
-      {
-        "id": "BUCKETS",
-        "requirement": "Material fills finite buckets over ticks and is delivered after rotation; preserve cargo mass and saved/replayed work.",
-        "status": "passed",
-        "evidence": [
-          "excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel and excavator_bucket_has_a_gradual_volume_scaled_fill_rate passed, including finite capacity, delayed output, mass cargo accounting and pose restoration. 9 machine model tests passed."
-        ]
-      },
-      {
-        "id": "HARDNESS",
-        "requirement": "Mini limit 2 and large limit 5; normal sand spin, proportionally slower harder rock; harder materials not mined.",
-        "status": "passed",
-        "evidence": [
-          "Mini max 2, full max 5, tested Anorthosite/Basalt/Ilmenite basalt/Peridotite; sand maintains one clock tick per simulation tick, rock advances fractional wheel ticks."
-        ]
-      },
-      {
-        "id": "TEST",
-        "requirement": "Regression tests for both sizes, terrain, structures, top-down and mass; machine suite, determinism and game compilation.",
-        "status": "passed",
-        "evidence": [
-          "Final Windows cargo test --locked --offline -p vi_machines --lib: 141 passed, 1 ignored, 0 failed. cargo test --locked --offline -p vi_core --lib: 40 passed including determinism lint. vi_game Windows test executable compiled after Astra integration and metered buckets; 9 machine_models, 23 HUD, 4 worldgen passed. Source map and diff-check passed. Prior rotated-container test failed identically on e44cd8d before change; separate 881d076 now asserts actual model collider, occupancy, raycast and demolition rather than obsolete voxel hull."
-        ]
-      },
-      {
-        "id": "VISUAL",
-        "requirement": "Verify actual wheel movement, bucket fill and top-down operation in a live uneven terrain scene.",
+        "id": "CONTACT",
+        "requirement": "Derive wheel dimensions from model, keep collision within solid model; engage terrain down to actual core contact, cut full reachable bucket depth with no distant one-voxel strip.",
         "status": "pending",
         "evidence": []
       },
       {
-        "id": "RESOURCE-NAMES",
-        "requirement": "Only resource/material names use canonical English display_name consistently, retain other Russian UI texts.",
-        "status": "passed",
-        "evidence": [
-          "Independent resource branch ea3e4f1 ran 25 focused tests; combined final 40 core, 23 HUD, 4 worldgen passed. Exact material registry names in objective/research/stock/worldgen UI."
-        ]
+        "id": "PLAYER",
+        "requirement": "Solid rotating wheel body collides with player movement while ignoring other building obstacles.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "CARGO",
+        "requirement": "Show actual material and fill amount in physical buckets, with correct wheel phase and disappearance at discharge; preserve mass and delayed output.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "ORDER",
+        "requirement": "Retain top-down traversal, hardness caps, building protection, deterministic bounded work and save compatibility.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "TEST",
+        "requirement": "Focused regressions, combined build, deterministic rule versions and source map.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "VISUAL",
+        "requirement": "Observe actual wheel-depth, player collision and bucket cargo in live game.",
+        "status": "pending",
+        "evidence": []
       }
-    ]
+    ],
+    "blocker": null
   },
   "backlog": [
     {
@@ -515,7 +496,7 @@
           "requirement": "Handheld and deployed light cubes show turquoise stepped pixel borders and a pulsing central light with view-dependent translucent resin depth in fast and standard shading. Preserve final-lifetime warning and world light behavior.",
           "status": "pending",
           "evidence": [
-            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84–0.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
+            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84\u20130.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
             "Repository vi_render beacon tests passed (2 GLB/material tests plus the ignored actual Vulkan beacon_resin_gpu_response compute test)."
           ]
         },
@@ -1468,7 +1449,7 @@
           "evidence": [
             "Shared sun and ambient receiver on inline, DDA and RT paths; procedural-only leaf traversal, depth and cave bounds; corrected cached procedural level 8 tag handling.",
             "User reports residual bands exactly in streamed areas after the procedural-only correction; resident hits carry 32+level, previously excluded from projection.",
-            "Resident LOD 1–5 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0→1."
+            "Resident LOD 1\u20135 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0\u21921."
           ]
         },
         {
@@ -1478,7 +1459,7 @@
           "evidence": [
             "Combined vi_game and vi_render test typecheck passed; 30 modules/199 SPIR-V stages validated, five far-shading source/math tests passed. Actual orbit camera replay on hardware not run.",
             "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending.",
-            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled × shadows Off/On combinations.",
+            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled \u00d7 shadows Off/On combinations.",
             "Build-time assembly prepared 30 modules and 199 portable SPIR-V stages; actual llvmpipe Vulkan compute regression passed all 22 scenarios, with identical open sky/sun for seven accepted projections under both settled and pending dark field, and covered receivers remaining dark. Five far-shading tests and shader-shake validation passed; full moving-camera visual replay remains pending.",
             "vi_render library suite: 196 passed, 61 ignored; the two focused ignored Vulkan compute and actual streamed-pyramid tests also passed. Code index is current. No physical GPU or Windows orbital playback performed."
           ]
@@ -1658,7 +1639,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Live Windows EOS 2–4-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
+      "blocker": "Live Windows EOS 2\u20134-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
       "criteria": [
         {
           "id": "CAPSULE",
@@ -1686,7 +1667,7 @@
         },
         {
           "id": "VERIFY",
-          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2–4-player shared TPS at 90–200 ms latency remains a separate live acceptance.",
+          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2\u20134-player shared TPS at 90\u2013200 ms latency remains a separate live acceptance.",
           "status": "pending",
           "evidence": [
             "Combined Linux cargo check --locked -p vi_game --tests --bin voxel-industry passed; Windows network Rust gates forced in isolated Linux copy for debug/tests and release paths typechecked. No MSVC native EOS linkage. 54 Python tests passed, code map and generated index current. Network throughput and worker phase logs separate canonical, prediction, reconciliation and hash cost."
@@ -1810,7 +1791,7 @@
     {
       "id": "MODEL-METAL-PORTABILITY",
       "goal": "Correct concrete glTF sampling and shader portability defects; validate actual model WGSL to MSL without weakening lighting.",
-      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Naga→Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
+      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Naga\u2192Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
@@ -2266,13 +2247,13 @@
           "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
           "status": "pending",
           "evidence": [
-            "User requested the blue atmospheric wake, nickel–iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
+            "User requested the blue atmospheric wake, nickel\u2013iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
             "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
             "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
             "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
             "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending.",
-            "User correction: normal meteor diameter ≤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
-            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle ±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
+            "User correction: normal meteor diameter \u22645 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
+            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle \u00b11.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
             "Final combined code: 10 production meteor-module tests passed with real vi_core/world/physics/machines rlibs; all three classes land, leave iron_nickel mined to iron_grit, and an oversized saved meteor caps radius and energy. Actual visual box sphere test typechecked. No live playtest."
           ]
         },
@@ -2602,6 +2583,71 @@
           "requirement": "Moving camera on orbital open terrain at native resolution: no temporary black patches; caves and edits remain correctly dark.",
           "status": "pending",
           "evidence": []
+        }
+      ]
+    },
+    {
+      "id": "EXCAVATOR-SURFACE-FOLLOW",
+      "goal": "Excavator and mini-excavator automatic bucket wheels follow uneven terrain without getting stuck on their core and pass through buildings without harvesting them.",
+      "scope_change": "User reported central collision stalls and requested terrain-only wheel collision, surface-following automatic control. Keep previous pending visual criteria and concurrent work intact. User clarified: lift only to avoid physical core contact, mine top-down over the entire reachable area and descend only after the current height is exhausted; bucket filling/unloading and hardness-dependent wheel speed; Mini Excavator limit 2 (Breccia/Anorthosite), Excavator limit 5 (also Basalt/Ilmenite basalt). Resource-name correction was implemented independently in task/resource-english, then replayed as a separate code commit 9f83f5a; only material names use the English registry display_name. User explicitly authorized merging and pushing both excavator and resource changes on 2026-12-26 after disclosure that live in-game observation remains pending. Keep VISUAL pending; do not mark acceptance complete. User screenshots on 2026-12-26 show thin remote-looking excavation, collision outside the model and no visible bucket material; previous live criterion not passed. Superseded by follow-up criteria, retain evidence.",
+      "status": "implemented",
+      "revision": "1c0b0f6a63cd357f36781dbe37075c3eb5c03e90",
+      "snapshot": "3225771ac0194a62ca7b4491aca5c406d0fbee84abecbd84d33720935ce16abc",
+      "blocker": "Live gameplay observation on a real uneven moon remains pending. Integration explicitly authorized before this verification.",
+      "criteria": [
+        {
+          "id": "TERRAIN",
+          "requirement": "Terrain-only core collision, automatic bounded lift, manual retreat and continued rim harvesting; machine structures remain intact.",
+          "status": "passed",
+          "evidence": [
+            "Windows full vi_machines suite: 141 passed, 1 intentionally ignored. Both sizes lift around a new rock step, retain core/retreat, mine with blocked movement, preserve ownership/model hulls."
+          ]
+        },
+        {
+          "id": "TOPDOWN",
+          "requirement": "Scan entire reachable annulus using bounded deterministic work, locate highest eligible material, exhaust/verify that layer before descending; no skipped reachable rock.",
+          "status": "passed",
+          "evidence": [
+            "vi_machines::machines::rigs::tests::excavators_complete_all_high_points_before_cutting_a_lower_band passed for big, mini and rotated mini; scan_progress_is_independent_of_region_residency passed. Scanner slices use fixed geometric budgets (32 inspected bricks/1,024 candidates per tick), no clock."
+          ]
+        },
+        {
+          "id": "BUCKETS",
+          "requirement": "Material fills finite buckets over ticks and is delivered after rotation; preserve cargo mass and saved/replayed work.",
+          "status": "passed",
+          "evidence": [
+            "excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel and excavator_bucket_has_a_gradual_volume_scaled_fill_rate passed, including finite capacity, delayed output, mass cargo accounting and pose restoration. 9 machine model tests passed."
+          ]
+        },
+        {
+          "id": "HARDNESS",
+          "requirement": "Mini limit 2 and large limit 5; normal sand spin, proportionally slower harder rock; harder materials not mined.",
+          "status": "passed",
+          "evidence": [
+            "Mini max 2, full max 5, tested Anorthosite/Basalt/Ilmenite basalt/Peridotite; sand maintains one clock tick per simulation tick, rock advances fractional wheel ticks."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Regression tests for both sizes, terrain, structures, top-down and mass; machine suite, determinism and game compilation.",
+          "status": "passed",
+          "evidence": [
+            "Final Windows cargo test --locked --offline -p vi_machines --lib: 141 passed, 1 ignored, 0 failed. cargo test --locked --offline -p vi_core --lib: 40 passed including determinism lint. vi_game Windows test executable compiled after Astra integration and metered buckets; 9 machine_models, 23 HUD, 4 worldgen passed. Source map and diff-check passed. Prior rotated-container test failed identically on e44cd8d before change; separate 881d076 now asserts actual model collider, occupancy, raycast and demolition rather than obsolete voxel hull."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Verify actual wheel movement, bucket fill and top-down operation in a live uneven terrain scene.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "RESOURCE-NAMES",
+          "requirement": "Only resource/material names use canonical English display_name consistently, retain other Russian UI texts.",
+          "status": "passed",
+          "evidence": [
+            "Independent resource branch ea3e4f1 ran 25 focused tests; combined final 40 core, 23 HUD, 4 worldgen passed. Exact material registry names in objective/research/stock/worldgen UI."
+          ]
         }
       ]
     }
