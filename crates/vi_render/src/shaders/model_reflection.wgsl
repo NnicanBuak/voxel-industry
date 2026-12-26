@@ -46,10 +46,10 @@ fn model_reflection_triangle(ro: vec3f, rd: vec3f, tri: ModelReflectionRecord, l
     return t;
 }
 
-fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
+fn model_reflection_candidate(ro: vec3f, rd: vec3f) -> ModelMirror {
     let header = model_reflection_bvh[0].a;
     // Do not show the voxel world through omitted geometry when the scene exceeds the budget.
-    if (header.y < 0.5) { return vec3f(0.0); }
+    if (header.y < 0.5) { return ModelMirror(); }
     let scale = select(0.5, select(1.0, 1.5, frame.helmet.z >= 3.0), frame.helmet.z >= 2.0);
     let reach = min(frame.lod_distances.w, REFLECTION_REACH * scale);
     var best = reach;
@@ -70,20 +70,18 @@ fn model_reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
         }
         index += 1u;
     }
-    // With no triangle, best is the original reflection reach. Share the voxel
-    // traversal and its shadow ray across both cases, retaining triangle tie priority.
-    let hit = trace(ro, rd, best, i32(f32(REFLECTION_STEPS) * scale), t_base, hulls_hidden(), false);
-    if (hit.hit && (best_index == 0u || hit.t < best)) {
-        return reflection_voxel_radiance(ro, rd, t_base, hit);
-    }
-    if (best_index == 0u) { return sky(rd) * sky_miss_scale(ro); }
+    var candidate: ModelMirror;
+    candidate.enabled = true;
+    candidate.limit = best;
+    candidate.steps = i32(f32(REFLECTION_STEPS) * scale);
+    if (best_index == 0u) { return candidate; }
     let rec = model_reflection_bvh[best_index];
-    if (rec.emission.w > 0.5) { return rec.base.rgb; }
-    let pos = ro+rd*best;
-    var n = model_unit_or(cross(rec.b.xyz-rec.a.xyz,rec.c.xyz-rec.a.xyz),
+    candidate.triangle = true;
+    candidate.unlit = rec.emission.w > 0.5;
+    candidate.base = rec.base.rgb;
+    candidate.emission = rec.emission.rgb;
+    let n = model_unit_or(cross(rec.b.xyz-rec.a.xyz,rec.c.xyz-rec.a.xyz),
         model_unit_or(-rd, vec3f(0.0,1.0,0.0)));
-    n *= select(-1.0,1.0,dot(n,-rd)>=0.0);
-    let surface = pos+n*0.05;
-    let shadow = sun_shadow_surface_object(surface,pos+n*0.35,t_base+best);
-    return rec.base.rgb * lighting_with(pos,n,shadow,1.0,1.0) + rec.emission.rgb;
+    candidate.normal = n * select(-1.0, 1.0, dot(n,-rd) >= 0.0);
+    return candidate;
 }
