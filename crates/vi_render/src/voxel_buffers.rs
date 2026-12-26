@@ -336,7 +336,7 @@ fn masked_brick_entry(brick: &Brick, hidden: &[u16]) -> Result<u32, Box<[Materia
     }
     let mut data = match brick {
         Brick::Uniform(m) => Box::new([*m; BRICK_VOLUME]),
-        Brick::Dense(d) => d.clone(),
+        Brick::Dense(d) => Box::new(**d),
     };
     for &v in hidden {
         data[v as usize] = AIR;
@@ -2950,7 +2950,7 @@ mod tests {
         let mut dense = Box::new([AIR; BRICK_VOLUME]);
         dense[42] = 3;
         // Hiding the only solid voxel leaves a uniform air chunk.
-        assert_eq!(masked_brick_entry(&Brick::Dense(dense), &[42]), Ok(UNIFORM_FLAG | AIR as u32));
+        assert_eq!(masked_brick_entry(&Brick::Dense(dense.into()), &[42]), Ok(UNIFORM_FLAG | AIR as u32));
     }
 
     #[test]

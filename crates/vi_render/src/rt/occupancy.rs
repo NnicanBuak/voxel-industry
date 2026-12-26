@@ -158,7 +158,7 @@ mod tests {
         let mut data = Box::new([AIR; BRICK_VOLUME]);
         data[2 + 3 * 8 + 5 * 64] = ROCK;
         data[6 + 4 * 8 + 5 * 64] = ROCK;
-        let region = bricked(|c| if c == 21 { Brick::Dense(data.clone()) } else { Brick::Uniform(AIR) });
+        let region = bricked(|c| if c == 21 { Brick::Dense(data.clone().into()) } else { Brick::Uniform(AIR) });
         let prims = region_prims(&region, &[]);
         assert_eq!(prims.len(), 1);
         let p = &prims[0];

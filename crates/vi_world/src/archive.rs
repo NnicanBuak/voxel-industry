@@ -1,4 +1,4 @@
-use crate::chunk::{brick_index, voxel_index, Brick, Chunk, BRICKS_PER_CHUNK};
+use crate::chunk::{Brick, Chunk, BRICK_VOLUME};
 use vi_core::MaterialId;
 
 const VOLUME: usize = 32 * 32 * 32;
@@ -112,17 +112,13 @@ impl Archive {
     }
 
     pub fn restore(&self) -> Chunk {
-        let mut bricks = Box::new(std::array::from_fn::<_, BRICKS_PER_CHUNK, _>(|_| Brick::Uniform(0)));
-        for z in 0..32 {
-            for y in 0..32 {
-                for x in 0..32 {
-                    bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), self.get(x, y, z));
-                }
-            }
-        }
-        let mut chunk = Chunk::Bricked(bricks.into());
-        chunk.compact();
-        chunk
+        let bricks = std::array::from_fn(|i| {
+            let b = i as i32;
+            let mut cells = [0; BRICK_VOLUME];
+            self.copy_brick([(b % 4) * 8, (b / 4 % 4) * 8, (b / 16) * 8], &mut cells);
+            Brick::from_cells(cells)
+        });
+        Chunk::from_compact_bricks(bricks)
     }
 
     pub fn heap_bytes(&self) -> usize {

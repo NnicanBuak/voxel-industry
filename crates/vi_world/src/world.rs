@@ -1696,6 +1696,58 @@ mod hash_tests {
     }
 
     #[test]
+    fn dense_cave_drill_fork_preserves_exact_edits_mass_wake_hash_and_archive() {
+        let mut world=crate::test_util::small_world(96);
+        let rock=world.materials().require("breccia").unwrap();
+        let sand=world.materials().require("regolith").unwrap();
+        let index=1usize;
+        let origin=world.chunk_coord(index)*CHUNK_SIZE;
+        let cells=[IVec3::new(10,11,12),IVec3::new(18,11,12)];
+        let mut raw:Vec<_>=(0..32768).map(|i|if i%3==0{sand}else{rock}).collect();
+        for c in cells {raw[(c.x+c.y*32+c.z*1024) as usize]=rock;}
+        let prepare=|world:&mut VoxelWorld| {
+            world.import_edits(vec![(index as u32,raw.clone())]);world.materialize(index);
+            world.drain_dirty();world.drain_wake_bricks();world.network_voxel_digest().0
+        };
+        let initial_hash=prepare(&mut world);
+        let initial_mass=world.body.ledger().mass();
+        let mut fork=world.simulation_snapshot();
+        let mut independent=crate::test_util::small_world(96);
+        assert_eq!(prepare(&mut independent),initial_hash);
+        assert_eq!(fork.network_voxel_digest(),(initial_hash,0));
+        let launches=[(origin+cells[0],Vec3::Y*2.0),(origin+cells[1],Vec3::X*2.0)];
+        let a=fork.spawn_granular_from_voxels(&launches,2);
+        let b=independent.spawn_granular_from_voxels(&launches,2);
+        assert_eq!(a.voxels(),2);
+        assert_eq!((a.grains,a.batched,a.in_place,a.source_kg.to_bits()),(b.grains,b.batched,b.in_place,b.source_kg.to_bits()));
+        assert_eq!(fork.export_grains(),independent.export_grains());
+        assert_eq!(fork.export_edits(),independent.export_edits());
+        assert_eq!(fork.body.ledger().mass().to_bits(),independent.body.ledger().mass().to_bits());
+        assert!(fork.body.ledger().mass()<initial_mass);
+        assert_eq!(world.body.ledger().mass().to_bits(),initial_mass.to_bits());
+        let mask=cells.into_iter().fold(0u64,|m,c|m|(1<<crate::chunk::brick_index(c.x,c.y,c.z)));
+        assert_eq!(fork.drain_dirty(),vec![(index as u32,mask)]);
+        assert_eq!(independent.drain_dirty(),vec![(index as u32,mask)]);
+        assert_eq!(fork.drain_wake_bricks(),independent.drain_wake_bricks());
+        let delta=fork.reconciliation_delta(&world,index as u32).unwrap();
+        assert_eq!(delta.1,mask);assert!(delta.3);
+        assert_eq!(world.export_edits(),vec![(index as u32,raw)]);
+        assert_eq!(world.network_voxel_digest(),(initial_hash,0));
+        let digest=fork.network_voxel_digest();
+        assert_eq!(digest.1,1);
+        assert_eq!(digest,independent.network_voxel_digest());
+        let edits=fork.export_edits();
+        let mut restored=crate::test_util::small_world(96);
+        restored.import_edits(edits.clone());
+        assert_eq!(restored.export_edits(),edits);
+        assert_eq!(restored.network_voxel_digest().0,digest.0);
+        restored.materialize(index);
+        assert_eq!(restored.export_edits(),edits);
+        assert_eq!(restored.network_voxel_digest().0,digest.0);
+        assert_eq!(fork.chunk(index).changed_bricks(restored.chunk(index)),0);
+    }
+
+    #[test]
     fn streamed_edits_preserve_the_old_order_and_hash_for_resident_and_cold_regions() {
         let mut world = crate::test_util::small_world(96);
         let mut chunk = Chunk::Uniform(3);

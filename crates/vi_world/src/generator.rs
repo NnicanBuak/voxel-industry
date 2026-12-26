@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vi_core::noise::{fbm, hash3, perlin3, rand3, ridged, smoothstep, unit_f32};
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 
-use crate::chunk::{Brick, Chunk, BRICKS_PER_AXIS, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
+use crate::chunk::{Brick, Chunk, BRICKS_PER_AXIS, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
+#[cfg(test)]
+use crate::chunk::BRICKS_PER_CHUNK;
 use crate::caves::{CaveLayer, CaveNetwork, CaveTerrain};
 use crate::cubemap::CubeMap;
 use crate::ores::{ChamberHint, OreField, OreKind, OreTerrain};
@@ -834,12 +836,12 @@ impl Generator {
     /// Fully materializes a chunk. Bricks that are provably homogeneous skip per-voxel work.
     pub fn generate_chunk(&self, coord: IVec3) -> Chunk {
         let origin = coord * CHUNK_SIZE;
-        let bricks: Box<[Brick; BRICKS_PER_CHUNK]> = Box::new(std::array::from_fn(|i| {
+        let bricks = std::array::from_fn(|i| {
             let i = i as i32;
             let b = IVec3::new(i % BRICKS_PER_AXIS, (i / BRICKS_PER_AXIS) % BRICKS_PER_AXIS, i / (BRICKS_PER_AXIS * BRICKS_PER_AXIS));
             let bmin = origin + b * BRICK_SIZE;
             if let Some(m) = self.uniform_brick(bmin) { return Brick::Uniform(m); }
-            let mut data = Box::new([AIR; BRICK_VOLUME]);
+            let mut data = [AIR; BRICK_VOLUME];
             // Cell by cell, so a block's centre is worked out once for all its voxels.
             let step = self.chunky.as_ref().map_or(BRICK_SIZE, |c| (c.cell / 2).min(BRICK_SIZE));
             for cz in (0..BRICK_SIZE).step_by(step as usize) {
@@ -856,13 +858,9 @@ impl Generator {
                     }
                 }
             }
-            let mut brick = Brick::Dense(data);
-            brick.compact();
-            brick
-        }));
-        let mut chunk = Chunk::Bricked(bricks.into());
-        chunk.compact();
-        chunk
+            Brick::from_cells(data)
+        });
+        Chunk::from_compact_bricks(bricks)
     }
 
     /// Whether a cave primitive may carve air inside region `coord`. The GPU's procedural

@@ -15,7 +15,9 @@ pub const BRICK_VOLUME: usize = (BRICK_SIZE * BRICK_SIZE * BRICK_SIZE) as usize;
 #[derive(Clone, Debug)]
 pub enum Brick {
     Uniform(MaterialId),
-    Dense(Box<[MaterialId; BRICK_VOLUME]>),
+    /// Independent copy-on-write payload. Forking a region no longer copies
+    /// every dense block when only one block receives a drill/particle edit.
+    Dense(Arc<[MaterialId; BRICK_VOLUME]>),
 }
 
 impl Brick {
@@ -35,17 +37,26 @@ impl Brick {
                 if *m == value {
                     return false;
                 }
-                let mut data = Box::new([*m; BRICK_VOLUME]);
+                let mut data = [*m; BRICK_VOLUME];
                 data[index] = value;
-                *self = Brick::Dense(data);
+                *self = Brick::Dense(Arc::new(data));
                 true
             }
             Brick::Dense(data) => {
-                let changed = data[index] != value;
-                data[index] = value;
-                changed
+                if data[index] == value { return false; }
+                Arc::make_mut(data)[index] = value;
+                true
             }
         }
+    }
+
+    /// Create an exact compact block with a single allocation when mixed.
+    /// Archive restoration/generation fill the local array before publishing
+    /// it, rather than taking mutable Arc access once per source voxel.
+    pub(crate) fn from_cells(data: [MaterialId; BRICK_VOLUME]) -> Self {
+        let first = data[0];
+        if data.iter().all(|&m| m == first) { Self::Uniform(first) }
+        else { Self::Dense(Arc::new(data)) }
     }
 
     /// The single material of this brick, if all voxels match.
@@ -99,6 +110,16 @@ pub fn voxel_index(x: i32, y: i32, z: i32) -> usize {
 }
 
 impl Chunk {
+    /// Pack already compact blocks without rescanning all their payloads.
+    pub(crate) fn from_compact_bricks(bricks: [Brick; BRICKS_PER_CHUNK]) -> Self {
+        if let Brick::Uniform(first) = bricks[0] {
+            if bricks.iter().all(|brick| matches!(brick, Brick::Uniform(m) if *m == first)) {
+                return Self::Uniform(first);
+            }
+        }
+        Self::Bricked(Arc::new(bricks))
+    }
+
     /// Exact region bytes in x-fastest order. Copy complete brick rows rather
     /// than materializing an RLE archive only to decompress it again.
     pub(crate) fn raw_cells(&self) -> Option<Vec<MaterialId>> {
@@ -181,10 +202,9 @@ impl Chunk {
                     return false;
                 }
                 let fill = *m;
-                let mut bricks: Box<[Brick; BRICKS_PER_CHUNK]> =
-                    Box::new(std::array::from_fn(|_| Brick::Uniform(fill)));
+                let mut bricks = std::array::from_fn(|_| Brick::Uniform(fill));
                 bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), value);
-                *self = Chunk::Bricked(bricks.into());
+                *self = Chunk::Bricked(Arc::new(bricks));
                 true
             }
             Chunk::Procedural | Chunk::Coarse(_) => panic!("write to unmaterialized chunk"),
@@ -212,7 +232,7 @@ impl Chunk {
         fn same(a: &Brick, b: &Brick) -> bool {
             match (a, b) {
                 (Brick::Uniform(x), Brick::Uniform(y)) => x == y,
-                (Brick::Dense(x), Brick::Dense(y)) => x == y,
+                (Brick::Dense(x), Brick::Dense(y)) => Arc::ptr_eq(x, y) || **x == **y,
                 (Brick::Uniform(x), Brick::Dense(y)) | (Brick::Dense(y), Brick::Uniform(x)) =>
                     y.iter().all(|v| v == x),
             }
@@ -255,7 +275,10 @@ impl Chunk {
             Chunk::Coarse(_) => BRICKS_PER_CHUNK,
             Chunk::Bricked(bricks) => {
                 std::mem::size_of::<[Brick; BRICKS_PER_CHUNK]>()
-                    + bricks.iter().filter(|b| matches!(b, Brick::Dense(_))).count() * BRICK_VOLUME
+                    // Logical accounting per region (not unique allocations
+                    // across snapshots); include the dense Arc header.
+                    + bricks.iter().filter(|b| matches!(b, Brick::Dense(_))).count()
+                        * (BRICK_VOLUME * std::mem::size_of::<MaterialId>() + 2 * std::mem::size_of::<usize>())
             }
             _ => 0,
         }
@@ -265,6 +288,83 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dense_cave_region() -> Chunk {
+        Chunk::from_compact_bricks(std::array::from_fn(|b| {
+            Brick::from_cells(std::array::from_fn(|i| ((i * 13 + b * 7) % 17 + 1) as MaterialId))
+        }))
+    }
+
+    #[test]
+    fn dense_region_fork_only_detaches_written_blocks_and_noop_keeps_sharing() {
+        let original=dense_cave_region();
+        let mut branch=original.clone();
+        let Chunk::Bricked(a)=&original else {unreachable!()};
+        let Chunk::Bricked(b)=&branch else {unreachable!()};
+        assert!(Arc::ptr_eq(a,b));
+        assert!(!branch.set(9,10,11,original.get(9,10,11).unwrap()));
+        let Chunk::Bricked(b)=&branch else {unreachable!()};
+        assert!(Arc::ptr_eq(a,b));
+        assert!(branch.set(9,10,11,99));
+        assert!(branch.set(10,10,11,98));
+        let target=brick_index(9,10,11);
+        let Chunk::Bricked(b)=&branch else {unreachable!()};
+        assert!(!Arc::ptr_eq(a,b));
+        for (i,(a,b)) in a.iter().zip(b.iter()).enumerate() {
+            let (Brick::Dense(a),Brick::Dense(b))=(a,b) else {unreachable!()};
+            assert_eq!(Arc::ptr_eq(a,b),i!=target,"block {i}");
+        }
+        assert_eq!(branch.changed_bricks(&original),1<<target);
+        assert_ne!(original.get(9,10,11),Some(99));
+        assert_eq!(branch.get(9,10,11),Some(99));
+        let mut independent=dense_cave_region();
+        assert_eq!(independent.changed_bricks(&original),0,"separately allocated but identical blocks compare by value");
+        independent.set(9,10,11,99); independent.set(10,10,11,98);
+        assert_eq!(independent.changed_bricks(&branch),0);
+        assert_eq!(independent.raw_cells(),branch.raw_cells());
+    }
+
+    #[test]
+    fn dense_cave_replay_copy_work_comparison() {
+        const ROUNDS:usize=2048;
+        let original=dense_cave_region();
+        let Chunk::Bricked(a)=&original else {unreachable!()};
+        // Previous region representation, with a Box per dense block. Every
+        // write to a shared region cloned all 64 Boxes and their 512 bytes.
+        let legacy=Arc::new(std::array::from_fn::<_,BRICKS_PER_CHUNK,_>(|i| {
+            let Brick::Dense(data)=&a[i] else {unreachable!()};Box::new(**data)
+        }));
+        let mut old_probe=legacy.clone();
+        Arc::make_mut(&mut old_probe)[0][0]=99;
+        assert_eq!(old_probe.iter().zip(legacy.iter()).filter(|(x,y)|!std::ptr::eq(x.as_ref(),y.as_ref())).count(),BRICKS_PER_CHUNK);
+        let mut new_probe=original.clone();
+        assert!(new_probe.set(0,0,0,99));
+        let Chunk::Bricked(b)=&new_probe else {unreachable!()};
+        let detached=a.iter().zip(b.iter()).filter(|(x,y)| match (x,y) {
+            (Brick::Dense(x),Brick::Dense(y))=>!Arc::ptr_eq(x,y), _=>unreachable!()
+        }).count();
+        assert_eq!(detached,1);
+        drop(old_probe); drop(new_probe);
+        let start=std::time::Instant::now();
+        for i in 0..ROUNDS {
+            let mut branch=legacy.clone();
+            Arc::make_mut(&mut branch)[i % BRICKS_PER_CHUNK][i % BRICK_VOLUME]=99;
+            std::hint::black_box(branch);
+        }
+        let old_ms=start.elapsed().as_secs_f64()*1000.0;
+        let start=std::time::Instant::now();
+        for i in 0..ROUNDS {
+            let mut branch=original.clone();
+            let b=i%BRICKS_PER_CHUNK;let v=i%BRICK_VOLUME;
+            let x=(b%4*8+v%8) as i32;let y=(b/4%4*8+v/8%8) as i32;let z=(b/16*8+v/64) as i32;
+            branch.set(x,y,z,99);
+            std::hint::black_box(branch);
+        }
+        let new_ms=start.elapsed().as_secs_f64()*1000.0;
+        let old_bytes=ROUNDS*BRICKS_PER_CHUNK*BRICK_VOLUME;
+        let new_bytes=ROUNDS*detached*BRICK_VOLUME;
+        eprintln!("{ROUNDS} shared dense-region forks with one changed voxel: dense payload bytes {old_bytes} -> {new_bytes}; legacy Box clone {old_ms:.2} ms, per-block COW {new_ms:.2} ms (metadata/refcounts additional; not live TPS)");
+    }
 
     #[test]
     fn uniform_splits_and_compacts_back() {
