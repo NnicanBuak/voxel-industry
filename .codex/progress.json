@@ -3,11 +3,11 @@
   "active": {
     "id": "PERF-PANEL-STABLE",
     "goal": "Keep the F3 performance panel stable and make frame, GPU and simulation timings readable and correctly scoped.",
-    "scope_change": "User requested a separate F3 UI revision after the authorized excavator integration. Preserve all earlier pending visual criteria and unrelated work.",
+    "scope_change": "User requested a separate F3 UI revision after the authorized excavator integration. Preserve all earlier pending visual criteria and unrelated work. User explicitly authorized merging and pushing into main on 2026-12-26 15:04 Moscow after disclosure that live in-game key navigation is pending. Preserve the pending VISUAL criterion.",
     "status": "implemented",
     "revision": "5227794df5a7d98713ac18137e7f5a3cdd68fc7c",
     "snapshot": "62109407940f6d3ead75effb8e46d59a6a176899301137cd53b77c67e4b01bc0",
-    "blocker": "Native offscreen GPU render inspected successfully; live in-game key navigation and overlay interaction still need observation. Await user integration decision.",
+    "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
     "criteria": [
       {
         "id": "LAYOUT",
