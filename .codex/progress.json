@@ -4,40 +4,50 @@
     "id": "PERF-PANEL-STABLE",
     "goal": "Keep the F3 performance panel stable and make frame, GPU and simulation timings readable and correctly scoped.",
     "scope_change": "User requested a separate F3 UI revision after the authorized excavator integration. Preserve all earlier pending visual criteria and unrelated work.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "5227794df5a7d98713ac18137e7f5a3cdd68fc7c",
+    "snapshot": "62109407940f6d3ead75effb8e46d59a6a176899301137cd53b77c67e4b01bc0",
+    "blocker": "Native offscreen GPU render inspected successfully; live in-game key navigation and overlay interaction still need observation. Await user integration decision.",
     "criteria": [
       {
         "id": "LAYOUT",
         "requirement": "Panel bounds and text scale depend only on viewport, not changing numbers, paths or measurement availability; fixed slots and readable at 720/1080/1440.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "F3 uses exact panel rectangle and viewport-only transform; child clipping uses inverse viewport coordinates. Native egui paint test verifies exact identical bounds across 720p/1080p/1440p, startup, missing GPU, no simulation tick, abnormal timing and all four pages with visible labels."
+        ]
       },
       {
         "id": "TIMING",
         "requirement": "Separate main-thread CPU per frame, GPU per frame and simulation worker per tick; show 60 FPS and 30 TPS reference budgets, honest missing samples and no misleading sums or bottleneck diagnosis.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "perf_view tests prove GPU grouped pass sum equals PassTimes::total without duplicate diagnostic/whole-frame times; missing timestamps and no-tick samples are unknown. CPU per-frame and simulation per-tick sums are separate, idle time excluded; 16.7/33.3 ms references tested. UI shows percentages, frame p50/p95/p99/worst and presentation settings."
+        ]
       },
       {
         "id": "DETAIL",
         "requirement": "Keep GPU pass, upload breakdown and diagnostic counters accessible with keyboard while player cursor is captured; distinguish latest-frame detail from averages; preserve F4 system info.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Shift+F4 cycles Overview, GPU passes, last-sync Upload Breakdown, Upload Counters; F4 original system details retained. Detail tree test confirms root is the actual last sync sum, not mean CPU upload value. All pages paint visible representative labels at common heights. Keyboard routing reviewed in app."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Regression tests for fixed geometry, data/denominators, page navigation, compile and source map.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native Windows test executable compiled EOS and WGSL 30/200. perf_ 13 passed/1 ignored, HUD suite 23 passed/1 ignored (one overlapping perf test), profiling suite 3 passed; native GPU isolated capture test passed separately on Intel Arc B580 Vulkan 101.9261 = 39 distinct relevant tests. Source map and diff-check passed. Offscreen F3 frame at 1280x720 visually inspected, synthetic sample values."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Verify actual GPU-rendered HUD appearance and key navigation in a live window.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Native isolated egui offscreen 720p capture visually inspected on Arc B580. Live in-game window and physical key navigation are not tested."
+        ]
       }
     ]
   },
