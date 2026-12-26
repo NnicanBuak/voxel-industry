@@ -19,11 +19,82 @@ pub(crate) fn register_device(device: &wgpu::Device, queue: &wgpu::Queue) {
         .unwrap_or_else(|e| e.into_inner()) = Some((device.clone(), queue.clone()));
 }
 
+const PREP_BUDGET: Duration = Duration::from_millis(2);
+const DISPATCH_BUDGET: Duration = Duration::from_millis(8);
+const MIN_SCAN: usize = 2048;
+const MAX_SCAN: usize = 32768;
+
+/// Local-only scheduling policy. Queue/readback delay includes rendering on
+/// the shared device; it is a useful pressure signal, not a GPU utilization meter.
+struct ProbePolicy {
+    scan: usize,
+    cursor: usize,
+    pressure: u32,
+    resume_at: Option<Instant>,
+    cheap_batches: u32,
+}
+impl Default for ProbePolicy {
+    fn default() -> Self {
+        Self { scan: 4096, cursor: 0, pressure: 0, resume_at: None, cheap_batches: 0 }
+    }
+}
+impl ProbePolicy {
+    fn ready(&self, now: Instant) -> bool {
+        self.resume_at.is_none_or(|resume| now >= resume)
+    }
+    fn range(&mut self, total: usize) -> std::ops::Range<usize> {
+        let count = self.scan.min(total);
+        let start = self.cursor.min(total.saturating_sub(count));
+        let end = start + count;
+        self.cursor = if end == total { 0 } else { end };
+        start..end
+    }
+    fn backoff(&mut self, now: Instant) -> Duration {
+        self.scan = (self.scan / 2).max(MIN_SCAN);
+        self.cheap_batches = 0;
+        let delay = Duration::from_millis(500u64 << self.pressure.min(4));
+        self.pressure = self.pressure.saturating_add(1);
+        self.resume_at = Some(now + delay);
+        delay
+    }
+    fn sparse(&mut self, now: Instant) {
+        self.cheap_batches = 0;
+        // Don't charge candidate/occupancy preparation on every tick if
+        // too few exact dense paths qualify. Rotate on the next probe.
+        self.resume_at = Some(now + Duration::from_millis(100));
+    }
+    fn completed(&mut self, prep: Duration, dispatch: Duration, grains: usize) {
+        self.pressure = 0;
+        self.resume_at = None;
+        if prep < PREP_BUDGET / 2 && dispatch < DISPATCH_BUDGET / 2 && grains >= self.scan/2 {
+            self.cheap_batches += 1;
+            if self.cheap_batches >= 4 {
+                self.scan = (self.scan * 2).min(MAX_SCAN);
+                self.cheap_batches = 0;
+            }
+        } else {
+            self.cheap_batches = 0;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GrainDeadline;
+impl std::fmt::Display for GrainDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("grain GPU readback missed the bounded deadline")
+    }
+}
+impl std::error::Error for GrainDeadline {}
+
 pub(crate) struct GpuGrains {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     failed: bool,
+    policy: ProbePolicy,
+    last_prep: Duration,
+    last_probe_report: Option<Instant>,
     report_start: Instant,
     report_batches: u32,
     report_grains: usize,
@@ -71,12 +142,15 @@ impl GpuGrains {
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(anyhow!("grain compute pipeline: {error}"));
         }
-        log::info!("Experimental GPU grain backend available; other simulation remains on CPU");
+        log::info!("Experimental GPU grain backend available; waiting for dense batch of at least 1024 individual grains. Other simulation remains on CPU");
         Ok(Self {
             device,
             queue,
             pipeline,
             failed: false,
+            policy: ProbePolicy::default(),
+            last_prep: Duration::ZERO,
+            last_probe_report: None,
             report_start: Instant::now(),
             report_batches: 0,
             report_grains: 0,
@@ -177,6 +251,10 @@ impl GpuGrains {
             pass.dispatch_workgroups(queries.len().div_ceil(64) as u32, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output_size);
+        let deadline = start + budget;
+        if Instant::now() >= deadline {
+            return Err(GrainDeadline.into());
+        }
         self.queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
         readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -184,7 +262,6 @@ impl GpuGrains {
         });
         // On a saturated or lost render device, never keep the simulation worker
         // waiting indefinitely. No authoritative CPU state has changed yet.
-        let deadline = start + budget;
         loop {
             self.device
                 .poll(wgpu::PollType::Poll)
@@ -200,7 +277,11 @@ impl GpuGrains {
                 Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_micros(100))
                 }
-                Err(_) => return Err(anyhow!("grain GPU readback missed the bounded deadline")),
+                Err(_) => {
+                    // Cancel the pending map; no authoritative grain has changed.
+                    readback.unmap();
+                    return Err(GrainDeadline.into());
+                }
             }
         }
         let mapped = readback
@@ -239,20 +320,30 @@ impl GpuGrains {
 
 impl GrainFlightAccelerator for GpuGrains {
     fn available(&self) -> bool {
-        !self.failed
+        !self.failed && self.policy.ready(Instant::now())
     }
-    fn observe_preparation(&mut self, elapsed: Duration, grains: usize, tiles: usize) {
-        if elapsed >= Duration::from_millis(2) {
-            self.failed = true;
+    fn candidate_range(&mut self, total: usize) -> std::ops::Range<usize> {
+        self.policy.range(total)
+    }
+    fn observe_preparation(&mut self, elapsed: Duration, scanned: usize, grains: usize, tiles: usize) {
+        let now = Instant::now();
+        self.last_prep = elapsed;
+        if elapsed >= PREP_BUDGET {
+            let delay = self.policy.backoff(now);
             log::warn!(
-                "GPU grain preparation exceeded 2 ms ({grains} grains, {tiles} tiles, {:.3} ms); CPU for this world",
-                elapsed.as_secs_f64() * 1000.0
+                "gpu_grains CPU fallback: preparation {:.3}ms (scanned={scanned}, eligible={grains}, tiles={tiles}); retry in {:.2}s, next scan={}",
+                elapsed.as_secs_f64()*1000.0, delay.as_secs_f64(), self.policy.scan
             );
-        } else if grains >= 1024 {
-            log::trace!(
-                "GPU grain occupancy: {grains} grains, {tiles} tiles, {:.3} ms",
-                elapsed.as_secs_f64() * 1000.0
-            );
+        } else {
+            if self.last_probe_report.is_none_or(|last| now.duration_since(last)>=Duration::from_secs(2)) {
+                log::info!("gpu_grains prep_ms={:.3} scanned={scanned} eligible={grains} tiles={tiles} scan_limit={} mode={}",
+                    elapsed.as_secs_f64()*1000.0, self.policy.scan,
+                    if grains>=1024 {"dispatch"} else {"CPU (insufficient eligible dense exact grains)"});
+                self.last_probe_report = Some(now);
+            }
+            if grains < 1024 {
+                self.policy.sparse(now);
+            }
         }
     }
     fn integrate(
@@ -260,11 +351,11 @@ impl GrainFlightAccelerator for GpuGrains {
         queries: &[GrainFlightQuery],
         occupancy: &[u32],
     ) -> Option<Vec<Option<GrainFlightAnswer>>> {
-        if self.failed {
+        if !self.available() {
             return None;
         }
         let start = Instant::now();
-        let budget = Duration::from_millis(8);
+        let budget = DISPATCH_BUDGET;
         match self.run(queries, occupancy, budget) {
             Ok(result) => {
                 let elapsed = start.elapsed();
@@ -286,12 +377,19 @@ impl GrainFlightAccelerator for GpuGrains {
                     self.report_ms = 0.0;
                 }
                 if elapsed > budget {
-                    self.failed = true;
-                    log::warn!(
-                        "GPU grain integration exceeded 8 ms; future ticks use CPU in this world"
-                    );
+                    let delay = self.policy.backoff(Instant::now());
+                    log::warn!("gpu_grains integration {:.3}ms; CPU cooldown {:.2}s, next scan={}",
+                        elapsed.as_secs_f64()*1000.0,delay.as_secs_f64(),self.policy.scan);
+                } else {
+                    self.policy.completed(self.last_prep, elapsed, result.iter().flatten().count());
                 }
                 Some(result)
+            }
+            Err(error) if error.is::<GrainDeadline>() => {
+                let delay = self.policy.backoff(Instant::now());
+                log::warn!("gpu_grains CPU fallback: GPU deadline (shared rendering/compute queue); retry in {:.2}s, next scan={}",
+                    delay.as_secs_f64(), self.policy.scan);
+                None
             }
             Err(error) => {
                 self.failed = true;
@@ -307,6 +405,45 @@ impl GrainFlightAccelerator for GpuGrains {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_probe_rotates_and_recovers_from_transient_pressure() {
+        let now=Instant::now();
+        let mut policy=ProbePolicy::default();
+        assert_eq!(policy.range(10000),0..4096);
+        assert_eq!(policy.range(10000),4096..8192);
+        assert_eq!(policy.range(10000),5904..10000);
+        assert_eq!(policy.range(10000),0..4096);
+        assert_eq!(policy.backoff(now),Duration::from_millis(500));
+        assert_eq!(policy.scan,MIN_SCAN);
+        assert!(!policy.ready(now));
+        assert!(policy.ready(now+Duration::from_millis(500)));
+        assert_eq!(policy.backoff(now+Duration::from_millis(500)),Duration::from_secs(1));
+        for _ in 0..4 {
+            policy.completed(Duration::from_micros(100),Duration::from_millis(1),MIN_SCAN);
+        }
+        assert_eq!(policy.scan,MIN_SCAN*2);
+        assert!(policy.ready(now));
+        assert_eq!(policy.backoff(now),Duration::from_millis(500));
+    }
+
+    #[test]
+    fn gpu_sparse_probe_is_delayed_and_window_remains_bounded() {
+        let now=Instant::now();
+        let mut policy=ProbePolicy::default();
+        policy.sparse(now);
+        assert!(!policy.ready(now));
+        assert!(policy.ready(now+Duration::from_millis(100)));
+        assert_eq!(policy.range(100),0..100);
+        for _ in 0..32 {
+            policy.completed(Duration::ZERO,Duration::ZERO,MAX_SCAN);
+        }
+        assert_eq!(policy.scan,MAX_SCAN);
+        assert_eq!(policy.range(1_000_000).len(),MAX_SCAN);
+        for _ in 0..20 { policy.backoff(now); }
+        assert_eq!(policy.scan,MIN_SCAN);
+        assert_eq!(policy.backoff(now),Duration::from_secs(8));
+    }
+
     #[test]
     #[ignore = "requires a real compatible GPU; checks actual compute, not a CPU mock"]
     fn gpu_grain_sweep_hits_voxel_and_escapes_world() {
