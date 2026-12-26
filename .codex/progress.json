@@ -3657,73 +3657,114 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "DRILL-VACUUM-FINAL-TOOL",
+      "goal": "Keep the hand drill model in the player hands at all targets, and unlock a real separate combined drill+vacuum only after both equipment branches reach IV. One shared campaign reward, personal intake and conserved materials.",
+      "status": "implemented",
+      "revision": "937c613bc021fc40b94f453512a5c52aae3d8817",
+      "snapshot": "08d601c665b52ef3c593af80f932b7589cb964aea51990c654a6f688c99a4c2a",
+      "blocker": null,
+      "scope_change": "Independent user request for hand-held drill model and a final combined drill+vacuum tool. Previous authorized integrations and their pending live criteria remain preserved. User explicitly authorized merge and push on 2026-12-26 21:12 Moscow with six of seven criteria passed; LIVE remains pending and is not waived. Rebased onto separately approved COW main 9c55440.",
+      "criteria": [
+        {
+          "id": "ANCHOR",
+          "requirement": "First- and third-person drill model remains attached to animated hands at idle and reachable target, foreground/shadow layers correct.",
+          "status": "passed",
+          "evidence": [
+            "Native game input tests tools_stay_in_the_hands_at_a_reachable_target and first_person_draws_no_body_or_arms_only_the_tool_while_the_whole_body_casts_the_shadow passed, including combo. 30 player model tests passed, including two-hand drill rig, working drill forearms and tool clip origins. First-person no longer spawns a target-world drill; third-person uses same existing held rig."
+          ]
+        },
+        {
+          "id": "UNLOCK",
+          "requirement": "Separate one-shot final credit upgrade appears only after both Drill and Vacuum IV, shared world campaign with stale purchase guard; normal tools remain selectable.",
+          "status": "passed",
+          "evidence": [
+            "13 progression tests passed including both-IV prerequisite, one credit choice, no duplicate and completed tree. Canonical 4 actor simultaneous same-quota final reward consumes one pending and all four receive unlock; worker shared multiplayer tests passed. Existing tools stay distinct and selectable."
+          ]
+        },
+        {
+          "id": "COMBO",
+          "requirement": "Primary drills exposed permitted solids and captures actual fracture products at bounded drill+vacuum rates, or vacuums loose matter. RMB ejects normally. Respect storage, reach, material/hardness, no mass duplication/loss.",
+          "status": "passed",
+          "evidence": [
+            "Native direct combo test removes one of two solid cells into an actual reserved fracture-product slot, full backpack leaves remaining rock and no loose matter lost, save drain credits reservation. 9 mining tests passed including bounded room and hardness. Non-solid and RMB call unchanged vacuum collection/ejection routines; existing 57 Toolbelt tests passed (1 pre-existing ignored stress test), including capacity, loose intake, ejection and conservation. Live combo effects and play remain pending."
+          ]
+        },
+        {
+          "id": "UX",
+          "requirement": "Distinct hotbar/reward name/icon, hand model with working bit and suction outlet/animation/sound, controls and resource selection match actual behavior.",
+          "status": "passed",
+          "evidence": [
+            "10 tool model tests passed including all hotbar models and no coplanar faces. Game input/model tests pass. Code maps new tool to separate hotbar, credit icon/description and controls, animated hand drill plus hollow suction collar, drill and vacuum audio/captions. Actual visual/audio presentation not verified."
+          ]
+        },
+        {
+          "id": "PERSIST",
+          "requirement": "Current and old saves load; new unlock and selected tool persist; canonical commands/reward state and peer visuals encode deterministically; rules/wire version isolation.",
+          "status": "passed",
+          "evidence": [
+            "13 save tests and 22 lobby transfer tests passed including selected combo and flag roundtrip, simulated old player section omission preserves ordinary IV tiers and leaves combo locked, current Tool encoding unchanged payload length; peer pose tests 4/4. Rules34, network38, wire10 reject incompatible peers; historical legacy binary fields and old enum tags preserved."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native combined progression, mining, tools, save, renderer model geometry, worker and multiplayer regression tests pass. No heavy interactive GPU/game launch.",
+          "status": "passed",
+          "evidence": [
+            "Native Windows EOS-enabled cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed. Native game suites: 57 Toolbelt passed (1 stress ignored), 30 player model, 10 tool model, 2 game input, 23 worker, 22 lobby, 13 save, 4 peer pose and lockstep replay passed. Native vi_machines progression13/mining9 passed. Generated code map check and git diff --check pass. Known pre-existing historical v7 meteor reference mismatch not retested; no playable GPU/EOS clients launched.",
+            "Combined native Windows EOS test build after rebase onto 9c55440 passed; Toolbelt 57, player model 30, tool models 10, simulation worker 23, lobby 22, saves 13, lockstep replay 1 (156 passed, one pre-existing ignored, zero failed). Code map and diff-check pass."
+          ]
+        },
+        {
+          "id": "LIVE",
+          "requirement": "Actual native visual/audio and gameplay confirmation of hand placement, combo intake and four-client shared upgrade.",
+          "status": "pending",
+          "evidence": [
+            "Pending: actual player camera/animation, audio and combined tool loose suction/ejection in native graphical game; four physical EOS clients purchase/use/reconnect. No real performance or visual claim."
+          ]
+        }
+      ]
     }
   ],
   "active": {
-    "id": "DRILL-VACUUM-FINAL-TOOL",
-    "goal": "Keep the hand drill model in the player hands at all targets, and unlock a real separate combined drill+vacuum only after both equipment branches reach IV. One shared campaign reward, personal intake and conserved materials.",
-    "status": "implemented",
-    "revision": "937c613bc021fc40b94f453512a5c52aae3d8817",
-    "snapshot": "08d601c665b52ef3c593af80f932b7589cb964aea51990c654a6f688c99a4c2a",
+    "id": "AIRBORNE-INTAKE-PERF",
+    "goal": "Reduce redundant allocations, collision queries and renderer instance preparation during large airborne grain bursts, and allow vacuum collection of flying loose material. Preserve authoritative trajectories, mass and collision/settlement ordering.",
+    "scope_change": "User reports many flying particles, especially a vacuum/shovel sand ball bursting on impact and dynamite, heavily load FPS/TPS and occasionally crash; vacuum should suck flying particles midair. Ordinary vacuum currently only collects grid cells from a surface aim, no airborne path. DrillVacuum fragment path already catches grains and coherent sand balls; normal vacuum does not. Rigid fragments remain solid drill/pick targets. Authoritative grain/ball counts must not be reduced artificially; no broad physics changes, tool/renderer visual interpolation handled independently.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
     "blocker": null,
-    "scope_change": "Independent user request for hand-held drill model and a final combined drill+vacuum tool. Previous authorized integrations and their pending live criteria remain preserved. User explicitly authorized merge and push on 2026-12-26 21:12 Moscow with six of seven criteria passed; LIVE remains pending and is not waived. Rebased onto separately approved COW main 9c55440.",
     "criteria": [
       {
-        "id": "ANCHOR",
-        "requirement": "First- and third-person drill model remains attached to animated hands at idle and reachable target, foreground/shadow layers correct.",
-        "status": "passed",
-        "evidence": [
-          "Native game input tests tools_stay_in_the_hands_at_a_reachable_target and first_person_draws_no_body_or_arms_only_the_tool_while_the_whole_body_casts_the_shadow passed, including combo. 30 player model tests passed, including two-hand drill rig, working drill forearms and tool clip origins. First-person no longer spawns a target-world drill; third-person uses same existing held rig."
-        ]
+        "id": "INTAKE",
+        "requirement": "Vacuum and compatible loose-intake fallback collect flying grains and coherent portions inside visible muzzle cone/range even without surface hit. One shared rate, capacity/filter reservations and bounded visuals; blocked/out-of-range/full remain world matter; shovel/rigid fragments unaffected.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "UNLOCK",
-        "requirement": "Separate one-shot final credit upgrade appears only after both Drill and Vacuum IV, shared world campaign with stale purchase guard; normal tools remain selectable.",
-        "status": "passed",
-        "evidence": [
-          "13 progression tests passed including both-IV prerequisite, one credit choice, no duplicate and completed tree. Canonical 4 actor simultaneous same-quota final reward consumes one pending and all four receive unlock; worker shared multiplayer tests passed. Existing tools stay distinct and selectable."
-        ]
+        "id": "CPU",
+        "requirement": "Burst avoids intermediate full grain/flight arrays, repeated immutable collision checks skipped exactly, ordered settlement and survivor storage reused; no dropped authoritative particles or changes in trajectories, impacts, mass, hash/save except requested intake.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "COMBO",
-        "requirement": "Primary drills exposed permitted solids and captures actual fracture products at bounded drill+vacuum rates, or vacuums loose matter. RMB ejects normally. Respect storage, reach, material/hardness, no mass duplication/loss.",
-        "status": "passed",
-        "evidence": [
-          "Native direct combo test removes one of two solid cells into an actual reserved fracture-product slot, full backpack leaves remaining rock and no loose matter lost, save drain credits reservation. 9 mining tests passed including bounded room and hardness. Non-solid and RMB call unchanged vacuum collection/ejection routines; existing 57 Toolbelt tests passed (1 pre-existing ignored stress test), including capacity, loose intake, ejection and conservation. Live combo effects and play remain pending."
-        ]
+        "id": "RENDER",
+        "requirement": "Static flight packing and batch sort cached per simulation update, per-frame culling and instance byte/order remain identical, no synthetic visual reduction. CPU comparison evidence on large mixed bursts.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "UX",
-        "requirement": "Distinct hotbar/reward name/icon, hand model with working bit and suction outlet/animation/sound, controls and resource selection match actual behavior.",
-        "status": "passed",
-        "evidence": [
-          "10 tool model tests passed including all hotbar models and no coplanar faces. Game input/model tests pass. Code maps new tool to separate hotbar, credit icon/description and controls, animated hand drill plus hollow suction collar, drill and vacuum audio/captions. Actual visual/audio presentation not verified."
-        ]
-      },
-      {
-        "id": "PERSIST",
-        "requirement": "Current and old saves load; new unlock and selected tool persist; canonical commands/reward state and peer visuals encode deterministically; rules/wire version isolation.",
-        "status": "passed",
-        "evidence": [
-          "13 save tests and 22 lobby transfer tests passed including selected combo and flag roundtrip, simulated old player section omission preserves ordinary IV tiers and leaves combo locked, current Tool encoding unchanged payload length; peer pose tests 4/4. Rules34, network38, wire10 reject incompatible peers; historical legacy binary fields and old enum tags preserved."
-        ]
-      },
-      {
-        "id": "TEST",
-        "requirement": "Native combined progression, mining, tools, save, renderer model geometry, worker and multiplayer regression tests pass. No heavy interactive GPU/game launch.",
-        "status": "passed",
-        "evidence": [
-          "Native Windows EOS-enabled cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed. Native game suites: 57 Toolbelt passed (1 stress ignored), 30 player model, 10 tool model, 2 game input, 23 worker, 22 lobby, 13 save, 4 peer pose and lockstep replay passed. Native vi_machines progression13/mining9 passed. Generated code map check and git diff --check pass. Known pre-existing historical v7 meteor reference mismatch not retested; no playable GPU/EOS clients launched.",
-          "Combined native Windows EOS test build after rebase onto 9c55440 passed; Toolbelt 57, player model 30, tool models 10, simulation worker 23, lobby 22, saves 13, lockstep replay 1 (156 passed, one pre-existing ignored, zero failed). Code map and diff-check pass."
-        ]
+        "id": "REGRESSION",
+        "requirement": "Native affected world, tool/worker/transport/renderer CPU checks pass; rule bump only for new intake behavior; no save/wire format change.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "LIVE",
-        "requirement": "Actual native visual/audio and gameplay confirmation of hand placement, combo intake and four-client shared upgrade.",
+        "requirement": "Actual many-particle and vacuum intake sessions verify FPS/TPS, CPU/GPU timings and no crash; pending real playtest.",
         "status": "pending",
-        "evidence": [
-          "Pending: actual player camera/animation, audio and combined tool loose suction/ejection in native graphical game; four physical EOS clients purchase/use/reconnect. No real performance or visual claim."
-        ]
+        "evidence": []
       }
     ]
   }
