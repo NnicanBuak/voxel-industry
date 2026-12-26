@@ -4,45 +4,60 @@
     "id": "MP-ENTRY-GPU-GUARD",
     "goal": "Prevent runtime device-loss on NVIDIA 4K RT multiplayer entry where possible; keep network input and simulation moving during nonblocking GPU waits; recover once on actual device loss without destroying authoritative game state.",
     "scope_change": "Two correlated 2-player sessions on 0.6.9/8825ed9: RTX 4070 Ti SUPER Vulkan device lost on both host and guest at 3840x2160; one fake glTF mapping symptom. The local Arc B580 guest hit the 8-tick window while waiting. Distinguish scheduler wait from actual worker hashing, no protocol/hash or generation changes.",
-    "status": "in_progress",
+    "status": "implemented",
     "criteria": [
       {
         "id": "GUARD",
         "requirement": "Start large RT frames within a bounded pixel budget and increase resolution only with fresh successful GPU timing; no permanent preferences change.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "The 4K entry starts at 0.5 internal scale, eight distinct fresh fast samples are required per 0.125 increase; stale/missing and expensive GPU samples are rejected, and manual ceiling is never exceeded. Unit regression passed. Actual GPU mitigation remains LIVE."
+        ]
       },
       {
         "id": "RECOVER",
         "requirement": "Detect loss independently of presentation errors and recover once with a fresh non-RT device, retain live CPU world/session; bounded failure and no repeated retry.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Implemented device-loss callback flag, pre/post poll checks, one fresh non-ray-query device and window keeping existing Game/EOS state, guarded mapped-at-creation panic handling, temporary 1080p software mode and no saved preference mutation. Native code compiles; not tested with an actually lost RTX device."
+        ]
       },
       {
         "id": "TICK",
         "requirement": "Pump real held input/network/simulation during non-blocking focused GPU waits without double-counting wall time or requiring a frame.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Focused non-blocking GPU poll yields real held input and network/worker update when 16 ms due. Shared elapsed clock test partitions 100 ms including rendered frame without double-counting. All 9 input tests pass. A fully blocking driver call and the existing 8-tick protocol cap are not solved."
+        ]
       },
       {
         "id": "TRACE",
         "requirement": "Log actual hash duration separately from scheduler wait; preserve existing packet format.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Job::Hash logs its own elapsed time/tick/edited regions; no change to serialization, version or packet layout. 16 transport tests + 18 worker tests pass."
+        ]
       },
       {
         "id": "CHECK",
         "requirement": "Native tests and compile; preserve user main local version edit.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native Windows EOS cargo check; native game test build locked/offline; 86 distinct targeted tests passed (22 quality, 9 input, 5 preflight, 16 transport, 16 main menu, 18 sim worker). First-run nickname test now starts with absent directory and passed. Source map and diff-check pass."
+        ]
       },
       {
         "id": "LIVE",
         "requirement": "Actual RTX 4070 Ti SUPER 4K two-player test of device-loss mitigation and TPS; no claim of stable 30 before live evidence.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Correlated two real sessions 8831909a3d7b2ece and 6d491700708cd6af: peer GPU loss both roles; local 0.12 confirmed/0.93 predicted TPS in first; local host 29--30 after peer left. RTT 150--170 ms typical; negligible traffic. RTX test of patch not performed."
+        ]
       }
-    ]
+    ],
+    "revision": "8e1edb680820e0a46f6c1d011a4282dafd2c2182",
+    "snapshot": "86fbab01e19ba249998981d06e5ce210f273bcd3cc6a24f6a176f5f05a651011",
+    "blocker": "Live reproduction on remote RTX 4070 Ti SUPER Windows Vulkan 3840x2160 not available; the initial 9 s scheduler hash-wait is not proof of actual hash duration. The existing eight-tick prediction window/host grants remain. User main version edit 0.6.9 untouched."
   },
   "backlog": [
     {
