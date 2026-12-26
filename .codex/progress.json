@@ -3731,40 +3731,50 @@
     "id": "SMOOTH-DYNAMIC-VISUALS",
     "goal": "Smooth rendered grains, thrown/glowing objects and monorail carts without altering simulation, queues or network.",
     "scope_change": "User reported visible solo jitter in flying grains, glowing objects and rail carts. Independent rendering follow-up from main 621f1c9. Preserve previous pending visual criteria.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "84f028dfa892305e2daf2ad677d4854532dab659",
+    "snapshot": "c8cd17d7d2f06550aa6d1340b91fcc314f93d0b4be5caef72a619c7752116bf0",
+    "blocker": "Native compile/tests deferred: user deleted shared target and is rebuilding the game; coordinator will run integrated verification after user build. No live visual verification.",
     "criteria": [
       {
         "id": "CLOCK",
         "requirement": "Async interpolation phase follows published displayed snapshots, not worker submission; monotonic and bounded between publications under irregular render/sim cadence.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Existing flight GPU path interpolates from/to with age + alpha; Game now advances a publication-only adaptive render clock, not the worker submission accumulator. Authored high/low FPS and irregular publication tests; not run yet."
+        ]
       },
       {
         "id": "CARTS",
         "requirement": "Cart bodies and cargo share cached interpolated pose keyed by stable cart id; no index pairing, teleport/reappear safe, path orientation preserved.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Two reused compact sorted pose vectors keyed by cart id, one sample per displayed result; identical interpolated body/cargo pose, fallback exact current for direct edits, snap on large corrections/lane changes/reappear. Authored real monorail fixture and early-arrival/identity tests; not run yet."
+        ]
       },
       {
         "id": "DYNAMIC",
         "requirement": "Thrown/glowing objects retain individual previous pose, light cube mesh and emitted light align, flight segments use same frame clock; no extra deep world copies.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Light cube, meteor and dynamite prior pose lives with each object through retain/swap removal. Non-persistent and excluded from existing hash; light emitter uses same interpolated position as mesh. Drone singleton and existing flight/fragment/reward interpolation share displayed alpha. Authored old bincode/hash compatibility and emitter geometry tests; not run yet."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Native CPU tests cover high/low FPS, irregular publications, reorder/removal/teleport, synchronous and worker paths; no gameplay/network or save format changes.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "git diff --check and generated code map check passed. Native Rust compile and authored tests have not run because user is rebuilding shared target; no performance or visual result asserted."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Live visual verification on user build.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "No live game launch/GPU test."
+        ]
       }
     ]
   }
