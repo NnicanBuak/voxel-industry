@@ -3,11 +3,11 @@
   "active": {
     "id": "CONTAINER-RAIL-CATALOG",
     "goal": "Center new container rail sockets on the authored recessed opening; make connection aiming forgiving without selecting hidden endpoints; refresh container and four-legged foundation previews.",
-    "scope_change": "User requested container rail and catalog corrections after authorizing previous excavator integration. Preserve all earlier pending checks. Existing connected anchors retain their saved coordinates by the rail compatibility contract.",
+    "scope_change": "User requested container rail and catalog corrections after authorizing previous excavator integration. Preserve all earlier pending checks. Existing connected anchors retain their saved coordinates by the rail compatibility contract. User explicitly authorized merging and pushing into main on 2026-12-26 15:42 Moscow after disclosure that live in-game verification is pending. Preserve the pending VISUAL criterion.",
     "status": "implemented",
     "revision": "f875dc7317592951e8cb8fc260498b1e657cab0f",
     "snapshot": "e5240bb577a516856c7c3f8de9c69cae8341ab0ca365be6f07f4ac59e823dc90",
-    "blocker": "Live gameplay placement and aim are pending; candidate tested via native game and machine tests, preview renders inspected.",
+    "blocker": "Live rail placement and UI verification remain pending; user explicitly authorized integration before that verification.",
     "criteria": [
       {
         "id": "ANCHOR",
