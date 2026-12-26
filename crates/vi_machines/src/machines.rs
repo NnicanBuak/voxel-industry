@@ -20,7 +20,7 @@ mod displace;
 mod ground;
 mod rigs;
 pub use rigs::{RigControl, RigPose, EXCAVATOR_INNER_RADIUS_M, EXCAVATOR_OUTER_RADIUS_M};
-use rigs::{Rig, EXCAVATOR_CUTTER_HALF_M, EXCAVATOR_DEPTH_M};
+use rigs::{Rig, EXCAVATOR_DEPTH_M};
 
 pub use flat::BuildSurface;
 
@@ -1400,7 +1400,7 @@ impl MachineSystem {
             }
             if p.kind.is_excavator() {
                 let scale = p.kind.excavator_scale();
-                let reach = (EXCAVATOR_OUTER_RADIUS_M + EXCAVATOR_CUTTER_HALF_M) * scale + 2.0;
+                let reach = EXCAVATOR_OUTER_RADIUS_M * scale + rigs::wheel_chord(scale) + 2.0;
                 lo = Vec3::new(-reach, -EXCAVATOR_DEPTH_M * scale - 2.0, -reach);
                 hi = Vec3::new(reach, hi.y, reach);
             }

@@ -357,7 +357,7 @@ fn slab_layers(voxel: f32, scale: f32) -> i32 {
     (EXCAVATOR_BUCKET_DEPTH_M * scale / voxel).floor().max(1.0) as i32
 }
 fn slab_bottom(layer:i32, voxel:f32, scale:f32) -> i32 { layer - slab_layers(voxel,scale) + 1 }
-fn wheel_chord(scale:f32) -> f32 {
+pub(super) fn wheel_chord(scale:f32) -> f32 {
     (wheel_radius(scale).powi(2) - wheel_core_radius(scale).powi(2)).sqrt()
 }
 fn reachable_at_slab(p:Vec3, layer:i32, voxel:f32, scale:f32) -> bool {
