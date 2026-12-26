@@ -4,40 +4,50 @@
     "id": "EXCAVATOR-FULL-DEPTH",
     "goal": "Excavator scoops must descend to actual local terrain/core contact rather than grazing the global slab height. Preserve complete top-down excavation, physical collision, machine and inventory semantics.",
     "scope_change": "User reported that the previous authorized excavator patch still leaves the scoops shallow in live game. Preserve the prior F3 pending visual check and unrelated work.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "9875cd959327848df058a23e11235905445aca3e",
+    "snapshot": "790f0b7c3cbbeba7781108dc8581441cd70901c096cb3cabfadc8c8dc04743fb",
+    "blocker": "Live gameplay observation on the user’s actual terrain is pending. No new playable executable or user save was modified.",
     "criteria": [
       {
         "id": "DEPTH",
         "requirement": "Both excavators lower to local core-contact level before cutting a lower surface within the selected slab.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Reproduced prior bug: old algorithm scraped at depth -0.05 m versus intended +0.52 m. Regression passed with local depth for both scales. Full autonomous two-height and dense 280/60-cell patches emptied at the expected core-contact depth, with total cargo conserved."
+        ]
       },
       {
         "id": "MOTION",
         "requirement": "Blocked combined sweep does not unnecessarily prevent safe lowering. Real core collisions, player and building behavior remain.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Independent vertical descent regression passes for both excavator scales. Lateral obstacle still triggers lift; save/restore during lift preserves recovery state and avoids previous alternating 0.37/0.42 m oscillation. Existing core collision and ignore-building tests passed."
+        ]
       },
       {
         "id": "ORDER",
         "requirement": "Only selected height band is harvested; hardness, material conservation, save migration and deterministic order stay valid.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Existing top-down band and rotated-chassis tests pass; newly added two-height scenario prevents scraping the low patch en route to remote high one; lower band remains intact. Plan geometry version 2 restarts obsolete cursor and keeps cargo, rules 23/27. Existing material, hardness, discharge, deterministic region-residency and save tests passed."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Regression reproduces prior behavior and passes on the candidate along with machine/core tests.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "152 vi_machines, 41 vi_core, 42 vi_physics tests passed (one existing ignored); additional dense full-depth test passed, 236 distinct checks total. Native Windows cargo check -p vi_game --bin voxel-industry --locked --offline succeeded, build validated 30 shader modules and 200 portable SPIR-V stages. Code map and git diff --check passed."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Verify actual wheel reaches the surface in live game; pending user test if game is in use.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Actual gameplay screenshot revealed previous failure. Candidate tested via CPU simulation; no live game capture yet."
+        ]
       }
     ]
   },
