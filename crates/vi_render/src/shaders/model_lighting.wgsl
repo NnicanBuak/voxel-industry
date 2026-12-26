@@ -111,7 +111,10 @@ fn model_light_passes(world: vec3f, n: vec3f, geometric: vec3f, nl: f32,
             limit = reflected.limit;
             steps = reflected.steps;
             trace_required = true;
-        } else if (stage == primary && (nl <= 0.0 || frame.params.w < 0.0)) {
+        } else if (stage == primary && nl <= 0.0) {
+            // The BRDF is zero on this side. Local and reflected light still apply.
+            visibility = 0.0;
+        } else if (stage == primary && frame.params.w < 0.0) {
             visibility = sun_sky_access(world);
         } else if (frame.params.w < 0.0) {
             visibility = untraced_sun_sky_access(surface, t_base);
@@ -178,11 +181,17 @@ fn model_light_passes(world: vec3f, n: vec3f, geometric: vec3f, nl: f32,
             result.reflection = albedo * apply_light_channels(channels, visibility, 0.8);
             if (mat.w > 0.5 && mat.w < 1.5) { result.reflection += mat.rgb * 0.8; }
         } else {
-            result.reflection = reflected.base * apply_light_channels(channels, visibility, 1.0) + reflected.emission;
+            result.reflection = model_palette(reflected.base) * apply_light_channels(channels, visibility, 1.0) + reflected.emission;
         }
         break;
     }
     return result;
+}
+
+// Preserve emissive and diagnostic colours. Pull only lit base colours
+// towards their luminance to keep painted equipment in the terrain palette.
+fn model_palette(rgb: vec3f) -> vec3f {
+    return saturate_color(rgb, 0.80) * 0.94;
 }
 
 fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3f,
@@ -197,11 +206,12 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
         default: {}
     }
     if (settings.emission.w > 0.5) { return vec4f(base.rgb*settings.lighting.y, alpha); }
+    let paint = model_palette(base.rgb);
     let view = model_unit_or(frame.cam_pos.xyz - world, geometric_normal);
     let light = model_unit_or(frame.sun_dir.xyz, vec3f(0.0));
     let nv = clamp(dot(n,view), 0.0001, 1.0);
     let nl = clamp(dot(n,light), 0.0, 1.0);
-    let f0 = mix(vec3f(0.04), base.rgb, metallic);
+    let f0 = mix(vec3f(0.04), paint, metallic);
     // This path is a single sharp ray, not a roughness-prefiltered environment.
     // Fade only the sharp image out by medium roughness; the GGX direct lobe above remains.
     let reflect_weight = 1.0 - smoothstep(0.15, 0.50, roughness);
@@ -213,19 +223,19 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
     let illumination = model_light_passes(world, n, geometric_normal, nl, mirror_enabled, view);
     let shadow = illumination.sunlight;
     let mirror = illumination.reflection * fr * reflect_weight * mix(1.0, occlusion, settings.factors.w);
-    let direct = model_direct_brdf(base.rgb, n, view, light, metallic, roughness)
+    let direct = model_direct_brdf(paint, n, view, light, metallic, roughness)
         * SUN_COLOR * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
     // Use the very same moving-light cone, falloff and mode as the voxel renderer.
     // The BRDF applies the surface cosine once and preserves roughness-dependent specular.
     let channels = illumination.channels;
     var flashlight = vec3f(0.0);
     if (any(channels.flashlight_radiance > vec3f(0.0))) {
-        flashlight = model_direct_brdf(base.rgb, n, view, channels.flashlight_direction, metallic, roughness)
+        flashlight = model_direct_brdf(paint, n, view, channels.flashlight_direction, metallic, roughness)
             * channels.flashlight_radiance;
     }
-    let local_fill = channels.local_fill * base.rgb * (1.0-metallic)
+    let local_fill = channels.local_fill * paint * (1.0-metallic)
         * mix(1.0, occlusion, settings.factors.w);
     // Low diffuse ambient; reflections of the world come from the mirror ray above.
-    let ambient = base.rgb * (1.0-metallic) * settings.lighting.x * mix(1.0,occlusion,settings.factors.w) * sky_miss_scale(world);
+    let ambient = paint * (1.0-metallic) * settings.lighting.x * mix(1.0,occlusion,settings.factors.w) * sky_miss_scale(world);
     return vec4f((direct + flashlight + local_fill + ambient + mirror + emission)*settings.lighting.y, alpha);
 }

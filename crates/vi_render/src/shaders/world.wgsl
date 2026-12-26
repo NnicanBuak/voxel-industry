@@ -376,7 +376,12 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     if (detailed) {
         albedo = lod_color(hit, mat.rgb);
         if (natural) {
-            albedo *= natural_blotch(hit.cell, footprint);
+            // Keep material hues legible through broad variations in ground tone.
+            albedo = saturate_color(albedo, 1.18) * natural_blotch(hit.cell, footprint);
+            // A soft slope response keeps relief visible even in diffuse light.
+            // Use the shading normal, never the voxel face or camera direction.
+            let slope = 1.0 - clamp(dot(ns, normalize(p - frame.world.xyz)), 0.0, 1.0);
+            albedo *= 1.04 - 0.21 * slope;
             if (look == LOOK_STONE && material_detail()) { albedo = stone_albedo(albedo, p, footprint); }
         } else {
             let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
@@ -431,8 +436,11 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     } else if (detailed && look == LOOK_ICE && hit.lod == 1 && material_detail()) {
         let ice_detail = 1.0 - smoothstep(0.25, 0.7, footprint);
         if (ice_detail > 0.0) {
-            let lit = lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
-            let dark = lighting(p, ns, 0.0, ao_term);
+            // The two ice samples differ only in direct sun visibility.
+            let channels = light_channels(p, ns, 1.0 - 0.5 * gi_share);
+            let distance = length(p - frame.cam_pos.xyz);
+            let lit = cave_ambient_lift(apply_light_channels(channels, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term), distance);
+            let dark = cave_ambient_lift(apply_light_channels(channels, 0.0, ao_term), distance);
             col = mix(col, ice_surface(albedo, p, rd, ns, hit.mat, shadow, lit, dark, hit.t), ice_detail);
         }
     }
