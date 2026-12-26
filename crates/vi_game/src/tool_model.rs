@@ -567,14 +567,15 @@ impl ToolPalette {
     }
 
     /// Appends thrown sticks; the fuse blinks faster in its last second.
-    pub fn append_dynamite(&self, out: &mut Vec<ObjectInstance>, sticks: &[Dynamite]) {
+    pub fn append_dynamite(&self, out: &mut Vec<ObjectInstance>, sticks: &[Dynamite], alpha: f32) {
         for d in sticks {
             let model = thrown_parts(d.level);
+            let (origin, rotation) = d.visual_pose(alpha);
             let basis = Basis {
-                origin: d.position,
-                right: d.rotation * Vec3::X,
-                up: d.rotation * Vec3::Y,
-                forward: d.rotation * Vec3::NEG_Z,
+                origin,
+                right: rotation * Vec3::X,
+                up: rotation * Vec3::Y,
+                forward: rotation * Vec3::NEG_Z,
             };
             for p in &model {
                 self.push(out, &basis, p, 0.0, self.dark);
@@ -587,15 +588,16 @@ impl ToolPalette {
     }
 
     /// Jagged rock and a tapered blue plasma wake for each meteor in flight.
-    pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor], time: f32) {
+    pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor], time: f32, alpha: f32) {
         for meteor in meteors {
             let first = out.len();
             let radius_m = meteor.visible_radius_m();
-            self.append_rock(out, meteor.position, radius_m);
+            let position = meteor.visual_position(alpha);
+            self.append_rock(out, position, radius_m);
             for facet in &mut out[first..] {
                 facet.material |= ObjectInstance::METEOR;
             }
-            Self::append_meteor_wake(out, meteor.position, meteor.direction(), radius_m, time);
+            Self::append_meteor_wake(out, position, meteor.direction(), radius_m, time);
         }
     }
 

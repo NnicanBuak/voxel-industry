@@ -37,6 +37,9 @@ const MAX_ZENITH_RAD: f32 = 1.05;
 pub struct Meteor {
     /// World voxel coordinates.
     pub position: Vec3,
+    /// The last endpoint belongs to this meteor even after swap_remove.
+    #[serde(skip)]
+    previous_position: Option<Vec3>,
     velocity_m_s: Vec3,
     pub radius_m: f32,
     mass_kg: f32,
@@ -45,6 +48,10 @@ pub struct Meteor {
 }
 
 impl Meteor {
+    pub(crate) fn visual_position(&self, alpha:f32) -> Vec3 {
+        self.previous_position.map_or(self.position, |p|p.lerp(self.position,alpha.clamp(0.0,1.0)))
+    }
+
     /// Unit vector of flight, world axes.
     pub fn direction(&self) -> Vec3 {
         self.velocity_m_s.normalize_or_zero()
@@ -195,6 +202,7 @@ impl MeteorSystem {
         let radius_cap = self.size_cap_m();
         while index < self.active.len() {
             let meteor = &mut self.active[index];
+            meteor.previous_position = Some(meteor.position);
             if meteor.radius_m > radius_cap { meteor.cap_size(); }
             let travel = meteor.velocity_m_s * (dt / voxel_m);
             let radius = meteor.radius_m / voxel_m;
@@ -275,6 +283,7 @@ impl MeteorSystem {
         let mass_kg = 2.0 * energy_j / (speed * speed);
         self.active.push(Meteor {
             position,
+            previous_position: None,
             velocity_m_s: direction.normalize_or_zero() * speed,
             radius_m: meteor_radius_m,
             mass_kg,
@@ -396,6 +405,22 @@ mod tests {
     }
 
     #[test]
+    fn meteor_visual_endpoint_is_entity_local_and_not_serialized() {
+        #[derive(serde::Serialize)]
+        struct LegacyMeteor { position:Vec3,velocity_m_s:Vec3,radius_m:f32,mass_kg:f32,remaining_s:f32,class:u8 }
+        let x=LegacyMeteor{position:Vec3::X*5.0,velocity_m_s:Vec3::X,radius_m:1.0,mass_kg:2.0,remaining_s:3.0,class:1};
+        let bytes=bincode::serialize(&x).unwrap();
+        let mut a:Meteor=bincode::deserialize(&bytes).unwrap();
+        assert_eq!(a.visual_position(0.0),a.position);
+        a.previous_position=Some(Vec3::X*3.0);
+        assert_eq!(bincode::serialize(&a).unwrap(),bytes);
+        let mut b=a; b.position=Vec3::Y*8.0; b.previous_position=Some(Vec3::Y*6.0);
+        let mut live=vec![a,b];live.swap_remove(0);
+        assert_eq!(live[0].visual_position(0.5),Vec3::Y*7.0);
+        assert_eq!(live[0].visual_position(1.0),live[0].position);
+    }
+
+    #[test]
     fn sites_cover_the_whole_sphere_evenly() {
         let world = small_world(96);
         let mut system = MeteorSystem::new(config(), 7);
@@ -478,7 +503,7 @@ mod tests {
     fn an_oversized_saved_meteor_is_capped_with_consistent_impact_energy() {
         let speed = 10.0;
         let mut meteor = Meteor {
-            position: Vec3::ZERO, velocity_m_s: Vec3::X * speed,
+            position: Vec3::ZERO, previous_position: None, velocity_m_s: Vec3::X * speed,
             radius_m: 8.0, mass_kg: 2.0 * blast_energy_j(24.0) / (speed * speed),
             remaining_s: 10.0, class: 2,
         };

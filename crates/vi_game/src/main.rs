@@ -47,6 +47,7 @@ mod hud;
 mod perf_rows;
 mod perf_view;
 mod profiling;
+mod presentation;
 mod quality;
 #[cfg(any(debug_assertions, test))]
 mod recording;

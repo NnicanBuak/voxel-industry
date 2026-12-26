@@ -80,6 +80,7 @@ Read only the relevant section; start with [code-map.md](code-map.md).
 - `crates/vi_game/src/perf_rows.rs`
 - `crates/vi_game/src/perf_view.rs`
 - `crates/vi_game/src/player_model.rs`
+- `crates/vi_game/src/presentation.rs`
 - `crates/vi_game/src/profiling.rs`
 - `crates/vi_game/src/quality.rs`
 - `crates/vi_game/src/rail_build.rs`
