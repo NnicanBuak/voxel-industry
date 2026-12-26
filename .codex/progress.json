@@ -2098,13 +2098,17 @@
           "id": "UI",
           "requirement": "Rules editable on new/loading solo and host lobby, plus running world; graphics no longer controls gameplay.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "Native Windows EOS main_menu::tests::new_world_menu_creates_with_selected_radius passed at c9adefd; live menu interaction remains pending."
+          ]
         },
         {
           "id": "COMMAND",
           "requirement": "Release and debug /gamerule list/query/mutate; malformed and unauthorized commands rejected.",
           "status": "pending",
-          "evidence": []
+          "evidence": [
+            "After explicit texture-delta disposal in the UI-only test harness, all 8 chat-related native tests passed, including authorization-scope/rate and send button; actual EOS peer exchange not tested."
+          ]
         },
         {
           "id": "VERIFY",
