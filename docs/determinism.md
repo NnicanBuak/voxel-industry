@@ -4,6 +4,10 @@ Authoritative state (world, granules, machines, tools, meteors, player physics, 
 
 Prediction-first wire7 milestone: local speculative world steps do not wait for the owner grant or checkpoint reply. Keep the existing confirmed owner-mediated order/retirement until peer-region ownership and causal rollback are implemented. Queue bounded predicted and confirmed jobs; reuse exact matching single-round forecasts; hash modified regions incrementally and check full subsystem checksums every eight confirmed ticks. Local and confirmed TPS are logged separately. Native four-player 30 TPS is not yet measured.
 
+### Player flight activation
+
+Replay rules 25 and network rules 29 allow an unarmed, airborne jetpack request above 2 m of clearance along local gravity: Space lifts without a synthetic jump, Shift with movement dashes, and Ctrl descends. Held flight inputs can arm while falling from a ledge; a real jump retains the separate-press latch, even under weak gravity. A bounded terrain ray and the actual model box/cylinder colliders determine clearance. Heat/cooldown and the ground jump behavior remain unchanged.
+
 ### Production progress
 
 Replay rules 28 and network rules 32 preserve the impulse of newly fractured rigid voxel fragments: one-shot embedded recovery now requires a genuinely static new/woken body or consecutive low-energy contact ticks. Unsupported corrected bodies stay awake instead of sleeping in air. A tool strike on a resting fragment adds the same bounded fracture kick to its children as a terrain fracture; collision-only and grinding breaks add no kick. Resting anti-jitter recovery, material conservation and sand-ball behavior are preserved.

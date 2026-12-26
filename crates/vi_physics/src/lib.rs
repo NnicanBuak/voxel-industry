@@ -126,9 +126,10 @@ pub struct Player {
     jetting: bool,
     /// Flight keys held during the previous physics step.
     flight_keys_held: u8,
-    /// A jump has been initiated since the player last touched the ground.
+    /// A jump or deliberate flight above the ground-clearance limit has been initiated
+    /// since the player last touched the ground.
     jet_armed: bool,
-    /// Flight keys pressed after the jump and still held.
+    /// Flight keys pressed after the jump, or armed in free fall, and still held.
     jet_keys: u8,
     /// Eased 0..1 dash strength; leans the body toward `jet_dir` without moving the camera.
     jet_dash: f32,
@@ -141,6 +142,8 @@ pub struct Player {
 const FLIGHT_LIFT: u8 = 1 << 0;
 const FLIGHT_DASH: u8 = 1 << 1;
 const FLIGHT_DESCEND: u8 = 1 << 2;
+/// Above this distance from the ground, Space is flight rather than a jump.
+const JET_GROUND_CLEARANCE_M: f32 = 2.0;
 
 /// Share of the way the body's up axis leans toward the dash acceleration at full dash
 /// (0.5 leans a horizontal dash by 45°).
@@ -415,6 +418,26 @@ impl Player {
         (self.heading, right)
     }
 
+    /// Support distance along local gravity, measured from the feet, not the
+    /// camera or the moon radius. The terrain DDA tests only this short ray;
+    /// the same segment tests the model colliders that have no terrain voxels.
+    fn ground_within_jet_clearance(&self, world: &VoxelWorld, up: Vec3) -> bool {
+        let distance = self.vox(JET_GROUND_CLEARANCE_M);
+        if vi_world::raycast(world, self.feet, -up, distance).is_some() {
+            return true;
+        }
+        // A ray-sized capsule reuses the exact segment / box and finite
+        // cylinder tests with only the tiny contact skin for boundary ties.
+        let probe = OrientedCapsule {
+            center: self.feet - up * (distance * 0.5),
+            axis: up,
+            radius: CONTACT_SKIN,
+            half_segment: distance * 0.5,
+        };
+        self.building_colliders.iter().any(|building| probe.separation_from_box(building).is_some())
+            || self.wheel_colliders.iter().any(|wheel| probe.separation_from_cylinder(wheel).is_some())
+    }
+
     pub fn update(&mut self, world: &VoxelWorld, input: &PlayerInput, dt: f32) {
         let up = self.up(world);
         let frame_start = self.feet;
@@ -455,13 +478,28 @@ impl Player {
         }
 
         let jet = self.jetpack;
+        let moving_keys = input.forward != 0.0 || input.right != 0.0;
+        let flight_requested = flight_keys & (FLIGHT_LIFT | FLIGHT_DESCEND) != 0
+            || (moving_keys && flight_keys & FLIGHT_DASH != 0);
+        // Walking off a ledge must not require a fictitious jump. Only query
+        // clearance for an otherwise unarmed flight request. Arm held keys
+        // here, including a sprint key held before the edge; the press that
+        // caused a real jump is still excluded by the existing jump latch.
+        if jet.is_some() && !self.jet_armed && !self.grounded && flight_requested
+            && !self.ground_within_jet_clearance(world, up)
+        {
+            self.jet_armed = true;
+            self.jet_keys = flight_keys;
+        }
         let jump_requested = if jet.is_some() {
             !self.jet_armed && new_flight_keys & FLIGHT_LIFT != 0
         } else {
             self.grounded && input.jump
         };
-        // Takeoff with a jetpack tries to stand up even if Ctrl is held.
-        let crouch_held = input.crouch && !(jet.is_some() && jump_requested);
+        // Takeoff or armed flight with a jetpack tries to stand even if Ctrl
+        // is held. Actual standing still requires collision-free headroom.
+        let crouch_held = input.crouch
+            && !(jet.is_some() && (jump_requested || (self.jet_armed && !self.grounded)));
         if crouch_held && (self.grounded || self.crouching) {
             self.crouching = true;
         } else if self.crouching
@@ -506,7 +544,6 @@ impl Player {
         let can_burn = jet.is_some() && !self.grounded && !self.jet_locked && !self.crouching;
         let lifting = can_burn && self.jet_keys & FLIGHT_LIFT != 0;
         // Shift dashes only together with a movement key; alone it does nothing in the air.
-        let moving_keys = input.forward != 0.0 || input.right != 0.0;
         let dashing = can_burn && moving_keys && self.jet_keys & FLIGHT_DASH != 0;
         let descending = can_burn && self.jet_keys & FLIGHT_DESCEND != 0;
         self.jetting = lifting || dashing || descending;
@@ -1444,8 +1481,163 @@ mod tests {
         assert!(!player.jet_locked());
     }
 
+    fn falling_player(world: &VoxelWorld, direction: Vec3, clearance_m: f32) -> Player {
+        let direction = direction.normalize();
+        let start = world.center() + direction * (world.generator().surface_radius(direction) + 60.0);
+        let hit = vi_world::raycast(world, start, -direction, 120.0).expect("surface under test drop");
+        let mut player = Player::new(hit.point + direction * (clearance_m * vi_core::units::VOXELS_PER_METRE),
+            direction.any_orthonormal_vector(), PlayerConfig::default());
+        player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        player.velocity = -player.up(world) * 5.0;
+        player
+    }
+
     #[test]
-    fn only_space_jumps_and_all_flight_keys_need_a_jump_to_thrust() {
+    fn free_fall_arms_flight_without_a_jump_only_above_two_metres() {
+        let world = moon_world(640);
+        let dt = 1.0 / 60.0;
+        let space = PlayerInput { jump: true, ..Default::default() };
+        let shift = PlayerInput { sprint: true, forward: 1.0, ..Default::default() };
+        let ctrl = PlayerInput { crouch: true, ..Default::default() };
+        // Sample actual terrain in several gravity directions, rather than a
+        // world-Y height check or the nominal radius of the generated moon.
+        for direction in [Vec3::Y, Vec3::NEG_X, Vec3::new(0.5, -0.3, 0.8)] {
+            for (height, near) in [(1.8, true), (2.2, false)] {
+                for (input, is_space) in [(space, true), (shift, false), (ctrl, false)] {
+                    let mut player = falling_player(&world, direction, height);
+                    let up = player.up(&world);
+                    assert_eq!(player.ground_within_jet_clearance(&world, up), near);
+                    player.update(&world, &input, dt);
+                    assert!(!player.grounded);
+                    assert_eq!(player.jetting(), !near);
+                    assert_eq!(player.jet_heat() > 0.0, !near);
+                    assert_eq!(player.jump_count, u64::from(near && is_space));
+                    if !near && is_space {
+                        // No fabricated jump impulse overrides the fall velocity.
+                        assert!(player.velocity.dot(up) < 0.0);
+                    }
+                }
+            }
+        }
+        // Shift is still a movement modifier, not automatic upward thrust.
+        let mut still = falling_player(&world, Vec3::Y, 3.0);
+        still.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+        assert!(!still.jetting() && still.jump_count == 0 && still.jet_heat() == 0.0);
+
+        let mut locked = falling_player(&world, Vec3::Y, 3.0);
+        locked.restore_jet(1.0, true);
+        locked.update(&world, &space, dt);
+        assert!(!locked.jetting() && locked.jet_locked() && locked.jet_heat() == 1.0);
+        assert_eq!(locked.jump_count, 0, "an overloaded jetpack must not fake a jump in free fall");
+    }
+
+    #[test]
+    fn held_space_or_sprint_can_activate_after_leaving_ground() {
+        let world = moon_world(640);
+        let dt = 1.0 / 60.0;
+        for input in [PlayerInput { jump: true, ..Default::default() },
+            PlayerInput { sprint: true, forward: 1.0, ..Default::default() }] {
+            let mut player = grounded_player(&world);
+            player.jetpack = falling_player(&world, Vec3::Y, 3.0).jetpack;
+            // Keep Space down for an entire old jump, or keep sprint held on
+            // the ground. In either case the next drop is not a new key press.
+            player.update(&world, &input, dt);
+            for _ in 0..300 {
+                if player.grounded { break; }
+                player.update(&world, &input, dt);
+                assert!(!player.jetting());
+            }
+            assert!(player.grounded && !player.jet_armed);
+            let jumps = player.jump_count;
+            player.feet = falling_player(&world, Vec3::Y, 3.0).feet;
+            player.apply_impulse_m_s(-player.up(&world));
+            player.update(&world, &input, dt);
+            assert!(player.jetting() && player.jet_heat() > 0.0);
+            assert_eq!(player.jump_count, jumps);
+        }
+    }
+
+    #[test]
+    fn model_supports_count_towards_the_two_metre_clearance() {
+        let world = small_world(32);
+        let dt = 1.0 / 60.0;
+        let input = PlayerInput { sprint: true, forward: 1.0, ..Default::default() };
+        for direction in [Vec3::Y, Vec3::NEG_Z, Vec3::new(0.2, 0.4, -0.9).normalize()] {
+            for height_m in [1.5, 2.0, 2.1] {
+                for wheel in [false, true] {
+                    let feet = world.center() + direction * 100.0;
+                    let mut player = Player::new(feet, direction.any_orthonormal_vector(), PlayerConfig::default());
+                    let up = player.up(&world);
+                    let side = up.any_orthonormal_vector();
+                    let height = player.vox(height_m);
+                    player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+                    player.velocity = -up * 5.0;
+                    assert!(vi_world::raycast(&world, feet, -up, player.vox(2.0)).is_none());
+                    if wheel {
+                        player.set_wheel_colliders(vec![OrientedCylinder {
+                            center: feet - up * (height + 5.0), axis: side, radius: 5.0, half_height: 4.0,
+                        }]);
+                    } else {
+                        player.set_building_colliders(vec![OrientedBox {
+                            center: feet - up * (height + 1.0),
+                            axes: [side, up, side.cross(up)], half: Vec3::new(6.0, 1.0, 6.0),
+                        }]);
+                    }
+                    let near = height_m <= 2.0;
+                    assert_eq!(player.ground_within_jet_clearance(&world, up), near,
+                        "direction={direction:?}, height={height_m}, wheel={wheel}");
+                    player.update(&world, &input, dt);
+                    assert_eq!(player.jetting(), !near);
+                    assert_eq!(player.jump_count, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn held_jump_does_not_arm_thrust_at_high_apex_under_weak_gravity() {
+        let mut world = moon_world(640);
+        let mass = world.body().intact_mass_kg();
+        let center = world.center();
+        world.body_mut().add_mass(center, -0.8 * mass);
+        world.body_mut().tick(0.0);
+        let mut player = grounded_player(&world);
+        player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        let (stand, up) = (player.feet, player.up(&world));
+        let dt = 1.0 / 60.0;
+        let space = PlayerInput { jump: true, ..Default::default() };
+        player.update(&world, &space, dt);
+        let mut peak_m = 0.0_f32;
+        for _ in 0..1800 {
+            player.update(&world, &space, dt);
+            peak_m = peak_m.max((player.feet - stand).dot(up) * vi_core::units::WORLD_VOXEL_SIZE_M);
+            assert!(!player.jetting() && player.jet_heat() == 0.0);
+            if player.grounded { break; }
+        }
+        assert!(peak_m > 2.2, "weak-gravity jump apex {peak_m} m did not cross the clearance limit");
+        assert_eq!(player.jump_count, 1);
+    }
+
+    #[test]
+    fn free_fall_activation_matches_with_terrain_resident_or_procedural() {
+        let mut world = moon_world(640);
+        let dt = 1.0 / 60.0;
+        let input = PlayerInput { jump: true, ..Default::default() };
+        let mut a = falling_player(&world, Vec3::new(0.3, 1.0, 0.6), 2.5);
+        let mut b = falling_player(&world, Vec3::new(0.3, 1.0, 0.6), 2.5);
+        for _ in 0..12 { a.update(&world, &input, dt); }
+        let extent = Vec3::splat(35.0);
+        world.prepare_region(b.feet - extent, b.feet + extent);
+        for _ in 0..12 { b.update(&world, &input, dt); }
+        assert_eq!(a.feet, b.feet);
+        assert_eq!(a.velocity, b.velocity);
+        assert_eq!(a.jet_heat(), b.jet_heat());
+        assert_eq!(a.jetting(), b.jetting());
+        assert_eq!(a.jump_count, b.jump_count);
+    }
+
+    #[test]
+    fn only_space_jumps_and_flight_keys_need_a_jump_when_near_ground() {
         let world = moon_world(640);
         let dt = 1.0 / 60.0;
         let space = PlayerInput { jump: true, ..Default::default() };
