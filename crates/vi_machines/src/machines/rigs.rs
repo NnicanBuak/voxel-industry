@@ -29,12 +29,17 @@ fn wheel_core_contains(p: Vec3, scale: f32) -> bool {
     (p.x.abs() <= wheel_core_half_width(scale) && r2 < wheel_core_radius(scale).powi(2))
         || (p.x.abs() <= wheel_hub_half_width(scale) && r2 < wheel_hub_radius(scale).powi(2))
 }
-fn wheel_cut_contains(p:Vec3, scale:f32) -> bool {
-    let r2=p.y*p.y+p.z*p.z;
-    // The lip is narrower than its root; avoid cutting outside the teeth.
-    let radius=r2.sqrt();
-    let lip_width=(EXCAVATOR_CUTTER_HALF_M*scale).min((0.73-0.23*((radius/scale-6.25)/0.45).clamp(0.0,1.0))*scale);
-    p.x.abs() <= lip_width && r2 >= wheel_core_radius(scale).powi(2) && r2 <= wheel_radius(scale).powi(2)
+fn wheel_cut_contains(p: Vec3, scale: f32) -> bool {
+    let axial = p.x.abs();
+    if axial > EXCAVATOR_CUTTER_HALF_M * scale { return false; }
+    let r2 = p.y*p.y + p.z*p.z;
+    if r2 < wheel_core_radius(scale).powi(2) || r2 > wheel_radius(scale).powi(2) { return false; }
+    // The lip is narrower than its root. The centre of the scoop does
+    // not need a square root; keep the usual scanner path cheap.
+    if axial <= 0.50 * scale { return true; }
+    let radius = r2.sqrt();
+    let lip_width = (0.73-0.23*((radius/scale-6.25)/0.45).clamp(0.0,1.0))*scale;
+    axial <= lip_width
 }
 const EXCAVATOR_RAISE_M: f32 = 6.0;
 const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
@@ -380,7 +385,7 @@ impl Excavation {
     }
 
     /// Scan the work volume once to find the highest reachable voxel, then
-    /// scan only that level. Resume from a stable brick cursor, including
+    /// scan only that scoop-depth slab. Resume from a stable brick cursor, including
     /// after a save. Uniform air is skipped and exact reads are bounded by
     /// the geometric-brick budget, irrespective of GPU/streaming residency.
     fn locate(&mut self, world: &VoxelWorld, occupied: &Occupancy, x: Xform, voxel: f32, scale: f32) -> Option<IVec3> {
