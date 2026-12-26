@@ -452,10 +452,35 @@ mod tests {
         tools.tool = Tool::Build(MachineKind::Platform);
         let hit = ground_hit(origin);
         let eye = origin + Vec3::Y * vox(2.0);
+        tools.capture_build_heading(world.up_at(origin), Vec3::X);
+        tools.rotate(vi_machines::RotateAxis::Yaw, 1.0, false, false);
+        let ghost = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_Y).unwrap().line;
         let dt = 1.0 / 30.0;
-        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), dt);
+        let turned = Vec3::new(0.0, -1.0, -0.5).normalize();
+        tools.apply(&mut world, &mut machines, Some(hit), origin - turned * vox(2.0), turned, click(), dt);
         assert_eq!(machines.count(), 1, "{:?}", tools.message);
+        let actual = machines.placement_by_id(1).unwrap();
+        assert_eq!(actual.origin, ghost.origin);
+        assert!(actual.rotation.dot(ghost.rotation).abs() > 0.99999);
     }
+
+    #[test]
+    fn selected_heading_yields_to_an_existing_foundation_grid() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let rotation = Quat::from_rotation_y(0.6);
+        machines.place(&mut world, Placement::new(MachineKind::Platform, origin, rotation)).unwrap();
+        let point = origin + Vec3::Y * vox(vi_machines::PLATFORM_HEIGHT_M) + rotation * Vec3::X * vox(2.0);
+        let hit = RayHit { cell: (point - Vec3::Y * 0.5).floor().as_ivec3(), ..ground_hit(point) };
+        let expected = machines.platform_aim(&world, hit.cell, hit.point, hit.normal).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Platform);
+        tools.capture_build_heading(world.up_at(origin), Vec3::NEG_Z);
+        let plan = tools.build_plan(&world, &machines, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y).unwrap();
+        assert!(plan.snapped_to_building && plan.grid_aligned);
+        assert_eq!(plan.line.origin, expected.origin);
+        assert!(plan.line.rotation.dot(rotation).abs() > 0.99999);
+    }
+
     #[test]
     fn row_mode_lays_foundations_between_two_clicks_and_never_upwards() {
         let (mut world, mut machines, origin) = wide_scene();
