@@ -40,6 +40,9 @@ pub struct SaveHeader {
     pub updated_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playtime_ms: Option<u64>,
+    /// A lobby-wide lesson preference. None identifies older/solo saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplayer_tutorial_enabled: Option<bool>,
     #[serde(skip)]
     pub config: Option<WorldConfig>,
     #[serde(skip)]
@@ -78,6 +81,7 @@ impl SaveHeader {
             playtime_ms: Some(game.playtime.elapsed(std::time::Instant::now()).as_millis() as u64),
             #[cfg(not(debug_assertions))]
             playtime_ms: game.saved_playtime_ms,
+            multiplayer_tutorial_enabled: game.multiplayer_tutorial_enabled,
             config: Some(game.config.clone()),
             legacy_source: game.legacy_save_source.clone(),
         }
@@ -94,6 +98,7 @@ impl SaveHeader {
             created_unix: file_time(),
             updated_unix: file_time(),
             playtime_ms: None,
+            multiplayer_tutorial_enabled: None,
             config: None,
             legacy_source: None,
         })
@@ -579,10 +584,18 @@ pub(crate) fn load_game_with_rules(entry: &SaveEntry, materials: std::sync::Arc<
 
 /// Change only the transferred copy of a selected modern save. The host and guests restore
 /// identical bytes; the original save on disk is untouched until normal saving/autosave.
-#[cfg(any(test, vi_eos))]
+#[cfg(test)]
 pub(crate) fn rewrite_lobby_rules(bytes: &[u8], rules: vi_core::config::WorldRules) -> Result<Vec<u8>> {
+    rewrite_lobby_settings(bytes, Some(rules), None)
+}
+
+/// The selected file is not changed. Its optional tutorial preference belongs
+/// to the verified transferred world image, not a local client setting.
+#[cfg(any(test, vi_eos))]
+pub(crate) fn rewrite_lobby_settings(bytes: &[u8], rules: Option<vi_core::config::WorldRules>, tutorial: Option<bool>) -> Result<Vec<u8>> {
     let (mut header, state) = decode(bytes)?;
-    header.config.as_mut().context("No world configuration")?.rules = rules;
+    if let Some(rules) = rules { header.config.as_mut().context("No world configuration")?.rules = rules; }
+    if let Some(enabled) = tutorial { header.multiplayer_tutorial_enabled = Some(enabled); }
     encode(&header, &state)
 }
 
@@ -618,6 +631,7 @@ fn restore_game(
     #[cfg(not(debug_assertions))]
     { game.saved_playtime_ms = header.playtime_ms; }
     game.legacy_save_source = legacy_source;
+    game.multiplayer_tutorial_enabled = header.multiplayer_tutorial_enabled;
     game.apply_save(state)?;
     game.tick_count = header.meta.ticks;
     Ok(game)

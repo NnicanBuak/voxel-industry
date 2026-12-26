@@ -1420,8 +1420,22 @@ fn rocket_bearing(screen: egui::Rect, camera: &vi_render::Camera, target: glam::
     (screen.center() + direction * factor, true)
 }
 
+fn tutorial_caption_job(text: &str, elapsed: f32, width: f32) -> egui::text::LayoutJob {
+    let boundary = crate::tutorial::typed_boundary(text, elapsed);
+    let mut job = egui::text::LayoutJob::default();
+    let format = egui::TextFormat { font_id: egui::FontId::proportional(18.0), color: Color32::WHITE, ..Default::default() };
+    job.append(&text[..boundary], 0.0, format.clone());
+    // Reserve the complete caption's layout: letters appear without the popup
+    // jumping or changing its wrapping as the text grows.
+    job.append(&text[boundary..], 0.0, egui::TextFormat { color: Color32::TRANSPARENT, ..format });
+    job.wrap.max_width = width;
+    job.halign = egui::Align::Center;
+    job
+}
+
 fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
-    let step = game.tutorial.step;
+    let intro = game.tutorial_intro_elapsed();
+    let step = if intro.is_some() { Step::Descent } else { game.tutorial.step };
     if step == Step::Complete { return; }
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tutorial_marks")));
@@ -1451,24 +1465,19 @@ fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
         painter.line_segment([point + egui::vec2(0.0, -46.0), point + egui::vec2(0.0, -25.0)], egui::Stroke::new(3.0, accent));
         painter.add(egui::Shape::convex_polygon(vec![point + egui::vec2(-7.0, -29.0), point + egui::vec2(7.0, -29.0), point + egui::vec2(0.0, -20.0)], accent, egui::Stroke::NONE));
     }
-    let text = match step {
-        Step::Descent if game.tutorial.elapsed < 3.0 => "Welcome. Gather resources and sell them for credits.",
-        Step::Descent if game.tutorial.elapsed < 6.0 => "Find loose material and collect it with your shovel.",
-        Step::Descent => "Throw resources into a pad intake to sell them.",
-        Step::FindResource => "Find loose material and aim at it.",
-        Step::Inspector => "The top panel identifies the resource under your crosshair.",
-        Step::Shovel => "Select the shovel with its number key.",
-        Step::Gather => "Aim at the resource and hold LMB to fill the shovel.",
-        Step::Deliver => "Aim at an intake and press RMB to sell resources immediately.",
-        Step::Rocket if game.machines.cargo_capsule_placement().is_some() => "Approach the capsule, aim at it and press E.",
-        Step::Rocket => "Approach the rocket, aim at it and press E.",
-        Step::Upgrade => "Sell resources or choose an available upgrade, then close the panel.",
-        Step::Complete => return,
+    let (text, elapsed) = match intro {
+        Some(elapsed) => crate::tutorial::introduction(elapsed),
+        None => (crate::tutorial::instruction(step, game.machines.cargo_capsule_placement().is_some()), game.tutorial.elapsed),
     };
+    if text.is_empty() { return; }
+    let width = (screen.width() - 70.0).clamp(0.0, 680.0);
     egui::Area::new("tutorial_instruction".into()).order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_BOTTOM, [0.0, -145.0]).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).fill(Color32::from_black_alpha(225)).stroke(egui::Stroke::new(2.0, accent))
-                .inner_margin(12.0).show(ui, |ui| { ui.label(RichText::new(text).strong().size(18.0).color(Color32::WHITE)); });
+                .inner_margin(12.0).show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.label(tutorial_caption_job(text, elapsed, width));
+                });
         });
 }
 
@@ -2912,7 +2921,29 @@ mod perf_panel_tests {
 
 #[cfg(test)]
 mod tutorial_skip_tests {
-    use super::{reset_tutorial_skip_hold, tutorial_skip_available, tutorial_skip_button, PREPARING_RENDERER};
+    use super::{reset_tutorial_skip_hold, tutorial_skip_available, tutorial_skip_button, tutorial_caption_job, PREPARING_RENDERER};
+
+    #[test]
+    fn tutorial_caption_reveals_characters_without_changing_layout() {
+        let ctx = egui::Context::default();
+        let text = "Луна 🌕 — welcome";
+        let elapsed = 2.1 / crate::tutorial::CAPTION_CHARS_PER_SECOND;
+        let early = tutorial_caption_job(text, elapsed, 240.0);
+        let finished = tutorial_caption_job(text, crate::tutorial::reading_time(text), 240.0);
+        assert_eq!(early.text, text);
+        assert_eq!(finished.text, text);
+        let visible = &text[..early.sections[0].byte_range.end.0];
+        assert_eq!(visible, "Лу");
+        assert_eq!(early.sections[0].format.color, egui::Color32::WHITE);
+        assert_eq!(early.sections[1].format.color, egui::Color32::TRANSPARENT);
+        let mut sizes = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            sizes = Some((ui.painter().layout_job(early.clone()).size(), ui.painter().layout_job(finished.clone()).size()));
+        });
+        output.textures_delta.clear();
+        let (early_size, final_size) = sizes.unwrap();
+        assert_eq!(early_size, final_size);
+    }
     use crate::tutorial::Step;
 
     #[test]

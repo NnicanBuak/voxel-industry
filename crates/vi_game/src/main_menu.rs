@@ -126,8 +126,8 @@ pub enum Action {
     LeaveLobby,
     ToggleLobbyReady(bool),
     KickLobbyMember(String),
-    SelectLobbySave(SaveEntry, Option<WorldRules>),
-    SelectLobbyNewWorld(WorldRules),
+    SelectLobbySave(SaveEntry, Option<WorldRules>, Option<bool>),
+    SelectLobbyNewWorld(WorldRules, bool),
     StartLobbyGame,
 }
 pub(crate) struct ShaderWarmup {
@@ -357,6 +357,7 @@ pub struct MainMenu {
     new_rules: WorldRules,
     save_rules: Option<(PathBuf, WorldRules)>,
     lobby_rules: Option<(Option<PathBuf>, WorldRules)>,
+    lobby_tutorial_enabled: bool,
     pub live_rules: WorldRules,
     pub live_physics: PhysicsConfig,
     running_rules: WorldRules,
@@ -405,6 +406,7 @@ impl MainMenu {
             new_rules: WorldRules::default(),
             save_rules: None,
             lobby_rules: None,
+            lobby_tutorial_enabled: true,
             live_rules: config.rules,
             live_physics: config.physics.clone(),
             running_rules: config.rules,
@@ -552,6 +554,7 @@ impl MainMenu {
         if !same_owner_lobby {
             self.lobby_entries.clear();
             self.lobby_rules = None;
+            self.lobby_tutorial_enabled = true;
             self.lobby_catalog_requested = false;
             self.lobby_save_catalog = None;
         }
@@ -759,7 +762,8 @@ impl MainMenu {
                         .min_size(egui::vec2(ui.available_width(), 38.0)),
                 ).clicked() && has_save {
                     self.lobby_rules = Some((None, WorldRules::default()));
-                    return Some(Action::SelectLobbyNewWorld(WorldRules::default()));
+                    self.lobby_tutorial_enabled = true;
+                    return Some(Action::SelectLobbyNewWorld(WorldRules::default(), true));
                 }
 
                 if self.lobby_save_catalog.is_some() {
@@ -786,7 +790,8 @@ impl MainMenu {
                     if let Some(entry) = chosen {
                         let rules = entry.config.as_ref().map_or_else(WorldRules::default, |c| c.rules);
                         self.lobby_rules = Some((Some(entry.path.clone()), rules));
-                        return Some(Action::SelectLobbySave(entry, None));
+                        self.lobby_tutorial_enabled = entry.header.as_ref().and_then(|h| h.multiplayer_tutorial_enabled).unwrap_or(true);
+                        return Some(Action::SelectLobbySave(entry, None, None));
                     }
                 }
                 let selected = lobby.selected_save_path.as_ref().and_then(|path| self.lobby_entries.iter().find(|entry| &entry.path == path)).cloned();
@@ -796,13 +801,20 @@ impl MainMenu {
                     if self.lobby_rules.as_ref().is_none_or(|(path, _)| path != &key) {
                         let rules = selected.as_ref().and_then(|entry| entry.config.as_ref()).map_or_else(WorldRules::default, |c| c.rules);
                         self.lobby_rules = Some((key, rules));
+                        self.lobby_tutorial_enabled = selected.as_ref().and_then(|entry| entry.header.as_ref()).and_then(|h| h.multiplayer_tutorial_enabled).unwrap_or(true);
                     }
                     ui.separator();
                     ui.heading("Правила мира");
                     let draft = &mut self.lobby_rules.as_mut().unwrap().1;
                     ui.add_enabled_ui(can_select, |ui| draw_world_rules(ui, draft, &physics));
-                    if ui.add_enabled(can_select, egui::Button::new("Применить правила (сбросить готовность)")).clicked() {
-                        return Some(match selected { Some(entry) => Action::SelectLobbySave(entry, Some(*draft)), None => Action::SelectLobbyNewWorld(*draft) });
+                    let tutorial_changed = ui.add_enabled(can_select, egui::Checkbox::new(&mut self.lobby_tutorial_enabled, "Обучение для новых игроков")).changed();
+                    ui.label("Высадка в капсуле сохраняется даже без обучения.");
+                    let apply_rules = ui.add_enabled(can_select, egui::Button::new("Применить правила (сбросить готовность)")).clicked();
+                    if tutorial_changed || apply_rules {
+                        return Some(match selected {
+                            Some(entry) => Action::SelectLobbySave(entry, Some(*draft), Some(self.lobby_tutorial_enabled)),
+                            None => Action::SelectLobbyNewWorld(*draft, self.lobby_tutorial_enabled),
+                        });
                     }
                 }
             }
@@ -1512,6 +1524,41 @@ mod tests {
         assert!(texts.contains(&"Готов"), "{texts:?}");
         assert!(texts.contains(&"Сохранения (необязательно)"), "{texts:?}");
         assert!(texts.contains(&"Сохранений пока нет. Можно создать новую Луну."), "{texts:?}");
+    }
+
+    #[test]
+    fn lobby_tutorial_checkbox_defaults_on_and_applies_immediately() {
+        let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
+        menu.screen = Screen::Multiplayer;
+        menu.lobby_catalog_requested = true;
+        menu.lobby = Some(LobbyView {
+            lobby_id: "tutorial-lobby".into(), running: false,
+            code: "ABC123".into(), local_id: "owner".into(), owner_id: "owner".into(),
+            save_name: None, selected_save_path: None, save_verified: true,
+            members: vec![LobbyMember { id: "owner".into(), name: "Host".into(), ready: true, shaders: LobbyShaders::Unknown }],
+        });
+        assert!(menu.lobby_tutorial_enabled);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+        let mut draw = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| action = menu.draw(ui));
+            output.textures_delta.clear();
+            (output, action)
+        };
+        draw(vec![]);
+        let (output, _) = draw(vec![]);
+        let pos = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Обучение для новых игроков" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("host's tutorial checkbox is visible");
+        draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        let (_, action) = draw(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(matches!(action, Some(Action::SelectLobbyNewWorld(_, false))), "checkbox invalidates preparation immediately");
+        drop(draw);
+        assert!(!menu.lobby_tutorial_enabled);
+        menu.update_lobby(None);
+        assert!(menu.lobby_tutorial_enabled);
     }
 
     #[test]

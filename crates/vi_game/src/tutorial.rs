@@ -50,6 +50,74 @@ impl Tutorial {
     }
 }
 
+/// Instruction timing is presentation-only; never encode it in the lockstep input.
+pub(crate) const CAPTION_CHARS_PER_SECOND: f32 = 36.0;
+pub(crate) const CAPTION_HOLD_S: f32 = 3.0;
+const WELCOME: &str = "Welcome. Gather resources and sell them for credits.";
+const FIRST_TOOL: &str = "Find loose material and collect it with your shovel.";
+
+pub(crate) fn reading_time(text: &str) -> f32 {
+    text.chars().count() as f32 / CAPTION_CHARS_PER_SECOND + CAPTION_HOLD_S
+}
+
+/// The byte offset is always on a Unicode character boundary (not a raw byte count).
+pub(crate) fn typed_boundary(text: &str, elapsed: f32) -> usize {
+    let count = (elapsed.max(0.0) * CAPTION_CHARS_PER_SECOND).floor() as usize;
+    text.char_indices().nth(count).map_or(text.len(), |(offset, _)| offset)
+}
+
+/// Two introductory instructions fit inside the existing cinematic, leaving
+/// the third (selling resources) for the action-driven Deliver lesson.
+pub(crate) fn introduction(elapsed: f32) -> (&'static str, f32) {
+    let first = reading_time(WELCOME);
+    if elapsed < first { (WELCOME, elapsed.max(0.0)) }
+    else { (FIRST_TOOL, elapsed - first) }
+}
+
+pub(crate) fn instruction(step: Step, capsule: bool) -> &'static str {
+    match step {
+        Step::FindResource => "Find loose material and aim at it.",
+        Step::Inspector => "The top panel identifies the resource under your crosshair.",
+        Step::Shovel => "Select the shovel with its number key.",
+        Step::Gather => "Aim at the resource and hold LMB to fill the shovel.",
+        Step::Deliver => "Aim at an intake and press RMB to sell resources immediately.",
+        Step::Rocket if capsule => "Approach the capsule, aim at it and press E.",
+        Step::Rocket => "Approach the rocket, aim at it and press E.",
+        Step::Upgrade => "Sell resources or choose an available upgrade, then close the panel.",
+        Step::Descent | Step::Complete => "",
+    }
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::*;
+
+    #[test]
+    fn typed_caption_respects_unicode_and_keeps_full_text_visible() {
+        let text = "Луна 🌕";
+        let prefix = |seconds| &text[..typed_boundary(text, seconds)];
+        assert_eq!(prefix(0.0), "");
+        assert_eq!(prefix(1.1 / CAPTION_CHARS_PER_SECOND), "Л");
+        assert_eq!(prefix(5.1 / CAPTION_CHARS_PER_SECOND), "Луна ");
+        assert_eq!(prefix(reading_time(text) - CAPTION_HOLD_S + 0.001), text);
+        assert_eq!(prefix(reading_time(text)), text);
+    }
+
+    #[test]
+    fn introduction_keeps_both_messages_readable_within_landing() {
+        let first = reading_time(WELCOME);
+        let (text, elapsed) = introduction(first - 0.001);
+        assert_eq!(text, WELCOME);
+        assert_eq!(typed_boundary(text, elapsed), text.len());
+        assert!((first - WELCOME.chars().count() as f32 / CAPTION_CHARS_PER_SECOND - CAPTION_HOLD_S).abs() < 0.001);
+        assert_eq!(introduction(first), (FIRST_TOOL, 0.0));
+        assert!(first + reading_time(FIRST_TOOL) <= LANDING_END_S);
+        let (last, elapsed) = introduction(LANDING_END_S);
+        assert_eq!(last, FIRST_TOOL);
+        assert!(elapsed >= reading_time(FIRST_TOOL));
+    }
+}
+
 /// A cosmetic multiplayer arrival is independent of the solo lesson. Only a
 /// completed local arrival is published as the existing authoritative landing bit.
 #[derive(Clone, Debug)]

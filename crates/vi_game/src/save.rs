@@ -34,11 +34,11 @@ const LEGACY_FORMAT_VERSION: u32 = 5;
 #[path = "save_file.rs"]
 mod file;
 pub use file::{delete_save, list_saves, load_game, SaveEntry, SaveHeader, SaveId};
-#[cfg(vi_eos)]
+#[cfg(any(test, vi_eos))]
 pub use file::prepare_lobby_game;
 pub(crate) use file::load_game_with_rules;
 #[cfg(vi_eos)]
-pub(crate) use file::rewrite_lobby_rules;
+pub(crate) use file::rewrite_lobby_settings;
 pub(crate) fn file_time() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -511,10 +511,11 @@ impl PendingSave {
 pub(crate) fn create_lobby_world(
     config: WorldConfig,
     materials: std::sync::Arc<vi_core::MaterialRegistry>,
+    tutorial_enabled: bool,
 ) -> Result<(Game, Vec<u8>)> {
     let mut game = Game::new(config, materials)?;
     game.save_name = "Новая Луна".into();
-    game.install_multiplayer_starting_capsule();
+    game.install_multiplayer_starting_capsule(tutorial_enabled);
     let pending = game.begin_save(Path::new(""))?;
     let (_, header, state) = pending.try_finish()?
         .map_err(|_| anyhow!("New lobby world capture must be synchronous"))?;
@@ -765,7 +766,7 @@ impl Game {
         // A complete lesson does not imply a multiplayer arrival completed. The machine
         // phase is persisted independently. A legacy solo intro that progressed to a lesson
         // step still needs the old migration, while a complete solo lesson settles next tick.
-        if self.tutorial.step != crate::tutorial::Step::Complete && self.tutorial.capsule_has_landed() { self.machines.finish_capsule_descent(); }
+        if self.multiplayer_tutorial_enabled.is_none() && self.tutorial.step != crate::tutorial::Step::Complete && self.tutorial.capsule_has_landed() { self.machines.finish_capsule_descent(); }
         self.highlight_voxels(None);
         // An older save may still have the player adrift.
         if self.player_is_outside_moon() && self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
@@ -926,7 +927,7 @@ mod tests {
             },
             save_id: old_id.clone(), name: "Original world".into(), game_version: None,
             generation_version: None, simulation_rules_version: 0, created_unix: 0,
-            updated_unix: 0, playtime_ms: None, config: Some(config), legacy_source: None,
+            updated_unix: 0, playtime_ms: None, multiplayer_tutorial_enabled: None, config: Some(config), legacy_source: None,
         };
         let source = root.join(old_id.as_str());
         let capture = capture_world(&mut world, &mut machines, &mut tools, eye, Vec3::X, &meteors);
@@ -1022,13 +1023,14 @@ mod tests {
     fn new_lobby_world_has_a_self_contained_save_image() {
         let config = load_config(640);
         let materials = load_materials();
-        let (game, bytes) = create_lobby_world(config.clone(), materials.clone()).unwrap();
+        let (game, bytes) = create_lobby_world(config.clone(), materials.clone(), true).unwrap();
         let (header, _) = file::decode(&bytes).unwrap();
         assert_eq!(header.config.as_ref(), Some(&config));
         assert_eq!(header.save_id, game.save_id);
         assert!(game.machines.cargo_capsule_placement().is_some());
         assert_eq!(header.ticks, 0);
-        assert_eq!(game.tutorial.step, crate::tutorial::Step::Complete);
+        assert_eq!(game.tutorial.step, crate::tutorial::Step::FindResource);
+        assert_eq!(header.multiplayer_tutorial_enabled, Some(true));
         let placement = game.machines.cargo_capsule_placement();
         drop(game);
         let restored = file::prepare_lobby_game(&bytes, materials).unwrap();
@@ -1036,7 +1038,22 @@ mod tests {
         assert_eq!(restored.save_id, header.save_id);
         assert_eq!(restored.machines.cargo_capsule_placement(), placement);
         assert!(restored.machines.capsule_slots().next().unwrap().2);
-        assert_eq!(restored.tutorial.step, crate::tutorial::Step::Complete);
+        assert_eq!(restored.tutorial.step, crate::tutorial::Step::FindResource);
+        assert_eq!(restored.multiplayer_tutorial_enabled, Some(true));
+    }
+
+    #[test]
+    fn lobby_tutorial_override_changes_only_transfer_and_keeps_arrival() {
+        let materials = load_materials();
+        let (_, source) = create_lobby_world(load_config(640), materials.clone(), true).unwrap();
+        let changed = file::rewrite_lobby_settings(&source, None, Some(false)).unwrap();
+        assert_eq!(file::decode(&source).unwrap().0.multiplayer_tutorial_enabled, Some(true));
+        assert_eq!(file::decode(&changed).unwrap().0.multiplayer_tutorial_enabled, Some(false));
+        let mut game = file::prepare_lobby_game(&changed, materials).unwrap();
+        game.prepare_multiplayer_landings(0, 1).unwrap();
+        assert_eq!(game.tutorial.step, crate::tutorial::Step::Complete);
+        assert!(game.arriving());
+        assert!(game.machines.capsule_slots().next().unwrap().2);
     }
 
     #[test]
@@ -1046,7 +1063,7 @@ mod tests {
         let initial = WorldRules { day_night_cycle: false, day_length_s: Some(600), simulation_radius_m: 35 };
         config.rules = initial;
         let materials = load_materials();
-        let (mut game, bytes) = create_lobby_world(config, materials.clone()).unwrap();
+        let (mut game, bytes) = create_lobby_world(config, materials.clone(), true).unwrap();
         assert_eq!(file::decode(&bytes).unwrap().0.config.unwrap().rules, initial);
         let custom = WorldRules { day_night_cycle: true, day_length_s: Some(90), simulation_radius_m: 100 };
         let override_bytes = file::rewrite_lobby_rules(&bytes, custom).unwrap();

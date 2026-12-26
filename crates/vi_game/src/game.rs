@@ -760,27 +760,37 @@ mod input_tests {
         assert!(models.iter().all(|m| m.asset.animation_index("Транспортник_Idle").is_none()));
         let landed = models.iter().find(|m| std::sync::Arc::ptr_eq(&m.asset, &capsule.asset)).unwrap();
         assert!(landed.transform.transform_point3(Vec3::ZERO).abs_diff_eq(origin, 1e-3));
+        let reading_time = |step| crate::tutorial::reading_time(crate::tutorial::instruction(step, true));
         game.target = Some(RayHit { cell: glam::IVec3::ZERO, normal: glam::IVec3::Y, distance: 1.0, point: Vec3::ZERO, material });
         game.update_tutorial(0.1);
+        assert_eq!(game.tutorial.step, Step::FindResource);
+        game.target = None; // The action was observed; looking away must not lose it.
+        game.update_tutorial(reading_time(Step::FindResource) - 0.2);
+        assert_eq!(game.tutorial.step, Step::FindResource);
+        game.update_tutorial(0.2);
         assert_eq!(game.tutorial.step, Step::Inspector);
-        game.update_tutorial(4.0);
+        game.update_tutorial(reading_time(Step::Inspector) + 0.01);
         assert_eq!(game.tutorial.step, Step::Shovel);
         game.tools.select(Tool::Shovel);
-        game.update_tutorial(1.0);
+        game.update_tutorial(reading_time(Step::Shovel) + 0.01);
         assert_eq!(game.tutorial.step, Step::Gather);
         game.tools.shovel_load.insert(material, 1);
-        game.update_tutorial(0.1);
+        game.update_tutorial(reading_time(Step::Gather) + 0.01);
         assert_eq!(game.tutorial.step, Step::Deliver);
         assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, material, 1), 1);
         game.machines.tick(&mut game.world);
-        game.update_tutorial(0.1);
+        game.update_tutorial(reading_time(Step::Deliver) + 0.01);
         assert_eq!(game.tutorial.step, Step::Rocket);
         game.refresh_target();
         assert!(game.toggle_rocket_menu());
         game.update_tutorial(0.1);
-        assert_eq!(game.tutorial.step, Step::Upgrade);
+        assert_eq!(game.tutorial.step, Step::Rocket);
         game.rocket_menu_open = false;
-        game.update_tutorial(0.1);
+        game.update_tutorial(reading_time(Step::Rocket) + 0.01);
+        assert_eq!(game.tutorial.step, Step::Upgrade);
+        game.update_tutorial(reading_time(Step::Upgrade) - 0.1);
+        assert_eq!(game.tutorial.step, Step::Upgrade);
+        game.update_tutorial(0.2);
         assert_eq!(game.tutorial.step, Step::Complete);
         game.machines.tick(&mut game.world);
         assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Loading);
@@ -790,7 +800,7 @@ mod input_tests {
     fn multiplayer_landing_slots_are_distinct_deterministic_and_idempotent() {
         let config = load_config(640);
         let materials = load_materials();
-        let (created, image) = crate::save::create_lobby_world(config, materials.clone()).unwrap();
+        let (created, image) = crate::save::create_lobby_world(config, materials.clone(), false).unwrap();
         assert!(created.machines.capsule_slots().next().unwrap().2);
         drop(created);
         // The real lobby host and guest BOTH restore through the wire save path.
@@ -884,9 +894,52 @@ mod input_tests {
     }
 
     #[test]
+    fn multiplayer_tutorial_is_personal_optional_and_never_skips_landing() {
+        use crate::tutorial::Step;
+        let materials = load_materials();
+        let (_, image) = crate::save::create_lobby_world(load_config(640), materials.clone(), true).unwrap();
+        let mut host = crate::save::prepare_lobby_game(&image, materials.clone()).unwrap();
+        let mut guest = crate::save::prepare_lobby_game(&image, materials.clone()).unwrap();
+        host.prepare_multiplayer_landings(0, 2).unwrap();
+        guest.prepare_multiplayer_landings(1, 2).unwrap();
+        assert_eq!(host.tutorial.step, Step::FindResource);
+        assert_eq!(guest.tutorial.step, Step::FindResource);
+        assert!(host.arriving() && guest.arriving());
+        host.skip_tutorial();
+        assert_eq!(host.tutorial.step, Step::Complete);
+        assert_eq!(guest.tutorial.step, Step::FindResource);
+        assert!(host.arriving());
+        assert!(host.machines.capsule_slots().next().unwrap().2);
+        host.update_multiplayer_arrival(crate::tutorial::LANDING_END_S);
+        assert!(!host.arriving());
+        host.machines.finish_actor_capsule_descent(1);
+        let (_, header, state) = host.begin_save(std::path::Path::new("")).unwrap().try_finish().unwrap().ok().unwrap();
+        let checkpoint = crate::save::encode(&header, &state).unwrap();
+        let mut returning = crate::save::prepare_lobby_game(&checkpoint, materials.clone()).unwrap();
+        returning.prepare_multiplayer_landings(0, 2).unwrap();
+        assert_eq!(returning.tutorial.step, Step::Complete);
+        let mut returning_guest = crate::save::prepare_lobby_game(&checkpoint, materials.clone()).unwrap();
+        returning_guest.prepare_multiplayer_landings(1, 2).unwrap();
+        assert_eq!(returning_guest.tutorial.step, Step::Complete);
+        returning_guest.prepare_multiplayer_landings(2, 3).unwrap();
+        assert_eq!(returning_guest.tutorial.step, Step::FindResource);
+        assert!(returning_guest.arriving());
+        // Turning the host option off rewrites only the lobby image and does not land any actor.
+        let disabled = crate::save::create_lobby_world(load_config(640), materials.clone(), false).unwrap().1;
+        for actor in 0..2 {
+            let mut game = crate::save::prepare_lobby_game(&disabled, materials.clone()).unwrap();
+            game.prepare_multiplayer_landings(actor, 2).unwrap();
+            assert_eq!(game.multiplayer_tutorial_enabled, Some(false));
+            assert_eq!(game.tutorial.step, Step::Complete);
+            assert!(game.arriving());
+            assert!(game.machines.capsule_slots().all(|slot| slot.2));
+        }
+    }
+
+    #[test]
     fn multiplayer_landing_extends_roster_without_duplicate_slots() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
-        game.install_multiplayer_starting_capsule();
+        game.install_multiplayer_starting_capsule(false);
         game.prepare_multiplayer_landings(0, 1).unwrap();
         game.update_multiplayer_arrival(crate::tutorial::LANDING_END_S);
         let first = game.machines.capsule_slots().next().unwrap();
@@ -1457,6 +1510,8 @@ pub struct Game {
     /// Seconds since start.
     pub time: f32,
     pub tutorial: crate::tutorial::Tutorial,
+    tutorial_pending: Option<(crate::tutorial::Step, crate::tutorial::Step)>,
+    pub(crate) multiplayer_tutorial_enabled: Option<bool>,
     multiplayer_landing: Option<crate::tutorial::MultiplayerLanding>,
     arrival_visible: bool,
     shared_research_table: Option<(Vec3, glam::Quat)>,
@@ -1598,6 +1653,8 @@ impl Game {
             rail_models: crate::rail_models::RailModels::new()?,
             time: 0.0,
             tutorial: crate::tutorial::Tutorial::default(),
+            tutorial_pending: None,
+            multiplayer_tutorial_enabled: None,
             multiplayer_landing: None,
             arrival_visible: true,
             shared_research_table: None,
@@ -1835,7 +1892,8 @@ impl Game {
     pub(crate) fn prepare_multiplayer_landings(&mut self, local_actor: usize, count: usize) -> Result<()> {
         anyhow::ensure!((1..=4).contains(&count) && local_actor < count, "invalid arrival roster");
         anyhow::ensure!(self.worker.is_none(), "landing slots must be installed before simulation starts");
-        self.tutorial.enter(crate::tutorial::Step::Complete);
+        let tutorial_enabled = self.multiplayer_tutorial_enabled.unwrap_or(true);
+        self.multiplayer_tutorial_enabled = Some(tutorial_enabled);
         if self.machines.rocket_placement().is_none() {
             anyhow::ensure!(self.install_site(true), "could not install first landing site");
         }
@@ -1865,6 +1923,14 @@ impl Game {
         self.refresh_shared_research_table();
         let slots: Vec<_> = self.machines.capsule_slots().collect();
         let (origin, rotation, arriving) = slots[local_actor];
+        // The transferred tutorial step belongs to the host only. Guests with a
+        // new/uncompleted arrival get their own lesson; landed slots don't restart.
+        use crate::tutorial::Step;
+        if !tutorial_enabled || (local_actor != 0 && !arriving) {
+            self.tutorial.enter(Step::Complete);
+        } else if local_actor != 0 || self.tutorial.step == Step::Descent {
+            self.tutorial.enter(Step::FindResource);
+        }
         if arriving || local_actor != 0 {
             let feet = if arriving {
                 let pose = crate::tutorial::entry_pose(origin, rotation, local_actor, -(local_actor as f32));
@@ -3430,33 +3496,51 @@ impl Game {
     pub fn skip_tutorial(&mut self) {
         use crate::tutorial::Step;
         if self.tutorial.step == Step::Complete { return; }
-        if self.worker.is_none() {
+        if self.worker.is_none() && self.multiplayer_landing.is_none() {
             self.machines.finish_capsule_descent();
         }
         self.tutorial.enter(Step::Complete);
     }
 
+    /// The multiplayer arrival has its own cinematic clock, while solo uses
+    /// the original descent step. Skipping the lesson never ends an MP arrival.
+    pub(crate) fn tutorial_intro_elapsed(&self) -> Option<f32> {
+        if self.tutorial.step == crate::tutorial::Step::Complete || !self.arrival_visible { return None; }
+        self.local_arrival_elapsed().or_else(||
+            (self.tutorial.step == crate::tutorial::Step::Descent).then_some(self.tutorial.elapsed))
+    }
+
     fn update_tutorial(&mut self, dt: f32) {
-        use crate::tutorial::Step;
-        if self.paused || self.tutorial.step == Step::Complete { return; }
+        use crate::tutorial::{self, Step};
+        let step = self.tutorial.step;
+        if self.paused || !self.arrival_visible || self.arriving() || step == Step::Complete { return; }
         self.tutorial.elapsed += dt;
-        if self.worker.is_none() && self.tutorial.capsule_has_landed() {
+        if self.multiplayer_landing.is_none() && self.worker.is_none() && self.tutorial.capsule_has_landed() {
             self.machines.finish_capsule_descent();
         }
         if self.machines.rocket().is_none() { return; }
         let sold = self.machines.credits > 100.0;
-        let next = match self.tutorial.step {
-            Step::Descent if self.tutorial.elapsed >= crate::tutorial::LANDING_END_S => Some(Step::FindResource),
+        let next = match step {
+            Step::Descent if self.tutorial.elapsed >= tutorial::LANDING_END_S => Some(Step::FindResource),
             Step::FindResource if self.target.is_some_and(|hit| self.world.materials().is_granular(hit.material)) => Some(Step::Inspector),
-            Step::Inspector if self.tutorial.elapsed >= 4.0 => Some(Step::Shovel),
-            Step::Shovel if self.tools.tool == Tool::Shovel && self.tutorial.elapsed >= 1.0 => Some(Step::Gather),
+            Step::Inspector => Some(Step::Shovel),
+            Step::Shovel if self.tools.tool == Tool::Shovel => Some(Step::Gather),
             Step::Gather if self.tools.shovel_total() > 0 => Some(Step::Deliver),
             Step::Deliver if sold => Some(Step::Rocket),
             Step::Rocket if self.rocket_menu_open => Some(Step::Upgrade),
             Step::Upgrade if !self.rocket_menu_open => Some(Step::Complete),
             _ => None,
         };
-        if let Some(step) = next { self.tutorial.enter(step); }
+        // Observe the player's action immediately, but retain the current
+        // caption until it has finished typing and had its full reading time.
+        // A brief aim/open/collect action need not be repeated after the hold.
+        if self.tutorial_pending.is_some_and(|(from, _)| from != step) { self.tutorial_pending = None; }
+        if let Some(next) = next { self.tutorial_pending = Some((step, next)); }
+        let readable = step == Step::Descent || self.tutorial.elapsed >=
+            tutorial::reading_time(tutorial::instruction(step, self.machines.cargo_capsule_placement().is_some()));
+        if readable {
+            if let Some((_, next)) = self.tutorial_pending.take() { self.tutorial.enter(next); }
+        }
     }
 
     /// A visual passenger exits through the open front door. Physics already has the player
@@ -4031,8 +4115,12 @@ impl Game {
     }
 
     #[cfg(any(test, vi_eos))]
-    pub(crate) fn install_multiplayer_starting_capsule(&mut self) {
-        if self.install_site(true) { self.tools.select(Tool::Empty); }
+    pub(crate) fn install_multiplayer_starting_capsule(&mut self, tutorial_enabled: bool) {
+        self.multiplayer_tutorial_enabled = Some(tutorial_enabled);
+        if self.install_site(true) {
+            self.tools.select(Tool::Empty);
+            self.tutorial.enter(if tutorial_enabled { crate::tutorial::Step::FindResource } else { crate::tutorial::Step::Complete });
+        }
     }
 
     pub fn install_starting_capsule(&mut self) {
@@ -4218,7 +4306,7 @@ impl Game {
     }
 
     pub fn highlighted_voxels(&self) -> Option<vi_core::MaterialId> {
-        self.voxel_highlight.or_else(|| if matches!(self.tutorial.step, crate::tutorial::Step::FindResource | crate::tutorial::Step::Inspector | crate::tutorial::Step::Shovel | crate::tutorial::Step::Gather) {
+        self.voxel_highlight.or_else(|| if !self.arriving() && matches!(self.tutorial.step, crate::tutorial::Step::FindResource | crate::tutorial::Step::Inspector | crate::tutorial::Step::Shovel | crate::tutorial::Step::Gather) {
             self.world.materials().id("regolith")
         } else { None })
     }

@@ -2164,6 +2164,7 @@ impl Gfx {
 #[derive(Default)]
 struct LobbySaveTransfer {
     rules_override: Option<vi_core::config::WorldRules>,
+    tutorial_override: Option<bool>,
     selected: Option<std::path::PathBuf>,
     resume_host_checkpoint: bool,
     start_roster: Option<crate::eos::LobbySnapshot>,
@@ -2219,13 +2220,14 @@ impl LobbySaveTransfer {
         let (sender, reply) = std::sync::mpsc::sync_channel(1);
         let materials = materials.clone();
         let rules = self.rules_override.unwrap_or_default();
+        let tutorial_enabled = self.tutorial_override.unwrap_or(true);
         std::thread::Builder::new().name("lobby-new-world".into()).spawn(move || {
             let config = vi_core::config::WorldConfig {
                 seed: crate::worldgen::random_seed(),
                 rules,
                 ..Default::default()
             };
-            let result = crate::save::create_lobby_world(config, materials.clone())
+            let result = crate::save::create_lobby_world(config, materials.clone(), tutorial_enabled)
                 .and_then(|(game, image)| {
                     // Host and guests must restore through the exact same save path.
                     drop(game);
@@ -2321,7 +2323,9 @@ impl LobbySaveTransfer {
                 let path = self.selected.as_ref().ok_or_else(|| anyhow::anyhow!("Путь к выбранному сохранению недоступен."))?;
                 let mut image = Vec::new();
                 std::fs::File::open(path)?.take(lobby_transfer::MAX_SAVE as u64 + 1).read_to_end(&mut image)?;
-                if let Some(rules) = self.rules_override { image = crate::save::rewrite_lobby_rules(&image, rules)?; }
+                if self.rules_override.is_some() || self.tutorial_override.is_some() {
+                    image = crate::save::rewrite_lobby_settings(&image, self.rules_override, self.tutorial_override)?;
+                }
                 std::sync::Arc::new(image)
             };
             let mut nonce = [0; 8];
@@ -2710,7 +2714,7 @@ impl LobbyWorker {
                 let completed_request = request.is_some();
                 let connect_requested = matches!(&request, Some(Action::CreateLobby(_) | Action::JoinLobby(_, _) | Action::ReconnectLobby(_, _)));
                 let start_requested = matches!(&request, Some(Action::StartLobbyGame));
-                let completed_selection = matches!(&request, Some(Action::SelectLobbySave(_, _) | Action::SelectLobbyNewWorld(_)));
+                let completed_selection = matches!(&request, Some(Action::SelectLobbySave(..) | Action::SelectLobbyNewWorld(..)));
                 let result = (|| {
                     if let Some(request) = request {
                         if client.is_none() {
@@ -2765,15 +2769,15 @@ impl LobbyWorker {
                             }
                             Action::KickLobbyMember(id) => client.kick(&id)?,
                             Action::ToggleLobbyReady(ready) => client.ready(ready)?,
-                            Action::SelectLobbyNewWorld(rules) => {
+                            Action::SelectLobbyNewWorld(rules, tutorial_enabled) => {
                                 anyhow::ensure!(rules.valid(), "Invalid world rules");
                                 client.select_new_world()?;
-                                transfer = LobbySaveTransfer { rules_override: Some(rules), ..Default::default() };
+                                transfer = LobbySaveTransfer { rules_override: Some(rules), tutorial_override: Some(tutorial_enabled), ..Default::default() };
                             }
-                            Action::SelectLobbySave(entry, rules) => {
+                            Action::SelectLobbySave(entry, rules, tutorial_override) => {
                                 anyhow::ensure!(rules.is_none_or(|r| r.valid()), "Invalid world rules");
                                 client.select_save(&entry.name)?;
-                                transfer = LobbySaveTransfer { selected: Some(entry.path), rules_override: rules, ..Default::default() };
+                                transfer = LobbySaveTransfer { selected: Some(entry.path), rules_override: rules, tutorial_override, ..Default::default() };
                             }
                             // A queued action may outlive the gameplay session. It
                             // must never panic and kill the reusable EOS worker.
@@ -2948,7 +2952,7 @@ impl App {
             else if let Some(menu) = &mut self.main_menu { menu.error = Some("Сначала выйдите из текущей сетевой игры".into()); }
             return;
         }
-        let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(_, _) | crate::main_menu::Action::SelectLobbyNewWorld(_));
+        let selects_world = matches!(&action, crate::main_menu::Action::SelectLobbySave(..) | crate::main_menu::Action::SelectLobbyNewWorld(..));
         #[cfg(vi_eos)]
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(!self.eos_worker_failed, "Поток EOS аварийно завершился. Перезапустите игру.");
@@ -2972,7 +2976,7 @@ impl App {
                 Action::ProbeReconnect(ticket) => drop(ticket),
                 Action::ReconnectLobby(ticket, name) => drop((ticket, name)),
                 Action::ToggleLobbyReady(ready) => { let _ = ready; }
-                Action::SelectLobbySave(entry, _) => drop(entry),
+                Action::SelectLobbySave(entry, ..) => drop(entry),
                 Action::ResumeLobbyFromCheckpoint { path, name } => drop((path, name)),
                 _ => {}
             }
@@ -3094,8 +3098,8 @@ impl App {
             | Action::LeaveLobby
             | Action::ToggleLobbyReady(_)
             | Action::KickLobbyMember(_)
-            | Action::SelectLobbySave(_, _)
-            | Action::SelectLobbyNewWorld(_)
+            | Action::SelectLobbySave(..)
+            | Action::SelectLobbyNewWorld(..)
             | Action::StartLobbyGame) => self.lobby_action(action),
             Action::Delete { root, entry } => {
                 if self.menu_job.is_some() || self.handover.is_some() {
