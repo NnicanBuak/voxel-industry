@@ -6,8 +6,8 @@
     "status": "implemented",
     "revision": "56f0b9403305f030d96a177215012aa25892c3cd",
     "snapshot": "6ce7e31adfd8af1cfdb2d61731bd6f64522a1d3f06f609016dd1d1f76f7bb7a4",
-    "blocker": "Live visual acceptance in native gameplay remains pending (camera turn and movement, pole/slope, grid/foundation and rail connection). Native deterministic tests exercise the actual selection and build routes; no live renderer/physical input was run.",
-    "scope_change": "User requested an independent gameplay change: “когда я выбираю постройку, она не должна вращаться что бы сохранить свой поворот, вместе с камерой”. The prior EXCAVATOR task was authorized for integration and all unresolved live criteria remain preserved in suspended; no previous requirement is discarded.",
+    "blocker": "Live visual gameplay verification pending; pre-live main integration expressly authorized. Save-compatible, all clients need wire9/network36.",
+    "scope_change": "User requested an independent gameplay change: “когда я выбираю постройку, она не должна вращаться что бы сохранить свой поворот, вместе с камерой”. The prior EXCAVATOR task was authorized for integration and all unresolved live criteria remain preserved in suspended; no previous requirement is discarded. 18:41 Moscow: user explicitly authorizes fast-forward merge and push with 5/6 criteria; live visual verification remains pending.",
     "criteria": [
       {
         "id": "HEADING",
