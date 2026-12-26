@@ -6,7 +6,7 @@ Prediction-first wire7 milestone: local speculative world steps do not wait for 
 
 ### Production progress
 
-Replay rules 21 and network rules 25 let excavator wheels ignore machine hulls, continue rim harvesting on terrain contact, and follow reachable stepped surfaces using bounded deterministic slide/lift candidates. The terrain-only core, fixed tick rates, cargo conservation and save layout remain unchanged.
+Replay rules 21 and network rules 25 let excavator wheels ignore machine hulls, lift on terrain contact, and mine the highest reachable height band before descending. Bounded deterministic brick scans support exact terrain regardless of residency. Mini Excavator accepts hardness up to 2; Excavator up to 5. Wheel phase, finite bucket contents, discharge queue and scan cursor are authoritative and saved with backward-compatible JSON defaults. Bucket cargo remains in the moon mass ledger until it reaches the output. The sand revolution is six seconds; harder materials consume more work per voxel and slow angular progress.
 
 Replay rules 19 and network rules 22 let the Mule exchange unreachable targets for reachable ones and collect a bounded footprint of exposed granular cells in stable ray order. Terrain, filters and storage limits still apply.
 

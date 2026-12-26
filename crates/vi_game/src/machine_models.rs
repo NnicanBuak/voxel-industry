@@ -279,7 +279,7 @@ impl MachineModels {
         let part_kind = if placement.kind.is_excavator() { MachineKind::Excavator } else { placement.kind };
         let part = self.rigs.get(&part_kind)?;
         let working = rig.is_some_and(|r| r.working);
-        let elapsed = rig.map_or(0.0, |r| r.clock as f32 / vi_core::determinism::TICKS_PER_SECOND as f32);
+        let elapsed = rig.map_or(0.0, RigPose::elapsed_s);
         // The GLBs use +Z for the two long arms, whereas the simulation works towards -Z.
         let offset = match part_kind {
             MachineKind::TunnelDrill => {
@@ -445,7 +445,7 @@ mod tests {
             let placement = Placement::new(kind, origin, rotation);
             for (yaw, source_radius, source_depth) in [(0.0, 39.0, 0.0), (0.9, 30.5, -3.5), (-2.0, 23.75, 15.0)] {
                 let (radius_m, depth_m) = (source_radius * scale, source_depth * scale);
-                let rig = RigPose { id: 1, kind, origin, rotation, yaw, radius_m, depth_m, working: true, clock: 10 };
+                let rig = RigPose { id: 1, kind, origin, rotation, yaw, radius_m, depth_m, working: true, clock: 10, wheel_subtick: 0, bucket_fill: 0.0 };
                 let model = registry.rig_instance(placement, Some(rig), None, 1.0).unwrap();
                 let asset = &model.asset;
                 let pose = asset.pose_with(model.animation, model.time, false, model.pose_tweak.as_deref());
@@ -465,7 +465,7 @@ mod tests {
         let kind = MachineKind::TunnelDrill;
         let (origin, rotation) = (Vec3::ZERO, Quat::IDENTITY);
         let placement = Placement::new(kind, origin, rotation);
-        let rig = RigPose { id: 1, kind, origin, rotation, yaw: 0.0, radius_m: 7.8, depth_m: 0.0, working: false, clock: 10 };
+        let rig = RigPose { id: 1, kind, origin, rotation, yaw: 0.0, radius_m: 7.8, depth_m: 0.0, working: false, clock: 10, wheel_subtick: 0, bucket_fill: 0.0 };
         let idle = registry.rig_instance(placement, Some(rig), None, 2.25).unwrap();
         let startup = registry.rig_instance(placement, Some(RigPose { working: true, ..rig }), None, 2.25).unwrap();
         let digging = registry.rig_instance(placement, Some(RigPose { working: true, clock: 45, ..rig }), None, 2.25).unwrap();
@@ -508,7 +508,7 @@ mod tests {
             let preview = registry.preview(placement).unwrap();
             assert!(scale(&preview).abs_diff_eq(authored_scale * size, 1e-4));
             assert!(ground(&preview).abs() < 0.5, "{kind:?}: {}", ground(&preview));
-            let rig = RigPose { id: 1, kind, origin, rotation, yaw: 0.0, radius_m: EXCAVATOR_OUTER_RADIUS_M * size, depth_m: 0.0, working: true, clock: 45 };
+            let rig = RigPose { id: 1, kind, origin, rotation, yaw: 0.0, radius_m: EXCAVATOR_OUTER_RADIUS_M * size, depth_m: 0.0, working: true, clock: 45, wheel_subtick: 0, bucket_fill: 0.0 };
             let built = registry.rig_instance(placement, Some(rig), None, 0.0).unwrap();
             assert!(Arc::ptr_eq(&preview.asset, &built.asset));
             assert_eq!(preview.transform, built.transform);

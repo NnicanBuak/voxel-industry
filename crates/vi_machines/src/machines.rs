@@ -2205,7 +2205,7 @@ impl MachineSystem {
             return false;
         }
         if matches!(&self.machines[index].state, State::Storage(items) if items.values().any(|&count| count > 0)) { return false; }
-        if matches!(&self.machines[index].state, State::Rig(rig) if !rig.items.is_empty()) { return false; }
+        if matches!(&self.machines[index].state, State::Rig(rig) if rig.has_cargo()) { return false; }
         if matches!(&self.machines[index].state, State::Compressor { input, output, .. } if !input.is_empty() || !output.is_empty()) { return false; }
         if self.rails.detach_machine(id).is_err() { return false; }
         let machine = self.machines.remove(index);
@@ -3330,7 +3330,8 @@ impl MachineSystem {
                         + lift.iter().map(|b| kg(b.material, b.count as f64)).sum::<f64>()
                 }
 
-                State::Storage(items) | State::Rig(Rig {items, ..}) => items.iter().map(|(&m, &n)| kg(m,n as f64)).sum(),
+                State::Storage(items) => items.iter().map(|(&m, &n)| kg(m,n as f64)).sum(),
+                State::Rig(rig) => rig.items.iter().chain(rig.bucket_cargo()).map(|(&m,&n)| kg(m,n as f64)).sum(),
                 State::Compressor { input, output, .. } => input.iter().chain(output.iter()).map(|(&m, &n)| kg(m,n as f64)).sum(),
                 State::Rocket(rocket) => rocket.mass_kg,
                 State::Passive | State::Platform { .. } => 0.0,

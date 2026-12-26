@@ -35,6 +35,11 @@ fn support(world: &mut VoxelWorld, origin: Vec3, z_range: std::ops::RangeInclusi
     }
 }
 
+fn carried(machines: &MachineSystem, id: u32, material: MaterialId) -> u32 {
+    let State::Rig(r)=&machines.machines.iter().find(|m|m.id==id).unwrap().state else {unreachable!()};
+    r.items.get(&material).copied().unwrap_or(0)+r.bucket_cargo().filter(|(m,_)|**m==material).map(|(_,n)|*n).sum::<u32>()
+}
+
 #[test]
 fn excavators_collect_mixed_rim_materials_without_mining_the_wheel_centre() {
     for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
@@ -74,7 +79,8 @@ fn excavators_collect_mixed_rim_materials_without_mining_the_wheel_centre() {
         let save = machines.save_state();
         machines.restore_state(&mut world, save);
         assert_eq!(machines.rig_pose(id), Some(after));
-        assert!(machines.inventory_take(id, rubble, CAPACITY + 1) > CAPACITY);
+        assert_eq!(machines.inventory_take(id, rubble, CAPACITY + 1), CAPACITY);
+        assert_eq!(carried(&machines,id,rubble),1);
         assert!(!machines.cargo(world.materials()).is_empty());
     }
 }
@@ -110,7 +116,7 @@ fn excavator_core_blocks_a_lateral_sweep_and_can_retreat() {
         machines.tick(&mut world);
         assert_eq!(machines.rig_pose(id).unwrap().yaw, stopped);
         assert_eq!(world.get(rim), AIR, "{kind:?}: blocked wheel must still cut with its teeth");
-        assert_eq!(machines.inventory_take(id, loose, 1), 1);
+        assert_eq!(carried(&machines,id,loose),1);
 
         assert!(machines.control_rig(id, RigControl { turn: -1, ..Default::default() }));
         machines.tick(&mut world);
@@ -154,169 +160,136 @@ fn excavators_ignore_owned_model_space_and_machine_voxels() {
 }
 
 #[test]
-fn excavators_automatically_lift_over_a_rock_step_and_resume_the_sweep() {
+fn excavators_automatically_lift_to_clear_a_new_rock_step() {
     for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
         let (mut world, mut machines, origin, id) = scene(kind);
         let scale = kind.excavator_scale();
         let voxel = machines.rates.voxel_m;
         let radius = machines.rig_pose(id).unwrap().radius_m;
-        let outer_radius = EXCAVATOR_WHEEL_RADIUS_M * scale;
-        let inner_radius = outer_radius - EXCAVATOR_BUCKET_DEPTH_M * scale;
-        let depth = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale + voxel;
+        let inner_radius = (EXCAVATOR_WHEEL_RADIUS_M-EXCAVATOR_BUCKET_DEPTH_M)*scale;
+        let depth = layer_depth(-1,voxel,scale);
         let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
-        let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
-        rig.depth_m = depth;
-        rig.sweep = 1;
-        let centre_y = 5.94 * scale - depth;
-        let local = |v: Vec3| (origin + v / voxel).floor().as_ivec3();
-        // Step high enough to meet the axle's lower solid core on the leading
-        // side, but comfortably within the arm's normal lift range.
+        let local = |v: Vec3| (origin + v/voxel).floor().as_ivec3();
         let rock = world.materials().require("breccia").unwrap();
-        let obstacle = local(Vec3::new(-half_width - 2.0 * voxel, centre_y - inner_radius + 0.2, -radius));
-        for dx in -2..=0 { for dy in -2..=0 { for dz in -1..=1 {
-            assert!(world.set(obstacle + IVec3::new(dx,dy,dz), rock));
-        } } }
-        let mut highest = depth;
-        for _ in 0..100 {
-            let before = machines.rig_pose(id).unwrap();
+        let target = local(Quat::from_rotation_y(0.2)*Vec3::new(0.0,-0.5*voxel,-radius));
+        assert!(world.set(target,rock));
+        let State::Rig(rig)=&mut machines.machines[0].state else {unreachable!()};
+        rig.depth_m=depth;
+        rig.excavation.layer=Some(-1);
+        rig.excavation.target=Some(target);
+        // A step appeared after the current level was selected. Raise to
+        // clear the core, without harvesting any other height band.
+        let obstacle=local(Vec3::new(-half_width-2.0*voxel,5.94*scale-depth-inner_radius+0.2,-radius));
+        for dx in -2..=0 {for dy in -2..=0 {for dz in -1..=1 {
+            assert!(world.set(obstacle+IVec3::new(dx,dy,dz),rock));
+        }}}
+        let mut highest=depth;
+        for _ in 0..160 {
+            let before=machines.rig_pose(id).unwrap();
             machines.tick(&mut world);
-            let after = machines.rig_pose(id).unwrap();
-            highest = highest.min(after.depth_m);
-            assert!((after.depth_m - before.depth_m).abs() <= 0.05 + 1e-5);
-            assert!((after.radius_m - before.radius_m).abs() <= 0.05 + 1e-5);
-            assert!((after.yaw - before.yaw).abs() <= EXCAVATOR_TURN_STEP + 1e-5);
+            let after=machines.rig_pose(id).unwrap();
+            highest=highest.min(after.depth_m);
+            assert!((after.depth_m-before.depth_m).abs()<=0.05+1e-5);
+            assert!((after.radius_m-before.radius_m).abs()<=0.05+1e-5);
+            if world.get(target)==AIR {break;}
         }
-        let after = machines.rig_pose(id).unwrap();
-        assert!(highest < depth - 0.04, "{kind:?}: wheel never lifted, depth={depth} highest={highest}");
-        assert!(after.yaw > 25.0 * EXCAVATOR_TURN_STEP, "{kind:?}: wheel failed to resume sweep: {after:?}");
-        assert!((after.depth_m - depth).abs() < 0.051, "{kind:?}: failed to return to the requested layer: {after:?}");
+        assert!(highest<depth-0.04,"{kind:?}: no lift, start={depth} highest={highest}");
+        assert_eq!(world.get(target),AIR,"{kind:?}: never resumed excavation");
     }
 }
 
 #[test]
-fn excavators_skip_an_unreachable_waypoint_without_entering_the_rock() {
-    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
-        let (mut world, mut machines, origin, id) = scene(kind);
-        let scale = kind.excavator_scale();
-        let voxel = machines.rates.voxel_m;
-        let radius = machines.rig_pose(id).unwrap().radius_m;
-        let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
-        let inner = (EXCAVATOR_WHEEL_RADIUS_M - EXCAVATOR_BUCKET_DEPTH_M) * scale;
-        let raised = -EXCAVATOR_RAISE_M * scale;
-        let center = Vec3::new(0.0, 5.94 * scale - raised, -radius);
-        let half = Vec3::new(half_width, inner, inner);
-        let inside = |p: Vec3| p.x.abs() <= half_width && p.y*p.y + p.z*p.z < inner*inner;
-        // Construct a voxel which would enter the new core at both candidate
-        // heights, but is outside the previous wheel's entire axial slab.
-        let (sweep, obstacle) = (1..=90u16).find_map(|sweep| {
-            let old = Quat::from_rotation_y(f32::from(sweep - 1) * EXCAVATOR_TURN_STEP);
-            let next = Quat::from_rotation_y(f32::from(sweep) * EXCAVATOR_TURN_STEP);
-            let x = Xform { origin, rotation: next, scale: voxel.recip() };
-            iter_obb_cells(&x.obb(center - half, center + half)).find(|c| {
-                let p = (c.as_vec3() + Vec3::splat(0.5) - origin) * voxel;
-                let q = next.inverse() * p - center;
-                (old.inverse() * p).x.abs() > half_width
-                    && inside(q) && inside(q + Vec3::Y * 0.05)
-            }).map(|cell| (sweep, cell))
-        }).expect("step enters at least one core voxel");
-        let rock = world.materials().require("breccia").unwrap();
-        assert!(world.set(obstacle, rock));
-        let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
-        rig.depth_m = raised;
-        rig.sweep = sweep;
-        rig.yaw = f32::from(sweep - 1) * EXCAVATOR_TURN_STEP;
-        let before = machines.rig_pose(id).unwrap();
-        machines.tick(&mut world);
-        let after = machines.rig_pose(id).unwrap();
-        assert_eq!((after.yaw, after.radius_m, after.depth_m), (before.yaw, before.radius_m, before.depth_m));
-        assert_eq!(world.get(obstacle), rock);
-        let State::Rig(rig) = &machines.machines[0].state else { unreachable!() };
-        assert_eq!(rig.sweep, sweep + 1, "blocked schedule must advance without forcing motion");
+fn excavators_complete_all_high_points_before_cutting_a_lower_band() {
+    for (kind,rotation) in [(MachineKind::Excavator,Quat::IDENTITY),(MachineKind::MiniExcavator,Quat::IDENTITY),
+        (MachineKind::MiniExcavator,Quat::from_rotation_z(0.42)*Quat::from_rotation_x(0.17))] {
+        let (mut world,mut machines,origin,id)=scene_with_rotation(kind,rotation);
+        let scale=kind.excavator_scale();
+        let voxel=machines.rates.voxel_m;
+        let outer=OUTER*scale;
+        let inner=INNER*scale;
+        let point=|angle:f32,radius:f32,y:f32| (origin+rotation*Quat::from_rotation_y(angle)*Vec3::new(0.0,y,-radius)/voxel).floor().as_ivec3();
+        let top=[point(0.0,outer-0.2,3.5*voxel),point(0.15,inner+0.2,3.5*voxel)];
+        let bottom=[point(0.0,outer-0.2,0.5*voxel),point(0.15,inner+0.2,0.5*voxel)];
+        let compressed=world.materials().require("compressed_regolith").unwrap();
+        let loose=world.materials().require("regolith").unwrap();
+        for cell in top.into_iter().chain(bottom) {assert!(world.set(cell,compressed));}
+        let mut completed=false;
+        for _ in 0..2400 {
+            machines.tick(&mut world);
+            if bottom.iter().any(|&cell|world.get(cell)==AIR) {
+                assert!(top.iter().all(|&cell|world.get(cell)==AIR),"{kind:?}: dug a lower band before finishing the highest one");
+            }
+            if bottom.iter().all(|&cell|world.get(cell)==AIR) {completed=true; break;}
+        }
+        assert!(completed,"{kind:?}: failed to excavate all height bands: {:?}",machines.rig_pose(id));
+        assert_eq!(carried(&machines,id,loose),12);
     }
 }
 
 #[test]
-fn excavators_conserve_compressed_cargo_and_advance_one_tangent_layer() {
-    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
-        let (mut world, mut machines, origin, id) = scene(kind);
-        let scale = kind.excavator_scale();
-        let voxel = machines.rates.voxel_m;
-        // Adjacent cuts must intersect at the centre height of the surface voxels.
-        let wheel = EXCAVATOR_WHEEL_RADIUS_M * scale;
-        let half_step = RING_STEP_M * scale * 0.5;
-        assert!(half_step.powi(2) + (wheel - voxel * 0.5).powi(2) < wheel.powi(2));
-        let first_depth = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale + voxel;
-        let first_surface = |radius: f32| {
-            (origin + Vec3::new(0.0, -0.5 * voxel, -radius) / voxel).floor().as_ivec3()
-        };
-        let outer = OUTER * scale;
-        let inner = INNER * scale;
-        let top = first_surface(outer);
-        let bottom = top - IVec3::Y;
-        // Halfway between passes, opposite the radial transition at yaw zero.
-        let between_passes = first_surface(-(outer - 0.5 * RING_STEP_M * scale));
-        let inner_top = first_surface(inner);
-        let inner_bottom = inner_top - IVec3::Y;
-        let compressed = world.materials().require("compressed_regolith").unwrap();
-        let loose = world.materials().require("regolith").unwrap();
-        for cell in [top, bottom, between_passes, inner_top, inner_bottom] {
-            assert!(world.set(cell, compressed));
-        }
+fn excavator_scan_progress_is_independent_of_region_residency() {
+    let kind=MachineKind::MiniExcavator;
+    let (mut a,ma,origin,id)=scene(kind);
+    let (mut b,mb,_,_)=scene(kind);
+    let voxel=ma.rates.voxel_m;
+    let scale=kind.excavator_scale();
+    let radius=ma.rig_pose(id).unwrap().radius_m;
+    let top=(origin+Vec3::new(0.0,0.35,-radius)/voxel).floor().as_ivec3();
+    let rock=a.materials().require("breccia").unwrap();
+    assert!(a.set(top,rock)); assert!(b.set(top,rock));
+    // Materialize an independent region only on peer B, a normal streaming
+    // transition which cannot change when a scanning tick yields a target.
+    let other=(origin+Vec3::new(0.0,-1.0,radius)/voxel).floor().as_ivec3();
+    let index=b.chunk_index(VoxelWorld::chunk_of(other)).unwrap();
+    b.materialize(index);
+    let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+    let mut sa=Excavation::default(); let mut sb=Excavation::default();
+    for _ in 0..2000 {
+        let ta=sa.locate(&a,&ma.occupied,x,voxel,scale);
+        let tb=sb.locate(&b,&mb.occupied,x,voxel,scale);
+        assert_eq!((ta,sa.cursor,sa.highest,sa.layer),(tb,sb.cursor,sb.highest,sb.layer));
+        if ta.is_some(){return;}
+    }
+    panic!("bounded scan never found the top");
+}
 
-        for _ in 0..12 {
-            machines.tick(&mut world);
-        }
-        assert!((machines.rig_pose(id).unwrap().depth_m - first_depth).abs() < 1e-5);
-        assert_eq!(world.get(top), AIR);
-        assert_eq!(world.get(bottom), compressed);
-        assert_eq!(machines.inventory_take(id, loose, 3), 3);
-
-        let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
-        rig.sweep = EXCAVATOR_SWEEP_STEPS / 2;
-        rig.yaw = f32::from(rig.sweep) * EXCAVATOR_TURN_STEP;
-        machines.tick(&mut world);
-        let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
-        rig.sweep = EXCAVATOR_SWEEP_STEPS / 2;
-        rig.yaw = f32::from(rig.sweep) * EXCAVATOR_TURN_STEP;
-        rig.ring = 1;
-        rig.radius_m = outer - RING_STEP_M * scale;
-        machines.tick(&mut world);
-        assert_eq!(world.get(between_passes), AIR);
-        assert_eq!(machines.inventory_take(id, loose, 3), 3);
-
-        let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
-        rig.ring = 0;
-        rig.radius_m = outer;
-        rig.sweep = EXCAVATOR_SWEEP_STEPS - 1;
-        rig.yaw = f32::from(rig.sweep) * EXCAVATOR_TURN_STEP;
-        machines.tick(&mut world);
-        machines.tick(&mut world);
-        let transition = machines.rig_pose(id).unwrap();
-        assert!(transition.radius_m < outer && outer - transition.radius_m <= 0.05 + 1e-5);
-        assert!((transition.depth_m - first_depth).abs() < 1e-5);
-
-        let State::Rig(rig) = &mut machines.machines[0].state else { unreachable!() };
-        assert_eq!(rig.layer, 0);
-        rig.sweep = EXCAVATOR_SWEEP_STEPS - 1;
-        rig.yaw = f32::from(rig.sweep) * EXCAVATOR_TURN_STEP;
-        rig.ring = ((OUTER - INNER) / RING_STEP_M).ceil() as u8;
-        rig.radius_m = inner;
-        machines.tick(&mut world);
-        let State::Rig(rig) = &machines.machines[0].state else { unreachable!() };
-        assert_eq!(rig.layer, 1);
-        assert_eq!(world.get(inner_top), AIR);
-        assert_eq!(world.get(inner_bottom), compressed);
-
-        for _ in 0..5 {
-            let before = machines.rig_pose(id).unwrap();
-            machines.tick(&mut world);
-            let after = machines.rig_pose(id).unwrap();
-            assert_eq!(after.radius_m, inner);
-            assert!(after.depth_m - before.depth_m <= 0.05 + 1e-5);
-        }
-        assert!((machines.rig_pose(id).unwrap().depth_m - (first_depth + voxel)).abs() < 1e-5);
-        assert_eq!(world.get(inner_bottom), AIR);
-        assert_eq!(machines.inventory_take(id, loose, 6), 6);
+#[test]
+fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale();
+        let voxel=machines.rates.voxel_m;
+        let radius=machines.rig_pose(id).unwrap().radius_m;
+        let rim_y=(5.94-EXCAVATOR_WHEEL_RADIUS_M+0.3)*scale;
+        let local=|v:Vec3|(origin+v/voxel).floor().as_ivec3();
+        let loose=world.materials().require("regolith").unwrap();
+        let rock=world.materials().require("anorthosite").unwrap();
+        let hard=world.materials().require("peridotite").unwrap();
+        let basalt=world.materials().require("basalt").unwrap();
+        let ilmenite=world.materials().require("ilmenite").unwrap();
+        let sand=local(Vec3::new(0.0,rim_y,-radius));
+        assert!(world.set(sand,loose));
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        assert_eq!(carried(&machines,id,loose),1);
+        assert_eq!(machines.inventory_take(id,loose,1),0,"bucket cargo must not teleport to the output");
+        let after_sand=machines.rig_pose(id).unwrap();
+        assert_eq!(after_sand.clock,1);
+        assert!(after_sand.bucket_fill>0.0);
+        let cells=[sand,sand+IVec3::X,sand+IVec3::X*2,sand-IVec3::X];
+        for (c,m) in cells.into_iter().zip([rock,hard,basalt,ilmenite]) {assert!(world.set(c,m));}
+        machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
+        let after_rock=machines.rig_pose(id).unwrap();
+        assert_eq!(after_rock.clock,after_sand.clock,"rock must rotate slower than sand");
+        assert!(after_rock.wheel_subtick>0 && after_rock.wheel_subtick<=WHEEL_SUBTICKS as u16/4);
+        assert_eq!(world.get(cells[0]),AIR);
+        assert_eq!(world.get(cells[1]),hard);
+        assert_eq!(world.get(cells[2]),if kind==MachineKind::MiniExcavator {basalt}else{AIR});
+        assert_eq!(world.get(cells[3]),if kind==MachineKind::MiniExcavator {ilmenite}else{AIR});
+        let saved=machines.save_state(); machines.restore_state(&mut world,saved);
+        assert_eq!(machines.rig_pose(id),Some(after_rock));
+        assert!(!machines.cargo(world.materials()).is_empty());
+        for _ in 0..180 {machines.control_rig(id,RigControl::default()); machines.tick(&mut world);}
+        assert_eq!(machines.inventory_take(id,loose,1),1);
     }
 }
 
@@ -345,7 +318,7 @@ fn excavator_sizes_share_the_slow_slew_and_support_vertical_control() {
         machines.restore_state(&mut world, saved);
         assert_eq!(machines.rig_pose(id), Some(lowered));
 
-        // Releasing control must ease all axes back to the automatic path.
+        // Releasing manual control must scan safely without exceeding the actuator rates.
         for _ in 0..vi_core::determinism::TICKS_PER_SECOND {
             let before = machines.rig_pose(id).unwrap();
             machines.tick(&mut world);
@@ -359,7 +332,7 @@ fn excavator_sizes_share_the_slow_slew_and_support_vertical_control() {
             machines.tick(&mut world);
         }
         let after = machines.rig_pose(id).unwrap().yaw;
-        assert!(((after - before).to_degrees() - 6.0).abs() < 1e-4);
+        assert_eq!(after,before,"the automatic rig should not sweep an empty reachable volume");
     }
 }
 
@@ -378,6 +351,8 @@ fn both_excavators_collect_at_the_raised_head_without_a_dig_command() {
             machines.tick(&mut world);
         }
         assert_eq!(world.get(cell), AIR);
+        assert_eq!(carried(&machines,id,loose),1);
+        for _ in 0..140 {machines.control_rig(id,RigControl::default()); machines.tick(&mut world);}
         assert_eq!(machines.inventory_take(id, loose, 1), 1);
     }
 }

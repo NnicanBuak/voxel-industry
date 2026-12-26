@@ -1,6 +1,7 @@
 //! Tick-driven equipment. Positions are in voxels, tool dimensions in local metres.
 //! The digging face is -Z, leaving the +Z side free for unloading.
 use super::*;
+use glam::Vec2;
 
 #[cfg(test)]
 mod tests;
@@ -18,9 +19,11 @@ const EXCAVATOR_RAISE_M: f32 = 6.0;
 const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
 // One full revolution per simulated minute.
 const EXCAVATOR_TURN_STEP: f32 = std::f32::consts::TAU / EXCAVATOR_SWEEP_STEPS as f32;
-// At half a voxel above the tangent, the full-size wheel cuts a 1.16 m
-// chord and the mini wheel cuts 0.82 m. Leave overlap on both paths.
-const RING_STEP_M: f32 = 1.5;
+const BUCKETS: u64 = 8;
+const WHEEL_TICKS: u64 = 6 * vi_core::determinism::TICKS_PER_SECOND as u64;
+const WHEEL_SUBTICKS: u32 = 1024;
+const SCAN_BRICK_LIMIT: u32 = 1024;
+const SCAN_REGION_BRICKS_PER_TICK: u32 = 32;
 const MOVE_INTERVAL: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +46,35 @@ pub struct RigPose {
     pub depth_m: f32,
     pub working: bool,
     pub clock: u64,
+    pub wheel_subtick: u16,
+    pub bucket_fill: f32,
+}
+
+impl RigPose {
+    pub fn elapsed_s(self) -> f32 {
+        (self.clock as f32 + self.wheel_subtick as f32 / WHEEL_SUBTICKS as f32)
+            / vi_core::determinism::TICKS_PER_SECOND as f32
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Excavation {
+    // The local height band is in voxel units relative to the chassis.
+    layer: Option<i32>,
+    target: Option<IVec3>,
+    cursor: u32,
+    highest: Option<(i32, IVec3)>,
+    had_target: bool,
+    scan_pause: u8,
+    bucket: BTreeMap<MaterialId, u32>,
+    loads: VecDeque<BucketLoad>,
+    wheel_subtick: u16,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct BucketLoad {
+    release_sector: u64,
+    items: BTreeMap<MaterialId, u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,6 +97,8 @@ pub(super) struct Rig {
     scan: usize,
     #[serde(default)]
     move_cooldown: u8,
+    #[serde(default)]
+    excavation: Excavation,
 }
 
 impl Default for Rig {
@@ -83,6 +117,7 @@ impl Default for Rig {
             travel: 0,
             scan: 0,
             move_cooldown: 0,
+            excavation: Excavation::default(),
         }
     }
 }
@@ -180,6 +215,8 @@ impl Machine {
             depth_m: r.depth_m,
             working: r.working,
             clock: r.clock,
+            wheel_subtick: r.excavation.wheel_subtick,
+            bucket_fill: if p.kind.is_excavator() { (r.excavation.bucket.values().sum::<u32>() as f32 / bucket_capacity(p.kind.excavator_scale(), vi_core::units::WORLD_VOXEL_SIZE_M) as f32).clamp(0.0, 1.0) } else { 0.0 },
         })
     }
 
@@ -262,9 +299,155 @@ impl Machine {
             }
             _ => unreachable!(),
         }
-        if r.working {
+        if r.working && !p.kind.is_excavator() {
             r.clock = r.clock.wrapping_add(1);
         }
+    }
+}
+
+fn wheel_radius(scale: f32) -> f32 { EXCAVATOR_WHEEL_RADIUS_M * scale }
+fn hardness_limit(scale: f32) -> f32 { if scale <= 0.25 { 2.0 } else { 5.0 } }
+fn diggable(materials: &MaterialRegistry, id: MaterialId, scale: f32) -> bool {
+    if id == AIR { return false; }
+    let m = materials.get(id);
+    m.state == MaterialState::Granular || (m.state == MaterialState::Solid
+        && m.hardness <= hardness_limit(scale) && materials.is_granular(m.fracture_product))
+}
+fn bucket_capacity(scale: f32, voxel: f32) -> u32 {
+    let outer = wheel_radius(scale);
+    let inner = outer - EXCAVATOR_BUCKET_DEPTH_M * scale;
+    (std::f32::consts::PI * (outer*outer-inner*inner) * (2.0*EXCAVATOR_CUTTER_HALF_M*scale)
+        / BUCKETS as f32 / voxel.powi(3)).floor().max(1.0) as u32
+}
+fn layer_depth(layer: i32, voxel: f32, scale: f32) -> f32 {
+    (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale - layer as f32 * voxel
+}
+fn eligible_layer(p: Vec3, voxel: f32, scale: f32) -> Option<i32> {
+    let layer = (p.y / voxel).floor() as i32;
+    let depth = layer_depth(layer, voxel, scale);
+    if depth < -EXCAVATOR_RAISE_M * scale || depth > EXCAVATOR_DEPTH_M * scale - voxel { return None; }
+    // At the bottom of the wheel the tooth's circle intersects the plane
+    // along this chord. Only points the wheel can actually reach count.
+    let h = (p.y - layer as f32 * voxel).clamp(0.0, voxel);
+    let r = wheel_radius(scale);
+    let chord = (r*r - (r - h)*(r - h)).max(0.0).sqrt();
+    let radial = Vec2::new(p.x, p.z).length();
+    (radial >= INNER * scale - chord && radial <= OUTER * scale + chord).then_some(layer)
+}
+
+impl Excavation {
+    fn reset_plan(&mut self) {
+        self.layer = None;
+        self.target = None;
+        self.cursor = 0;
+        self.highest = None;
+        self.had_target = false;
+        self.scan_pause = 0;
+    }
+
+    /// Scan the work volume once to find the highest reachable voxel, then
+    /// scan only that level. Resume from a stable brick cursor, including
+    /// after a save. Uniform air is skipped and exact reads are bounded by
+    /// the geometric-brick budget, irrespective of GPU/streaming residency.
+    fn locate(&mut self, world: &VoxelWorld, occupied: &Occupancy, x: Xform, voxel: f32, scale: f32) -> Option<IVec3> {
+        if let Some(cell) = self.target {
+            if !occupied.contains_key(&cell) && diggable(world.materials(), world.get(cell), scale) { return Some(cell); }
+            self.target = None;
+        }
+        if self.scan_pause > 0 { self.scan_pause -= 1; return None; }
+        let min_y = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale - (EXCAVATOR_DEPTH_M * scale - voxel);
+        let max_y = (5.94 - EXCAVATOR_WHEEL_RADIUS_M + EXCAVATOR_RAISE_M) * scale + voxel;
+        let chord = (2.0 * wheel_radius(scale) * voxel).sqrt();
+        let min_r = INNER * scale - chord;
+        let max_r = OUTER * scale + chord;
+        let (lo_y, hi_y) = self.layer.map_or((min_y, max_y), |l| (l as f32 * voxel, (l+1) as f32 * voxel));
+        let obb = x.obb(Vec3::new(-max_r, lo_y, -max_r), Vec3::new(max_r, hi_y, max_r));
+        let half = obb.half_extents;
+        let reach = (obb.rotation * Vec3::new(half.x,0.0,0.0)).abs()
+                  + (obb.rotation * Vec3::new(0.0,half.y,0.0)).abs()
+                  + (obb.rotation * Vec3::new(0.0,0.0,half.z)).abs();
+        let lo = (obb.center - reach).floor().as_ivec3().div_euclid(IVec3::splat(8));
+        let hi = (obb.center + reach).floor().as_ivec3().div_euclid(IVec3::splat(8));
+        let span = hi-lo+IVec3::ONE;
+        let up = x.rotation * Vec3::Y;
+        let abs = up.abs();
+        let major = if abs.x >= abs.y && abs.x >= abs.z { 0 } else if abs.y >= abs.z { 1 } else { 2 };
+        let fast = (major+1)%3;
+        let mid = (major+2)%3;
+        let count = (span.x*span.y*span.z) as u32;
+        let extent = 4.0 * 3.0_f32.sqrt() * voxel;
+        let mut scanned = 0;
+        let mut inspected = 0;
+        while self.cursor < count && scanned < SCAN_BRICK_LIMIT && inspected < SCAN_REGION_BRICKS_PER_TICK {
+            scanned += 1;
+            let i = self.cursor as i32;
+            let mut brick = lo;
+            brick[fast] += i % span[fast];
+            brick[mid] += (i/span[fast])%span[mid];
+            let row = i/(span[fast]*span[mid]);
+            brick[major] = if up[major] >= 0.0 { hi[major]-row } else { lo[major]+row };
+            let base = brick*8;
+            let q = x.to_local(base.as_vec3()+Vec3::splat(4.0));
+            let radial = Vec2::new(q.x,q.z).length();
+            // Skip bricks entirely outside the ring or height band and
+            // below an already known maximum when looking for the top.
+            if q.y+extent < lo_y || q.y-extent >= hi_y || radial+extent < min_r || radial-extent > max_r
+                || (self.layer.is_none() && self.highest.is_some_and(|(l,_)| q.y+extent < l as f32*voxel)) {
+                self.cursor += 1;
+                continue;
+            }
+            // The work deadline counts geometrically eligible bricks even if
+            // they happen to be uniform AIR. The same authoritative world may
+            // be procedural on one peer and materialized on another.
+            inspected += 1;
+            let view = world.brick_view(base);
+            if matches!(&view, vi_world::BrickView::Uniform(id) if !diggable(world.materials(), *id, scale)) {
+                self.cursor += 1;
+                continue;
+            }
+            let mut archived = [AIR; 512];
+            let archive = matches!(&view, vi_world::BrickView::Unknown) && world.copy_archived_brick(base, &mut archived);
+            for i in 0..512usize {
+                let c = base + IVec3::new((i%8) as i32,(i/8%8) as i32,(i/64) as i32);
+                let Some(layer) = eligible_layer(x.to_local(c.as_vec3()+Vec3::splat(0.5)),voxel,scale) else { continue };
+                if self.layer.is_some_and(|l| l!=layer) || self.highest.is_some_and(|(l,_)| l>layer) { continue; }
+                let id = match &view {
+                    vi_world::BrickView::Uniform(id) => *id,
+                    vi_world::BrickView::Dense(ids) => ids[i],
+                    vi_world::BrickView::Unknown if archive => archived[i],
+                    vi_world::BrickView::Unknown => world.get(c),
+                };
+                if !diggable(world.materials(),id,scale) || occupied.contains_key(&c) { continue; }
+                if self.layer.is_some() {
+                    // Revisit this brick after the target is cut, so none of
+                    // its neighbouring cells on the same level is lost.
+                    self.target=Some(c);
+                    self.had_target=true;
+                    return self.target;
+                }
+                if self.highest.is_none_or(|(l,_)| layer>l) { self.highest=Some((layer,c)); }
+            }
+            self.cursor += 1;
+        }
+        if self.cursor == count {
+            self.cursor=0;
+            if self.layer.is_none() {
+                if let Some((layer,cell))=self.highest.take() {
+                    self.layer=Some(layer);
+                    self.target=Some(cell);
+                    self.had_target=true;
+                    return self.target;
+                }
+                self.scan_pause=30;
+            } else if self.had_target {
+                // A complete second pass must find no remaining resource;
+                // material can fall into an already visited cell meanwhile.
+                self.had_target=false;
+            } else {
+                self.reset_plan();
+            }
+        }
+        None
     }
 }
 
@@ -276,6 +459,18 @@ impl Rig {
     /// Add cargo after removing the source. When the cargo won't fit, retry the cell later.
     fn harvest(
         &mut self,
+        world: &mut VoxelWorld,
+        occupied: &Occupancy,
+        cell: IVec3,
+        loose_only: bool,
+        ignore_hardness: bool,
+        room: u32,
+    ) -> Option<u32> {
+        Self::harvest_into(&mut self.items, world, occupied, cell, loose_only, ignore_hardness, room)
+    }
+
+    fn harvest_into(
+        items: &mut BTreeMap<MaterialId, u32>,
         world: &mut VoxelWorld,
         occupied: &Occupancy,
         cell: IVec3,
@@ -310,13 +505,13 @@ impl Rig {
             }
             _ => return Some(0),
         };
-        if amount > room || self.items.get(&product).copied().unwrap_or(0).checked_add(amount).is_none() {
+        if amount > room || items.get(&product).copied().unwrap_or(0).checked_add(amount).is_none() {
             return None;
         }
         if !world.set(cell, AIR) {
             return Some(0);
         }
-        *self.items.entry(product).or_default() += amount;
+        *items.entry(product).or_default() += amount;
         Some(amount)
     }
 
@@ -334,41 +529,34 @@ impl Rig {
         let max_depth = EXCAVATOR_DEPTH_M * scale;
         let turn = EXCAVATOR_TURN_STEP;
         let previous = (self.yaw, self.radius_m, self.depth_m);
-        let outward = self.layer % 2 == 1;
         let raise_limit = -EXCAVATOR_RAISE_M * scale;
-        let mut automatic_goal = None;
         let mut horizontal = (previous.0, previous.1);
-        let mut lifting = false;
+        let mut target_layer = None;
+        let mut contact_hardness = 0.5_f32;
         let requested = if let Some(cmd) = input {
-            (
-                (self.yaw + cmd.turn.signum() as f32 * turn).rem_euclid(std::f32::consts::TAU),
-                (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(inner, outer),
-                (self.depth_m - cmd.vertical.signum() as f32 * 0.05).clamp(raise_limit, max_depth - voxel),
-            )
+            self.excavation.reset_plan();
+            ((self.yaw + cmd.turn.signum() as f32 * turn).rem_euclid(std::f32::consts::TAU),
+            (self.radius_m + cmd.drive.signum() as f32 * 0.05).clamp(inner, outer),
+            (self.depth_m - cmd.vertical.signum() as f32 * 0.05).clamp(raise_limit, max_depth - voxel))
         } else {
-            let layer = f32::from(self.layer) * voxel;
-            if layer >= max_depth || budget == 0 { return; }
-            // Reference the lowest tooth to the surface, not the axle.
-            let depth = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale + layer + voxel;
-            let offset = f32::from(self.ring) * RING_STEP_M * scale;
-            let radius = if outward { (inner + offset).min(outer) } else { (outer - offset).max(inner) };
-            let target = f32::from(self.sweep) * turn;
-            let delta = (target - self.yaw + std::f32::consts::PI)
-                .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            horizontal = (
-                if delta.abs() > turn + 1e-6 {
-                    (self.yaw + delta.signum() * turn).rem_euclid(std::f32::consts::TAU)
-                } else { target },
-                radius.clamp(self.radius_m - 0.05, self.radius_m + 0.05),
-            );
-            automatic_goal = Some((target, radius, depth));
-            lifting = self.depth_m > depth;
-            if lifting {
-                // Recover a deeper manual pose before resuming the planned cut.
-                (previous.0, previous.1, (self.depth_m - 0.05).max(depth))
-            } else {
-                (horizontal.0, horizontal.1, (self.depth_m + 0.05).min(depth))
-            }
+            let Some(cell)=self.excavation.locate(world,occupied,x,voxel,scale) else {
+                // Searching is bounded and does not mine at an arbitrary
+                // lower elevation. Let the conveyor unload existing buckets.
+                self.advance_wheel(0.5, false);
+                return;
+            };
+            let p=x.to_local(cell.as_vec3()+Vec3::splat(0.5));
+            let layer=self.excavation.layer.expect("target has a height band");
+            target_layer=Some(layer);
+            let depth=layer_depth(layer,voxel,scale);
+            let radius=Vec2::new(p.x,p.z).length().clamp(inner,outer);
+            let target=(-p.x).atan2(-p.z).rem_euclid(std::f32::consts::TAU);
+            let delta=(target-self.yaw+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
+            horizontal=(if delta.abs()>turn+1e-6 { (self.yaw+delta.signum()*turn).rem_euclid(std::f32::consts::TAU) } else { target },
+                radius.clamp(previous.1-0.05,previous.1+0.05));
+            // Move toward the selected high point while lifting/lowering at
+            // the normal actuator rate; the terrain-only core still gates it.
+            (horizontal.0,horizontal.1,depth.clamp(previous.2-0.05,previous.2+0.05))
         };
         let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
         let outer_radius = EXCAVATOR_WHEEL_RADIUS_M * scale;
@@ -398,10 +586,9 @@ impl Rig {
             })
         };
         let blocked = !can_move(requested);
-        let mut contour = false;
         let chosen = if !blocked {
             requested
-        } else if automatic_goal.is_some() {
+        } else if target_layer.is_some() {
             // Follow the surface rather than reverting all three axes and
             // freezing. First slide horizontally without lowering, then try
             // lifting while moving, and finally lift in place to clear a step.
@@ -419,7 +606,6 @@ impl Rig {
                 if candidate == previous && !blocked_descent { continue; }
                 if candidate != requested && can_move(candidate) {
                     chosen = candidate;
-                    contour = candidate.0 == horizontal.0 && candidate.1 == horizontal.1;
                     break;
                 }
             }
@@ -429,48 +615,81 @@ impl Rig {
         };
         (self.yaw, self.radius_m, self.depth_m) = chosen;
         let moving = chosen != previous;
-        let aligned = automatic_goal.is_some_and(|(yaw, radius, depth)| {
-            self.yaw == yaw && self.radius_m == radius
-                && (self.depth_m == depth || (contour && self.depth_m <= depth))
-        });
         let (wheel, centre) = frame(chosen);
-        x = wheel;
+        let base_transform=x;
+        x=wheel;
         self.working = moving || input.is_none();
-        if budget == 0 || (lifting && !aligned && !blocked) { return; }
-        let initial_budget = budget;
-        // A collision is not a reason to stop the rotating teeth: they can
-        // clear the rim at the actual safe pose, then the next tick retries.
-        let lo = centre - Vec3::new(half_width, outer_radius, outer_radius);
-        let hi = centre + Vec3::new(half_width, outer_radius, outer_radius);
-        for c in iter_obb_cells(&x.obb(lo, hi)) {
-            let local = x.to_local(c.as_vec3() + Vec3::splat(0.5)) - centre;
-            let radius_sq = local.y * local.y + local.z * local.z;
-            if local.x.abs() > half_width || radius_sq < inner_radius * inner_radius || radius_sq > outer_radius * outer_radius {
-                continue;
-            }
-            let Some(mined) = self.harvest(world, occupied, c, false, true, budget) else {
-                continue;
-            };
-            budget -= mined;
-            if mined > 0 { self.working = true; }
-            if budget == 0 { return; }
+        let initial_budget=budget;
+        let capacity=bucket_capacity(scale,voxel);
+        let mut room=capacity.saturating_sub(self.excavation.bucket.values().sum());
+        if self.excavation.loads.len() >= BUCKETS as usize { room=0; }
+        // Only the active highest height band is mined automatically, including
+        // when the core has lifted. Manual excavation still uses the whole rim.
+        let lo=centre-Vec3::new(half_width,outer_radius,outer_radius);
+        let hi=centre+Vec3::new(half_width,outer_radius,outer_radius);
+        for c in iter_obb_cells(&x.obb(lo,hi)) {
+            let point=c.as_vec3()+Vec3::splat(0.5);
+            let local=x.to_local(point)-centre;
+            let radius_sq=local.y*local.y+local.z*local.z;
+            if local.x.abs()>half_width || radius_sq<inner_radius*inner_radius || radius_sq>outer_radius*outer_radius { continue; }
+            if target_layer.is_some_and(|layer| eligible_layer(base_transform.to_local(point),voxel,scale)!=Some(layer)) { continue; }
+            if occupied.contains_key(&c) { continue; }
+            let mat=world.get(c);
+            if !diggable(world.materials(),mat,scale) { continue; }
+            let hardness=world.materials().get(mat).hardness.max(0.5);
+            contact_hardness=contact_hardness.max(hardness);
+            if budget==0 || room==0 { break; }
+            let cost=(hardness*2.0).ceil() as u32;
+            let available=(budget/cost).min(room);
+            if available==0 { continue; }
+            let Some(mined)=Self::harvest_into(&mut self.excavation.bucket,world,occupied,c,false,true,available) else {continue};
+            budget-=mined*cost;
+            room-=mined;
+            if mined>0 { self.working=true; }
         }
-        let Some((_, target_radius, _)) = automatic_goal else { return; };
-        // An immovable waypoint beyond the actuator's reach must not trap the
-        // entire automatic schedule. Retry while the rim can still cut;
-        // otherwise advance the requested angle without teleporting the wheel.
-        let unreachable = blocked && !moving && budget == initial_budget;
-        if !aligned && !unreachable { return; }
-        self.sweep += 1;
-        if self.sweep == EXCAVATOR_SWEEP_STEPS {
-            self.sweep = 0;
-            if (outward && target_radius >= outer) || (!outward && target_radius <= inner) {
-                self.layer += 1;
-                self.ring = 0;
-            } else {
-                self.ring += 1;
-            }
+        // If a raised head still cannot reach the requested spot, retain the
+        // current elevation and try other positions on this same level; a
+        // verification pass retries it before any descent is allowed.
+        if target_layer.is_some() && blocked && !moving && budget==initial_budget {
+            self.excavation.target=None;
+            self.excavation.cursor=self.excavation.cursor.saturating_add(1);
+            self.excavation.had_target=true;
         }
+        self.advance_wheel(contact_hardness,self.working);
+    }
+
+    fn advance_wheel(&mut self, hardness: f32, active: bool) {
+        if !active && self.excavation.bucket.is_empty() && self.excavation.loads.is_empty() { return; }
+        self.working=true;
+        let sector=|clock:u64, fraction:u16| ((clock as u128*WHEEL_SUBTICKS as u128+fraction as u128)*BUCKETS as u128/(WHEEL_TICKS as u128*WHEEL_SUBTICKS as u128)) as u64;
+        let prior=sector(self.clock,self.excavation.wheel_subtick);
+        let rate=(WHEEL_SUBTICKS as f32*0.5/hardness.max(0.5)).round().max(1.0) as u32;
+        let advance=self.excavation.wheel_subtick as u32+rate;
+        self.clock=self.clock.wrapping_add(u64::from(advance/WHEEL_SUBTICKS));
+        self.excavation.wheel_subtick=(advance%WHEEL_SUBTICKS) as u16;
+        let now=sector(self.clock,self.excavation.wheel_subtick);
+        if now!=prior && !self.excavation.bucket.is_empty() && self.excavation.loads.len()<BUCKETS as usize {
+            self.excavation.loads.push_back(BucketLoad { release_sector:now+BUCKETS/2,items:std::mem::take(&mut self.excavation.bucket) });
+        }
+        // Loaded buckets reach the discharge point after half a revolution.
+        // Preserve any material that cannot yet fit in the u32 output counts.
+        while self.excavation.loads.front().is_some_and(|load|load.release_sector<=now) {
+            let load=self.excavation.loads.front_mut().unwrap();
+            for (&mat,count) in &mut load.items {
+                let output=self.items.entry(mat).or_default();
+                let moved=(*count).min(u32::MAX-*output);
+                *count-=moved; *output+=moved;
+            }
+            load.items.retain(|_,count|*count!=0);
+            if load.items.is_empty() { self.excavation.loads.pop_front(); } else {break;}
+        }
+    }
+
+    pub(super) fn bucket_cargo(&self) -> impl Iterator<Item=(&MaterialId,&u32)> {
+        self.excavation.bucket.iter().chain(self.excavation.loads.iter().flat_map(|load|load.items.iter()))
+    }
+    pub(super) fn has_cargo(&self) -> bool {
+        !self.items.is_empty() || self.bucket_cargo().any(|(_,count)|*count!=0)
     }
 
     fn collect(
