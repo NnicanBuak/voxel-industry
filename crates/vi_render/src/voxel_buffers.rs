@@ -2163,16 +2163,10 @@ fn hide_own(block: &mut [MaterialId], hidden: &[(u8, u16)]) {
 /// reads a region-local voxel and is called only for a procedural interior.
 fn fill_interior(block: &mut [MaterialId], interior: &Chunk, mask: u64, procedural: impl Fn(IVec3) -> MaterialId) {
     let brick = |b: i32| IVec3::new(b % 4, b / 4 % 4, b / 16);
-    let mut needed = mask;
-    for b in 0..64 {
-        if mask & (1u64 << b) == 0 { continue; }
-        for d in [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {
-            let q = brick(b) + d;
-            if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(4)).all() { needed |= 1u64 << (q.x + q.y * 4 + q.z * 16); }
-        }
-    }
-    for b in 0..64 {
-        if needed & (1u64 << b) == 0 { continue; }
+    let mut needed = lod_neighbour_masks(mask)[0].1;
+    while needed != 0 {
+        let b = needed.trailing_zeros() as i32;
+        needed &= needed - 1;
         let o = brick(b) * 8;
         // Uniform chunks fill whole rows; air is already there. Caves are mostly such chunks.
         let uniform = match interior {
@@ -2190,18 +2184,22 @@ fn fill_interior(block: &mut [MaterialId], interior: &Chunk, mask: u64, procedur
             }
             continue;
         }
-        for z in o.z..o.z + 8 { for y in o.y..o.y + 8 { for x in o.x..o.x + 8 {
-            let m = match interior {
-                Chunk::Bricked(b) => match &b[brick_index(x, y, z)] {
-                    Brick::Uniform(m) => *m,
-                    Brick::Dense(d) => d[voxel_index(x, y, z)],
-                },
-                Chunk::Coarse(b) => b[brick_index(x, y, z)],
-                Chunk::Uniform(m) => *m,
-                Chunk::Procedural => procedural(IVec3::new(x, y, z)),
-            };
-            block[pad_index(IVec3::new(x, y, z))] = m;
-        } } }
+        // A dense chunk and the padded volume both store contiguous X rows.
+        // Resolve its representation once instead of looking it up per voxel.
+        if let Chunk::Bricked(chunks) = interior {
+            let Brick::Dense(data) = &chunks[b as usize] else { unreachable!() };
+            for z in 0..8 { for y in 0..8 {
+                let src = voxel_index(0, y, z);
+                let dst = pad_index(o + IVec3::new(0, y, z));
+                block[dst..dst + 8].copy_from_slice(&data[src..src + 8]);
+            } }
+        } else {
+            debug_assert!(matches!(interior, Chunk::Procedural));
+            for z in o.z..o.z + 8 { for y in o.y..o.y + 8 { for x in o.x..o.x + 8 {
+                let local = IVec3::new(x, y, z);
+                block[pad_index(local)] = procedural(local);
+            } } }
+        }
     }
 }
 
