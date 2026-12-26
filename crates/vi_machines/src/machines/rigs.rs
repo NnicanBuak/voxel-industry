@@ -772,7 +772,7 @@ impl Rig {
             let intended=layer_depth(layer,voxel,scale).clamp(raise_limit,max_depth-voxel);
             intended > chosen.2 + 1e-4 && !blocked
         });
-        if still_lowering { self.advance_wheel(0.5,self.working); return; }
+        if still_lowering { self.advance_wheel(0.5,self.working,scale); return; }
         // Cut the entire scoop-depth slab at the actual contact pose, then
         // verify it is exhausted before advancing to a lower slab. Manual
         // control still cuts the whole physical rim.
