@@ -4224,49 +4224,78 @@
         }
       ],
       "scope_change": "2026-12-27 00:03 Moscow: user explicitly superseded mandatory shader entry gate and requested separate multiplayer tutorial and individual capsule landing task; preceding background-menu task and its unfinished evidence preserved under suspended."
+    },
+    {
+      "id": "OPTIONAL-MULTIPLAYER-TUTORIAL",
+      "goal": "Restore opt-in-by-default multiplayer lessons separately from landing and improve readable typewriter instruction timing.",
+      "status": "implemented",
+      "revision": "65f968c3e22039375bb8f582a2fac5c1da6ba979",
+      "snapshot": "0941d7e95a8b3ef440ca069934f081b6835d85b9cf0cf151876d8c67d6017402",
+      "blocker": "Live multi-client EOS visual verification and exact partially completed guest lesson persistence remain unavailable. After verification the user made separate uncommitted workspace version bump 0.6.10 in Cargo.toml/Cargo.lock; those edits remain untouched and outside this verified 0.6.9 candidate; --ready refuses dirty checkout.",
+      "criteria": [
+        {
+          "id": "OPTION",
+          "requirement": "Enable multiplayer tutorial by default for new worlds; host may disable it before world creation, and individual players may skip without disrupting others. Persist the world option through save transfer and preserve existing save compatibility.",
+          "status": "passed",
+          "evidence": [
+            "Native egui checkbox defaults ON, actual pointer click OFF emits immediate lobby world re-selection and resets next lobby default to ON; save transfer preserves optional JSON header and original source bytes. Fresh host and guest enabled, disabled both Complete; solo/legacy saves decode."
+          ]
+        },
+        {
+          "id": "LANDING",
+          "requirement": "Tutorial opt-out and progression are independent of capsule landing/controls/network timing; returning completed players do not restart and fresh participating actors can learn.",
+          "status": "passed",
+          "evidence": [
+            "Native game tests multiplayer_tutorial_is_personal_optional_and_never_skips_landing, multiplayer_landing_slots_are_distinct_deterministic_and_idempotent, roster extension and legacy rocket pass; host skip does not land capsule or affect guest, returning completed host/landed guest do not restart, new actor gets a tutorial. Existing guest partial progress cannot be persisted exactly."
+          ]
+        },
+        {
+          "id": "TEXT",
+          "requirement": "Tutorial captions reveal Unicode characters progressively, keep stable layout, and hold each completed instruction for at least 3 seconds before automatic or action-driven transition. Do not trap the player or prevent valid gameplay while reading.",
+          "status": "passed",
+          "evidence": [
+            "36 Unicode chars/s, full text hold >=3s. Two intro captions each finish and remain readable within 10s landing. Tests typed_caption_respects_unicode_and_keeps_full_text_visible, introduction_keeps_both_messages_readable_within_landing, tutorial_caption_reveals_characters_without_changing_layout pass. Existing sales tutorial fixture verifies early action latching, minimum read delay, opening/closing panel and completion."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Native build and focused tests covering enabled/disabled/restored multiplayer tutorial and caption timing; state live visual/peer limitations.",
+          "status": "passed",
+          "evidence": [
+            "Final Windows EOS test binary 1m58s, final filters tutorial (16), multiplayer_landing (2), multiplayer_legacy_rocket (1), arrival_clock_roundtrips (1), main_menu::tests (20), save::tests (15), lobby_transfer:: (23) all passed; 78 runs with 2 duplicate tests. Real Windows release build-all.py --platforms windows-x64 --no-drive finished 30.76s, archive produced at dist/v0.6.9-release/voxel-industry-windows-x64.zip. User notified. Source-map and diff checks pass. No live multiplayer visual test."
+          ]
+        }
+      ],
+      "scope_change": "2026-12-27 00:53 Moscow: user corrected previous exclusion of multiplayer lessons: enabled by default but optional, letter-by-letter text and visible at least 2–3 seconds. Previous landing and shader task retained with outstanding criteria under suspended."
     }
   ],
   "active": {
-    "id": "OPTIONAL-MULTIPLAYER-TUTORIAL",
-    "goal": "Restore opt-in-by-default multiplayer lessons separately from landing and improve readable typewriter instruction timing.",
-    "status": "implemented",
-    "revision": "65f968c3e22039375bb8f582a2fac5c1da6ba979",
-    "snapshot": "0941d7e95a8b3ef440ca069934f081b6835d85b9cf0cf151876d8c67d6017402",
-    "blocker": "Live multi-client EOS visual verification and exact partially completed guest lesson persistence remain unavailable. After verification the user made separate uncommitted workspace version bump 0.6.10 in Cargo.toml/Cargo.lock; those edits remain untouched and outside this verified 0.6.9 candidate; --ready refuses dirty checkout.",
+    "id": "HAMMER-SHOVEL-CADENCE",
+    "goal": "Give the hammer the shovel digging cadence regardless of upgrade level.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "OPTION",
-        "requirement": "Enable multiplayer tutorial by default for new worlds; host may disable it before world creation, and individual players may skip without disrupting others. Persist the world option through save transfer and preserve existing save compatibility.",
-        "status": "passed",
-        "evidence": [
-          "Native egui checkbox defaults ON, actual pointer click OFF emits immediate lobby world re-selection and resets next lobby default to ON; save transfer preserves optional JSON header and original source bytes. Fresh host and guest enabled, disabled both Complete; solo/legacy saves decode."
-        ]
+        "id": "CADENCE",
+        "requirement": "Hammer/Pickaxe strikes immediately and can repeat every 14 authoritative ticks (same as shovel digging, about 0.47 s at 30 TPS) independent of upgrade level.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "LANDING",
-        "requirement": "Tutorial opt-out and progression are independent of capsule landing/controls/network timing; returning completed players do not restart and fresh participating actors can learn.",
-        "status": "passed",
-        "evidence": [
-          "Native game tests multiplayer_tutorial_is_personal_optional_and_never_skips_landing, multiplayer_landing_slots_are_distinct_deterministic_and_idempotent, roster extension and legacy rocket pass; host skip does not land capsule or affect guest, returning completed host/landed guest do not restart, new actor gets a tutorial. Existing guest partial progress cannot be persisted exactly."
-        ]
+        "id": "RECOVERY",
+        "requirement": "Tool switching, click spam and holding input cannot bypass recovery; visual swing tracks the same shorter cycle; per-hit strength/hardness unchanged.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "TEXT",
-        "requirement": "Tutorial captions reveal Unicode characters progressively, keep stable layout, and hold each completed instruction for at least 3 seconds before automatic or action-driven transition. Do not trap the player or prevent valid gameplay while reading.",
-        "status": "passed",
-        "evidence": [
-          "36 Unicode chars/s, full text hold >=3s. Two intro captions each finish and remain readable within 10s landing. Tests typed_caption_respects_unicode_and_keeps_full_text_visible, introduction_keeps_both_messages_readable_within_landing, tutorial_caption_reveals_characters_without_changing_layout pass. Existing sales tutorial fixture verifies early action latching, minimum read delay, opening/closing panel and completion."
-        ]
-      },
-      {
-        "id": "TEST",
-        "requirement": "Native build and focused tests covering enabled/disabled/restored multiplayer tutorial and caption timing; state live visual/peer limitations.",
-        "status": "passed",
-        "evidence": [
-          "Final Windows EOS test binary 1m58s, final filters tutorial (16), multiplayer_landing (2), multiplayer_legacy_rocket (1), arrival_clock_roundtrips (1), main_menu::tests (20), save::tests (15), lobby_transfer:: (23) all passed; 78 runs with 2 duplicate tests. Real Windows release build-all.py --platforms windows-x64 --no-drive finished 30.76s, archive produced at dist/v0.6.9-release/voxel-industry-windows-x64.zip. User notified. Source-map and diff checks pass. No live multiplayer visual test."
-        ]
+        "id": "DETERMINISM",
+        "requirement": "Bump compatible simulation/network rule versions and verify focused native tests for all levels, cadence and deterministic state.",
+        "status": "pending",
+        "evidence": []
       }
     ],
-    "scope_change": "2026-12-27 00:53 Moscow: user corrected previous exclusion of multiplayer lessons: enabled by default but optional, letter-by-letter text and visible at least 2–3 seconds. Previous landing and shader task retained with outstanding criteria under suspended."
+    "scope_change": "2026-12-27 01:14 Moscow: user requested faster hammer cooldown equal to shovel independently of upgrades. Previous tutorial task retained under suspended."
   }
 }
