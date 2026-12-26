@@ -310,6 +310,62 @@ fn loaded_cart_waits_for_opposing_traffic_to_clear() {
 }
 
 #[test]
+fn depot_add_and_take_share_the_line_cap_and_preserve_cargo() {
+    use crate::rail::{RailCartPhase::Parked, LINE_CART_CAPACITY};
+    let mut l = line();
+    let source = RailEndpoint::Port { machine: l.a, kind: PortKind::Output };
+    let sink = RailEndpoint::Port { machine: l.b, kind: PortKind::Input };
+    let status = l.machines.rail_depot_status(source).unwrap();
+    assert!(status.complete_line && status.line_count==0 && status.line_capacity==7);
+    for _ in 0..4 { l.machines.add_rail_depot_cart(source).unwrap(); }
+    for _ in 0..3 { l.machines.add_rail_depot_cart(sink).unwrap(); }
+    for endpoint in [source, sink] {
+        let status=l.machines.rail_depot_status(endpoint).unwrap();
+        assert_eq!(status.line_count, LINE_CART_CAPACITY);
+        assert_eq!(l.machines.add_rail_depot_cart(endpoint), Err(RailBuildError::CartLimit));
+    }
+    assert!(l.machines.rails().carts().iter().all(|c|matches!(c.phase,Parked{..})&&c.cargo.is_empty()));
+    let source_carts=l.machines.rail_depot_carts(source);
+    assert_eq!(source_carts.len(),4); assert_eq!(l.machines.rail_depot_carts(sink).len(),3);
+    let empty_id=source_carts[0].id; let loaded_id=source_carts[1].id;
+    assert_eq!(l.place_cart(RailLane::Lower,0.0), Err(RailBuildError::CartLimit));
+    let mut rails=l.machines.rails().clone();
+    rails.carts.iter_mut().find(|c|c.id==loaded_id).unwrap().cargo.insert(l.regolith,17);
+    l.machines.restore_rails(rails.save()).unwrap();
+    assert_eq!(l.machines.take_rail_depot_cart(sink,empty_id),Err(RailBuildError::NotFound));
+    assert_eq!(l.machines.take_rail_depot_cart(source,loaded_id),Err(RailBuildError::InUse));
+    l.machines.take_rail_depot_cart(source,empty_id).unwrap();
+    assert_eq!(l.machines.take_rail_depot_cart(source,empty_id),Err(RailBuildError::NotFound));
+    assert_eq!(l.in_carts(),17);
+    assert_eq!(l.machines.rail_depot_status(sink).unwrap().line_count,6);
+    l.machines.add_rail_depot_cart(sink).unwrap();
+    assert_eq!(l.machines.rail_depot_status(source).unwrap().line_count,7);
+    for _ in 0..900 {
+        l.tick(1);
+        assert_eq!(l.stock(l.a)+l.in_carts()+l.stock(l.b),17);
+    }
+    assert_eq!(l.stock(l.b),17);
+    assert_eq!(l.machines.rail_depot_status(sink).unwrap().line_count,7);
+}
+
+#[test]
+fn depot_take_rejects_moving_cart_and_add_requires_complete_line() {
+    let mut l=line();
+    let source=RailEndpoint::Port {machine:l.a,kind:PortKind::Output};
+    let sink=RailEndpoint::Port {machine:l.b,kind:PortKind::Input};
+    l.machines.add_rail_depot_cart(sink).unwrap();
+    let id=l.machines.rail_depot_carts(sink)[0].id;
+    l.tick(1);
+    assert!(matches!(l.machines.rails().carts()[0].phase,RailCartPhase::Travelling));
+    assert_eq!(l.machines.take_rail_depot_cart(sink,id),Err(RailBuildError::NotFound));
+    l.machines.remove_rail_cart(id).unwrap();
+    l.machines.remove_rail(l.section).unwrap();
+    let status=l.machines.rail_depot_status(source).unwrap();
+    assert!(!status.complete_line && status.line_count==0);
+    assert_eq!(l.machines.add_rail_depot_cart(source),Err(RailBuildError::IncompleteLine));
+}
+
+#[test]
 fn cart_limit_does_not_exceed_depot_capacity() {
     let mut l = line_with_length(9.0);
     let spacing = crate::rail::CART_SPACING_M + 0.05;

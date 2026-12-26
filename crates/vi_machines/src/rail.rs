@@ -13,6 +13,7 @@ pub const CART_CAPACITY: u32 = 64;
 pub const CART_SPEED_M_S: f32 = 2.0;
 pub const CART_SPACING_M: f32 = 0.35 * RAIL_SCALE;
 pub const DEPOT_CAPACITY: usize = 7;
+pub const LINE_CART_CAPACITY: usize = 7;
 pub const PARKING_PROGRESS_M: f32 = 0.38 * RAIL_SCALE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +60,9 @@ pub enum RailWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailDepotStatus {
     pub capacity: usize,
+    pub line_count: usize,
+    pub line_capacity: usize,
+    pub complete_line: bool,
     pub waiting: usize,
     pub reserved: usize,
     pub blocked_with_cargo: bool,

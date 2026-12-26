@@ -2592,7 +2592,7 @@ impl MachineSystem {
                 let s = self.rails.sections.iter().find(|s| s.id == section).ok_or(E::NotFound)?;
                 if !distance_m.is_finite() || !(0.0..=s.path.len_m()).contains(&distance_m) { return Err(E::InvalidEndpoint); }
                 let route = self.rails.route(section).ok_or(E::IncompleteLine)?;
-                if self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section)).count() >= 7 { return Err(E::CartLimit); }
+                if self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section)).count() >= crate::rail::LINE_CART_CAPACITY { return Err(E::CartLimit); }
                 if self.rails.carts.iter().any(|c| route.iter().any(|(id, _)| *id == c.section)
                     && !matches!(c.phase, crate::rail::RailCartPhase::Parked { .. }) && c.lane != lane) { return Err(E::Occupied); }
                 let reserved = self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section) &&
@@ -2705,32 +2705,77 @@ impl MachineSystem {
         Some(pose)
     }
 
+    /// Find the entire complete line for this exact terminal, including the
+    /// arrival lane of carts physically waiting in its depot.
+    fn rail_depot_route(&self, endpoint: crate::rail::RailEndpoint) -> Option<(Vec<(u32, bool)>, crate::rail::RailLane)> {
+        use crate::rail::{RailEndpoint, RailLane};
+        let RailEndpoint::Port { machine, kind } = endpoint else { return None };
+        let section = self.rails.sections.iter().find(|s| s.from == endpoint || s.to == endpoint)?;
+        let route = self.rails.route(section.id)?;
+        let (source, destination) = self.rails.terminals(&route)?;
+        let lane = match kind {
+            PortKind::Output if source == machine => RailLane::Lower,
+            PortKind::Input if destination == machine => RailLane::Upper,
+            _ => return None,
+        };
+        Some((route, lane))
+    }
+
     pub fn rail_depot_carts(&self, endpoint: crate::rail::RailEndpoint) -> Vec<&crate::rail::RailCart> {
-        use crate::rail::{RailCartPhase, RailEndpoint, RailLane};
-        let RailEndpoint::Port { machine, kind } = endpoint else { return Vec::new() };
-        self.rails.carts.iter().filter(|cart| {
-            if !matches!(cart.phase, RailCartPhase::Parked { .. } | RailCartPhase::Waiting) { return false; }
-            let Some(route) = self.rails.route(cart.section) else { return false };
-            let Some((source, destination)) = self.rails.terminals(&route) else { return false };
-            (kind == PortKind::Output && source == machine && cart.lane == RailLane::Lower)
-                || (kind == PortKind::Input && destination == machine && cart.lane == RailLane::Upper)
-        }).collect()
+        use crate::rail::RailCartPhase;
+        let Some((route, lane)) = self.rail_depot_route(endpoint) else { return Vec::new() };
+        self.rails.carts.iter().filter(|cart| cart.lane == lane
+            && matches!(cart.phase, RailCartPhase::Parked { .. } | RailCartPhase::Waiting)
+            && route.iter().any(|(id, _)| *id == cart.section)).collect()
     }
 
     pub fn rail_depot_status(&self, endpoint: crate::rail::RailEndpoint) -> Option<crate::rail::RailDepotStatus> {
-        use crate::rail::{RailCartPhase, RailDepotStatus, RailEndpoint, RailLane};
-        let RailEndpoint::Port { machine, kind } = endpoint else { return None };
+        use crate::rail::{RailCartPhase, RailDepotStatus, RailEndpoint, DEPOT_CAPACITY, LINE_CART_CAPACITY};
+        if !matches!(endpoint, RailEndpoint::Port { .. }) { return None; }
         self.rail_endpoint_anchor(endpoint)?;
-        let waiting = self.rail_depot_carts(endpoint);
-        let reserved = self.rails.carts.iter().filter(|cart| {
-            let Some(route) = self.rails.route(cart.section) else { return false };
-            let Some((source, destination)) = self.rails.terminals(&route) else { return false };
-            let target = if matches!(cart.phase, RailCartPhase::Turnaround { .. }) {
-                if cart.lane == RailLane::Upper { source } else { destination }
-            } else if cart.lane == RailLane::Upper { destination } else { source };
-            target == machine && ((kind == PortKind::Output && source == machine) || (kind == PortKind::Input && destination == machine))
-        }).count();
-        Some(RailDepotStatus { capacity: crate::rail::DEPOT_CAPACITY, waiting: waiting.len(), reserved, blocked_with_cargo: waiting.iter().any(|c| !c.cargo.is_empty()) })
+        let mut status = RailDepotStatus { capacity: DEPOT_CAPACITY, line_count: 0, line_capacity: LINE_CART_CAPACITY,
+            complete_line: false, waiting: 0, reserved: 0, blocked_with_cargo: false };
+        let Some((route, lane)) = self.rail_depot_route(endpoint) else { return Some(status) };
+        status.complete_line = true;
+        for cart in self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section)) {
+            status.line_count += 1;
+            if (cart.lane == lane) != matches!(cart.phase, RailCartPhase::Turnaround { .. }) { status.reserved += 1; }
+            if cart.lane == lane && matches!(cart.phase, RailCartPhase::Parked { .. } | RailCartPhase::Waiting) {
+                status.waiting += 1;
+                status.blocked_with_cargo |= !cart.cargo.is_empty();
+            }
+        }
+        Some(status)
+    }
+
+    /// Add a new empty cart directly into the selected depot, not into the
+    /// live traffic on the track. It leaves through the normal parked phase.
+    pub fn add_rail_depot_cart(&mut self, endpoint: crate::rail::RailEndpoint) -> Result<(), crate::rail::RailBuildError> {
+        use crate::rail::{RailBuildError as E, RailCart, RailCartPhase, RailLane, RailSystem};
+        let (route, lane) = self.rail_depot_route(endpoint).ok_or(E::IncompleteLine)?;
+        let status = self.rail_depot_status(endpoint).ok_or(E::InvalidEndpoint)?;
+        if status.line_count >= status.line_capacity { return Err(E::CartLimit); }
+        if status.reserved >= status.capacity { return Err(E::DepotFull); }
+        let lengths = self.rails.section_lengths(&route);
+        let mut cart = RailCart { id: 0, section: route[0].0, distance_m: 0.0, lane,
+            cargo: BTreeMap::new(), phase: RailCartPhase::Waiting };
+        let position = if lane == RailLane::Upper { lengths.iter().sum() } else { 0.0 };
+        RailSystem::move_cart(&route, &lengths, &mut cart, position);
+        let slot = self.rails.free_depot_slot(&route, &cart).ok_or(E::DepotFull)?;
+        cart.id = self.rails.allocate_id();
+        cart.phase = RailCartPhase::Parked { slot };
+        self.rails.carts.push(cart);
+        self.rails.revision = self.rails.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Only remove the explicitly requested empty cart still waiting in this
+    /// depot. A delayed or concurrent action cannot erase a moving/loaded cart.
+    pub fn take_rail_depot_cart(&mut self, endpoint: crate::rail::RailEndpoint, id: u32) -> Result<(), crate::rail::RailBuildError> {
+        use crate::rail::RailBuildError as E;
+        let cart = self.rail_depot_carts(endpoint).into_iter().find(|c| c.id == id).ok_or(E::NotFound)?;
+        if !cart.cargo.is_empty() { return Err(E::InUse); }
+        self.remove_rail_cart(id)
     }
 
     /// Reason a cart waits, or `None` while it is moving.

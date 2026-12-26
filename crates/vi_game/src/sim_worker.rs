@@ -126,7 +126,8 @@ impl ObservedObject {
             InventoryAction::Machine { id, .. } | InventoryAction::ControlRig { id, .. }
                 | InventoryAction::ControlExcavator { id, .. } => Some(Self::Machine(id)),
             InventoryAction::RemoveRail { id } => Some(Self::Rail(id)),
-            InventoryAction::RemoveRailCart { id } => Some(Self::Cart(id)),
+            InventoryAction::RemoveRailCart { id } | InventoryAction::TakeRailDepotCart { id, .. } => Some(Self::Cart(id)),
+            InventoryAction::AddRailDepotCart { endpoint } => Some(Self::Endpoint(endpoint)),
             InventoryAction::RemoveTurnaround { endpoint } => Some(Self::Endpoint(endpoint)),
             _ => None,
         }

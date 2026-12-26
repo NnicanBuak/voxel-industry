@@ -868,6 +868,43 @@ fn catalog_preview(ui: &mut egui::Ui, rect: egui::Rect, tool: Tool) {
     ui.painter().image(texture.id(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side * scale)), uv, Color32::WHITE);
 }
 
+/// One fixed inventory-style slot, showing the total line count rather than
+/// just carts currently parked at this end. All changes remain tick actions.
+fn depot_cart_slot(ui: &mut egui::Ui, status: vi_machines::rail::RailDepotStatus,
+    endpoint: vi_machines::rail::RailEndpoint, removable: Option<u32>, actions: &mut HudActions) {
+    use crate::tools::{InventoryAction, RailTool};
+    let can_add = status.complete_line && status.line_count < status.line_capacity && status.reserved < status.capacity;
+    ui.horizontal(|ui| {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(88.0, 88.0), egui::Sense::click());
+        ui.painter().rect_filled(rect, 5.0, Color32::from_rgb(17, 26, 34));
+        ui.painter().rect_stroke(rect, 5.0, egui::Stroke::new(1.0, Color32::from_rgb(73, 92, 103)), egui::StrokeKind::Inside);
+        if status.line_count > 0 {
+            catalog_preview(ui, rect.shrink(12.0), Tool::Rail(RailTool::Cart));
+        }
+        ui.painter().text(rect.right_top() + egui::vec2(-7.0, 5.0), Align2::RIGHT_TOP,
+            format!("/{}", status.line_capacity), egui::FontId::proportional(14.0), Color32::LIGHT_GRAY);
+        ui.painter().text(rect.left_bottom() + egui::vec2(7.0, -5.0), Align2::LEFT_BOTTOM,
+            status.line_count.to_string(), egui::FontId::proportional(18.0), Color32::WHITE);
+        let add = InventoryAction::AddRailDepotCart { endpoint };
+        let take = removable.map(|id| InventoryAction::TakeRailDepotCart { endpoint, id });
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(action) = take { actions.inventory_actions.push(action); }
+        }
+        if can_add && response.clicked_by(egui::PointerButton::Secondary) { actions.inventory_actions.push(add); }
+        response.on_hover_text("ЛКМ — забрать пустую вагонетку; ПКМ — положить вагонетку в это депо");
+        ui.vertical(|ui| {
+            ui.strong("Вагонетки на линии");
+            ui.label(format!("{} / {}", status.line_count, status.line_capacity));
+            if ui.add_enabled(can_add, egui::Button::new("+ Положить")).clicked() { actions.inventory_actions.push(add); }
+            if ui.add_enabled(take.is_some(), egui::Button::new("− Забрать")).clicked() {
+                if let Some(action) = take { actions.inventory_actions.push(action); }
+            }
+        });
+    });
+    if !status.complete_line { ui.weak("Соедините два конца линии."); }
+    else if removable.is_none() && status.line_count > 0 { ui.weak("Забрать можно пустую вагонетку, ожидающую в этом депо."); }
+}
+
 fn catalog_name(tool: Tool) -> &'static str {
     match tool { Tool::Build(kind) => building_name(kind), _ => tool.label() }
 }
@@ -2276,17 +2313,18 @@ pub fn draw(
         egui::Window::new("Депо монорельса").auto_sized().collapsible(false).resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 if let Some(status) = game.machines.rail_depot_status(endpoint) {
+                    let waiting = game.machines.rail_depot_carts(endpoint);
+                    let removable = waiting.iter().filter(|cart| cart.cargo.is_empty()).map(|cart| cart.id).min();
+                    depot_cart_slot(ui, status, endpoint, removable, &mut actions);
+                    ui.separator();
                     ui.label(format!("Ожидают: {} / {}   Занято и зарезервировано: {}", status.waiting, status.capacity, status.reserved));
-                    if status.blocked_with_cargo { ui.label("Ожидает: приёмник не принимает груз"); }
+                    if status.blocked_with_cargo { ui.label("Внимание: приёмник не принимает груз"); }
                     if status.waiting >= status.capacity { ui.label("Депо заполнено"); }
-                    for cart in game.machines.rail_depot_carts(endpoint) {
+                    for cart in waiting {
                         let amount: u32 = cart.cargo.values().sum();
                         ui.horizontal(|ui| {
                             ui.label(format!("Вагонетка {}: {amount} / {}", cart.id, vi_machines::rail::CART_CAPACITY));
                             ui.label(rail_wait_label(game.machines.rail_cart_wait(cart)));
-                            if ui.add_enabled(amount == 0 && matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. } | vi_machines::rail::RailCartPhase::Waiting), egui::Button::new("Убрать пустую вагонетку")).clicked() {
-                                actions.inventory_actions.push(crate::tools::InventoryAction::RemoveRailCart { id: cart.id });
-                            }
                         });
                     }
                 } else { ui.label("Подключение к депо снято"); }
@@ -2652,6 +2690,29 @@ fn rail_wait_label(wait: Option<vi_machines::rail::RailWait>) -> &'static str {
         Some(RailWait::NoCargo) => "Ожидает груз",
         Some(RailWait::ReceiverFull) => "Ожидает: приёмник не принимает груз",
         None => "В движении",
+    }
+}
+
+#[test]
+fn depot_slot_paints_cart_only_when_line_count_is_nonzero() {
+    use vi_machines::rail::{RailDepotStatus, RailEndpoint};
+    let ctx=egui::Context::default();
+    let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.0,480.0));
+    let endpoint=RailEndpoint::Port { machine:1,kind:vi_machines::PortKind::Output };
+    for count in [0,3,7,0] {
+        let status=RailDepotStatus {capacity:7,line_count:count,line_capacity:7,complete_line:true,
+            waiting:0,reserved:0,blocked_with_cargo:false};
+        let mut actions=HudActions::default();
+        let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+            depot_cart_slot(ui,status,endpoint,None,&mut actions);
+        });
+        output.textures_delta.clear();
+        let atlas=ctx.data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("catalog_models")));
+        let wagon=atlas.is_some_and(|atlas|output.shapes.iter().any(|item| matches!(&item.shape,egui::Shape::Mesh(mesh) if mesh.texture_id==atlas.id())));
+        assert_eq!(wagon,count>0,"count={count}: cart icon must follow the full line, not waiting count");
+        let text=|label:&str|output.shapes.iter().any(|item|matches!(&item.shape,egui::Shape::Text(t) if t.galley.text()==label));
+        assert!(text("/7") && text(&count.to_string()) && text(&format!("{count} / 7")));
+        assert!(actions.inventory_actions.is_empty());
     }
 }
 

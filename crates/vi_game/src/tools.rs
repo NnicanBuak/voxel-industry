@@ -538,6 +538,8 @@ pub(crate) enum InventoryAction {
     ControlRig { id: u32, turn: i8, drive: i8, dig: bool },
     ControlExcavator { id: u32, turn: i8, drive: i8, vertical: i8 },
     GrantAll { target: Option<u32> },
+    AddRailDepotCart { endpoint: vi_machines::rail::RailEndpoint },
+    TakeRailDepotCart { endpoint: vi_machines::rail::RailEndpoint, id: u32 },
     #[cfg(any(debug_assertions, test))]
     Debug(crate::debug_console::WorldCommand),
 }
@@ -673,6 +675,18 @@ impl Toolbelt {
             }
             InventoryAction::ControlExcavator { id, turn, drive, vertical } => {
                 machines.control_rig(id, vi_machines::RigControl { turn, drive, vertical, dig: true });
+            }
+            InventoryAction::AddRailDepotCart { endpoint } => {
+                self.message = Some(match machines.add_rail_depot_cart(endpoint) {
+                    Ok(()) => "Вагонетка добавлена в депо".into(),
+                    Err(error) => crate::rail_build::error_label(error).into(),
+                });
+            }
+            InventoryAction::TakeRailDepotCart { endpoint, id } => {
+                self.message = Some(match machines.take_rail_depot_cart(endpoint, id) {
+                    Ok(()) => "Вагонетка забрана из депо".into(),
+                    Err(error) => crate::rail_build::error_label(error).into(),
+                });
             }
             InventoryAction::RemoveRailCart { id } => {
                 self.message = Some(match machines.remove_rail_cart(id) {
