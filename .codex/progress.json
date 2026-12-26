@@ -3,7 +3,7 @@
   "active": {
     "id": "MP-FAULT-MATRIX",
     "goal": "Add automated 1–4 player network fault coverage, prevent ordinary transient EOS send/snapshot failures and duplicate reliable frames from ending a healthy lobby/session, preserve lobby identity across owner migration.",
-    "scope_change": "User asks for realistic failure and reconnect tests, particularly pre-game lobby resilience. No claim that seamless running-world host migration/rejoin or 30 TPS on real hardware is completed. Preserve packet wire format and deterministic world state.",
+    "scope_change": "User asks for realistic failure and reconnect tests, particularly pre-game lobby resilience. No claim that seamless running-world host migration/rejoin or 30 TPS on real hardware is completed. Preserve packet wire format and deterministic world state. User explicitly authorized merge and push on 2026-12-26 17:19 Moscow after disclosure that live EOS owner migration, running-world rejoin and 30 TPS are unverified. Keep these pending criteria open.",
     "status": "implemented",
     "criteria": [
       {
@@ -57,7 +57,7 @@
     ],
     "revision": "6d325b1b4ad914bf75cc21ee0b96f9eb781a3f81",
     "snapshot": "244f78cf877b5704540517a78a95a76b10e0c032f91db3c7ddd3ae19053ef08e",
-    "blocker": "Live EOS owner election, reconnect and hardware test unavailable on one computer. Current fixed host-grant protocol deliberately stops the old simulation on owner migration; surviving lobby is retained, readiness reset and a fresh world selection required. Guest live world rejoin/checkpoint migration and 30 TPS still outstanding."
+    "blocker": "Live EOS owner election, reconnect and hardware test unavailable on one computer. Current fixed host-grant protocol deliberately stops the old simulation on owner migration; surviving lobby is retained, readiness reset and a fresh world selection required. Guest live world rejoin/checkpoint migration and 30 TPS still outstanding. Integration authorized despite outstanding live verification."
   },
   "backlog": [
     {
