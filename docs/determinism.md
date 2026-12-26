@@ -6,6 +6,8 @@ Prediction-first wire7 milestone: local speculative world steps do not wait for 
 
 ### Production progress
 
+Replay rules 22 and network rules 26 use the authored 16-scoop wheel geometry: a conservatively inscribed solid ring and wider tapered hub share the terrain/player collision pose; the narrowed scoop lip is not a solid collider. Automatic excavation lowers to core contact and mines entire scoop-depth slabs, verifying the reachable slab before descending. Bucket phase, captured material and discharge remain ordered simulation state; presentation follows the physical slot and scales its visible material by fill fraction. Old 8-sector discharge queues are migrated and obsolete scan cursors restarted without discarding cargo.
+
 Replay rules 21 and network rules 25 let excavator wheels ignore machine hulls, lift on terrain contact, and mine the highest reachable height band before descending. Bounded deterministic brick scans support exact terrain regardless of residency. Mini Excavator accepts hardness up to 2; Excavator up to 5. Wheel phase, finite bucket contents, discharge queue and scan cursor are authoritative and saved with backward-compatible JSON defaults. Bucket cargo remains in the moon mass ledger until it reaches the output. The sand revolution is six seconds; harder materials consume more work per voxel and slow angular progress.
 
 Replay rules 19 and network rules 22 let the Mule exchange unreachable targets for reachable ones and collect a bounded footprint of exposed granular cells in stable ray order. Terrain, filters and storage limits still apply.
