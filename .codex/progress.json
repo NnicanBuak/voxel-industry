@@ -54,8 +54,8 @@
         "evidence": []
       }
     ],
-    "blocker": "Live in-game observation on actual uneven terrain is still pending; Windows tests use controlled simulation and sample authored GLB geometry. No integration without user approval.",
-    "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design. User further clarified that a continuous circular cutting envelope is acceptable, but the active bottom scoop must take the visual texture of the last actually excavated source material; harder rock must slow angular rotation, not merely increase dwell."
+    "blocker": "Live in-game observation remains pending; user explicitly authorized integration before that verification.",
+    "scope_change": "User explicitly requested the follow-up on 2026-12-26 after gameplay screenshots of integrated main 703c2d2: lower to actual bucket depth and solid core contact, fit the collider within the mesh, collide with players, and show excavated cargo in physical buckets until the marked discharge point. The earlier VISUAL criterion was not met; old evidence remains suspended, and the newly requested acceptance criteria cover the corrected design. User further clarified that a continuous circular cutting envelope is acceptable, but the active bottom scoop must take the visual texture of the last actually excavated source material; harder rock must slow angular rotation, not merely increase dwell. User explicitly authorized merging and pushing this candidate into main on 2026-12-26 14:40 Moscow after disclosure that live in-game visual verification is pending. Preserve the pending VISUAL criterion."
   },
   "backlog": [
     {
