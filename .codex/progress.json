@@ -4272,34 +4272,42 @@
   "active": {
     "id": "HAMMER-SHOVEL-CADENCE",
     "goal": "Give the hammer the shovel digging cadence regardless of upgrade level. Remove world settings from the single-player save loading menu.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "850d2e03aa241719224abbd90afa34c83a03566a",
+    "snapshot": "bef7729a13ea51ec080760c4b05dbfd111bcfb5eb24f832ff684d3352d80768b",
+    "blocker": "User-owned uncommitted version changes Cargo.toml/Cargo.lock (0.6.10) remain untouched. Native tests used that local version; committed code changes are independently scoped, version edits excluded. No live visual or EOS playtest; --ready refuses dirty checkout.",
     "criteria": [
       {
         "id": "CADENCE",
         "requirement": "Hammer/Pickaxe strikes immediately and can repeat every 14 authoritative ticks (same as shovel digging, about 0.47 s at 30 TPS) independent of upgrade level.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native hammer_click_and_tool_switch_cannot_bypass_recovery test exercised all four upgrade levels and exact 14 tick repeat while held. 54→14 authoritative ticks; both tools use same constant; 0.467 s at 30 TPS."
+        ]
       },
       {
         "id": "RECOVERY",
         "requirement": "Tool switching, click spam and holding input cannot bypass recovery; visual swing tracks the same shorter cycle; per-hit strength/hardness unchanged.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Six hammer tests (immediate audio/contact, authored dimensions, reach, materials, spam/switch recovery), two pickaxe tests and shovel swing test all passed; held input across all levels repeats, normalized swing uses same period. Strength/radius/hardness unchanged."
+        ]
       },
       {
         "id": "DETERMINISM",
         "requirement": "Bump compatible simulation/network rule versions and verify focused native tests for all levels, cadence and deterministic state.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Version constants replay 37/network 41; Windows EOS native test build 2m53s with local 0.6.10 workspace version. a_replay_gives_the_same_state_after_every_tick, lockstep_replay_keeps_two_simulators_in_sync, network_batch one shared tick and 23 lobby protocol tests passed. Source-map and diff checks pass. No live EOS."
+        ]
       },
       {
         "id": "SAVE-MENU",
         "requirement": "Single-player save browser contains no editable world settings; selecting and loading a valid save uses its existing saved rules. World settings remain available in the creation, lobby and in-world menus.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Actual native egui pointer-click test save_browser_loads_saved_rules_without_world_settings_controls passed; no rule section, load command has no override. All 21 main_menu tests and 15 save tests passed; lobby rules and new world options remain. Ordinary load_game reads stored config; no override variant."
+        ]
       }
     ],
     "scope_change": "2026-12-27 01:14 Moscow: user requested faster hammer cooldown equal to shovel independently of upgrades. Previous tutorial task retained under suspended. 01:15 Moscow: user separately requested removal of world settings from the save-loading screen; normal loading must use the saved rules, creation/lobby/in-game controls remain."
