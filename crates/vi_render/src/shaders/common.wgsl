@@ -756,10 +756,16 @@ fn clip_field(p: vec3f) -> ClipField {
     return field;
 }
 
-fn region_has_edits(e: u32) -> bool {
-    if ((e & COARSE_FLAG) != 0u) { return true; }
+fn region_has_edited_history(e: u32) -> bool {
+    // Table-backed coarse proxies carry the same provenance bit as exact
+    // residents. A uniform fallback has no table and cannot prove provenance.
     if ((e & (PTR_FLAG | UNIFORM_FLAG)) != PTR_FLAG) { return false; }
     return tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER + 1u] != 0u;
+}
+fn region_has_edits(e: u32) -> bool {
+    // Detail-request policy is intentionally conservative about every proxy.
+    if ((e & COARSE_FLAG) != 0u) { return true; }
+    return region_has_edited_history(e);
 }
 
 fn request_detail(cell: vec3i, distance: f32) {
@@ -1487,12 +1493,12 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 
 
 
-// Exact resident pointers have a provenance bit in their LOD table. A
-// generated region retains it when materialized; edited or coarse/unknown
-// regions do not qualify. Uniform solid leaves carry no provenance.
+// Both exact residents and table-backed coarse proxies retain the region's
+// edited-history bit. A generated region is still pristine after streaming
+// into a coarse silhouette. A uniform fallback or edited region is unproven.
 fn pristine_resident_shell_leaf(word: u32) -> bool {
-    return (word & (PTR_FLAG | UNIFORM_FLAG | PROCEDURAL_FLAG | COARSE_FLAG)) == PTR_FLAG
-        && !region_has_edits(word);
+    return (word & (PTR_FLAG | UNIFORM_FLAG | PROCEDURAL_FLAG)) == PTR_FLAG
+        && !region_has_edited_history(word);
 }
 
 // Sky sample for a coarse generated shell hit, procedural or streamed.
@@ -1506,15 +1512,18 @@ fn pristine_resident_shell_leaf(word: u32) -> bool {
 // envelope and entirely generated (or known empty); an edited/explicit roof or a cave
 // near its mouth must keep the original geometry-based receiver.
 fn procedural_shell_sky_receiver(hit: Hit, p: vec3f) -> vec4f {
-    let procedural = hit.lod > 16 && hit.lod <= 16 + LOD_SUPER_MAX_LEVEL;
-    let resident = hit.lod > 32 && hit.lod <= 32 + LOD_MAX_LEVEL;
-    if (exact_voxels() || (!procedural && !resident)
-        || world_size() <= 0 || frame.terrain.z <= 0.0) { return vec4f(0.0); }
-    let size = 1 << u32(hit_lod_level(hit.lod));
+    if (exact_voxels() || world_size() <= 0 || frame.terrain.z <= 0.0) { return vec4f(0.0); }
     if (any(hit.cell < vec3i(0)) || any(hit.cell >= vec3i(world_size()))) { return vec4f(0.0); }
     let word = svo_cell(hit.cell).word;
+    let procedural = hit.lod > 16 && hit.lod <= 16 + LOD_SUPER_MAX_LEVEL;
+    let coarse = (word & COARSE_FLAG) != 0u && pristine_resident_shell_leaf(word);
+    // A missing level-one page falls back to "exact" tag 1, but a coarse
+    // pointer still reads its 8-voxel silhouette, not an exact voxel.
+    let resident = (hit.lod > 32 && hit.lod <= 32 + LOD_MAX_LEVEL) || (coarse && hit.lod == 1);
+    if (!procedural && !resident) { return vec4f(0.0); }
     if (procedural && word != PROCEDURAL_FLAG) { return vec4f(0.0); }
     if (resident && !pristine_resident_shell_leaf(word)) { return vec4f(0.0); }
+    let size = max(1 << u32(hit_lod_level(hit.lod)), select(1, 8, coarse));
     let radial = p - frame.world.xyz;
     let radius = length(radial);
     if (radius < 1.0) { return vec4f(0.0); }
@@ -2131,9 +2140,22 @@ fn sky_probe_steps(start: vec3i, budget: i32) -> u32 {
                 }
             }
         } else if ((cell.word & COARSE_FLAG) != 0u) {
-            // The start cell of a far LOD surface is its own coarse proxy and says nothing about the
-            // sky above it: step over it. A coarse cell met later may be a roof: unknown.
-            if (step > 0) { return 2u; }
+            // An unedited table-backed silhouette above the conservative
+            // analytic shell cannot contain a real roof; only its proxy can
+            // overhang the surface. Keep unknown/edited proxies conservative.
+            var clear_shell = false;
+            if (!exact_voxels() && frame.terrain.z > 0.0 && pristine_resident_shell_leaf(cell.word)) {
+                if (procedural_ceiling < 0.0) {
+                    procedural_ceiling = surface_height(up) + 0.87 * max(frame.helmet.w, 1.0);
+                }
+                // Only an already exterior receiver has this proof. A ray
+                // that started inside an edited cave must not acquire it by
+                // merely stepping across that cave's coarse proxy.
+                clear_shell = radius >= procedural_ceiling;
+            }
+            // The initial proxy may contain the receiver itself. A subsequent
+            // unproven proxy may be a roof and must not be skipped.
+            if (!clear_shell && step > 0) { return 2u; }
         } else if ((cell.word & UNIFORM_FLAG) != 0u) {
             if ((cell.word & 255u) != 0u) { return 0u; }
         } else {

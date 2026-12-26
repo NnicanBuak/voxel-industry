@@ -87,7 +87,7 @@ becomes resident the primary hit uses the `32 + level` tag, and the same
 self-cover error returned inside rectangular streamed patches. The receiver
 now recognizes resident LOD 1–5 only when the region pointer's existing
 edited flag is clear. The projected interval may cross pristine resident,
-procedural and explicitly empty leaves; uniform solid, coarse, edited and
+procedural and explicitly empty leaves; uniform solid, table-less coarse, edited and
 unproven leaves still stop it. A proven open exterior receiver also wins
 over a dark settled coarse light interpolation, without granting daylight
 to an edited or underground receiver. No geometric or cache invalidation
@@ -120,3 +120,15 @@ sky column may still need the fine flood.
 GPU light uploads include the second neighbouring slab when an opaque
 intermediate cell can relay borrowed light. Recentring invalidates the same
 two-slab margin on both sides of each cleared slice, including toroidal wrap.
+
+### Table-backed coarse shell continuity
+
+The coarse streaming flag is not an edit-history flag. A table-backed
+coarse pointer retains the same edited-history header as an exact resident;
+its untouched shell may use the analytic projection and must remain open
+while the light windows move. A missing LOD-1 page may label a coarse
+8-voxel silhouette as level zero, so the sky receiver checks that provenance
+before treating the hit as exact. The outward probe skips pristine coarse
+leaves only when the receiver already starts beyond the conservative generator surface. Edited and table-less
+proxies cannot establish open sky. Detail requests still treat coarse data
+as requiring refinement. No geometry, light flood or shadow origin changes.

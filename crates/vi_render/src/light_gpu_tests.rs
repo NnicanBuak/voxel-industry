@@ -64,7 +64,8 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                         let sample = procedural_shell_sky_receiver(hit, p);
                         let receiver = select(p, sample.xyz, sample.w > 0.0);
                         let sun = sun_shadow_surface_with_sky(p, p, hit.t, 0.0, receiver);
-                        let ambient = light_channels_with_sky(p, normalize(p - frame.world.xyz), 1.0, receiver).sky_visibility;
+                        let radial_normal = normalize(p - frame.world.xyz);
+                        let ambient = light_channels_with_sky(p, radial_normal, radial_normal, 1.0, receiver).sky_visibility;
                         answers[gid.x] = vec4f(sample.w, sun, ambient, coarse_sky_level(p));
                         return;
                     }
@@ -1055,7 +1056,7 @@ fn procedural_shell_projection_guard_shader() {
         const UNIFORM_FLAG: u32 = 0x80000000u;
         const PTR_FLAG: u32 = 0x10000000u;
         const COARSE_FLAG: u32 = 0x20000000u;
-        fn region_has_edits(word: u32) -> bool {{ return (word & 1u) != 0u; }}
+        fn region_has_edited_history(word: u32) -> bool {{ return (word & 1u) != 0u; }}
         struct SvoCell {{ word: u32, min: vec3i, size: i32 }}
         struct ChunkCell {{ word: u32, min: vec3i, size: i32 }}
         fn region_chunk(word: u32, p: vec3i) -> ChunkCell {{
@@ -1095,10 +1096,16 @@ fn procedural_shell_projection_guard_shader() {
             if (scenario == 11u && p.y >= 704) {{ word = PROCEDURAL_FLAG; }}
             if (scenario == 12u) {{ word = PTR_FLAG | 1u; }}
             if (scenario == 13u) {{ word = select(PTR_FLAG, PTR_FLAG | 1u, p.y >= 704); }}
-            if (scenario == 14u) {{ word = PTR_FLAG | COARSE_FLAG; }}
+            if (scenario == 14u) {{ word = PTR_FLAG | COARSE_FLAG | 1u; }}
             if (scenario == 15u) {{ word = UNIFORM_FLAG | 1u; }}
             if (scenario == 16u) {{ word = select(PTR_FLAG, UNIFORM_FLAG, p.y >= 704); }}
             if (scenario == 17u && p.y >= 704) {{ word = PTR_FLAG; }}
+            // New cases: pristine coarse (incl. missing L1 page), a
+            // procedural-to-coarse transition, and a real edited coarse roof.
+            if (scenario == 22u || scenario == 23u || scenario == 25u) {{ word = PTR_FLAG | COARSE_FLAG; }}
+            if (scenario == 24u && p.y >= 704) {{ word = PTR_FLAG | COARSE_FLAG; }}
+            if (scenario == 25u && p.y >= 704) {{ word = PTR_FLAG | COARSE_FLAG | 1u; }}
+            if (scenario == 26u) {{ word = PTR_FLAG | COARSE_FLAG | select(1u, 0u, p.y >= 704); }}
             return SvoCell(word, p & vec3i(-32), 32);
         }}
         {}
@@ -1114,7 +1121,7 @@ fn procedural_shell_projection_guard_shader() {
             frame.world = vec4f(512.0, 512.0, 512.0, 191.0);
             frame.terrain.y = 191.0;
             frame.terrain.z = 16.0;
-            frame.helmet.y = 220.0;
+            frame.helmet.y = select(220.0, 260.0, scenario >= 22u);
             frame.helmet.w = 1.0;
             frame.cam_pos = vec4f(512.0, 15000.0, 512.0, 0.0);
             var p = vec3f(512.0, 699.0, 512.0);
@@ -1126,7 +1133,8 @@ fn procedural_shell_projection_guard_shader() {
             if (scenario >= 9u && scenario <= 16u) {{ lod = 36; }}
             if (scenario == 10u) {{ lod = 33; p.y = 702.0; }}
             if (scenario == 18u) {{ lod = 1; }}
-            if (scenario == 19u || scenario == 20u) {{ lod = 36; }}
+            if (scenario == 19u || scenario == 20u || scenario == 22u || scenario == 25u || scenario == 26u) {{ lod = 36; }}
+            if (scenario == 23u) {{ lod = 1; }}
             var hit: Hit;
             hit.hit = true;
             hit.lod = lod;
@@ -1142,13 +1150,13 @@ fn procedural_shell_projection_guard_shader() {
             frame.light_far.w = -6;
             let pending = coarse_sky_level(receiver);
             let pending_sun = far_sun_access(receiver);
-            answers[id.x + 22u] = vec4f(settled, settled_sun, pending, pending_sun);
+            answers[id.x + 27u] = vec4f(settled, settled_sun, pending, pending_sun);
             let top = vec3f(0.0, 1.0, 0.0);
             let side = vec3f(1.0, 0.0, 0.0);
             let a = terrain_ambient_normal(hit, p, top, 4.0, projection);
             let b = terrain_ambient_normal(hit, p, side, 4.0, projection);
             let near = terrain_ambient_normal(hit, p, side, 0.25, projection);
-            answers[id.x + 44u] = vec4f(length(a - b), a.x, a.y, near.x);
+            answers[id.x + 54u] = vec4f(length(a - b), a.x, a.y, near.x);
         }}"#,
         source_block("struct Hit {", "// Moves the ray out of the cell"),
         source_block("fn advance(", "// Shading fades independently"),
@@ -1165,7 +1173,7 @@ fn procedural_shell_projection_guard_shader() {
         label: Some("orbital projection guard"), layout: None, module: &module, entry_point: Some("probe"),
         compilation_options: Default::default(), cache: None,
     });
-    let size = 66 * 16;
+    let size = 81 * 16;
     let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
     });
@@ -1181,7 +1189,7 @@ fn procedural_shell_projection_guard_shader() {
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(22, 1, 1);
+        pass.dispatch_workgroups(27, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
     gpu.queue.submit([encoder.finish()]);
@@ -1190,26 +1198,26 @@ fn procedural_shell_projection_guard_shader() {
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
     let answers: Vec<[f32; 4]> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
-    for index in [0, 8, 9, 10, 11, 16, 17] {
+    for index in [0, 8, 9, 10, 11, 16, 17, 22, 23, 24] {
         assert!(answers[index][3] > 0.5 && answers[index][1] > 704.0,
             "coarse exterior shell should project at case {index}: {:?}", answers[index]);
-        assert!(answers[index + 22].iter().all(|v| *v > 0.95),
-            "projected exterior must stay lit with a dark cascade, settled or pending, case {index}: {:?}", answers[index + 22]);
+        assert!(answers[index + 27].iter().all(|v| *v > 0.95),
+            "projected exterior must stay lit with a dark cascade, settled or pending, case {index}: {:?}", answers[index + 27]);
     }
-    for index in [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 18, 19, 20, 21] {
+    for index in [1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 18, 19, 20, 21, 25, 26] {
         assert_eq!(answers[index][3], 0.0, "projection must be rejected at case {index}: {:?}", answers[index]);
         if index != 7 {
-            assert!(answers[index + 44][0] > 1.4, "unproven surfaces must keep their original ambient normals, case {index}");
+            assert!(answers[index + 54][0] > 1.4, "unproven surfaces must keep their original ambient normals, case {index}");
         }
     }
     for index in [0, 7, 8, 9, 10, 11, 16, 17] {
-        let [face_difference, slope_x, slope_y, near_x] = answers[index + 44];
+        let [face_difference, slope_x, slope_y, near_x] = answers[index + 54];
         assert!(face_difference < 0.001 && slope_x < -0.2 && slope_y > 0.9 && near_x == 1.0,
-            "distant ambient must retain the terrain slope across proxy faces and preserve the near normal, case {index}: {:?}", answers[index + 44]);
+            "distant ambient must retain the terrain slope across proxy faces and preserve the near normal, case {index}: {:?}", answers[index + 54]);
     }
-    for index in [3, 4, 6, 12, 13, 15] {
-        assert!(answers[index + 22].iter().all(|v| *v < 0.05),
-            "an unproven/covered receiver cannot invent sky, case {index}: {:?}", answers[index + 22]);
+    for index in [3, 4, 6, 12, 13, 15, 25, 26] {
+        assert!(answers[index + 27].iter().all(|v| *v < 0.05),
+            "an unproven/covered receiver cannot invent sky, case {index}: {:?}", answers[index + 27]);
     }
     println!("projection guard on {}: {answers:?}", gpu.adapter.get_info().name);
 }
