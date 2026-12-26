@@ -248,6 +248,9 @@ pub struct Dynamite {
     /// Voxels per second.
     velocity: Vec3,
     pub rotation: Quat,
+    /// Cosmetic endpoints travel with the actual entity through retain/reorder.
+    /// Not part of its simulation hash or a collision input.
+    previous_pose: Option<(Vec3,Quat)>,
     /// Tumble while flying, axis times rad/s.
     spin: Vec3,
     /// Ticks left.
@@ -260,9 +263,21 @@ pub struct Dynamite {
     pub energy_scale: f32,
 }
 
+impl Dynamite {
+    pub(crate) fn visual_pose(&self, alpha: f32) -> (Vec3,Quat) {
+        let t=alpha.clamp(0.0,1.0);
+        self.previous_pose.map_or((self.position,self.rotation), |(position,rotation)| {
+            (position.lerp(self.position,t),rotation.slerp(self.rotation,t))
+        })
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LightCube {
     pub position: Vec3,
+    // Per-entity presentation state; old save/wire/hash representation stays exact.
+    #[serde(skip)]
+    previous_position: Option<Vec3>,
     velocity: Vec3,
     pub stuck: bool,
     pub level: u8,
@@ -272,7 +287,11 @@ pub struct LightCube {
 
 impl LightCube {
     pub(crate) fn new(position: Vec3, velocity: Vec3, level: u8) -> Self {
-        Self { position, velocity, stuck: false, level, remaining_ticks: full_light_cube_lifetime_ticks() }
+        Self { position, previous_position: None, velocity, stuck: false, level, remaining_ticks: full_light_cube_lifetime_ticks() }
+    }
+
+    pub(crate) fn visual_position(&self, alpha: f32) -> Vec3 {
+        self.previous_position.map_or(self.position, |p| p.lerp(self.position,alpha.clamp(0.0,1.0)))
     }
 
     pub fn remaining_seconds(&self) -> f32 {
@@ -2394,6 +2413,7 @@ impl Toolbelt {
     fn step_light_cubes(&mut self, world: &VoxelWorld, machines: &MachineSystem, dt: f32) {
         let voxel_m = self.voxel_m;
         self.light_cubes.retain_mut(|cube| {
+            cube.previous_position = Some(cube.position);
             cube.remaining_ticks = cube.remaining_ticks.saturating_sub(1);
             if cube.remaining_ticks == 0 { return false; }
             if cube.stuck { return true; }
@@ -2437,6 +2457,7 @@ impl Toolbelt {
             position,
             velocity,
             rotation: Quat::from_rotation_arc(Vec3::Y, look),
+            previous_pose: None,
             spin: look.cross(up).normalize_or(Vec3::X) * 9.0,
             fuse: self.sizes.dynamite_fuse_ticks,
             stuck: false,
@@ -2454,6 +2475,7 @@ impl Toolbelt {
         let voxel_m = self.voxel_m;
         let mut blasts = Vec::new();
         self.dynamites.retain_mut(|d| {
+            d.previous_pose = Some((d.position,d.rotation));
             d.fuse = d.fuse.saturating_sub(1);
             if d.fuse == 0 {
                 blasts.push((d.position.floor().as_ivec3(), d.energy_scale));
@@ -2802,6 +2824,38 @@ mod tests {
             }
         }
         assert!(faces.len() > 1, "fixture must hit both treads and risers");
+    }
+
+    #[test]
+    fn throwable_pose_endpoints_survive_reordering_without_changing_save_or_hash() {
+        #[derive(serde::Serialize)]
+        struct LegacyCube { position: Vec3, velocity: Vec3, stuck: bool, level: u8, remaining_ticks: u32 }
+        let mut tools = Toolbelt::new();
+        let mut first=LightCube::new(Vec3::X*4.0,Vec3::X,1);
+        assert_eq!(first.visual_position(0.0),first.position,"newly spawned object starts at its actual pose");
+        first.previous_position=Some(Vec3::X*2.0);
+        let mut second=LightCube::new(Vec3::Y*8.0,Vec3::Y,2);
+        second.previous_position=Some(Vec3::Y*6.0);
+        let legacy=LegacyCube{position:second.position,velocity:second.velocity,stuck:second.stuck,level:second.level,remaining_ticks:second.remaining_ticks};
+        let bytes=bincode::serialize(&legacy).unwrap();
+        assert_eq!(bincode::serialize(&second).unwrap(),bytes,"presentation state must not enter save/hash/wire bytes");
+        let restored:LightCube=bincode::deserialize(&bytes).unwrap();
+        assert_eq!(restored.visual_position(0.0),restored.position,"loaded object must not interpolate from zero");
+        tools.light_cubes.extend([first,second]);
+        tools.light_cubes.swap_remove(0);
+        assert_eq!(tools.light_cubes[0].visual_position(0.5),Vec3::Y*7.0);
+        let d = Dynamite { position:Vec3::Z*5.0,velocity:Vec3::Z,rotation:Quat::from_rotation_x(1.0),
+            previous_pose:Some((Vec3::Z*3.0,Quat::IDENTITY)),spin:Vec3::X,fuse:60,stuck:false,level:1,energy_scale:1.0 };
+        let (p,r)=d.visual_pose(0.5);
+        assert_eq!(p,Vec3::Z*4.0);
+        assert!(r.abs_diff_eq(Quat::from_rotation_x(0.5),1e-5));
+        assert_eq!(d.visual_pose(2.0).0,d.position);
+        tools.dynamites.push(d);
+        let hash=|belt:&Toolbelt| { let mut h=vi_core::determinism::StateHasher::new();belt.hash_state(&mut h,true,true);h.finish() };
+        let before=hash(&tools);
+        tools.light_cubes[0].previous_position=None;
+        tools.dynamites[0].previous_pose=None;
+        assert_eq!(hash(&tools),before,"cosmetic interpolation cannot change canonical hash");
     }
 
     #[test]

@@ -192,6 +192,93 @@ mod input_tests {
     }
 
     #[test]
+    fn published_flight_visual_phase_ignores_the_async_submission_accumulator() {
+        let mut game=Game::new(load_config(96),load_materials()).unwrap();
+        game.start_background_simulation().unwrap();
+        game.presentation.clock.publish();
+        game.presentation.clock.advance(0.012);
+        let a=game.tick_alpha();
+        assert!(a>0.0 && a<1.0);
+        // Submission subtracts a tick independently of when the result reaches
+        // the mirror. Changing that accumulator must never rewind a visible flight.
+        game.sim_acc=0.030;
+        assert_eq!(game.tick_alpha(),a);
+        game.sim_acc=0.001;
+        assert_eq!(game.tick_alpha(),a);
+        game.presentation.clock.advance(0.010);
+        let b=game.tick_alpha(); assert!(b>a);
+        let from=Vec3::ZERO; let to=Vec3::X*4.0;
+        let before=from.lerp(to,a); let after=from.lerp(to,b);
+        assert!(after.x>before.x && after.x<=to.x);
+        game.presentation.clock.publish();
+        assert_eq!(game.tick_alpha(),0.0);
+        game.paused=true;assert_eq!(game.tick_alpha(),1.0);
+    }
+
+    #[test]
+    fn interpolated_cart_model_and_every_cargo_package_share_one_pose() {
+        use vi_machines::rail::{RailBuild,RailCartPhase,RailLane};
+        let mut game=Game::new(load_config(256),load_materials()).unwrap();
+        let (source,_,section)=crate::scenarios::build_monorail(&mut game).unwrap();
+        let material=game.world.materials().require("regolith").unwrap();
+        let length=game.machines.rails().sections()[0].path.len_m();
+        crate::scenarios::place_monorail(&mut game,RailBuild::Cart{section,distance_m:length*0.5,lane:RailLane::Lower}).unwrap();
+        assert_eq!(game.machines.inventory_add(source,material,64,game.world.materials()),64);
+        for _ in 0..300 {
+            game.machines.tick(&mut game.world);
+            let c=&game.machines.rails().carts()[0];
+            if c.lane==RailLane::Upper && c.phase==RailCartPhase::Travelling && !c.cargo.is_empty() {break;}
+        }
+        let cart=&game.machines.rails().carts()[0];
+        assert_eq!(cart.cargo.get(&material),Some(&64));
+        let start=game.machines.rail_cart_pose(cart).unwrap();
+        game.presentation.seed(&game.machines,None);
+        game.machines.tick(&mut game.world);
+        game.presentation.update(&game.machines,None,1.0);
+        let cart=&game.machines.rails().carts()[0];
+        let end=game.machines.rail_cart_pose(cart).unwrap();
+        assert!(start.position.distance(end.position)>0.01);
+        let scale=vi_core::units::RAIL_SCALE*vi_core::units::VOXELS_PER_METRE;
+        let half=(Vec3::new(0.021,0.022,0.020)*scale).to_array();
+        for alpha in [0.0,0.25,0.5,0.75,1.0] {
+            game.sim_acc=alpha/SIM_HZ;
+            let cart=&game.machines.rails().carts()[0];
+            let pose=game.presentation.cart_pose(&game.machines,cart,game.tick_alpha()).unwrap();
+            assert!(pose.position.abs_diff_eq(start.position.lerp(end.position,alpha),1e-4));
+            let expected=game.rail_models.cart_instance(pose);
+            let models=game.model_instances();
+            assert!(models.iter().any(|m| std::sync::Arc::ptr_eq(&m.asset,&expected.asset) && m.transform.abs_diff_eq(expected.transform,1e-4)));
+            let packages:Vec<_>=game.object_instances_with_held(false).into_iter().filter(|o|o.half_extents==half).collect();
+            assert_eq!(packages.len(),8);
+            for (slot,package) in packages.iter().enumerate() {
+                let x=if slot%2==0{-0.024}else{0.024};
+                let z=-0.075+(slot/2) as f32*0.045;
+                let expected=pose.position+pose.rotation*(Vec3::new(x,0.122,z-0.097_225)*scale);
+                assert!(Vec3::from_array(package.center).abs_diff_eq(expected,1e-4));
+            }
+        }
+    }
+
+    #[test]
+    fn light_cube_mesh_and_emitter_follow_the_same_interpolated_position() {
+        let mut game=Game::new(load_config(96),load_materials()).unwrap();
+        let position=game.world.center()+Vec3::Y*(game.world.generator().surface_radius(Vec3::Y)+10.0);
+        game.tools.light_cubes.push(crate::tools::LightCube::new(position,Vec3::X*10.0,3));
+        game.tick(ToolInput::default());
+        let end=game.tools.light_cubes[0].position;
+        assert!(end.distance(position)>1e-3);
+        let glow=u32::from(game.world.materials().require("light_cube_green").unwrap());
+        for alpha in [0.0,0.5,1.0] {
+            game.sim_acc=alpha/SIM_HZ;
+            let expected=position.lerp(end,alpha);
+            assert!(game.light_cube_emitters()[0].0.abs_diff_eq(expected,1e-4));
+            let objects=game.object_instances_with_held(false);
+            assert!(objects.iter().any(|o|o.material==glow && Vec3::from_array(o.center).abs_diff_eq(expected,1e-4)),"beacon geometry and emitter differ at alpha={alpha}");
+        }
+        assert_eq!(game.tools.light_cubes[0].position,end,"rendering cannot change the actual object");
+    }
+
+    #[test]
     fn dying_in_open_space_returns_player_to_an_unoccupied_pad() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
@@ -1240,6 +1327,7 @@ pub struct Game {
     pub tick_count: u64,
     physics_acc: f32,
     sim_acc: f32,
+    presentation: crate::presentation::Presentation,
     /// Generator revision last pushed into the moon's gravity field.
     generator_revision: u64,
     /// Clicks waiting for the next simulation tick.
@@ -1372,6 +1460,7 @@ impl Game {
             tick_count: 0,
             physics_acc: 0.0,
             sim_acc: 0.0,
+            presentation: Default::default(),
             generator_revision: u64::MAX,
             primary_latched: false,
             secondary_latched: false,
@@ -1879,6 +1968,7 @@ impl Game {
     /// The drone's glTF model, upright at its position and facing the player's heading.
     fn drone_model(&self) -> Option<vi_render::ModelInstance> {
         let position = self.tools.drone.position.filter(|_| self.world_campaign().research.drone > 0)?;
+        let position = self.presentation.drone_position(position,self.tick_alpha());
         let up = self.world.up_at(position);
         let heading = self.player.heading;
         let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
@@ -1949,7 +2039,7 @@ impl Game {
         for port in self.machines.rail_ports().into_iter().filter(|p| p.depot) { models.push(self.rail_models.depot_instance(port.anchor)); }
         for cart in self.machines.rails().carts() {
             if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
-            if let Some(pose) = self.machines.rail_cart_pose(cart) {
+            if let Some(pose) = self.presentation.cart_pose(&self.machines,cart,self.tick_alpha()) {
                 models.push(self.rail_models.cart_instance(pose));
             }
         }
@@ -2046,6 +2136,7 @@ impl Game {
             self.tick_count = (self.time * SIM_HZ) as u64;
             return Ok(());
         }
+        self.presentation.clock.advance(dt);
         self.poll_simulation()?;
         #[cfg(all(any(debug_assertions, test), vi_eos))]
         self.poll_debug_player_controls();
@@ -2287,6 +2378,7 @@ impl Game {
         #[cfg(any(debug_assertions, test))]
         if self.cataclysm.is_some() { return Ok(()); }
         if self.worker.is_none() {
+            self.presentation.seed(&self.machines,self.tools.drone.position);
             self.background_active = self.sim.active_chunks().to_vec();
             let stats = self.sim.stats;
             let world = self.world.simulation_snapshot();
@@ -2345,6 +2437,8 @@ impl Game {
                 if result.confirmed { self.background_ticks += 1; }
                 continue;
             }
+            let displayed_alpha = self.tick_alpha();
+            self.presentation.seed(&self.machines,self.tools.drone.position);
             let apply_started = Instant::now();
             self.world.apply_simulation_updates(result.updates);
             self.world_apply_ms += apply_started.elapsed().as_secs_f32() * 1000.0;
@@ -2380,6 +2474,8 @@ impl Game {
             self.tools.copy_controls_from(&controls);
             }
             self.meteors = result.meteors;
+            self.presentation.update(&self.machines,self.tools.drone.position,displayed_alpha);
+            self.presentation.clock.publish();
             self.sim.stats = result.stats;
             self.background_active = result.active;
             self.background_tick_ms = result.tick_ms;
@@ -2484,6 +2580,7 @@ impl Game {
             self.tick_count = (self.time * SIM_HZ) as u64;
             return;
         }
+        self.presentation.seed(&self.machines,self.tools.drone.position);
         self.tick_count += 1;
         let tick_started = Instant::now();
         let mut timings = SimTimings::default();
@@ -2581,6 +2678,7 @@ impl Game {
             self.machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
             progression.shovel_capacity_voxels, progression.dynamite_energy,
         );
+        self.presentation.update(&self.machines,self.tools.drone.position,1.0);
         timings.tick_ms = tick_started.elapsed().as_secs_f32() * 1000.0;
         self.log_sim_timings(timings);
     }
@@ -2854,11 +2952,14 @@ impl Game {
         }
     }
 
-    /// Fraction of the current simulation tick that has elapsed, for animating moves between
-    /// ticks. A paused simulation shows moves finished, matching the grid.
+    /// Render fraction of the displayed snapshot segment. The asynchronous
+    /// worker's request accumulator is not the age of the result on screen.
+    /// A paused simulation shows moves finished, matching the grid.
     pub fn tick_alpha(&self) -> f32 {
         if self.paused {
             1.0
+        } else if self.worker.is_some() {
+            self.presentation.clock.alpha()
         } else {
             (self.sim_acc * SIM_HZ).clamp(0.0, 1.0)
         }
@@ -3289,7 +3390,7 @@ impl Game {
     pub fn light_cube_emitters(&self) -> Vec<(Vec3, u8)> {
         self.tools.light_cubes.iter().map(|cube| {
             let level = crate::tools::LIGHT_CUBE_BRIGHTNESS[(cube.level.clamp(1, 4) - 1) as usize];
-            (cube.position, if tool_model::beacon_dim(cube.remaining_seconds()) { level / 2 } else { level })
+            (cube.visual_position(self.tick_alpha()), if tool_model::beacon_dim(cube.remaining_seconds()) { level / 2 } else { level })
         }).collect()
     }
 
@@ -3350,7 +3451,7 @@ impl Game {
             .collect();
         for cart in self.machines.rails().carts() {
             if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
-            let Some(pose) = self.machines.rail_cart_pose(cart) else { continue };
+            let Some(pose) = self.presentation.cart_pose(&self.machines,cart,self.tick_alpha()) else { continue };
             let scale = vi_core::units::RAIL_SCALE * vi_core::units::VOXELS_PER_METRE;
             let total: u32 = cart.cargo.values().copied().sum();
             let slots = total.div_ceil(8).min(8) as usize;
@@ -3389,6 +3490,7 @@ impl Game {
         }
         // Fallback: the cube, only when the drone model did not load.
         if let Some(position) = self.tools.drone.position.filter(|_| self.world_campaign().research.drone > 0 && self.drone_model().is_none()) {
+            let position = self.presentation.drone_position(position,self.tick_alpha());
             if let Some(material) = self.world.materials().id("drone_orange") {
                 let half = crate::drone::BODY_HALF_EXTENTS_M * vi_core::units::VOXELS_PER_METRE;
                 let up = self.world.up_at(position);
@@ -3398,7 +3500,8 @@ impl Game {
             }
         }
         for cube in &self.tools.light_cubes {
-            self.tool_palette.append_beacon(&mut objects, cube.position, self.world.up_at(cube.position), cube.remaining_seconds());
+            let position = cube.visual_position(self.tick_alpha());
+            self.tool_palette.append_beacon(&mut objects, position, self.world.up_at(position), cube.remaining_seconds());
         }
         if include_held && self.camera_override.is_none() && !self.tools_hidden_in_air() {
             self.append_held_tool(&mut objects, None);
@@ -3419,7 +3522,7 @@ impl Game {
         if let Some((center, normal, radius)) = self.tools.dig_marker(&self.world, self.target.as_ref(), eye, look) {
             self.tool_palette.append_dig_marker(&mut objects, center, normal, radius);
         }
-        self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites);
+        self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites, self.tick_alpha());
         for &(basis, held) in &self.showcase {
             self.tool_palette.append_held(&mut objects, basis, held);
         }
@@ -3438,7 +3541,7 @@ impl Game {
                 self.tool_palette.append_reward(&mut objects, parcel.reward, parcel.level.unwrap_or(1), position, rotation);
             }
         }
-        self.tool_palette.append_meteors(&mut objects, &self.meteors.active, self.time);
+        self.tool_palette.append_meteors(&mut objects, &self.meteors.active, self.time, self.tick_alpha());
         objects
     }
 
