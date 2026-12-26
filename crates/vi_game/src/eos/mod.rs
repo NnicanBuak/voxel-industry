@@ -74,10 +74,16 @@ extern "C" {
     fn vi_eos_receive_voice(
         session: *mut c_void, peer: *mut c_char, data: *mut u8, len: *mut u32,
     ) -> *const c_char;
+    fn vi_eos_send_chat(
+        session: *mut c_void, peer: *const c_char, data: *const u8, len: u32,
+    ) -> *const c_char;
+    fn vi_eos_receive_chat(
+        session: *mut c_void, peer: *mut c_char, data: *mut u8, len: *mut u32,
+    ) -> *const c_char;
 }
 
 #[derive(Clone, Copy)]
-enum Channel { Gameplay, Visual, Voice }
+enum Channel { Gameplay, Visual, Voice, Chat }
 
 // Restricted game-client credentials are distributable, not server secrets.
 // Cargo tracks option_env! changes; the values are never written to source files.
@@ -279,6 +285,11 @@ impl LobbyClient {
         self.send_packet(peer,data,Channel::Voice)
     }
 
+    /// Reliable text, independent of world transfer and simulation traffic.
+    pub fn send_chat(&mut self, peer: &str, data: &[u8]) -> Result<()> {
+        self.send_packet(peer, data, Channel::Chat)
+    }
+
     fn send_packet(&mut self, peer: &str, data: &[u8], channel: Channel) -> Result<()> {
         anyhow::ensure!(!data.is_empty() && data.len() <= MAX_PACKET_SIZE, "Invalid EOS packet length");
         let peer = CString::new(peer).context("Invalid EOS player identity")?;
@@ -286,6 +297,7 @@ impl LobbyClient {
             Channel::Gameplay => vi_eos_send,
             Channel::Visual => vi_eos_send_visual,
             Channel::Voice => vi_eos_send_voice,
+            Channel::Chat => vi_eos_send_chat,
         };
         status(unsafe { send(self.0.as_ptr(),peer.as_ptr(),data.as_ptr(),data.len() as u32) })
     }
@@ -302,6 +314,10 @@ impl LobbyClient {
         self.receive_packet(Channel::Voice)
     }
 
+    pub fn receive_chat(&mut self) -> Result<Option<(String, Vec<u8>)>> {
+        self.receive_packet(Channel::Chat)
+    }
+
     fn receive_packet(&mut self, channel: Channel) -> Result<Option<(String, Vec<u8>)>> {
         let mut peer = [0; 33];
         let mut data = [0; MAX_PACKET_SIZE];
@@ -310,6 +326,7 @@ impl LobbyClient {
             Channel::Gameplay => vi_eos_receive,
             Channel::Visual => vi_eos_receive_visual,
             Channel::Voice => vi_eos_receive_voice,
+            Channel::Chat => vi_eos_receive_chat,
         };
         status(unsafe { receive(self.0.as_ptr(),peer.as_mut_ptr(),data.as_mut_ptr(),&mut len) })?;
         if len == 0 { return Ok(None); }

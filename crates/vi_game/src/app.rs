@@ -325,9 +325,10 @@ fn run_with(
 #[derive(Debug, PartialEq, Eq)]
 enum ChatEnter { Open, Suppress, Forward }
 
-/// Release keeps multiplayer text chat; debug also offers local diagnostics.
-const fn chat_available(multiplayer: bool, debug_build: bool) -> bool {
-    multiplayer || debug_build
+/// Text chat and supported world rules are available in release and debug,
+/// including solo worlds. The only gate is active, focused gameplay.
+const fn chat_available(focused: bool, gameplay: bool) -> bool {
+    focused && gameplay
 }
 
 fn chat_enter_route(open: bool, can_open: bool, pressed: bool, repeat: bool, synthetic: bool) -> ChatEnter {
@@ -611,7 +612,7 @@ struct App {
     /// F6 window for recordings (debug builds only).
     #[cfg(any(debug_assertions, test))]
     recordings: crate::recording::menu::RecordingMenu,
-    /// Network text chat in release and debug; slash commands only in debug.
+    /// Text chat and world rules in every build; developer commands only in debug.
     console: crate::debug_console::Console,
     /// Visible replay in progress: input is off, the recording drives the game.
     #[cfg(any(debug_assertions, test))]
@@ -2059,6 +2060,8 @@ struct LobbyWorker {
     thread: Option<std::thread::JoinHandle<()>>,
     returning_to_lobby: std::sync::Arc<std::sync::atomic::AtomicU8>,
     updates: std::sync::mpsc::Receiver<LobbyWorkerUpdate>,
+    chat_requests: std::sync::mpsc::SyncSender<(String, String)>,
+    chat_updates: std::sync::mpsc::Receiver<(String, String, String)>,
     probes: std::sync::mpsc::Receiver<(crate::main_menu::ReconnectTicket, Instant, anyhow::Result<bool>)>,
     shaders: std::sync::Arc<std::sync::atomic::AtomicU8>,
     starts: std::sync::mpsc::Receiver<Game>,
@@ -2093,6 +2096,8 @@ impl LobbyWorker {
     fn spawn(materials: std::sync::Arc<vi_core::MaterialRegistry>) -> std::io::Result<Self> {
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (updates_tx, updates) = std::sync::mpsc::channel();
+        let (chat_requests, chat_rx) = std::sync::mpsc::sync_channel::<(String, String)>(crate::lobby_transfer::MAX_CHAT_PENDING);
+        let (chat_tx, chat_updates) = std::sync::mpsc::sync_channel::<(String, String, String)>(crate::lobby_transfer::MAX_CHAT_PENDING);
         let (probes_tx, probes) = std::sync::mpsc::channel();
         let (starts_tx, starts) = std::sync::mpsc::channel();
         let shaders = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -2115,6 +2120,7 @@ impl LobbyWorker {
             let mut next_roster_check = Instant::now();
             let mut observed_running = false;
             let mut owner_state = LobbyOwnerState::default();
+            let mut lobby_chat = crate::lobby_transfer::LobbyChat::default();
             // One background recovery attempt per failed session. A later explicit
             // create/join can always retry, without replaying a possibly completed request.
             let mut reconnect_at: Option<Instant> = None;
@@ -2130,6 +2136,9 @@ impl LobbyWorker {
                     }
                 };
                 if let Some(bridge) = &session {
+                    // A UI action queued during the lobby-to-game handoff is not
+                    // a world message and must never leak into a later lobby.
+                    for _ in 0..crate::lobby_transfer::MAX_CHAT_PENDING { if chat_rx.try_recv().is_err() { break; } }
                     let requested_leave = matches!(&request, Some(Action::LeaveLobby));
                     let mut return_reason = 0u8;
                     let result = (|| -> anyhow::Result<()> {
@@ -2336,8 +2345,47 @@ impl LobbyWorker {
                     let Some(mut snapshot) = snapshot else {
                         owner_state = LobbyOwnerState::default();
                         transfer = LobbySaveTransfer::default();
+                        lobby_chat.observe("", &[]);
+                        for _ in 0..crate::lobby_transfer::MAX_CHAT_PENDING { if chat_rx.try_recv().is_err() { break; } }
                         return Ok(None);
                     };
+                    let lobby_id = client.current_lobby_id()?;
+                    lobby_chat.observe(&lobby_id, &snapshot.members);
+                    // Lobby chat is pumped even while no save is ready or a
+                    // staging transfer is busy. Its bounded channel is independent.
+                    for _ in 0..8 {
+                        let Ok((expected, text)) = chat_rx.try_recv() else { break; };
+                        if expected != lobby_id { continue; }
+                        match lobby_chat.prepare(&snapshot, &text, Instant::now()) {
+                            Ok((packet, name)) => {
+                                let mut failed = false;
+                                for peer in snapshot.members.iter().filter(|id| *id != &snapshot.local_id) {
+                                    if let Err(error) = client.send_chat(peer, &packet) {
+                                        failed = true;
+                                        log::debug!("Lobby chat send to {peer} failed: {error:#}");
+                                    }
+                                }
+                                let _ = chat_tx.try_send((lobby_id.clone(), name, text.trim().to_owned()));
+                                if failed {
+                                    let _ = chat_tx.try_send((lobby_id.clone(), "Система".into(),
+                                        "Не удалось доставить сообщение всем игрокам".into()));
+                                }
+                            }
+                            Err(error) => {
+                                let _ = chat_tx.try_send((lobby_id.clone(), "Система".into(), error.to_string()));
+                            }
+                        }
+                    }
+                    for _ in 0..16 {
+                        let (sender, packet) = match client.receive_chat() {
+                            Ok(Some(frame)) => frame,
+                            Ok(None) => break,
+                            Err(error) => { log::debug!("Lobby chat receive failed: {error:#}"); break; }
+                        };
+                        if let Some((name, text)) = lobby_chat.receive(&snapshot, &sender, &packet, Instant::now()) {
+                            let _ = chat_tx.try_send((lobby_id.clone(), name, text));
+                        }
+                    }
                     if owner_state.observe(&snapshot) {
                         log::info!("EOS lobby owner migrated; invalidating old world preparation");
                         transfer = LobbySaveTransfer::default();
@@ -2403,7 +2451,7 @@ impl LobbyWorker {
                     let member_shaders = snapshot.member_shaders;
                     Ok(Some(LobbyView {
                         code: code.clone(),
-                        lobby_id: client.current_lobby_id()?,
+                        lobby_id,
                         running: snapshot.running,
                         selected_save_path: if snapshot.local_id == snapshot.owner_id { transfer.selected.clone() } else { None },
                         local_id: snapshot.local_id,
@@ -2443,12 +2491,26 @@ impl LobbyWorker {
                 }
             }
         })?;
-        Ok(Self { requests: Some(requests), thread: Some(thread), returning_to_lobby, updates, probes, shaders, starts })
+        Ok(Self { requests: Some(requests), thread: Some(thread), returning_to_lobby, updates, chat_requests, chat_updates, probes, shaders, starts })
     }
 }
 
 impl App {
     fn lobby_action(&mut self, action: crate::main_menu::Action) {
+        if let crate::main_menu::Action::SendLobbyChat { lobby_id, text } = &action {
+            #[cfg(vi_eos)]
+            let sent = self.lobby_worker.as_ref().is_some_and(|worker|
+                worker.chat_requests.try_send((lobby_id.clone(), text.clone())).is_ok());
+            #[cfg(not(vi_eos))]
+            let sent = false;
+            if !sent {
+                if let Some(menu) = &mut self.main_menu {
+                    menu.error = Some("Чат лобби пока недоступен или очередь заполнена".into());
+                }
+            }
+            let _ = (lobby_id, text);
+            return;
+        }
         let is_probe = matches!(&action, crate::main_menu::Action::ProbeReconnect(_));
         if matches!(&action, crate::main_menu::Action::LeaveLobby) {
             if let Some(menu) = &mut self.main_menu { menu.forget_reconnect(); }
@@ -2514,6 +2576,11 @@ impl App {
     fn poll_lobby(&mut self) {
         let start = self.lobby_worker.as_ref().and_then(|worker| worker.starts.try_recv().ok());
         if let Some(game) = start {
+            if let Some(worker) = &self.lobby_worker {
+                for _ in 0..crate::lobby_transfer::MAX_CHAT_PENDING {
+                    if worker.chat_updates.try_recv().is_err() { break; }
+                }
+            }
             if let Some(menu) = &mut self.main_menu { menu.loading = Some("Готовим общую игру…".into()); }
             self.begin_handover(game);
             return;
@@ -2524,6 +2591,7 @@ impl App {
         }
         if self.game.is_multiplayer() || self.handover.is_some() { return; }
         let (Some(worker), Some(menu)) = (&self.lobby_worker, &mut self.main_menu) else { return };
+        let chat: Vec<_> = worker.chat_updates.try_iter().take(crate::lobby_transfer::MAX_CHAT_PENDING).collect();
         while let Ok((ticket, observed, result)) = worker.probes.try_recv() {
             if let Err(error) = &result { log::warn!("Reconnect discovery failed: {error:#}"); }
             menu.reconnect_probed(&ticket, result.unwrap_or(false), observed);
@@ -2564,6 +2632,9 @@ impl App {
                 }
             }
         }
+        for (lobby_id, name, text) in chat {
+            menu.receive_lobby_chat(&lobby_id, name, text);
+        }
     }
 
     fn menu_action(&mut self, action: crate::main_menu::Action) {
@@ -2591,6 +2662,7 @@ impl App {
             | Action::ReturnToLobby
             | Action::ResumeLobbyFromCheckpoint { .. }
             | Action::SetLobbyName(_)
+            | Action::SendLobbyChat { .. }
             | Action::LeaveLobby
             | Action::ToggleLobbyReady(_)
             | Action::KickLobbyMember(_)
@@ -3267,9 +3339,8 @@ impl App {
                     gfx.rt_entry_scale = Default::default();
                 }
                 // Dropping a game joins its simulation worker; keep that wait off the frame.
-                if game.is_multiplayer() || self.game.is_multiplayer() {
-                    self.console.reset_session();
-                }
+                // Local rule/command history is also scoped to a single world.
+                self.console.reset_session();
                 let old = std::mem::replace(&mut self.game, game);
                 std::thread::spawn(move || drop(old));
                 self.stand_in = false;
@@ -4266,13 +4337,11 @@ impl ApplicationHandler for App {
             if key.physical_key == PhysicalKey::Code(talk) && key.state == ElementState::Released {
                 self.keys.set(talk, false, Instant::now());
             }
-            if key.physical_key == PhysicalKey::Code(KeyCode::Enter) {
-                // Release builds have chat during multiplayer, but no debug-only
-                // command console in ordinary single-player games.
-                let can_open = chat_available(self.game.is_multiplayer(), cfg!(debug_assertions))
-                    && self.focused && self.grabbed && !self.replaying()
-                    && !self.game.menu_open() && !self.graphics_menu_open && !self.recordings_open()
-                    && !self.worldgen.open && !self.main_menu.as_ref().is_some_and(|menu| menu.active);
+            if matches!(key.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)) {
+                let gameplay = !self.replaying() && !self.game.menu_open() && !self.graphics_menu_open
+                    && !self.recordings_open() && !self.worldgen.open
+                    && !self.main_menu.as_ref().is_some_and(|menu| menu.active);
+                let can_open = chat_available(self.focused, gameplay);
                 match chat_enter_route(self.console.open, can_open, key.state == ElementState::Pressed, key.repeat, *is_synthetic) {
                     ChatEnter::Open => {
                         self.console.open = true;
@@ -4664,11 +4733,11 @@ mod input_tests {
 mod chat_input_tests {
     use super::*;
     #[test]
-    fn release_chat_is_available_only_in_multiplayer() {
-        assert!(chat_available(true, false));
-        assert!(!chat_available(false, false));
-        assert!(chat_available(false, true));
+    fn chat_availability_depends_on_play_focus_not_build_or_network() {
         assert!(chat_available(true, true));
+        assert!(!chat_available(false, true));
+        assert!(!chat_available(true, false));
+        assert!(!chat_available(false, false));
     }
 
     #[test]

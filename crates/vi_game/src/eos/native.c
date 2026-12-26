@@ -62,6 +62,7 @@ enum { VI_FALSE = 0, VI_TRUE = 1 };
 static const uint8_t gameplay_channel = 17;
 static const uint8_t visual_channel = 18;
 static const uint8_t voice_channel = 19;
+static const uint8_t chat_channel = 20;
 
 typedef struct LobbyClient {
     EOS_HPlatform platform;
@@ -811,9 +812,10 @@ static const char *send_packet(LobbyClient *client, const char *target, const ui
     options.Channel = channel;
     options.Data = data;
     options.DataLengthBytes = len;
-    // Voice and pose packets expire quickly and must stay off the reliable queue.
-    options.bAllowDelayedDelivery = channel == gameplay_channel ? EOS_TRUE : EOS_FALSE;
-    options.Reliability = channel == gameplay_channel ? EOS_PR_ReliableOrdered : EOS_PR_UnreliableUnordered;
+    // Text is reliable on its own channel; voice and pose packets expire quickly.
+    const int reliable = channel == gameplay_channel || channel == chat_channel;
+    options.bAllowDelayedDelivery = reliable ? EOS_TRUE : EOS_FALSE;
+    options.Reliability = reliable ? EOS_PR_ReliableOrdered : EOS_PR_UnreliableUnordered;
     EOS_EResult result = EOS_P2P_SendPacket(client->p2p, &options);
     return result == EOS_Success ? NULL : EOS_EResult_ToString(result);
 }
@@ -828,6 +830,10 @@ const char *vi_eos_send_visual(LobbyClient *client, const char *target, const ui
 
 const char *vi_eos_send_voice(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
     return send_packet(client, target, data, len, voice_channel);
+}
+
+const char *vi_eos_send_chat(LobbyClient *client, const char *target, const uint8_t *data, uint32_t len) {
+    return send_packet(client, target, data, len, chat_channel);
 }
 
 static const char *receive_packet(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len,
@@ -875,4 +881,8 @@ const char *vi_eos_receive_visual(LobbyClient *client, char *peer_id, uint8_t *d
 
 const char *vi_eos_receive_voice(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
     return receive_packet(client, peer_id, data, len, &voice_channel);
+}
+
+const char *vi_eos_receive_chat(LobbyClient *client, char *peer_id, uint8_t *data, uint32_t *len) {
+    return receive_packet(client, peer_id, data, len, &chat_channel);
 }
