@@ -1158,3 +1158,138 @@ fn collector_picks_up_loose_material_and_unloads_into_carts() {
     assert_eq!(m.inventory_take(id, mat, 1), 0);
     assert!(m.cargo(world.materials()).is_empty());
 }
+
+
+#[test]
+fn wheel_brick_broad_phase_matches_exact_old_contact_order_across_residency() {
+    let (mut world, _, origin, _) = scene(MachineKind::Excavator);
+    let sand = world.materials().require("regolith").unwrap();
+    let rock = world.materials().require("breccia").unwrap();
+    let hull = world.materials().require("machine_hull").unwrap();
+    let middle = origin.floor().as_ivec3();
+    // Scattered terrain and machine hulls across several exact bricks; a
+    // broad sparse section remains procedural air. Also query near the
+    // natural surface to exercise unknown generator cells.
+    for z in -20..=20 {
+        for x in -20..=20 {
+            let y = (x*x + z*z) % 7 - 3;
+            if (x + 2*z) % 3 == 0 { world.set(middle + IVec3::new(x,y,z),sand); }
+            if (x + 2*z) % 5 == 0 { world.set(middle + IVec3::new(x,y+1,z),rock); }
+            if (x + 2*z) % 11 == 0 { world.set(middle + IVec3::new(x,y+2,z),hull); }
+        }
+    }
+    let assert_contacts = |world: &VoxelWorld| {
+        for (center, scale) in [(origin,1.0),(origin,0.2),(world.center()+Vec3::Y*95.0,0.2)] {
+            for angle in [0.0, 0.21, 0.73, 1.57] {
+                let rotation = Quat::from_rotation_x(angle * 0.74) * Quat::from_rotation_y(angle);
+                let half = Vec3::new(0.73,6.7,6.7) * (scale/0.1);
+                let obb = Obb { center, half_extents: half, rotation };
+                let shape = |cell: IVec3| wheel_cut_contains(rotation.inverse() * (cell.as_vec3()+Vec3::splat(0.5)-center)*0.1,scale);
+                let old: Vec<_> = iter_obb_cells(&obb).filter_map(|cell| {
+                    if !shape(cell) { return None; }
+                    let mat=world.get(cell);
+                    (mat!=AIR && !world.materials().is_machine(mat)).then_some((cell,mat))
+                }).collect();
+                let mut new = Vec::new();
+                visit_wheel_terrain(world,&obb,|cell|shape(cell).then_some(()),|cell,mat,()| {new.push((cell,mat));false});
+                new.sort_unstable_by_key(|&(cell,_)|contact_key(cell));
+                assert_eq!(new,old,"centre {center:?}, scale {scale}, angle {angle}");
+                assert_eq!(visit_wheel_terrain(world,&obb,|cell|shape(cell).then_some(()),|_,_,()| true), !old.is_empty());
+            }
+        }
+    };
+    assert_contacts(&world);
+    let edits=world.export_edits();
+    world.import_edits(edits);
+    assert_contacts(&world);
+}
+
+#[test]
+fn wheel_brick_scan_skips_sparse_shape_checks_and_reports_cost() {
+    let (mut world, _, origin, _) = scene(MachineKind::Excavator);
+    let sand=world.materials().require("regolith").unwrap();
+    let rock=world.materials().require("breccia").unwrap();
+    let center=origin+Vec3::Y*160.0;
+    let rotation=Quat::from_rotation_x(0.4)*Quat::from_rotation_y(0.8);
+    let obb=Obb {center, half_extents:Vec3::new(7.3,67.0,67.0),rotation};
+    // Real full-size rim geometry, a few mixed edited bricks surrounded by air.
+    let c=(center+rotation*Vec3::Y*58.0).floor().as_ivec3();
+    for x in -8..8 { for y in -8..8 { for z in -8..8 {
+        if (x+y+z)%3!=0 { world.set(c+IVec3::new(x,y,z),if x%2==0{sand}else{rock}); }
+    } } }
+    let benchmark=|world: &VoxelWorld,label:&str| {
+        let local=|cell:IVec3| rotation.inverse() * (cell.as_vec3()+Vec3::splat(0.5)-center)*0.1;
+        let old_count=std::cell::Cell::new(0usize);
+        let new_count=std::cell::Cell::new(0usize);
+        let start=std::time::Instant::now();
+        let old:Vec<_>=iter_obb_cells(&obb).filter_map(|cell| {
+            old_count.set(old_count.get()+1);
+            let p=local(cell);
+            if !wheel_cut_contains(p,1.0) {return None;}
+            let mat=world.get(cell);
+            (mat!=AIR && !world.materials().is_machine(mat) && tooth_sweep_contains(p,1.0,0.3,0.03)).then_some((cell,mat))
+        }).collect();
+        let old_ms=start.elapsed().as_secs_f64()*1000.0;
+        let start=std::time::Instant::now();
+        let mut new=Vec::new();
+        visit_wheel_terrain(world,&obb,|cell| {
+            new_count.set(new_count.get()+1);
+            let p=local(cell);
+            wheel_cut_contains(p,1.0).then_some(p)
+        },|cell,mat,p| {if tooth_sweep_contains(p,1.0,0.3,0.03) {new.push((cell,mat));} false});
+        new.sort_unstable_by_key(|&(cell,_)|contact_key(cell));
+        let new_ms=start.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(new,old);
+        assert!(!new.is_empty());
+        assert!(new_count.get()*10<old_count.get(),"old {}, new {}",old_count.get(),new_count.get());
+        eprintln!("{label} wheel exact rim scan: {} contacts; shape checks {} -> {}, {:.2} -> {:.2} ms (single isolated pass, not gameplay TPS)",new.len(),old_count.get(),new_count.get(),old_ms,new_ms);
+    };
+    benchmark(&world,"resident mixed");
+    let edits=world.export_edits();
+    world.import_edits(edits);
+    benchmark(&world,"cold mixed");
+}
+
+#[test]
+fn player_dismantles_loaded_excavator_and_salvages_every_scoop_once() {
+    for kind in [MachineKind::MiniExcavator,MachineKind::Excavator] {
+        let (mut world,mut machines,_,id)=scene(kind);
+        let loose=world.materials().require("regolith").unwrap();
+        let dense=world.materials().require("breccia").unwrap();
+        let filled=bucket_capacity(kind.excavator_scale(),machines.rates.voxel_m);
+        let State::Rig(rig)=&mut machines.machines[0].state else {unreachable!()};
+        rig.items.insert(loose,25);
+        rig.excavation.bucket.insert(loose,filled);
+        rig.excavation.loads.push_back(BucketLoad {release_sector:20,items:BTreeMap::from([(loose,7),(dense,3)]),slot:Some(2),visual_material:Some(dense)});
+        machines.machines[0].paid_cost=100.0;
+        let before_credits=machines.credits;
+        let before_grains=world.grain_count();
+        let mut backpack=BTreeMap::from([(loose,u32::MAX)]);
+        assert!(!machines.remove_by_id_with_salvage(&mut world,id,&mut backpack));
+        assert_eq!(backpack[&loose],u32::MAX);
+        assert_eq!(machines.credits,before_credits);
+        assert_eq!(carried(&machines,id,loose),filled+32);
+        backpack.insert(loose,1);
+        assert!(machines.remove_by_id_with_salvage(&mut world,id,&mut backpack));
+        assert_eq!(backpack[&loose],filled+33);
+        assert_eq!(backpack[&dense],3);
+        assert_eq!(machines.credits,before_credits+100.0);
+        assert!(machines.rig_pose(id).is_none());
+        assert!(machines.cargo(world.materials()).is_empty());
+        assert_eq!(world.grain_count(),before_grains);
+        assert!(!machines.remove_by_id_with_salvage(&mut world,id,&mut backpack));
+        assert_eq!(backpack[&loose],filled+33);
+    }
+}
+
+#[test]
+fn player_salvage_does_not_remove_other_loaded_storage() {
+    let (mut world,mut machines,_,id)=scene(MachineKind::Collector);
+    let loose=world.materials().require("regolith").unwrap();
+    let State::Rig(rig)=&mut machines.machines[0].state else { unreachable!() };
+    rig.items.insert(loose,5);
+    let mut backpack=BTreeMap::new();
+    assert!(!machines.remove_by_id_with_salvage(&mut world,id,&mut backpack));
+    assert!(backpack.is_empty());
+    assert_eq!(carried(&machines,id,loose),5);
+}

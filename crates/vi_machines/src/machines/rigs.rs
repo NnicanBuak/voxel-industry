@@ -87,6 +87,78 @@ fn tooth_sweep_contains(p: Vec3, scale: f32, spin: f32, step: f32) -> bool {
     relative <= width || relative + step >= SCOOP_ANGLE
 }
 
+/// Walk only relevant, nonempty bricks instead of testing every cell of a
+/// rotated wheel's world-space AABB. The broad phase is conservative; the
+/// final centre-in-OBB predicate is unchanged from `iter_obb_cells`.
+/// The visitor may stop early for a pure existence query (core collisions).
+/// Callers spending work/cargo MUST sort accepted contacts by world z/y/x.
+fn visit_wheel_terrain<T>(
+    world: &VoxelWorld,
+    obb: &Obb,
+    shape: impl Fn(IVec3) -> Option<T>,
+    mut visit: impl FnMut(IVec3, MaterialId, T) -> bool,
+) -> bool {
+    let half = obb.half_extents;
+    let reach = (obb.rotation * Vec3::new(half.x, 0.0, 0.0)).abs()
+        + (obb.rotation * Vec3::new(0.0, half.y, 0.0)).abs()
+        + (obb.rotation * Vec3::new(0.0, 0.0, half.z)).abs();
+    let lo = (obb.center - reach).floor().as_ivec3();
+    let hi = (obb.center + reach).floor().as_ivec3();
+    let inv = obb.rotation.inverse();
+    let local_limit = half + Vec3::splat(SEAM_TOLERANCE);
+    // The local extent of an 8-cube's voxel centres (3.5 in each axis).
+    // One extra voxel is deliberately conservative, including floating point
+    // rounding at the world's largest supported coordinates.
+    let brick_extent = (inv * Vec3::X).abs() * 3.5
+        + (inv * Vec3::Y).abs() * 3.5
+        + (inv * Vec3::Z).abs() * 3.5 + Vec3::ONE;
+    let brick_lo = lo.div_euclid(IVec3::splat(8));
+    let brick_hi = hi.div_euclid(IVec3::splat(8));
+    let terrain = |id| id != AIR && !world.materials().is_machine(id);
+    for bz in brick_lo.z..=brick_hi.z {
+        for by in brick_lo.y..=brick_hi.y {
+            for bx in brick_lo.x..=brick_hi.x {
+                let base = IVec3::new(bx, by, bz) * 8;
+                let centre = inv * (base.as_vec3() + Vec3::splat(4.0) - obb.center);
+                if centre.abs().cmpgt(local_limit + brick_extent).any() { continue; }
+                let view = world.brick_view(base);
+                if matches!(&view, vi_world::BrickView::Uniform(id) if !terrain(*id)) { continue; }
+                let mut archive = [AIR; 512];
+                let archived = matches!(&view, vi_world::BrickView::Unknown)
+                    && world.copy_archived_brick(base, &mut archive);
+                let start = base.max(lo);
+                let end = (base + IVec3::splat(7)).min(hi);
+                for z in start.z..=end.z {
+                    for y in start.y..=end.y {
+                        for x in start.x..=end.x {
+                            let cell = IVec3::new(x, y, z);
+                            let offset = cell - base;
+                            let index = (offset.x + offset.y * 8 + offset.z * 64) as usize;
+                            let known = match &view {
+                                vi_world::BrickView::Uniform(id) => Some(*id),
+                                vi_world::BrickView::Dense(ids) => Some(ids[index]),
+                                vi_world::BrickView::Unknown if archived => Some(archive[index]),
+                                vi_world::BrickView::Unknown => None,
+                            };
+                            if known == Some(AIR) { continue; }
+                            let local = inv * (cell.as_vec3() + Vec3::splat(0.5) - obb.center);
+                            if !local.abs().cmple(local_limit).all() { continue; }
+                            let Some(contact) = shape(cell) else { continue };
+                            let id = known.unwrap_or_else(|| world.get(cell));
+                            // A known uniform brick was already accepted above.
+                            if !matches!(&view, vi_world::BrickView::Uniform(_)) && !terrain(id) { continue; }
+                            if visit(cell, id, contact) { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn contact_key(cell: IVec3) -> (i32, i32, i32) { (cell.z, cell.y, cell.x) }
+
 fn resisted_wheel_rate(hardness: f32) -> u32 {
     (WHEEL_SUBTICKS as f32 * 0.5 / hardness.max(0.5)).round().max(1.0) as u32
 }
@@ -634,17 +706,22 @@ impl Excavation {
             let mut archived = [AIR; 512];
             let archive = matches!(&view, vi_world::BrickView::Unknown) && world.copy_archived_brick(base, &mut archived);
             for i in 0..512usize {
+                // Dense/archived emptiness is already exact: reject empty
+                // cells before radial transform and slab calculations. Unknown
+                // generator reads stay behind the geometric predicate.
+                let known = match &view {
+                    vi_world::BrickView::Uniform(id) => Some(*id),
+                    vi_world::BrickView::Dense(ids) => Some(ids[i]),
+                    vi_world::BrickView::Unknown if archive => Some(archived[i]),
+                    vi_world::BrickView::Unknown => None,
+                };
+                if known == Some(AIR) { continue; }
                 let c = base + IVec3::new((i%8) as i32,(i/8%8) as i32,(i/64) as i32);
                 let local=x.to_local(c.as_vec3()+Vec3::splat(0.5));
                 let Some(layer) = eligible_layer(local,voxel,scale) else { continue };
                 if self.layer.is_some_and(|l| layer>l || layer<slab_bottom(l,voxel,scale)) || self.highest.is_some_and(|(l,_)| l>layer) { continue; }
-                let id = match &view {
-                    vi_world::BrickView::Uniform(id) => *id,
-                    vi_world::BrickView::Dense(ids) => ids[i],
-                    vi_world::BrickView::Unknown if archive => archived[i],
-                    vi_world::BrickView::Unknown => world.get(c),
-                };
-                if !diggable(world.materials(),id,scale) || occupied.contains_key(&c) { continue; }
+                if !matches!(&view, vi_world::BrickView::Uniform(_)) && !diggable(world.materials(),known.unwrap_or_else(||world.get(c)),scale) { continue; }
+                if occupied.contains_key(&c) { continue; }
                 if self.layer.is_some() {
                     // Revisit this brick after the target is cut, so none of
                     // its neighbouring cells on the same level is lost.
@@ -827,14 +904,10 @@ impl Rig {
         let can_move = |pose, world: &VoxelWorld| {
             if pose == previous { return true; }
             let (next, centre) = frame(pose);
-            !iter_obb_cells(&next.obb(centre - core, centre + core)).any(|c| {
+            !visit_wheel_terrain(world, &next.obb(centre - core, centre + core), |c| {
                 let p = c.as_vec3() + Vec3::splat(0.5);
-                if !inside(next.to_local(p) - centre) || inside(old.to_local(p) - old_centre) {
-                    return false;
-                }
-                let material = world.get(c);
-                material != AIR && !world.materials().is_machine(material)
-            })
+                (inside(next.to_local(p) - centre) && !inside(old.to_local(p) - old_centre)).then_some(())
+            }, |_, _, ()| true)
         };
         let blocked = !can_move(requested,world);
         let mut chosen = if !blocked {
@@ -884,14 +957,15 @@ impl Rig {
             // Evaluate midpoint and destination, with a conservative bound for
             // the <0.15 m actuator step. Existing overlaps do not block escape.
             let extent=Vec3::new(half_width,outer_radius,outer_radius)+Vec3::splat(0.15);
-            iter_obb_cells(&next.obb(centre-extent,centre+extent)).filter(|&cell| {
+            let mut contacts = Vec::new();
+            visit_wheel_terrain(world, &next.obb(centre-extent,centre+extent), |cell| {
                 let point=cell.as_vec3()+Vec3::splat(0.5);
-                let a=old.to_local(point)-old_centre;
                 let b=next.to_local(point)-centre;
                 let m=mid.to_local(point)-mid_centre;
-                // Avoid angular math on empty or geometrically irrelevant
-                // cells; only actual voxel contact needs the polar envelope.
-                if !(wheel_cut_contains(b,scale) || wheel_cut_contains(m,scale)) || !terrain(world,cell) {return false;}
+                (wheel_cut_contains(b,scale) || wheel_cut_contains(m,scale)).then_some((point,b,m))
+            }, |cell, _, (point,b,m)| {
+                if occupied.contains_key(&cell) { return false; }
+                let a=old.to_local(point)-old_centre;
                 // A saved/settling wheel can start with terrain inside its
                 // overall rim envelope. Permit retreat away from that cell,
                 // but not deeper penetration or entry into a new cell. This
@@ -900,8 +974,11 @@ impl Rig {
                 let leaving = (radial(b)>radial(a)+1e-5 && radial(m)>=radial(a)-1e-5)
                     || (b.x.abs()>a.x.abs()+1e-5 && m.x.abs()>=a.x.abs()-1e-5);
                 if wheel_cut_contains(a,scale) && leaving { return false; }
-                tooth_sweep_contains(b,scale,spin,0.0) || tooth_sweep_contains(m,scale,spin,0.0)
-            }).collect()
+                if tooth_sweep_contains(b,scale,spin,0.0) || tooth_sweep_contains(m,scale,spin,0.0) { contacts.push(cell); }
+                false
+            });
+            contacts.sort_unstable_by_key(|&cell| contact_key(cell));
+            contacts
         };
         let eligible = |world: &VoxelWorld, cell: IVec3| {
             if !can_harvest || !diggable(world.materials(),world.get(cell),scale) { return false; }
@@ -943,14 +1020,18 @@ impl Rig {
         // remaining excavation budget. Mixed materials cannot hide behind an
         // earlier cheap cell, and unmineable terrain is still an obstacle.
         let extent=Vec3::new(half_width,outer_radius,outer_radius);
-        let contacts: Vec<_> = iter_obb_cells(&wheel.obb(centre-extent,centre+extent)).filter_map(|cell| {
+        let mut contacts = Vec::new();
+        visit_wheel_terrain(world, &wheel.obb(centre-extent,centre+extent), |cell| {
             let local=wheel.to_local(cell.as_vec3()+Vec3::splat(0.5))-centre;
-            (wheel_cut_contains(local,scale) && terrain(world,cell)
-                && tooth_sweep_contains(local,scale,spin,wheel_step_angle(WHEEL_SUBTICKS))).then_some((cell,local))
-        }).collect();
-        for &(cell,_) in &contacts {
-            contact_hardness=contact_hardness.max(world.materials().get(world.get(cell)).hardness.max(0.5));
-        }
+            wheel_cut_contains(local,scale).then_some(local)
+        }, |cell, mat, local| {
+            if !occupied.contains_key(&cell) && tooth_sweep_contains(local,scale,spin,wheel_step_angle(WHEEL_SUBTICKS)) {
+                contacts.push((cell,local));
+                contact_hardness=contact_hardness.max(world.materials().get(mat).hardness.max(0.5));
+            }
+            false
+        });
+        contacts.sort_unstable_by_key(|&(cell,_)| contact_key(cell));
         let rate=resisted_wheel_rate(contact_hardness);
         let advance=wheel_step_angle(rate);
         let mut rotation_blocked=false;

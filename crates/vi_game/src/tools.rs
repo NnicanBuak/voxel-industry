@@ -1582,7 +1582,7 @@ impl Toolbelt {
         self.refresh_surface(world, machines, eye, hit.as_ref());
         if let Some(id) = input.remove {
             self.line_start = None;
-            if machines.remove_by_id(world, id) {
+            if machines.remove_by_id_with_salvage(world, id, &mut self.backpack) {
                 self.message = Some("Постройка убрана".into());
             } else {
                 self.message = Some("Сначала выгрузите ресурсы из постройки и вагонеток".into());
@@ -2729,6 +2729,38 @@ mod tests {
         tools.transfer_inventory(InventoryAction::Machine { id, material: loose, count: 2, to_machine: true, slot: CarrySlot::Backpack }, &mut machines, &materials);
         assert_eq!(tools.backpack[&loose], 1);
         assert_eq!(machines.inventory_at(cell).unwrap().input[&loose], 9);
+    }
+
+    #[test]
+    fn demolition_action_salvages_the_loaded_excavator_into_full_backpack() {
+        let mut config=vi_world::test_util::load_config(96);
+        config.margin_voxels=520;
+        let mut world=VoxelWorld::generate(&config,vi_world::test_util::load_materials()).unwrap().0;
+        let sand=world.materials().require("regolith").unwrap();
+        let mut machines=MachineSystem::new(world.materials()).unwrap();
+        let origin=world.center()+Vec3::Y*140.0;
+        let kind=MachineKind::MiniExcavator;
+        let id=machines.place(&mut world,vi_machines::Placement::new(kind,origin,Quat::IDENTITY)).unwrap();
+        let scale=kind.excavator_scale();
+        let pose=machines.rig_pose(id).unwrap();
+        let rim=(origin+Vec3::new(0.0,(5.94-6.70+0.30)*scale,-pose.radius_m)/world.body().voxel_m()).floor().as_ivec3();
+        assert!(world.set(rim,sand));
+        for _ in 0..60 {
+            machines.control_rig(id,vi_machines::RigControl::default());
+            machines.tick(&mut world);
+            if world.get(rim)==AIR {break;}
+        }
+        assert_eq!(world.get(rim),AIR);
+        let mut tools=full_kit();
+        tools.sizes.backpack=1;
+        tools.backpack.insert(sand,1);
+        let eye=origin+Vec3::Y*15.0;
+        tools.apply(&mut world,&mut machines,None,eye,Vec3::X,ToolInput {remove:Some(id),..Default::default()},1.0/SIM_HZ);
+        assert!(machines.rig_pose(id).is_none());
+        assert_eq!(tools.backpack[&sand],2);
+        assert_eq!(tools.backpack_room(sand),0);
+        tools.apply(&mut world,&mut machines,None,eye,Vec3::X,ToolInput {remove:Some(id),..Default::default()},1.0/SIM_HZ);
+        assert_eq!(tools.backpack[&sand],2);
     }
 
     #[test]

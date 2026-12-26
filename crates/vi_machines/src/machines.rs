@@ -2168,6 +2168,15 @@ impl MachineSystem {
         self.remove_machine(world, id)
     }
 
+    /// Player demolition: salvage excavator cargo to the acting player's existing
+    /// inventory instead of requiring them to wait for every scoop to empty.
+    /// A one-time refund may overfill a stack; ordinary intake capacity still
+    /// applies to later mining/transfers until the player unloads it.
+    pub fn remove_by_id_with_salvage(&mut self, world: &mut VoxelWorld, id: u32,
+        backpack: &mut BTreeMap<MaterialId, u32>) -> bool {
+        self.remove_machine_inner(world, id, Some(backpack))
+    }
+
     /// Removes the machine owning `cell`. Buffered material is lost.
     pub fn remove_at(&mut self, world: &mut VoxelWorld, cell: IVec3) -> bool {
         let Some(&id) = self.occupied.get(&cell) else { return false };
@@ -2227,16 +2236,35 @@ impl MachineSystem {
 
     /// Rockets and the launch pad stay: the game has no way to build another.
     fn remove_machine(&mut self, world: &mut VoxelWorld, id: u32) -> bool {
+        self.remove_machine_inner(world, id, None)
+    }
+
+    fn remove_machine_inner(&mut self, world: &mut VoxelWorld, id: u32,
+        backpack: Option<&mut BTreeMap<MaterialId, u32>>) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
         if self.machines[index].placement.kind.is_cargo_ship() || self.machines[index].fixed {
             return false;
         }
         if matches!(&self.machines[index].state, State::Storage(items) if items.values().any(|&count| count > 0)) { return false; }
-        if matches!(&self.machines[index].state, State::Rig(rig) if rig.has_cargo()) { return false; }
+        // Stage the complete refund before changing the rail or world state.
+        // A non-player removal has no destination; keep its previous safety gate.
+        let mut salvage = BTreeMap::new();
+        if let State::Rig(rig) = &self.machines[index].state {
+            if rig.has_cargo() {
+                let Some(destination) = backpack.as_ref().filter(|_| self.machines[index].placement.kind.is_excavator()) else { return false };
+                for (&material, &count) in rig.items.iter().chain(rig.bucket_cargo()) {
+                    if count == 0 { continue; }
+                    let total = salvage.entry(material).or_insert_with(|| destination.get(&material).copied().unwrap_or(0));
+                    let Some(sum) = total.checked_add(count) else { return false };
+                    *total = sum;
+                }
+            }
+        }
         if matches!(&self.machines[index].state, State::Compressor { input, output, .. } if !input.is_empty() || !output.is_empty()) { return false; }
         if self.rails.detach_machine(id).is_err() { return false; }
         let machine = self.machines.remove(index);
         self.credits += machine.paid_cost;
+        if let Some(destination) = backpack { destination.extend(salvage); }
         // determinism: ok — Vec of bricks; clearing distinct cells does not depend on order
         for &brick in machine.bricks.iter() {
             let origin = brick * 8;
