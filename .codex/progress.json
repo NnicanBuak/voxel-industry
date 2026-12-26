@@ -4310,9 +4310,8 @@
         }
       ],
       "scope_change": "2026-12-27 01:14 Moscow: user requested faster hammer cooldown equal to shovel independently of upgrades. Previous tutorial task retained under suspended. 01:15 Moscow: user separately requested removal of world settings from the save-loading screen; normal loading must use the saved rules, creation/lobby/in-game controls remain."
-    }
-  ],
-  "active": {
+    },
+    {
     "id": "STREAM-CONTROLS",
     "goal": "Reduce streaming and tick control costs without gameplay changes",
     "scope_change": "User requested all three optimizations. Preserve previous unrelated implemented task pending version cleanup.",
@@ -4344,6 +4343,18 @@
         "status": "pending",
         "evidence": []
       }
+    ]
+  }
+  ],
+  "active": {
+    "id": "DRONE-ORDERS",
+    "goal": "Expressive flight, clear sightlines and direct player orders.",
+    "scope_change": "New drone request. Hammer and menu candidate retained under suspended.",
+    "status": "in_progress", "revision": null, "snapshot": null, "blocker": null,
+    "criteria": [
+      {"id":"FLIGHT","requirement":"Varied offset flight, collision checks, clear aim and cargo access.","status":"pending","evidence":[]},
+      {"id":"ORDER","requirement":"Dispatch and recall with delivery, range, filters, research and visible feedback.","status":"pending","evidence":[]},
+      {"id":"CHECK","requirement":"Test flight, orders, collection and delivery, check build and compatibility.","status":"pending","evidence":[]}
     ]
   }
 }
