@@ -3,7 +3,7 @@
   "active": {
     "id": "CAVE-ENTRY-SUPPORT",
     "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
-    "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement.",
+    "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved.",
     "status": "in_progress",
     "revision": null,
     "snapshot": null,
@@ -12,6 +12,12 @@
       {
         "id": "MOUTH",
         "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5–10 voxels, retaining open air volume.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "SIZE",
+        "requirement": "Retain horizontal/diagonal/vertical variation; physical cross-section of each entrance kind independent of world size, nominal vertical radius ~3 m, existing nonvertical nominal widths and traversability retained.",
         "status": "pending",
         "evidence": []
       },
