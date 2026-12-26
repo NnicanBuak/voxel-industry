@@ -2687,6 +2687,40 @@ fn catalog_and_research_paint_visible_model_previews() {
     }
 }
 
+#[test]
+fn building_catalog_cards_and_details_use_the_same_real_model_tiles() {
+    use vi_world::test_util::{load_config, load_materials};
+    let game = Game::new(load_config(256), load_materials()).unwrap();
+    for (width, height) in [(960.0, 620.0), (1280.0, 720.0)] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        for (kind, column) in [(MachineKind::Platform, 0), (MachineKind::Container, 1)] {
+            let ctx = egui::Context::default();
+            let mut actions = HudActions::default();
+            for pass in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("construction_catalog"), Tool::Build(kind)));
+                    construction_menu(&ctx, &game, &mut actions);
+                });
+                output.textures_delta.clear();
+                if pass < 2 { continue; }
+                let atlas = ctx.data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("catalog_models"))).unwrap();
+                let uv = egui::Rect::from_min_size(egui::pos2(column as f32 * 0.25, 0.0), egui::Vec2::splat(0.25));
+                let previews: Vec<_> = output.shapes.iter().filter_map(|item| {
+                    let egui::Shape::Mesh(mesh) = &item.shape else { return None };
+                    if mesh.texture_id != atlas.id() || mesh.vertices.is_empty() { return None; }
+                    let bounds = mesh.calc_bounds();
+                    if !screen.contains_rect(bounds) || !item.clip_rect.intersects(bounds) { return None; }
+                    let actual_uv = egui::Rect::from_points(&mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>());
+                    (actual_uv == uv).then_some(bounds)
+                }).collect();
+                assert_eq!(previews.len(), 2, "{kind:?} must use tile {column} in both card and details at width={width}");
+                assert!((previews[0].center().x - previews[1].center().x).abs() > 40.0,
+                    "{kind:?} card and details must occupy separate visible regions");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod perf_panel_tests {
     use super::*;
