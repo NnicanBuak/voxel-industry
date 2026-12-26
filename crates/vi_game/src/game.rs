@@ -2766,8 +2766,9 @@ impl Game {
         }
     }
 
-    /// Fraction of the current simulation tick that has elapsed, for animating moves between
-    /// ticks. A paused simulation shows moves finished, matching the grid.
+    /// Render fraction of the displayed snapshot segment. The asynchronous
+    /// worker's request accumulator is not the age of the result on screen.
+    /// A paused simulation shows moves finished, matching the grid.
     pub fn tick_alpha(&self) -> f32 {
         if self.paused {
             1.0
