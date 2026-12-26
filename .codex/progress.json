@@ -4,46 +4,58 @@
     "id": "DEPOT-CART-SLOT",
     "goal": "Manage the seven-cart line through a depot slot: add a cart directly to either depot and take an existing empty cart from that depot, with visible total/limit and wagon icon only when line is nonempty.",
     "scope_change": "User requested this independent depot interface and simulation task while separate container rail/preview candidate was awaiting authorization. No automatic changes to cart costs/ownership or unrelated tasks.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "ae704fe44abcbd65d5496345b80cece8dc27a68e",
+    "snapshot": "c869087448708988401f391d493dcb69ea36b034d9d13bd04aacca41b63e1d81",
+    "blocker": "Live gameplay clicks remain pending. Native UI paint, rail and network regression tests passed.",
     "criteria": [
       {
         "id": "SLOT",
         "requirement": "Stable depot slot presents cart model only for nonzero total line count and displays count and limit, plus direct add/take controls.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Fixed 88×88 depot slot; count at lower left and /7 upper right, authored cart atlas tile only if nonzero line count even with zero waiting. Buttons plus put, minus take, secondary/primary slot clicks. Native egui test verifies icon and count for 0,3,7,0."
+        ]
       },
       {
         "id": "ADD",
         "requirement": "Add a parked empty cart at either appropriate terminal of a complete line, respecting global seven-cart and reservation limits without opposing traffic.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Authoritative add obtains actual complete route, terminal arrival lane and free parked slot. Existing rail-tool cap uses the same LINE_CART_CAPACITY=7. Both terminal adds reach seven, eighth refused; incomplete line refused. Existing traffic logic handles departures."
+        ]
       },
       {
         "id": "TAKE",
         "requirement": "Take only an empty cart actually in the selected depot; never delete loaded cargo or a different line/cart.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Take identifies a specific empty waiting/parked cart at selected terminal; wrong endpoint, moving cart, repeated stale ID and loaded cart refused. Mass stays conserved through 900 ticks and saved/restored cart cargo."
+        ]
       },
       {
         "id": "SYNC",
         "requirement": "Actions go through authoritative tick and network observation guards; saves restore carts, count and cargo. Existing cart tool shares same cap.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "New inventory commands are applied only in normal tick path; add uses observed endpoint signature and take observed exact cart with authoritative depot/cargo validation. Rail save encoding unchanged; replay rules 25/network 29. Existing guarded stale-removal, shared-world round and binary command regression tests passed; not a native multiplayer playtest."
+        ]
       },
       {
         "id": "TEST",
         "requirement": "Native machine, game UI and command tests, compilation and index check pass.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Rebased on a85fe0f. Native Windows 30 rail/machine tests, 1 depot slot paint, 2 network worker, 2 binary command, 10 rail building and 1 catalog UI test = 46 distinct passed. Game test target compiled 30 shader modules/200 SPIR-V stages. Code map and diff-check passed."
+        ]
       },
       {
         "id": "VISUAL",
         "requirement": "Live depot use verified on newly built game, or clearly pending.",
         "status": "pending",
-        "evidence": []
+        "evidence": [
+          "Actual live depot menu clicks not exercised; native UI test paints all count states, controls queue explicit actions in source."
+        ]
       }
     ]
   },
