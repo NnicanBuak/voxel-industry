@@ -92,7 +92,7 @@ fn excavator_core_blocks_a_lateral_sweep_and_can_retreat() {
         let scale = kind.excavator_scale();
         let radius = machines.rig_pose(id).unwrap().radius_m;
         let voxel = machines.rates.voxel_m;
-        let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
+        let half_width = wheel_hub_half_width(scale);
         let obstacle = (origin + Vec3::new(-half_width - 2.0 * voxel, 5.94 * scale, -radius) / voxel)
             .floor().as_ivec3();
         let rock = world.materials().require("breccia").unwrap();
@@ -132,7 +132,7 @@ fn excavators_ignore_owned_model_space_and_machine_voxels() {
         let scale = kind.excavator_scale();
         let radius = machines.rig_pose(id).unwrap().radius_m;
         let voxel = machines.rates.voxel_m;
-        let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
+        let half_width = wheel_hub_half_width(scale);
         let local = |v: Vec3| (origin + v / voxel).floor().as_ivec3();
         let owner = id + 100;
         let reserved = local(Vec3::new(-half_width - 2.0 * voxel, 5.94 * scale, -radius));
@@ -160,6 +160,55 @@ fn excavators_ignore_owned_model_space_and_machine_voxels() {
 }
 
 #[test]
+fn wheel_core_and_scoop_use_the_authored_axial_profile() {
+    for scale in [0.25,0.5] {
+        let at=|x,y|Vec3::new(x*scale,y*scale,0.0);
+        assert!(wheel_core_contains(at(1.40,5.0),scale));
+        assert!(!wheel_core_contains(at(1.6,5.0),scale));
+        assert!(wheel_core_contains(at(2.0,4.2),scale));
+        assert!(!wheel_core_contains(at(2.13,4.2),scale));
+        assert!(!wheel_core_contains(at(0.0,5.3),scale));
+        assert!(wheel_cut_contains(at(0.2,6.6),scale));
+        assert!(!wheel_cut_contains(at(1.0,6.0),scale));
+        assert!(!wheel_cut_contains(at(0.0,6.8),scale));
+    }
+}
+
+#[test]
+fn auto_excavator_lowers_to_core_contact_before_cutting_a_scoop_depth() {
+    for kind in [MachineKind::Excavator,MachineKind::MiniExcavator] {
+        let (mut world,mut machines,origin,id)=scene(kind);
+        let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
+        let radius=machines.rig_pose(id).unwrap().radius_m;
+        let y=wheel_center_height(scale)-wheel_core_radius(scale)-0.35;
+        let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
+        let top=(origin+Vec3::new(0.0,y,-radius)/voxel).floor().as_ivec3();
+        let layer=(x.to_local(top.as_vec3()+Vec3::splat(0.5)).y/voxel).floor() as i32;
+        let lower=top-IVec3::Y*(slab_layers(voxel,scale)-1);
+        let outside=lower-IVec3::Y;
+        let sand=world.materials().require("regolith").unwrap();
+        for c in [top,lower,outside] { assert!(world.set(c,sand)); }
+        let State::Rig(r)=&mut machines.machines[0].state else {unreachable!()};
+        r.excavation.plan_geometry=1; r.excavation.layer=Some(layer); r.excavation.target=Some(top);
+        let intended=layer_depth(layer,voxel,scale);
+        assert!(intended>0.15);
+        machines.tick(&mut world);
+        assert_eq!(world.get(top),sand,"must not scrape the distant tip before lowering");
+        let mut cut=false;
+        for _ in 0..20 {
+            machines.tick(&mut world);
+            if world.get(top)==AIR {
+                let pose=machines.rig_pose(id).unwrap();
+                assert!(pose.depth_m>=intended-0.051,"{kind:?}: {pose:?}");
+                if world.get(lower)==AIR { cut=true; break; }
+            }
+        }
+        assert!(cut,"{kind:?}: failed to cut the full scoop-depth slab");
+        assert_eq!(world.get(outside),sand,"must not descend into next slab yet");
+    }
+}
+
+#[test]
 fn excavators_automatically_lift_to_clear_a_new_rock_step() {
     for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
         let (mut world, mut machines, origin, id) = scene(kind);
@@ -168,13 +217,14 @@ fn excavators_automatically_lift_to_clear_a_new_rock_step() {
         let radius = machines.rig_pose(id).unwrap().radius_m;
         let inner_radius = (EXCAVATOR_WHEEL_RADIUS_M-EXCAVATOR_BUCKET_DEPTH_M)*scale;
         let depth = layer_depth(-1,voxel,scale);
-        let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
+        let half_width = wheel_core_half_width(scale);
         let local = |v: Vec3| (origin + v/voxel).floor().as_ivec3();
         let rock = world.materials().require("breccia").unwrap();
         let target = local(Quat::from_rotation_y(0.2)*Vec3::new(0.0,-0.5*voxel,-radius));
         assert!(world.set(target,rock));
         let State::Rig(rig)=&mut machines.machines[0].state else {unreachable!()};
         rig.depth_m=depth;
+        rig.excavation.plan_geometry=1;
         rig.excavation.layer=Some(-1);
         rig.excavation.target=Some(target);
         // A step appeared after the current level was selected. Raise to
@@ -208,7 +258,7 @@ fn excavators_complete_all_high_points_before_cutting_a_lower_band() {
         let outer=OUTER*scale;
         let inner=INNER*scale;
         let point=|angle:f32,radius:f32,y:f32| (origin+rotation*Quat::from_rotation_y(angle)*Vec3::new(0.0,y,-radius)/voxel).floor().as_ivec3();
-        let top=[point(0.0,outer-0.2,3.5*voxel),point(0.15,inner+0.2,3.5*voxel)];
+        let top=[point(0.0,outer-0.2,(slab_layers(voxel,scale) as f32 + 3.5)*voxel),point(0.15,inner+0.2,(slab_layers(voxel,scale) as f32 + 3.5)*voxel)];
         let bottom=[point(0.0,outer-0.2,0.5*voxel),point(0.15,inner+0.2,0.5*voxel)];
         let compressed=world.materials().require("compressed_regolith").unwrap();
         let loose=world.materials().require("regolith").unwrap();
@@ -259,7 +309,7 @@ fn excavator_bucket_has_a_gradual_volume_scaled_fill_rate() {
         let (mut world,mut machines,origin,id)=scene(kind);
         let scale=kind.excavator_scale(); let voxel=machines.rates.voxel_m;
         let radius=machines.rig_pose(id).unwrap().radius_m;
-        let outer=wheel_radius(scale); let inner=outer-EXCAVATOR_BUCKET_DEPTH_M*scale;
+        let outer=wheel_radius(scale);
         let width=EXCAVATOR_CUTTER_HALF_M*scale;
         let centre=Vec3::new(0.0,5.94*scale,-radius);
         let x=Xform::new(&Placement::new(kind,origin,Quat::IDENTITY),voxel);
@@ -270,7 +320,7 @@ fn excavator_bucket_has_a_gradual_volume_scaled_fill_rate() {
         let mut placed=0;
         for c in iter_obb_cells(&x.obb(centre-half,centre+half)) {
             let q=x.to_local(c.as_vec3()+Vec3::splat(0.5))-centre;
-            if q.x.abs()<=width && q.y*q.y+q.z*q.z>=inner*inner && q.y*q.y+q.z*q.z<=outer*outer && world.set(c,loose) {
+            if wheel_cut_contains(q,scale) && world.set(c,loose) {
                 placed+=1; if placed>=rate*3 {break;}
             }
         }
@@ -304,7 +354,7 @@ fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
         let after_sand=machines.rig_pose(id).unwrap();
         assert_eq!(after_sand.clock,1);
         assert!(after_sand.bucket_fill>0.0);
-        let cells=[sand,sand+IVec3::X,sand+IVec3::X*2,sand-IVec3::X];
+        let cells=[sand,sand+IVec3::Y,sand+IVec3::Z,sand-IVec3::Z];
         for (c,m) in cells.into_iter().zip([rock,hard,basalt,ilmenite]) {assert!(world.set(c,m));}
         machines.control_rig(id,RigControl::default()); machines.tick(&mut world);
         let after_rock=machines.rig_pose(id).unwrap();

@@ -12,9 +12,30 @@ pub const EXCAVATOR_INNER_RADIUS_M: f32 = 23.75;
 const OUTER: f32 = EXCAVATOR_OUTER_RADIUS_M;
 const INNER: f32 = EXCAVATOR_INNER_RADIUS_M;
 pub(super) const EXCAVATOR_DEPTH_M: f32 = 15.0;
-pub(super) const EXCAVATOR_CUTTER_HALF_M: f32 = 2.128_893;
-const EXCAVATOR_WHEEL_RADIUS_M: f32 = 6.807_535;
-const EXCAVATOR_BUCKET_DEPTH_M: f32 = 0.75;
+// Authored wheel mesh (axle X, radial YZ): solid ring r=5.237,
+// |x|<=1.473; tapered hub reaches |x|=2.129 at r=4.36. Scoop lips
+// reach r=6.827 with |x|<=0.753. Use inscribed dimensions, not the GLB AABB.
+pub(super) const EXCAVATOR_CUTTER_HALF_M: f32 = 0.73;
+const EXCAVATOR_WHEEL_RADIUS_M: f32 = 6.70;
+const EXCAVATOR_CORE_RADIUS_M: f32 = 5.10;
+const EXCAVATOR_BUCKET_DEPTH_M: f32 = EXCAVATOR_WHEEL_RADIUS_M - EXCAVATOR_CORE_RADIUS_M;
+pub(crate) fn wheel_core_radius(scale: f32) -> f32 { EXCAVATOR_CORE_RADIUS_M * scale }
+pub(crate) fn wheel_core_half_width(scale: f32) -> f32 { 1.47 * scale }
+pub(crate) fn wheel_hub_radius(scale: f32) -> f32 { 4.30 * scale }
+pub(crate) fn wheel_hub_half_width(scale: f32) -> f32 { 2.10 * scale }
+pub(crate) fn wheel_center_height(scale: f32) -> f32 { 5.94 * scale }
+fn wheel_core_contains(p: Vec3, scale: f32) -> bool {
+    let r2 = p.y*p.y + p.z*p.z;
+    (p.x.abs() <= wheel_core_half_width(scale) && r2 < wheel_core_radius(scale).powi(2))
+        || (p.x.abs() <= wheel_hub_half_width(scale) && r2 < wheel_hub_radius(scale).powi(2))
+}
+fn wheel_cut_contains(p:Vec3, scale:f32) -> bool {
+    let r2=p.y*p.y+p.z*p.z;
+    // The lip is narrower than its root; avoid cutting outside the teeth.
+    let radius=r2.sqrt();
+    let lip_width=(EXCAVATOR_CUTTER_HALF_M*scale).min((0.73-0.23*((radius/scale-6.25)/0.45).clamp(0.0,1.0))*scale);
+    p.x.abs() <= lip_width && r2 >= wheel_core_radius(scale).powi(2) && r2 <= wheel_radius(scale).powi(2)
+}
 const EXCAVATOR_RAISE_M: f32 = 6.0;
 const EXCAVATOR_SWEEP_STEPS: u16 = vi_core::determinism::TICKS_PER_SECOND as u16 * 60;
 // One full revolution per simulated minute.
@@ -60,6 +81,8 @@ impl RigPose {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Excavation {
     // The local height band is in voxel units relative to the chassis.
+    #[serde(default)]
+    plan_geometry: u8,
     layer: Option<i32>,
     target: Option<IVec3>,
     cursor: u32,
@@ -319,20 +342,31 @@ fn bucket_capacity(scale: f32, voxel: f32) -> u32 {
     (std::f32::consts::PI * (outer*outer-inner*inner) * (2.0*EXCAVATOR_CUTTER_HALF_M*scale)
         / BUCKETS as f32 / voxel.powi(3)).floor().max(1.0) as u32
 }
+// A pass is a complete scoop-depth slab, measured from its highest voxel.
+// Set the centre so the solid core bottom contacts the slab top, not so
+// only the outermost tooth barely touches the highest voxel.
 fn layer_depth(layer: i32, voxel: f32, scale: f32) -> f32 {
-    (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale - layer as f32 * voxel
+    wheel_center_height(scale) - wheel_core_radius(scale) - (layer+1) as f32 * voxel
+}
+fn slab_layers(voxel: f32, scale: f32) -> i32 {
+    (EXCAVATOR_BUCKET_DEPTH_M * scale / voxel).floor().max(1.0) as i32
+}
+fn slab_bottom(layer:i32, voxel:f32, scale:f32) -> i32 { layer - slab_layers(voxel,scale) + 1 }
+fn wheel_chord(scale:f32) -> f32 {
+    (wheel_radius(scale).powi(2) - wheel_core_radius(scale).powi(2)).sqrt()
+}
+fn reachable_at_slab(p:Vec3, layer:i32, voxel:f32, scale:f32) -> bool {
+    let depth=layer_depth(layer,voxel,scale).clamp(-EXCAVATOR_RAISE_M*scale, EXCAVATOR_DEPTH_M*scale-voxel);
+    let radial=Vec2::new(p.x,p.z).length();
+    let radial_offset=radial-radial.clamp(INNER*scale,OUTER*scale);
+    let vertical=p.y-(wheel_center_height(scale)-depth);
+    wheel_cut_contains(Vec3::new(0.0,vertical,radial_offset),scale)
 }
 fn eligible_layer(p: Vec3, voxel: f32, scale: f32) -> Option<i32> {
     let layer = (p.y / voxel).floor() as i32;
     let depth = layer_depth(layer, voxel, scale);
-    if depth < -EXCAVATOR_RAISE_M * scale || depth > EXCAVATOR_DEPTH_M * scale - voxel { return None; }
-    // At the bottom of the wheel the tooth's circle intersects the plane
-    // along this chord. Only points the wheel can actually reach count.
-    let h = (p.y - layer as f32 * voxel).clamp(0.0, voxel);
-    let r = wheel_radius(scale);
-    let chord = (r*r - (r - h)*(r - h)).max(0.0).sqrt();
-    let radial = Vec2::new(p.x, p.z).length();
-    (radial >= INNER * scale - chord && radial <= OUTER * scale + chord).then_some(layer)
+    if depth < -EXCAVATOR_RAISE_M * scale - voxel || depth > EXCAVATOR_DEPTH_M * scale - voxel + EXCAVATOR_BUCKET_DEPTH_M * scale { return None; }
+    reachable_at_slab(p,layer,voxel,scale).then_some(layer)
 }
 
 impl Excavation {
@@ -350,17 +384,18 @@ impl Excavation {
     /// after a save. Uniform air is skipped and exact reads are bounded by
     /// the geometric-brick budget, irrespective of GPU/streaming residency.
     fn locate(&mut self, world: &VoxelWorld, occupied: &Occupancy, x: Xform, voxel: f32, scale: f32) -> Option<IVec3> {
+        if self.plan_geometry != 1 { self.reset_plan(); self.plan_geometry = 1; }
         if let Some(cell) = self.target {
             if !occupied.contains_key(&cell) && diggable(world.materials(), world.get(cell), scale) { return Some(cell); }
             self.target = None;
         }
         if self.scan_pause > 0 { self.scan_pause -= 1; return None; }
-        let min_y = (5.94 - EXCAVATOR_WHEEL_RADIUS_M) * scale - (EXCAVATOR_DEPTH_M * scale - voxel);
-        let max_y = (5.94 - EXCAVATOR_WHEEL_RADIUS_M + EXCAVATOR_RAISE_M) * scale + voxel;
-        let chord = (2.0 * wheel_radius(scale) * voxel).sqrt();
+        let min_y = wheel_center_height(scale)-wheel_radius(scale)-(EXCAVATOR_DEPTH_M*scale-voxel);
+        let max_y = wheel_center_height(scale)-wheel_core_radius(scale)+EXCAVATOR_RAISE_M*scale+voxel;
+        let chord = wheel_chord(scale);
         let min_r = INNER * scale - chord;
         let max_r = OUTER * scale + chord;
-        let (lo_y, hi_y) = self.layer.map_or((min_y, max_y), |l| (l as f32 * voxel, (l+1) as f32 * voxel));
+        let (lo_y, hi_y) = self.layer.map_or((min_y, max_y), |l| (slab_bottom(l,voxel,scale) as f32 * voxel, (l+1) as f32 * voxel));
         let obb = x.obb(Vec3::new(-max_r, lo_y, -max_r), Vec3::new(max_r, hi_y, max_r));
         let half = obb.half_extents;
         let reach = (obb.rotation * Vec3::new(half.x,0.0,0.0)).abs()
@@ -409,8 +444,10 @@ impl Excavation {
             let archive = matches!(&view, vi_world::BrickView::Unknown) && world.copy_archived_brick(base, &mut archived);
             for i in 0..512usize {
                 let c = base + IVec3::new((i%8) as i32,(i/8%8) as i32,(i/64) as i32);
-                let Some(layer) = eligible_layer(x.to_local(c.as_vec3()+Vec3::splat(0.5)),voxel,scale) else { continue };
-                if self.layer.is_some_and(|l| l!=layer) || self.highest.is_some_and(|(l,_)| l>layer) { continue; }
+                let local=x.to_local(c.as_vec3()+Vec3::splat(0.5));
+                let Some(layer) = eligible_layer(local,voxel,scale) else { continue };
+                if self.layer.is_some_and(|top| !reachable_at_slab(local,top,voxel,scale)) { continue; }
+                if self.layer.is_some_and(|l| layer>l || layer<slab_bottom(l,voxel,scale)) || self.highest.is_some_and(|(l,_)| l>layer) { continue; }
                 let id = match &view {
                     vi_world::BrickView::Uniform(id) => *id,
                     vi_world::BrickView::Dense(ids) => ids[i],
@@ -548,7 +585,7 @@ impl Rig {
             let p=x.to_local(cell.as_vec3()+Vec3::splat(0.5));
             let layer=self.excavation.layer.expect("target has a height band");
             target_layer=Some(layer);
-            let depth=layer_depth(layer,voxel,scale);
+            let depth=layer_depth(layer,voxel,scale).clamp(raise_limit,max_depth-voxel);
             let radius=Vec2::new(p.x,p.z).length().clamp(inner,outer);
             let target=(-p.x).atan2(-p.z).rem_euclid(std::f32::consts::TAU);
             let delta=(target-self.yaw+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI;
@@ -560,13 +597,13 @@ impl Rig {
         };
         let half_width = EXCAVATOR_CUTTER_HALF_M * scale;
         let outer_radius = EXCAVATOR_WHEEL_RADIUS_M * scale;
-        let inner_radius = (outer_radius - EXCAVATOR_BUCKET_DEPTH_M * scale).max(0.0);
-        let core = Vec3::new(half_width, inner_radius, inner_radius);
-        let inside = |v: Vec3| v.x.abs() <= half_width && v.y * v.y + v.z * v.z < inner_radius * inner_radius;
+        let core_radius = wheel_core_radius(scale);
+        let core = Vec3::new(wheel_hub_half_width(scale), core_radius, core_radius);
+        let inside = |v:Vec3| wheel_core_contains(v,scale);
         let frame = |pose: (f32, f32, f32)| {
             let mut transform = x;
             transform.rotation *= Quat::from_rotation_y(pose.0);
-            let centre = Vec3::new(0.0, 5.94 * scale - pose.2, -pose.1);
+            let centre = Vec3::new(0.0, wheel_center_height(scale) - pose.2, -pose.1);
             (transform, centre)
         };
         let (old, old_centre) = frame(previous);
@@ -627,16 +664,27 @@ impl Rig {
         let initial_budget=budget;
         let mut room=capacity.saturating_sub(self.excavation.bucket.values().sum());
         if self.excavation.loads.len() >= BUCKETS as usize { room=0; }
-        // Only the active highest height band is mined automatically, including
-        // when the core has lifted. Manual excavation still uses the whole rim.
+        // Lower to the core-contact depth before starting to remove the slab.
+        // A genuine obstacle may stop descent sooner; the teeth can then
+        // cut at the physical contact pose rather than deadlocking.
+        let still_lowering = target_layer.is_some_and(|layer| {
+            let intended=layer_depth(layer,voxel,scale).clamp(raise_limit,max_depth-voxel);
+            intended > chosen.2 + 0.05 && !blocked
+        });
+        if still_lowering { self.advance_wheel(0.5,self.working); return; }
+        // Cut the entire scoop-depth slab at the actual contact pose, then
+        // verify it is exhausted before advancing to a lower slab. Manual
+        // control still cuts the whole physical rim.
         let lo=centre-Vec3::new(half_width,outer_radius,outer_radius);
         let hi=centre+Vec3::new(half_width,outer_radius,outer_radius);
         for c in iter_obb_cells(&x.obb(lo,hi)) {
             let point=c.as_vec3()+Vec3::splat(0.5);
             let local=x.to_local(point)-centre;
-            let radius_sq=local.y*local.y+local.z*local.z;
-            if local.x.abs()>half_width || radius_sq<inner_radius*inner_radius || radius_sq>outer_radius*outer_radius { continue; }
-            if target_layer.is_some_and(|layer| eligible_layer(base_transform.to_local(point),voxel,scale)!=Some(layer)) { continue; }
+            if !wheel_cut_contains(local,scale) { continue; }
+            if target_layer.is_some_and(|layer| {
+                let height=(base_transform.to_local(point).y/voxel).floor() as i32;
+                height>layer || height<slab_bottom(layer,voxel,scale)
+            }) { continue; }
             if occupied.contains_key(&c) { continue; }
             let mat=world.get(c);
             if !diggable(world.materials(),mat,scale) { continue; }
