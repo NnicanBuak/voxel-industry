@@ -3663,10 +3663,10 @@
     "id": "DRILL-VACUUM-FINAL-TOOL",
     "goal": "Keep the hand drill model in the player hands at all targets, and unlock a real separate combined drill+vacuum only after both equipment branches reach IV. One shared campaign reward, personal intake and conserved materials.",
     "status": "implemented",
-    "revision": "49733972f4f253058b3a1b0dab3b567a0b4dc007",
-    "snapshot": "d5cb847e49fc23ced59f11b2572ca835fdd1fdab7cf2635e88d03d41626e53bc",
+    "revision": "937c613bc021fc40b94f453512a5c52aae3d8817",
+    "snapshot": "08d601c665b52ef3c593af80f932b7589cb964aea51990c654a6f688c99a4c2a",
     "blocker": null,
-    "scope_change": "Independent user request for hand-held drill model and a final combined drill+vacuum tool. Previous authorized integrations and their pending live criteria remain preserved.",
+    "scope_change": "Independent user request for hand-held drill model and a final combined drill+vacuum tool. Previous authorized integrations and their pending live criteria remain preserved. User explicitly authorized merge and push on 2026-12-26 21:12 Moscow with six of seven criteria passed; LIVE remains pending and is not waived. Rebased onto separately approved COW main 9c55440.",
     "criteria": [
       {
         "id": "ANCHOR",
@@ -3713,7 +3713,8 @@
         "requirement": "Native combined progression, mining, tools, save, renderer model geometry, worker and multiplayer regression tests pass. No heavy interactive GPU/game launch.",
         "status": "passed",
         "evidence": [
-          "Native Windows EOS-enabled cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed. Native game suites: 57 Toolbelt passed (1 stress ignored), 30 player model, 10 tool model, 2 game input, 23 worker, 22 lobby, 13 save, 4 peer pose and lockstep replay passed. Native vi_machines progression13/mining9 passed. Generated code map check and git diff --check pass. Known pre-existing historical v7 meteor reference mismatch not retested; no playable GPU/EOS clients launched."
+          "Native Windows EOS-enabled cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed. Native game suites: 57 Toolbelt passed (1 stress ignored), 30 player model, 10 tool model, 2 game input, 23 worker, 22 lobby, 13 save, 4 peer pose and lockstep replay passed. Native vi_machines progression13/mining9 passed. Generated code map check and git diff --check pass. Known pre-existing historical v7 meteor reference mismatch not retested; no playable GPU/EOS clients launched.",
+          "Combined native Windows EOS test build after rebase onto 9c55440 passed; Toolbelt 57, player model 30, tool models 10, simulation worker 23, lobby 22, saves 13, lockstep replay 1 (156 passed, one pre-existing ignored, zero failed). Code map and diff-check pass."
         ]
       },
       {
