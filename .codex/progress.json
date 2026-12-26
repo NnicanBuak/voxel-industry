@@ -450,7 +450,7 @@
           "requirement": "Handheld and deployed light cubes show turquoise stepped pixel borders and a pulsing central light with view-dependent translucent resin depth in fast and standard shading. Preserve final-lifetime warning and world light behavior.",
           "status": "pending",
           "evidence": [
-            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84–0.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
+            "Generated beacon GLB alone uses alpha BLEND; shader uses stepped turquoise rim with variable 0.84вЂ“0.99 resin opacity and shared ray-refracted pulsing 3D core. Normal and warning materials preserve steady simulation lighting and final blink. Exact Vulkan llvmpipe compute probes passed eight cases; glTF parser verified blend/front-only and opaque ordinary boxes. Model path covers world, held Viewmodel, standard/fast, and deliberately leaves blended models unsplatted. Full physical GPU visual check pending.",
             "Repository vi_render beacon tests passed (2 GLB/material tests plus the ignored actual Vulkan beacon_resin_gpu_response compute test)."
           ]
         },
@@ -1403,7 +1403,7 @@
           "evidence": [
             "Shared sun and ambient receiver on inline, DDA and RT paths; procedural-only leaf traversal, depth and cave bounds; corrected cached procedural level 8 tag handling.",
             "User reports residual bands exactly in streamed areas after the procedural-only correction; resident hits carry 32+level, previously excluded from projection.",
-            "Resident LOD 1–5 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0→1."
+            "Resident LOD 1вЂ“5 now use the same bounded shell projection when the uploaded region edit bit is clear. Projection may cross generated or known empty leaves only; edited/coarse/unproven solid regions remain excluded. Real GPU-mirror streaming/edit test passed on llvmpipe and verified the table edit bit transition 0в†’1."
           ]
         },
         {
@@ -1413,7 +1413,7 @@
           "evidence": [
             "Combined vi_game and vi_render test typecheck passed; 30 modules/199 SPIR-V stages validated, five far-shading source/math tests passed. Actual orbit camera replay on hardware not run.",
             "Actual controlled compute test on Mesa llvmpipe executed production WGSL: coarse exterior LOD4/LOD8 projected, exact/roof/cave/too-deep/already-outside cases not projected. Full renderer orbit test stopped in software-adapter startup; physical GPU verification pending.",
-            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled × shadows Off/On combinations.",
+            "Disposable software-Vulkan compute extension executed exact sun/ambient/probe WGSL. Unprojected light was (1,1) settled / (0,0) pending; corrected (1,1) in all four pending/settled Г— shadows Off/On combinations.",
             "Build-time assembly prepared 30 modules and 199 portable SPIR-V stages; actual llvmpipe Vulkan compute regression passed all 22 scenarios, with identical open sky/sun for seven accepted projections under both settled and pending dark field, and covered receivers remaining dark. Five far-shading tests and shader-shake validation passed; full moving-camera visual replay remains pending.",
             "vi_render library suite: 196 passed, 61 ignored; the two focused ignored Vulkan compute and actual streamed-pyramid tests also passed. Code index is current. No physical GPU or Windows orbital playback performed."
           ]
@@ -1593,7 +1593,7 @@
       "status": "implemented",
       "revision": null,
       "snapshot": null,
-      "blocker": "Live Windows EOS 2–4-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
+      "blocker": "Live Windows EOS 2вЂ“4-player timing, native MSVC link, in-game slope visual verification, and full game replay/runtime tests remain pending. The host still waits for each active actor at the canonical barrier; a fixed deadline with rescheduled late commands and adaptive latency needs a separate protocol redesign; compression alone is not proof of 30 TPS.",
       "criteria": [
         {
           "id": "CAPSULE",
@@ -1621,7 +1621,7 @@
         },
         {
           "id": "VERIFY",
-          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2–4-player shared TPS at 90–200 ms latency remains a separate live acceptance.",
+          "requirement": "Compile combined changes and exercise deterministic replay/network and animation regressions; real Windows EOS 2вЂ“4-player shared TPS at 90вЂ“200 ms latency remains a separate live acceptance.",
           "status": "pending",
           "evidence": [
             "Combined Linux cargo check --locked -p vi_game --tests --bin voxel-industry passed; Windows network Rust gates forced in isolated Linux copy for debug/tests and release paths typechecked. No MSVC native EOS linkage. 54 Python tests passed, code map and generated index current. Network throughput and worker phase logs separate canonical, prediction, reconciliation and hash cost."
@@ -1745,7 +1745,7 @@
     {
       "id": "MODEL-METAL-PORTABILITY",
       "goal": "Correct concrete glTF sampling and shader portability defects; validate actual model WGSL to MSL without weakening lighting.",
-      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Naga→Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
+      "scope_change": "User reported blocky black/blue glTF artifacts on macOS and requested an attempt to fix Nagaв†’Metal. No Mac reproduction available; preserve real screenshot validation as pending, do not claim exact root cause or disable lighting.",
       "status": "implemented",
       "revision": null,
       "snapshot": null,
@@ -1992,6 +1992,48 @@
           "evidence": []
         }
       ]
+    },
+    {
+      "id": "GPU-GRAIN-ADAPTIVE",
+      "goal": "Keep optional single-player GPU airborne grain computation available across transient CPU/GPU saturation, with bounded candidate scan and visible backend diagnostics.",
+      "status": "implemented",
+      "revision": "b1d71340cf1c1ed74bcead618b78c526f802dd1f",
+      "snapshot": null,
+      "blocker": "Native hardware execution and comparative full-loop FPS/TPS measurements pending; real GPU test intentionally not run.",
+      "criteria": [
+        {
+          "id": "GPU-CPU-FALLBACK",
+          "requirement": "Transient timeouts fall back to CPU without permanent disable; actual device errors disable safely.",
+          "status": "passed",
+          "evidence": [
+            "Windows cargo test --offline --locked -j2 -p vi_game --bin voxel-industry gpu_grains::tests: 2 passed, 1 ignored real-device test. Pure policy tests cover 0.5–8s recovery/backoff, sparse delay, window growth and cap. vi_world mock failed accelerator reproduces original CPU tick exactly. True device errors retain disable-for-world path."
+          ]
+        },
+        {
+          "id": "GPU-DENSE-SCAN",
+          "requirement": "Bound GPU candidate prep and rotate candidates; unchanged deterministic CPU/replay/multiplayer.",
+          "status": "passed",
+          "evidence": [
+            "Windows cargo test --offline --locked -j2 -p vi_world --lib debris::tests: 16 passed, 0 failed. New offset-window test verifies only selected indices are changed and CPU-only particles match reference. Native Rust determinism source lint: 2 passed. GPU path remains interactive single-player only; current multiplayer remains CPU."
+          ]
+        },
+        {
+          "id": "GPU-OBSERVABILITY",
+          "requirement": "Settings and main log identify eligibility and actual GPU work, cooldown and fallback.",
+          "status": "pending",
+          "evidence": [
+            "Source and native game compilation verified Game tooltip and info/warn log instrumentation for selected/scanned/actual grain counts, fallback reason and retry delay. User-side game log and visible UI not directly observed."
+          ]
+        },
+        {
+          "id": "GPU-NATIVE",
+          "requirement": "Representative native GPU-combined simulation/render measurement against CPU.",
+          "status": "pending",
+          "evidence": [
+            "Native real-GPU test explicitly ignored per no unattended GPU/game launch. No speedup claimed."
+          ]
+        }
+      ]
     }
   ],
   "model_baseline": {
@@ -2201,13 +2243,13 @@
           "requirement": "Visible blue atmospheric fire trail at distance, deterministic mineable meteoritic iron after impact, calm spatial approach and impact audio.",
           "status": "pending",
           "evidence": [
-            "User requested the blue atmospheric wake, nickel–iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
+            "User requested the blue atmospheric wake, nickelвЂ“iron remnant and matching audio again. Inspection of 0507333 found that meteor objects are sent to the glTF bridge, which discards the packed plasma flag/material 0 and applies ordinary model draw radius; the dedicated meteor shader/culling is not reached. Fix both game object routing entry points and add a real game regression.",
             "Actual interactive/replay/headless object routing now retains flagged meteor facets in the depth-tested object pass and excludes them from generic glTF conversion. Added game regression for all three plasma heat bands, opaque rock and no duplicated model. Combined vi_game test typecheck passed; actual game test binary/physical frame not run.",
             "Nine production meteor-module tests passed in standalone Rust harness with real world, physics, and machines (including swept collision of all three meteor classes, deterministic deposition, fracturing meteoritic iron into mineable grit, no lost debris). Authoritative rules and material ids unchanged from main.",
             "Separated meteor and dynamite playback voices, clips, positions, gain envelopes. Actual audio/sound_events source harness with real Rodio and glam passed 17 tests; existing mono 24 kHz Vorbis clips decoded (17 s flyby, 2.4 s impact) and quiet seamless loop measured. In-game listening/device playback remains pending.",
             "Actual vi_render far-meteor culling regression passed. All 30 assembled shader modules and 199 portable SPIR-V stages validated in the combined cargo check. Live playtest remains pending.",
-            "User correction: normal meteor diameter ≤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
-            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle ±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
+            "User correction: normal meteor diameter в‰¤5 m, drop existing core iron_nickel rather than white legacy meteoritic_iron, and natural muffled sound. Simulation clamps radius to 2.5 m, recomputes crater energy from capped radius, shrinks oversized saved flights consistently. Visual rock fits collision sphere; blue flame remains a separate long effect. Existing world-generation material IDs remain untouched for save compatibility; new impacts use iron_nickel -> iron_grit.",
+            "Redesigned 21 s non-tonal low broadband flyby roar and 1.8 s decaying solid thud/grit, subtle В±1.8% Doppler, capped size gain and finite impact envelope; 17 actual source audio harness tests with real Rodio/glam passed. Encoded only two meteor OGGs; other audio assets unchanged. Live listening remains pending.",
             "Final combined code: 10 production meteor-module tests passed with real vi_core/world/physics/machines rlibs; all three classes land, leave iron_nickel mined to iron_grit, and an oversized saved meteor caps radius and energy. Actual visual box sphere test typechecked. No live playtest."
           ]
         },
@@ -2778,7 +2820,7 @@
           "requirement": "New opposing container rail anchors align with the real recessed openings and a common axis compatible with horizontal rail routes.",
           "status": "passed",
           "evidence": [
-            "Actual GLB centreline ray intersections measured recessed front opening y 0.430–1.466 m at z -2.007 and rear y 0.298–1.460 m at z 2.079. Shared 0.915 m axis within 4 cm of both centres preserves horizontal rails. Native warehouse model/anchor test passed."
+            "Actual GLB centreline ray intersections measured recessed front opening y 0.430вЂ“1.466 m at z -2.007 and rear y 0.298вЂ“1.460 m at z 2.079. Shared 0.915 m axis within 4 cm of both centres preserves horizontal rails. Native warehouse model/anchor test passed."
           ]
         },
         {
@@ -2786,7 +2828,7 @@
           "requirement": "Larger connection targets; exact aim preferred and own recessed model face can be selected while unrelated terrain/buildings still occlude.",
           "status": "passed",
           "evidence": [
-            "Connection snap radius 0.870→1.305 m; pick nearest to reticle instead of depth. Same-container model face permits reaching its recessed socket only from the facing side; unrelated opaque hits still limit selection. Native test passes both ends, identity and rotated warehouse, centre and ±0.94 m off-centre aim, and rock occlusion."
+            "Connection snap radius 0.870в†’1.305 m; pick nearest to reticle instead of depth. Same-container model face permits reaching its recessed socket only from the facing side; unrelated opaque hits still limit selection. Native test passes both ends, identity and rotated warehouse, centre and В±0.94 m off-centre aim, and rock occlusion."
           ]
         },
         {
@@ -2794,7 +2836,7 @@
           "requirement": "Both construction card and detail show the actual container model and foundation with four corner supports.",
           "status": "passed",
           "evidence": [
-            "Authored warehouse and platform GLBs rendered CPU with four corner supports at ±2 m. Changed only two of 16 atlas tiles, other tiles pixel-exact. Both card and details use same correct UV tiles tested at 960×620 and 1280×720. Preview composite visually inspected and delivered."
+            "Authored warehouse and platform GLBs rendered CPU with four corner supports at В±2 m. Changed only two of 16 atlas tiles, other tiles pixel-exact. Both card and details use same correct UV tiles tested at 960Г—620 and 1280Г—720. Preview composite visually inspected and delivered."
           ]
         },
         {
@@ -2829,7 +2871,7 @@
           "requirement": "Stable depot slot presents cart model only for nonzero total line count and displays count and limit, plus direct add/take controls.",
           "status": "passed",
           "evidence": [
-            "Fixed 88×88 depot slot; count at lower left and /7 upper right, authored cart atlas tile only if nonzero line count even with zero waiting. Buttons plus put, minus take, secondary/primary slot clicks. Native egui test verifies icon and count for 0,3,7,0."
+            "Fixed 88Г—88 depot slot; count at lower left and /7 upper right, authored cart atlas tile only if nonzero line count even with zero waiting. Buttons plus put, minus take, secondary/primary slot clicks. Native egui test verifies icon and count for 0,3,7,0."
           ]
         },
         {
@@ -3114,13 +3156,13 @@
     },
     {
       "id": "MP-FAULT-MATRIX",
-      "goal": "Add automated 1–4 player network fault coverage, prevent ordinary transient EOS send/snapshot failures and duplicate reliable frames from ending a healthy lobby/session, preserve lobby identity across owner migration.",
+      "goal": "Add automated 1вЂ“4 player network fault coverage, prevent ordinary transient EOS send/snapshot failures and duplicate reliable frames from ending a healthy lobby/session, preserve lobby identity across owner migration.",
       "scope_change": "User asks for realistic failure and reconnect tests, particularly pre-game lobby resilience. No claim that seamless running-world host migration/rejoin or 30 TPS on real hardware is completed. Preserve packet wire format and deterministic world state. User explicitly authorized merge and push on 2026-12-26 17:19 Moscow after disclosure that live EOS owner migration, running-world rejoin and 30 TPS are unverified. Keep these pending criteria open.",
       "status": "implemented",
       "criteria": [
         {
           "id": "MATRIX",
-          "requirement": "Exercise actual GameSession and worker with 1–4 participants, delayed/repeated commands, disconnection/retirement and healthy survivors; preserve exact world hash.",
+          "requirement": "Exercise actual GameSession and worker with 1вЂ“4 participants, delayed/repeated commands, disconnection/retirement and healthy survivors; preserve exact world hash.",
           "status": "passed",
           "evidence": [
             "Actual 1/2/3/4 GameSession+SimWorker matrix, 16 ticks each, reverse peer arrival, exact duplicate input/grant packets, active inventory action, simulated ordinary timeout retires fourth actor at tick 5, remaining workers converge at every confirmed tick. First-round grace 30 s vs 8 s, bad/retired actors isolated."
@@ -3160,10 +3202,10 @@
         },
         {
           "id": "LIVE",
-          "requirement": "Real 1–4 clients on mixed hardware, late join/reconnect, sudden owner exit and live GPU failures, 30 TPS; native EOS service verification remains pending until playtest.",
+          "requirement": "Real 1вЂ“4 clients on mixed hardware, late join/reconnect, sudden owner exit and live GPU failures, 30 TPS; native EOS service verification remains pending until playtest.",
           "status": "pending",
           "evidence": [
-            "No real 1–4 EOS clients or mixed hardware during this coding task; no live TPS/RTX performance claims. Test exact same build, inspect main logs shared session ID, roles, local/confirmed TPS, hashes and retry sizes, and test actual GPU and owner migration."
+            "No real 1вЂ“4 EOS clients or mixed hardware during this coding task; no live TPS/RTX performance claims. Test exact same build, inspect main logs shared session ID, roles, local/confirmed TPS, hashes and retry sizes, and test actual GPU and owner migration."
           ]
         }
       ],
@@ -3225,7 +3267,7 @@
     },
     {
       "id": "CAVE-ENTRY-SUPPORT",
-      "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5–10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
+      "goal": "Protect natural surface cave mouths from immediate granular collapse using an irregular natural 5вЂ“10 voxel cohesive collar of the same normally generated material; vertical and wide nonvertical entrances remain open.",
       "scope_change": "User requested cave entrance protection and a natural appearance; no Breccia substitution, no blanket solidification of deeper caves or modification of unrelated terrain. Preserve legacy generation/saves through versioning or explicitly report new-world requirement. User additionally specified cave entrance variety (horizontal, sloping and vertical), constant physical size across world sizes, vertical approx 3 m radius, other nominal dimensions unchanged and player passage preserved. User explicitly specified independent generation version 0.5.1 rather than game version 0.6.8; document independent generator versioning without changing game version or old-save rejection. User explicitly authorized merging and pushing and confirmed starting a new world on 2026-12-26 17:24 Moscow after being warned that existing generation 0.5.0 saves cannot load. Preserve the existing save files and keep VISUAL pending.",
       "status": "implemented",
       "revision": "f8e75e54e81431304e49be119ee10aaec0c2247d",
@@ -3234,10 +3276,10 @@
       "criteria": [
         {
           "id": "MOUTH",
-          "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5–10 voxels, retaining open air volume.",
+          "requirement": "Surface mouths of wide and vertical caves receive bounded support of approximately 5вЂ“10 voxels, retaining open air volume.",
           "status": "passed",
           "evidence": [
-            "Preindexed expanded actual entrance tube AABBs and same floor/squash/wobble geometry. True 6–10 voxel expanded support applied only where generator would emit loose sand. Actual ramp/shaft samples, open shafts and grid-boundary tests pass."
+            "Preindexed expanded actual entrance tube AABBs and same floor/squash/wobble geometry. True 6вЂ“10 voxel expanded support applied only where generator would emit loose sand. Actual ramp/shaft samples, open shafts and grid-boundary tests pass."
           ]
         },
         {
@@ -3245,7 +3287,7 @@
           "requirement": "Retain horizontal/diagonal/vertical variation; physical cross-section of each entrance kind independent of world size, nominal vertical radius ~3 m, existing nonvertical nominal widths and traversability retained.",
           "status": "passed",
           "evidence": [
-            "3m fixed shaft nominal radius and existing 3–6m ramp ranges retained. Both types verified on 1024, 2048, 4096 and same seed deterministic. Full existing a_ramp_leads_from_the_surface_to_a_chamber_on_foot passes."
+            "3m fixed shaft nominal radius and existing 3вЂ“6m ramp ranges retained. Both types verified on 1024, 2048, 4096 and same seed deterministic. Full existing a_ramp_leads_from_the_surface_to_a_chamber_on_foot passes."
           ]
         },
         {
@@ -3261,7 +3303,7 @@
           "requirement": "Support naturally follows cave shape and existing material strata with an irregular transition, no obvious manufactured ring.",
           "status": "passed",
           "evidence": [
-            "6–10 voxel width varies by actual tube noise, retains natural wobble, floor/roof and terrain geometry rather than circular cap. Three native procedural conceptual variants shown to user; not actual live render."
+            "6вЂ“10 voxel width varies by actual tube noise, retains natural wobble, floor/roof and terrain geometry rather than circular cap. Three native procedural conceptual variants shown to user; not actual live render."
           ]
         },
         {
@@ -3293,8 +3335,8 @@
     },
     {
       "id": "MP-RECONCILE-BUDGET",
-      "goal": "Remove repeated speculative suffix replay from the confirmed-grant path while preserving canonical deterministic results and immediate local conflict correction. The actual two-peer gameplay logs exhibit 10–15 TPS during high reconciliation cost.",
-      "scope_change": "18:01 Moscow user reports gameplay TPS drops to 15. Session 4146ea905b503de2 on e483752: 334 windows, median 25.74 confirmed TPS, 185.5 replayed ticks/window, 24.41 ms median reconciliation, 49–64 ms during low TPS and 1.6 s spike. RTT ~75 ms and no failed sends. Keep authoritative commands and packet formats unchanged, preserve all predicted local input and accepted effects. 18:16 Moscow: user explicitly authorizes fast-forward merge and push of candidate with 5/6 criteria; live TPS measurement remains pending and is not waived as an acceptance claim.",
+      "goal": "Remove repeated speculative suffix replay from the confirmed-grant path while preserving canonical deterministic results and immediate local conflict correction. The actual two-peer gameplay logs exhibit 10вЂ“15 TPS during high reconciliation cost.",
+      "scope_change": "18:01 Moscow user reports gameplay TPS drops to 15. Session 4146ea905b503de2 on e483752: 334 windows, median 25.74 confirmed TPS, 185.5 replayed ticks/window, 24.41 ms median reconciliation, 49вЂ“64 ms during low TPS and 1.6 s spike. RTT ~75 ms and no failed sends. Keep authoritative commands and packet formats unchanged, preserve all predicted local input and accepted effects. 18:16 Moscow: user explicitly authorizes fast-forward merge and push of candidate with 5/6 criteria; live TPS measurement remains pending and is not waived as an acceptance claim.",
       "status": "implemented",
       "criteria": [
         {
@@ -3403,7 +3445,7 @@
           "evidence": []
         }
       ],
-      "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: “исследования должны быть обшими на сохранение, а не для каждого игрока, как и прокачки”. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded. 18:24 Moscow: user authorized merge and push with 5/6 criteria; live EOS validation remains outstanding."
+      "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: вЂњРёСЃСЃР»РµРґРѕРІР°РЅРёСЏ РґРѕР»Р¶РЅС‹ Р±С‹С‚СЊ РѕР±С€РёРјРё РЅР° СЃРѕС…СЂР°РЅРµРЅРёРµ, Р° РЅРµ РґР»СЏ РєР°Р¶РґРѕРіРѕ РёРіСЂРѕРєР°, РєР°Рє Рё РїСЂРѕРєР°С‡РєРёвЂќ. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded. 18:24 Moscow: user authorized merge and push with 5/6 criteria; live EOS validation remains outstanding."
     },
     {
       "id": "EXCAVATOR-PERF",
@@ -3461,7 +3503,7 @@
       "revision": "56f0b9403305f030d96a177215012aa25892c3cd",
       "snapshot": "6ce7e31adfd8af1cfdb2d61731bd6f64522a1d3f06f609016dd1d1f76f7bb7a4",
       "blocker": "Live visual gameplay verification pending; pre-live main integration expressly authorized. Save-compatible, all clients need wire9/network36.",
-      "scope_change": "User requested an independent gameplay change: “когда я выбираю постройку, она не должна вращаться что бы сохранить свой поворот, вместе с камерой”. The prior EXCAVATOR task was authorized for integration and all unresolved live criteria remain preserved in suspended; no previous requirement is discarded. 18:41 Moscow: user explicitly authorizes fast-forward merge and push with 5/6 criteria; live visual verification remains pending.",
+      "scope_change": "User requested an independent gameplay change: вЂњРєРѕРіРґР° СЏ РІС‹Р±РёСЂР°СЋ РїРѕСЃС‚СЂРѕР№РєСѓ, РѕРЅР° РЅРµ РґРѕР»Р¶РЅР° РІСЂР°С‰Р°С‚СЊСЃСЏ С‡С‚Рѕ Р±С‹ СЃРѕС…СЂР°РЅРёС‚СЊ СЃРІРѕР№ РїРѕРІРѕСЂРѕС‚, РІРјРµСЃС‚Рµ СЃ РєР°РјРµСЂРѕР№вЂќ. The prior EXCAVATOR task was authorized for integration and all unresolved live criteria remain preserved in suspended; no previous requirement is discarded. 18:41 Moscow: user explicitly authorizes fast-forward merge and push with 5/6 criteria; live visual verification remains pending.",
       "criteria": [
         {
           "id": "HEADING",
@@ -3579,7 +3621,7 @@
         },
         {
           "id": "PARTIAL",
-          "requirement": "Existing hardness-dependent speed and stop-until-cut behavior remain when room exists; a scoop filled during a tick may finish advancing at that tick’s resisted rate. Arm/core movement still respects terrain.",
+          "requirement": "Existing hardness-dependent speed and stop-until-cut behavior remain when room exists; a scoop filled during a tick may finish advancing at that tickвЂ™s resisted rate. Arm/core movement still respects terrain.",
           "status": "passed",
           "evidence": [
             "Native nearly_full_scoop_with_indivisible_rock_and_scoop_filled_mid_tick_keep_rotating verifies compressed Regolith (3-unit yield) does not fit into the final one unit of room and remains intact, a loose unit then fills that room, current tick continues at prior resisted rate, following full tick advances at no-load speed. Existing excavator_holds_phase_until_swept_contact_is_removed, excavator_mixed_hardness_contact_slows_or_blocks_the_same_tick, excavator_rejects_arm_step_into_undug_tooth_contact and excavator_core_blocks_a_lateral_sweep_and_can_retreat all pass."
@@ -3612,7 +3654,7 @@
     {
       "id": "CAVE-DRILL-COW",
       "goal": "Reduce redundant copies and comparisons of dense voxel storage during cave/drill gameplay prediction and reconciliation, preserving exact deterministic simulation, dirty masks, mass and saves.",
-      "scope_change": "User reports TPS drops to 15 drilling caves after prediction and machine improvements. Latest accessible guest session e5a3227f18b50c5e reports 3181 cumulative modified regions (~104 MB logical raw storage, not per-tick copy or traffic), canonical 11–12ms, reconciliation about 43–50ms and 54–77 suffix replays per two seconds near end. Current first write to a shared 32-cube region deep-copies all dense 8-cube blocks even when one cell changes. Introduce independent immutable block COW and exact shared-block comparison; do not change simulation rules, input/visual behavior, budgets, or wire format. Log analysis confirmed prior session was build 5d12a6316797/rules36, not current main. 650 worker windows: 46 at 10–16 TPS had median 14.78 confirmed TPS, canonical 12.54ms, prediction 12.55ms, reconciliation 46.73ms, fork 125.93ms/2s, replay 1082.30ms/2s, 87.5 replayed ticks; >=25 TPS 336 windows median 29.48 TPS, canonical 7.57ms, reconciliation 33.22ms, replay 609.44ms/2s, cumulative modified regions 422.5 vs 3078.5. No direct drill-only stage attribution in these logs. Prior live criteria preserved in suspended. No pre-live integration authorized by this evidence commit. User explicitly authorized merge and push on 2026-12-26 21:12 Moscow with four of five criteria passed; LIVE remains pending and is not waived.",
+      "scope_change": "User reports TPS drops to 15 drilling caves after prediction and machine improvements. Latest accessible guest session e5a3227f18b50c5e reports 3181 cumulative modified regions (~104 MB logical raw storage, not per-tick copy or traffic), canonical 11вЂ“12ms, reconciliation about 43вЂ“50ms and 54вЂ“77 suffix replays per two seconds near end. Current first write to a shared 32-cube region deep-copies all dense 8-cube blocks even when one cell changes. Introduce independent immutable block COW and exact shared-block comparison; do not change simulation rules, input/visual behavior, budgets, or wire format. Log analysis confirmed prior session was build 5d12a6316797/rules36, not current main. 650 worker windows: 46 at 10вЂ“16 TPS had median 14.78 confirmed TPS, canonical 12.54ms, prediction 12.55ms, reconciliation 46.73ms, fork 125.93ms/2s, replay 1082.30ms/2s, 87.5 replayed ticks; >=25 TPS 336 windows median 29.48 TPS, canonical 7.57ms, reconciliation 33.22ms, replay 609.44ms/2s, cumulative modified regions 422.5 vs 3078.5. No direct drill-only stage attribution in these logs. Prior live criteria preserved in suspended. No pre-live integration authorized by this evidence commit. User explicitly authorized merge and push on 2026-12-26 21:12 Moscow with four of five criteria passed; LIVE remains pending and is not waived.",
       "status": "implemented",
       "revision": "231ebb4d93d63607df4b38685be2a89430109018",
       "snapshot": "9d1f357ab8abbcaa6b13ca969fd4dae5695d08265ed3ddf68181cb26311783e4",

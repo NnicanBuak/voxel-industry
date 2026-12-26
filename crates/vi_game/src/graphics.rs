@@ -1040,7 +1040,7 @@ fn game_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings
 
         ui.label("Simulation (experimental)");
         ui.checkbox(&mut settings.gpu_grain_simulation, "GPU airborne grain flights")
-            .on_hover_text("Single-player only: dense batches of individual airborne grains use GPU compute for movement and terrain contacts. CPU handles other simulation, buildings, small batches and GPU fallback. Multiplayer and recordings remain on CPU.");
+            .on_hover_text("Single-player only: dense batches of at least 1024 individual airborne grains use GPU compute for movement and terrain contacts. The CPU handles other simulation, buildings and small batches. When the shared GPU queue is busy, the CPU takes over temporarily and the GPU is retried automatically. See gpu_grains in the main game log for actual work and fallback. Multiplayer and recordings remain on CPU.");
         ui.end_row();
         ui.label("Helmet");
         ui.checkbox(&mut settings.player_model_visible, "Show");
