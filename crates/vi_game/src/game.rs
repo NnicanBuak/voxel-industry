@@ -407,6 +407,43 @@ mod input_tests {
     }
 
     #[test]
+    fn selecting_construction_latches_heading_and_camera_motion_never_turns_it() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        game.machines.grant_everything();
+        let cfg = game.machines.progression().clone();
+        game.tools.sync_campaign(game.machines.campaign().clone(), cfg.tool_strength, cfg.backpack_capacity_voxels,
+            cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+        let point = game.world.center() + Vec3::Y * (game.world.radius() + 10.0);
+        game.player.feet = point + Vec3::Y * 20.0;
+        game.player.heading = Vec3::X;
+        game.player.pitch = -std::f32::consts::FRAC_PI_2;
+        game.target = Some(RayHit { cell: point.floor().as_ivec3(), normal: glam::IVec3::Y,
+            point, distance: 20.0, material: game.materials.require("regolith").unwrap() });
+        let tool = Tool::Build(vi_machines::MachineKind::Platform);
+        game.select_tool(tool);
+        let anchor = game.tools.pose.heading.unwrap();
+        let initial = game.build_plan().unwrap().line.rotation;
+        assert!((initial * Vec3::Z).dot(Vec3::X) > 0.999);
+        for heading in [Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z, Vec3::X] {
+            game.player.heading = heading;
+            game.player.pitch = 0.4;
+            game.select_tool(tool); // Reselecting the same item does not recapture.
+            assert_eq!(game.tools.pose.heading, Some(anchor));
+            assert!(game.build_plan().unwrap().line.rotation.dot(initial).abs() > 0.99999);
+        }
+        game.tools.rotate(vi_machines::RotateAxis::Yaw, 1.0, false, false);
+        let rotated = game.build_plan().unwrap().line.rotation;
+        let expected = initial * glam::Quat::from_rotation_y(45.0_f32.to_radians());
+        assert!(rotated.dot(expected).abs() > 0.99999);
+        game.player.heading = Vec3::NEG_X;
+        assert!(game.build_plan().unwrap().line.rotation.dot(rotated).abs() > 0.99999);
+        game.select_tool(Tool::Empty);
+        assert!(game.tools.pose.heading.is_none());
+        game.select_tool(tool);
+        assert!(game.tools.pose.heading.unwrap().dot(anchor).abs() < 0.1);
+    }
+
+    #[test]
     fn voxel_highlight_accepts_any_material_and_can_be_cleared() {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         let material = game.materials.require("anorthosite").unwrap();
@@ -2388,6 +2425,24 @@ impl Game {
 
     pub fn queue_reward_toggle(&mut self, index: usize) {
         self.reward_toggles_pending.push((self.machines.campaign().quota, index));
+    }
+
+    /// UI selection latches a stable tangent frame immediately. Camera pitch is
+    /// not an input to that frame, including a vertical look at the ground.
+    pub(crate) fn select_tool(&mut self, tool: Tool) {
+        let old = self.tools.tool;
+        self.tools.select(tool);
+        if self.tools.tool == tool && (old != tool || self.tools.pose.heading.is_none()) {
+            self.latch_build_heading();
+        }
+    }
+
+    pub(crate) fn latch_build_heading(&mut self) {
+        let up = self.player.up(&self.world);
+        let (_, look) = self.aim_eye_look();
+        let flat = look - up * look.dot(up);
+        let forward = if flat.length_squared() > 1e-8 { flat.normalize() } else { self.player.heading };
+        self.tools.capture_build_heading(up, forward);
     }
 
     pub(crate) fn queue_inventory_action(&mut self, action: crate::tools::InventoryAction) { self.inventory_actions_pending.push(action); }

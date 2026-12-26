@@ -145,6 +145,9 @@ pub struct ToolsSave {
     /// Resource poured by the vacuum and shovel.
     selected: Option<MaterialId>,
     adjust: Quat,
+    // Sectioned JSON extension only, keeping the legacy binary layout intact.
+    #[serde(skip)]
+    build_heading: Option<Quat>,
     backpack: Vec<(MaterialId, u32)>,
     shovel_load: Vec<(MaterialId, u32)>,
     #[serde(skip)]
@@ -435,6 +438,7 @@ impl PendingSave {
             build_menu: tools.build_menu,
             selected: tools.selected_material(),
             adjust: tools.adjust,
+            build_heading: tools.pose.heading,
             backpack: Vec::new(),
             shovel_load: Vec::new(),
             drone: Default::default(),
@@ -731,6 +735,8 @@ impl Game {
         self.player = vi_physics::Player::new(p.feet, p.heading, config);
         self.player.velocity = p.velocity;
         self.player.pitch = p.pitch;
+        self.tools.pose.heading = tools.build_heading.filter(|q| crate::build_pose::valid_heading(*q));
+        if self.tools.pose.heading.is_none() { self.latch_build_heading(); }
         // Fly mode is a debug-only toggle; a release build could never leave it again.
         self.player.noclip = p.noclip && crate::app::debug_hotkeys();
         self.player.restore_jet(p.jet_heat, p.jet_locked);
@@ -1152,6 +1158,28 @@ mod tests {
             assert_eq!([c.shovel, c.pickaxe, c.jetpack, c.light_cube],
                 [expected.shovel, expected.pickaxe, expected.jetpack, expected.light_cube]);
         }
+    }
+
+    #[test]
+    fn construction_heading_survives_save_reload_after_camera_turn() {
+        let mut game = fresh();
+        game.machines.grant_everything();
+        let cfg = game.machines.progression().clone();
+        game.tools.sync_campaign(game.machines.campaign().clone(), cfg.tool_strength, cfg.backpack_capacity_voxels,
+            cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+        let tool = Tool::Build(MachineKind::Platform);
+        game.select_tool(tool);
+        let heading = game.tools.pose.heading.unwrap();
+        game.tools.rotate(vi_machines::RotateAxis::Yaw, 1., false, false);
+        let adjust = game.tools.adjust;
+        game.player.heading = -game.player.heading;
+        let pending = game.begin_save(Path::new("unused")).unwrap();
+        let (_, header, saved) = pending.try_finish().unwrap().ok().unwrap();
+        let bytes = file::encode(&header, &saved).unwrap();
+        let restored = file::prepare_lobby_game(&bytes, game.materials.clone()).unwrap();
+        assert_eq!(restored.tools.tool, tool);
+        assert_eq!(restored.tools.pose.heading, Some(heading));
+        assert_eq!(restored.tools.adjust, adjust);
     }
 
     #[test]

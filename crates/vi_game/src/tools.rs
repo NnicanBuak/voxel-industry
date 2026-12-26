@@ -1213,6 +1213,22 @@ impl Toolbelt {
         self.tool = tool;
     }
 
+    /// Capture the heading at actual UI selection, not on a later render or
+    /// simulation tick. The drill cuts along -Z; other buildings face +Z.
+    pub(crate) fn capture_build_heading(&mut self, up: Vec3, forward: Vec3) {
+        self.pose.heading = match self.tool {
+            Tool::Build(kind) => {
+                let forward = if kind == MachineKind::TunnelDrill { -forward } else { forward };
+                Some(vi_machines::gravity_rotation(up, forward, crate::build::YAW_STEP_DEG.to_radians()))
+            }
+            Tool::Rail(RailTool::Support) => {
+                let flat = (forward - up * forward.dot(up)).try_normalize().unwrap_or_else(|| up.any_orthonormal_vector());
+                Some(vi_machines::basis_rotation(up, flat))
+            }
+            _ => None,
+        };
+    }
+
     pub(crate) fn rail_mode_label(&self) -> &'static str {
         use vi_machines::rail_geometry::RailMode;
         match self.rail_mode {
@@ -1333,9 +1349,7 @@ impl Toolbelt {
         let Tool::Build(kind) = self.tool else { return None };
         hit?;
         let length_m = self.length_m(kind);
-        // The drill cuts along -Z, while ordinary buildings face +Z.
-        let heading = if kind == MachineKind::TunnelDrill { -look } else { look };
-        let mut aim = aim_building(world, kind, length_m, hit, eye, heading, self.adjust);
+        let mut aim = aim_building(world, kind, length_m, hit, eye, look, self.pose.heading, self.adjust);
         let mut snapped_to_building = false;
         if self.grid_align {
             let (horizontal, vertical) = grid_steps_m(kind);
@@ -2376,9 +2390,12 @@ mod tests {
         let (eye, down) = stand(&world);
         let look = (down - Vec3::Z * 0.3).normalize();
         let hit = vi_world::raycast(&world, eye, look, 50.0).unwrap();
+        tools.capture_build_heading(world.up_at(eye), look);
         let plan = |belt: &Toolbelt| belt.build_plan(&world, &machines, Some(&hit), eye, look).unwrap();
         let initial = plan(&tools);
         assert!((initial.line.rotation * Vec3::NEG_Z).z < -0.5);
+        let camera_turned = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::X).unwrap();
+        assert!(camera_turned.line.rotation.dot(initial.line.rotation).abs() > 0.99999);
         assert_eq!(machines.check_line_exact(&world, &initial.line), Ok(()));
         tools.toggle_hold(Some(&initial));
         for (steps, expected) in [(0, 45.0_f32), (1, 50.0), (-100, 0.0), (100, 90.0)] {

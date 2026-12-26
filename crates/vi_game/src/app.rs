@@ -4100,7 +4100,7 @@ impl App {
                 self.game.skip_tutorial();
             }
             if let Some(tool) = actions.select_tool {
-                self.game.tools.select(tool);
+                self.game.select_tool(tool);
             }
             if let Some(material) = actions.select_resource {
                 self.game.tools.select_material(material);

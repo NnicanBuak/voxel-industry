@@ -257,7 +257,8 @@ fn preview_command(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSyste
         RailTool::Support => {
             let RailEndpoint::Ground { anchor } = endpoint(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)? else { return Err(E::InvalidEndpoint) };
             let mut anchor = anchor;
-            anchor.outward = glam::Quat::from_axis_angle(anchor.up, tools.adjust_degrees().x.to_radians()) * anchor.outward;
+            let frame = crate::build_pose::heading_at(tools.pose.heading, anchor.up);
+            anchor.outward = frame * crate::build::yaw_only(tools.adjust) * Vec3::Z;
             RailBuild::Support { anchor }
         }
         RailTool::Turnaround => RailBuild::Turnaround { port: endpoint(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)? },
@@ -346,6 +347,33 @@ pub fn apply(tools: &mut Toolbelt, world: &mut VoxelWorld, machines: &mut Machin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_rail_support_keeps_selected_heading_but_respects_manual_yaw() {
+        use glam::IVec3;
+        let world = vi_world::test_util::small_world(96);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let point = world.center() + Vec3::Y * (world.radius() + 8.0);
+        let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point,
+            distance: 20.0, material: world.materials().require("regolith").unwrap() };
+        let mut tools = Toolbelt::new();
+        tools.select(Tool::Rail(RailTool::Support));
+        tools.capture_build_heading(Vec3::Y, Vec3::X);
+        let preview = |tools: &Toolbelt, look: Vec3| {
+            let eye = point - look * 20.0;
+            let RailBuild::Support { anchor } = preview_command(tools, &world, &machines, Some(&hit), eye, look).unwrap() else { panic!("expected a support") };
+            anchor
+        };
+        let a = preview(&tools, Vec3::new(0.3, -1.0, 0.0).normalize());
+        let b = preview(&tools, Vec3::new(0.0, -1.0, -0.3).normalize());
+        assert_eq!(a.position, b.position);
+        assert!(a.outward.dot(b.outward) > 0.99999);
+        tools.rotate(vi_machines::RotateAxis::Yaw, 1.0, false, false);
+        let turned = preview(&tools, Vec3::NEG_Y);
+        let expected = glam::Quat::from_axis_angle(a.up, tools.adjust_degrees().x.to_radians()) * a.outward;
+        assert!(turned.outward.dot(expected) > 0.99999);
+        assert!(turned.outward.dot(a.outward) < 0.9999);
+    }
 
     #[test]
     fn rail_tool_clicks_cancel_build_and_reject_obstacle() {

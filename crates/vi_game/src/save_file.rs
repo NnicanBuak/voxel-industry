@@ -198,6 +198,8 @@ struct PlayerState {
     light_cubes: Vec<crate::tools::LightCube>,
     #[serde(default)]
     tutorial: crate::tutorial::Tutorial,
+    #[serde(default)]
+    build_heading: Option<glam::Quat>,
 }
 
 fn initial_light_level() -> u8 { 1 }
@@ -252,6 +254,7 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
         light_cube: u8,
         light_cubes: &'a [crate::tools::LightCube],
         tutorial: &'a crate::tutorial::Tutorial,
+        build_heading: Option<glam::Quat>,
     }
     let mut levels: Vec<_> = state
         .campaign
@@ -292,6 +295,7 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
                 light_cube: state.campaign.light_cube,
                 light_cubes: &state.tools.light_cubes,
                 tutorial: &state.tutorial,
+                build_heading: state.tools.build_heading,
             })?,
         ],
     )
@@ -349,6 +353,7 @@ fn decode_document(doc: crate::save_container::Document) -> Result<(SaveHeader, 
     player.tools.drone = player.drone;
     player.campaign.light_cube = player.light_cube;
     player.tools.light_cubes = player.light_cubes;
+    player.tools.build_heading = player.build_heading;
     Ok((
         header,
         SaveState {

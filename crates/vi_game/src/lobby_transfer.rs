@@ -561,6 +561,7 @@ mod tests {
         request.eye.x = f32::from_bits(0x447f_1234);
         request.look.z = -0.0;
         request.controls.rail_mode = vi_machines::rail_geometry::RailMode::Corner;
+        request.controls.pose.heading = Some(glam::Quat::from_rotation_x(0.7));
         request.input.primary_pressed = true;
         request.target = Some(vi_world::RayHit {
             cell: glam::IVec3::new(-16, 5, 333), normal: glam::IVec3::Y,
@@ -610,6 +611,7 @@ mod tests {
         assert_eq!(request.look.z.to_bits(), (-0.0f32).to_bits());
         assert_eq!(pose.pitch.to_bits(), (-0.0f32).to_bits());
         assert_eq!(request.controls.rail_mode, vi_machines::rail_geometry::RailMode::Corner);
+        assert_eq!(request.controls.pose.heading, input.command.controls.pose.heading);
         assert_eq!(request.reward_pickups, input.command.reward_pickups);
         assert_eq!(request.reward_toggles, input.command.reward_toggles);
         assert!(request.network_observations.is_some());
@@ -651,6 +653,11 @@ mod tests {
         let mut bad_float = input_fixture();
         bad_float.command.eye.x = f32::NAN;
         assert!(GameSession::checked_input(&bad_float.encode().unwrap()).is_err());
+        let mut bad_heading = input_fixture();
+        bad_heading.command.controls.pose.heading = Some(glam::Quat::from_xyzw(0., 0., 0., 0.));
+        assert!(GameSession::checked_input(&bad_heading.encode().unwrap()).is_err());
+        bad_heading.command.controls.pose.heading = Some(glam::Quat::from_xyzw(f32::NAN, 0., 0., 1.));
+        assert!(GameSession::checked_input(&bad_heading.encode().unwrap()).is_err());
         let mut repeated = input_fixture();
         repeated.command.reward_pickups = vec![1; MAX_INPUT_ITEMS];
         repeated.command.inventory_actions = vec![crate::tools::InventoryAction::Analyze {material: 2}; MAX_INPUT_ITEMS];
@@ -1777,6 +1784,7 @@ impl GameSession {
         ensure!(request.player_mass_kg.is_finite()
             && controls.adjust.is_finite()
             && controls.pose.height_m.is_finite()
+            && controls.pose.heading.is_none_or(crate::build_pose::valid_heading)
             && controls.pose.held.is_none_or(|held| held.origin.is_finite() && held.rotation.is_finite())
             && request.target.is_none_or(|hit| hit.point.is_finite() && hit.distance.is_finite())
             && request.input.anchor.is_none_or(|basis| basis.origin.is_finite()

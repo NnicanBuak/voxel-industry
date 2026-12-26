@@ -5,7 +5,9 @@
 //! The first placement follows the aimed point and local gravity without snapping to neighbours.
 
 use glam::{IVec3, Quat, Vec3};
-use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, MAX_LINE_BLOCKS};
+use vi_machines::{dominant_axis, LineSpec, MachineKind, MAX_LINE_BLOCKS};
+#[cfg(test)]
+use vi_machines::gravity_rotation;
 #[cfg(test)]
 use vi_machines::BLOCK_M;
 #[cfg(test)]
@@ -17,7 +19,7 @@ use crate::build_pose::ZOOP_MAX;
 /// Distance in front of the eye a block goes when nothing is under the crosshair, metres.
 pub const AIR_BUILD_M: f32 = 3.0;
 /// Heading step of the gravity-aligned default orientation, degrees.
-const YAW_STEP_DEG: f32 = 15.0;
+pub(crate) const YAW_STEP_DEG: f32 = 15.0;
 
 /// How the build tool lays buildings that come in rows (foundations).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -115,19 +117,22 @@ pub(crate) fn yaw_only(adjust: Quat) -> Quat {
     Quat::from_rotation_y(forward.x.atan2(forward.z))
 }
 
-/// Aim using the selected building's dimensions rather than a block-sized slot.
-pub fn aim_building(world: &VoxelWorld, kind: MachineKind, height_m: f32, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> BlockAim {
+/// Aim using selected building dimensions. The camera chooses the position;
+/// the latched world-space heading and explicit yaw adjustment choose rotation.
+pub fn aim_building(world: &VoxelWorld, kind: MachineKind, height_m: f32, hit: Option<&RayHit>, eye: Vec3, look: Vec3, heading: Option<Quat>, adjust: Quat) -> BlockAim {
+    let rotation_at = |point| crate::build_pose::heading_at(heading, world.up_at(point)) * yaw_only(adjust);
+    if let Some(hit) = hit {
+        return BlockAim { origin: hit.point, rotation: rotation_at(hit.point), grid_aligned: false };
+    }
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
-    let point = hit.map_or_else(|| eye + look.normalize_or_zero() * (AIR_BUILD_M / voxel_m), |hit| hit.point);
+    let point = eye + look.normalize_or_zero() * (AIR_BUILD_M / voxel_m);
     let half = kind.size_m(height_m) * (0.5 / voxel_m);
-    let mut rotation = gravity_rotation(world.up_at(point), look, YAW_STEP_DEG.to_radians()) * yaw_only(adjust);
-    let origin_for = |rotation: Quat| {
-        if hit.is_some() { point } else { point - rotation * Vec3::Y * half.y }
-    };
+    let mut rotation = rotation_at(point);
+    let origin_for = |rotation: Quat| point - rotation * Vec3::Y * half.y;
     // The base follows the aimed point, regardless of which voxel face was hit.
     for _ in 0..3 {
         let origin = origin_for(rotation);
-        rotation = gravity_rotation(world.up_at(origin), look, YAW_STEP_DEG.to_radians()) * yaw_only(adjust);
+        rotation = rotation_at(origin);
     }
     let origin = origin_for(rotation);
     BlockAim { origin, rotation, grid_aligned: false }
@@ -255,7 +260,7 @@ mod tests {
         machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
         let point = origin + Vec3::new(vox(3.0) + 0.37, 0.0, 0.19);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
-        let aim = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
+        let aim = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, None, Quat::IDENTITY);
         assert!(!aim.grid_aligned);
         assert!(aim.origin.distance(point) < 0.001);
     }
@@ -269,8 +274,8 @@ mod tests {
         let mut side = hit;
         side.normal = IVec3::X;
         side.point += Vec3::X * 0.01;
-        let top = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&hit), eye, Vec3::NEG_Y, Quat::IDENTITY);
-        let side = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&side), eye, Vec3::NEG_Y, Quat::IDENTITY);
+        let top = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&hit), eye, Vec3::NEG_Y, None, Quat::IDENTITY);
+        let side = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&side), eye, Vec3::NEG_Y, None, Quat::IDENTITY);
         assert!(top.origin.distance(side.origin) < 0.02);
         assert!(top.rotation.dot(side.rotation).abs() > 0.99999);
     }
@@ -328,7 +333,7 @@ mod tests {
         assert!(plan.autolift);
         assert!(plan.lift_m > 0.5, "the shelf was ignored");
         let up = world.up_at(hit.point);
-        let free = aim_building(&world, MachineKind::Container, MachineKind::Container.default_length_m(), Some(&hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
+        let free = aim_building(&world, MachineKind::Container, MachineKind::Container.default_length_m(), Some(&hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y, None, Quat::IDENTITY);
         let moved = plan.line.origin - free.origin;
         assert!((moved.dot(up) - vox(plan.lift_m)).abs() < 1e-3);
         assert!((moved - up * moved.dot(up)).length() < 1e-3, "autolift moved the building sideways");
