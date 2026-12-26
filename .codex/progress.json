@@ -1,61 +1,45 @@
 {
   "schema": 1,
   "active": {
-    "id": "SHARED-WORLD-RESEARCH",
-    "goal": "All research and upgrade tiers are owned by one authoritative world campaign and persist in its save. Personal cargo is not shared. Reject stale same-tier purchases and stale upgrade choices deterministically.",
-    "status": "implemented",
-    "revision": "70f441efd8bd9d79d355eadd060c01f93d99db08",
-    "snapshot": "dc3ea44be5539da71094dbb1d9cfe306145841977a8c550ac63347f15d9ae422",
-    "blocker": "Live EOS validation pending; pre-live main integration expressly authorized. Existing saves compatible; all peers must update because wire/replay/network versions changed.",
+    "id": "EXCAVATOR-PERF",
+    "goal": "Reduce exact wheel/core terrain-contact scan CPU work, preserving all excavation rules, canonical order, and collision/mass semantics. User screenshot during two-peer gameplay shows machines 10.4 ms/tick and 8 TPS.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "SHARED",
-        "requirement": "Normal research, samples, equipment and debug grant are visible to all peers and stored in the shared campaign; no actor-only unlocks.",
-        "status": "passed",
-        "evidence": [
-          "Native sim_worker::tests::multiplayer_grant_all_is_world_wide_and_survives_campaign_sync verifies valid guest grant and invalid target; all actor tool levels and MachineSystem shared unlocks agree. save::tests::guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster verifies normal guest purchase/reward on host and all actors. UI reads Game::world_campaign; no actor override."
-        ]
+        "id": "CONTACT",
+        "requirement": "Avoid repeated per-voxel queries for known empty terrain; retain exact occupancy, shape bounds and canonical z/y/x contact order across procedural, dense and cold storage.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "RACE",
-        "requirement": "Concurrent same-level purchases and same-offer upgrade selections pay only once and never consume the next tier or choice.",
-        "status": "passed",
-        "evidence": [
-          "Native sim_worker::tests::simultaneous_shared_research_and_upgrade_choices_do_not_buy_unseen_tiers: one sample consumed, one credit reward consumed, only observed research tier paid despite enough cargo for later tiers; ascending actor order. Research carries expected_level, reward commands observed quota."
-        ]
+        "id": "BEHAVIOR",
+        "requirement": "Existing full-depth, rock resistance, mixed contact, slab, clearance, rendering and cargo regressions pass; source tests compare old and new contact sets.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "SAVE",
-        "requirement": "World campaign round trip and new actor initialization preserve research/upgrades; existing save decoding remains unchanged.",
-        "status": "passed",
-        "evidence": [
-          "Native save::tests::guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster uses canonical worker receipt, request_host_save, file::encode, file::prepare_lobby_game, then a new four-actor worker batch. Existing a_round_trip_restores and coherent_portions_survive legacy tests pass. Save schema and generation unchanged."
-        ]
+        "id": "DEMOLISH",
+        "requirement": "Player can dismantle either excavator despite full bucket/storage; all dug output, active scoop and loaded/queued material moves to the existing persistent operator backpack once, even above ordinary intake capacity. No particles or mass loss; existing rail and unrelated cargo guards stay.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "PERSONAL",
-        "requirement": "Personal inventories and drone cargo stay actor-local; construction checks shared unlocks.",
-        "status": "passed",
-        "evidence": [
-          "Native shared_round_preserves_actor_inventories_cargo_and_one_flight_clock, race test, and checkpoint/new roster test verify distinct cargo and preserved host inventory. Toolbelt build now uses place_line_exact shared lock check. Drone filters/cargo remain actor-local."
-        ]
-      },
-      {
-        "id": "TEST",
-        "requirement": "Canonical worker, wire compatibility, replay and save regressions pass.",
-        "status": "passed",
-        "evidence": [
-          "Native EOS cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed (1m51s). Test executable: 22 sim_worker, 21 lobby_transfer, 1 guest checkpoint/restart, 3 research tools, 2 save/legacy, 1 deterministic lockstep replay tests = 50 passing. python scripts/generate_code_map.py --check and git diff --check pass. Replay rules 30, network rules 34, wire8 (+VG6/VR6); older clients must update, existing compatible-generation saves still load. Prior historical v7 baseline test bevy_replays_match_the_reference_ticks fails before hash comparison with 1 meteor impact at replay_tests.rs:385 on this candidate and existing earlier 0.6.8 binary voxel_industry-082278c38a50aec4.exe (26 Dec 17:16), proving inherited failure rather than new regression. No baseline data changed."
-        ]
+        "id": "PERF",
+        "requirement": "Record targeted before/after scan work or runtime on identical terrain and state, without changing simulation budget.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "LIVE",
-        "requirement": "Actual two/four-player session verifies shared purchases and reconnect from a saved world.",
+        "requirement": "Actual two/four-participant excavator gameplay TPS and machine cost measured separately from networking; no 30 TPS claim without native evidence.",
         "status": "pending",
         "evidence": []
       }
     ],
-    "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: “исследования должны быть обшими на сохранение, а не для каждого игрока, как и прокачки”. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded. 18:24 Moscow: user authorized merge and push with 5/6 criteria; live EOS validation remains outstanding."
+    "scope_change": "User additionally says a full excavator bucket prevents removal; remove this gate for the player, keep the construction refund, preserve dug materials without launching expensive particles, and leave unrelated nonempty storage/collector protections intact."
   },
   "backlog": [
     {
@@ -3404,6 +3388,63 @@
       "revision": "74a67de353a5c86f4bfdf4772a5fd3d928a6745a",
       "snapshot": "8b7341b49ce3acd3647aedbf4488c460bbd6012ea588b9e4b57e97d4f184320f",
       "blocker": "Live two/four-player TPS verification pending; pre-live main integration explicitly authorized by user. Confirmed-grant host ordering and eight-tick prediction window remain."
+    },
+    {
+      "id": "SHARED-WORLD-RESEARCH",
+      "goal": "All research and upgrade tiers are owned by one authoritative world campaign and persist in its save. Personal cargo is not shared. Reject stale same-tier purchases and stale upgrade choices deterministically.",
+      "status": "implemented",
+      "revision": "70f441efd8bd9d79d355eadd060c01f93d99db08",
+      "snapshot": "dc3ea44be5539da71094dbb1d9cfe306145841977a8c550ac63347f15d9ae422",
+      "blocker": "Live EOS validation pending; pre-live main integration expressly authorized. Existing saves compatible; all peers must update because wire/replay/network versions changed.",
+      "criteria": [
+        {
+          "id": "SHARED",
+          "requirement": "Normal research, samples, equipment and debug grant are visible to all peers and stored in the shared campaign; no actor-only unlocks.",
+          "status": "passed",
+          "evidence": [
+            "Native sim_worker::tests::multiplayer_grant_all_is_world_wide_and_survives_campaign_sync verifies valid guest grant and invalid target; all actor tool levels and MachineSystem shared unlocks agree. save::tests::guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster verifies normal guest purchase/reward on host and all actors. UI reads Game::world_campaign; no actor override."
+          ]
+        },
+        {
+          "id": "RACE",
+          "requirement": "Concurrent same-level purchases and same-offer upgrade selections pay only once and never consume the next tier or choice.",
+          "status": "passed",
+          "evidence": [
+            "Native sim_worker::tests::simultaneous_shared_research_and_upgrade_choices_do_not_buy_unseen_tiers: one sample consumed, one credit reward consumed, only observed research tier paid despite enough cargo for later tiers; ascending actor order. Research carries expected_level, reward commands observed quota."
+          ]
+        },
+        {
+          "id": "SAVE",
+          "requirement": "World campaign round trip and new actor initialization preserve research/upgrades; existing save decoding remains unchanged.",
+          "status": "passed",
+          "evidence": [
+            "Native save::tests::guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster uses canonical worker receipt, request_host_save, file::encode, file::prepare_lobby_game, then a new four-actor worker batch. Existing a_round_trip_restores and coherent_portions_survive legacy tests pass. Save schema and generation unchanged."
+          ]
+        },
+        {
+          "id": "PERSONAL",
+          "requirement": "Personal inventories and drone cargo stay actor-local; construction checks shared unlocks.",
+          "status": "passed",
+          "evidence": [
+            "Native shared_round_preserves_actor_inventories_cargo_and_one_flight_clock, race test, and checkpoint/new roster test verify distinct cargo and preserved host inventory. Toolbelt build now uses place_line_exact shared lock check. Drone filters/cargo remain actor-local."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Canonical worker, wire compatibility, replay and save regressions pass.",
+          "status": "passed",
+          "evidence": [
+            "Native EOS cargo test -p vi_game --bin voxel-industry --locked --offline --no-run passed (1m51s). Test executable: 22 sim_worker, 21 lobby_transfer, 1 guest checkpoint/restart, 3 research tools, 2 save/legacy, 1 deterministic lockstep replay tests = 50 passing. python scripts/generate_code_map.py --check and git diff --check pass. Replay rules 30, network rules 34, wire8 (+VG6/VR6); older clients must update, existing compatible-generation saves still load. Prior historical v7 baseline test bevy_replays_match_the_reference_ticks fails before hash comparison with 1 meteor impact at replay_tests.rs:385 on this candidate and existing earlier 0.6.8 binary voxel_industry-082278c38a50aec4.exe (26 Dec 17:16), proving inherited failure rather than new regression. No baseline data changed."
+          ]
+        },
+        {
+          "id": "LIVE",
+          "requirement": "Actual two/four-player session verifies shared purchases and reconnect from a saved world.",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "scope_change": "User requested a separate gameplay change at 18:13 Moscow, 26 Dec 2026: “исследования должны быть обшими на сохранение, а не для каждого игрока, как и прокачки”. The prior MP-RECONCILE-BUDGET implementation had already been authorized for pre-live main integration; its still-pending live criterion is preserved verbatim in suspended. No prior requirement is discarded. 18:24 Moscow: user authorized merge and push with 5/6 criteria; live EOS validation remains outstanding."
     }
   ]
 }
