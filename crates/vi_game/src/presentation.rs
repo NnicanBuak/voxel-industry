@@ -142,6 +142,31 @@ mod tests {
         assert!((clock.interval-TICK_S).abs()<0.0001);
     }
     #[test]
+    fn one_tick_flight_segments_never_rewind_across_jittered_publications() {
+        // Flight position is intrinsically from -> to; contiguous segments
+        // do not need an index match or a second per-grain snapshot. Results
+        // can arrive irregularly and occasionally be drained in a burst.
+        for fps in [15.0,60.0,144.0] {
+            let cadence=[0.033,0.070,0.017,0.100,0.016,0.034];
+            let mut clock=SnapshotClock::default();clock.publish();
+            let mut now=0.0;let mut next=cadence[0];let mut tick=0usize;let mut previous=0.0;
+            let mut interior=0;
+            for _ in 0..(fps as usize*3) {
+                let dt=1.0/fps;now+=dt;clock.advance(dt);
+                while now>=next { tick+=1;clock.publish();next+=cadence[tick%cadence.len()]; }
+                let alpha=clock.alpha();
+                // Same math the GPU uses for a one-tick flight between its
+                // authoritative start and end; no physics extrapolation.
+                let position=tick as f32+alpha;
+                assert!(position>=previous-1e-6 && position<=tick as f32+1.0);
+                if alpha>0.0 && alpha<1.0 {interior+=1;}
+                previous=position;
+            }
+            if fps>=60.0 {assert!(interior>fps as usize/2,"{fps} FPS lacked intermediate flight samples");}
+        }
+    }
+
+    #[test]
     fn cart_motion_keeps_identity_across_early_arrival_and_reordering() {
         let a=cart(7,0.0,RailLane::Upper); let b=cart(1,0.0,RailLane::Upper);
         let old_a=new_cart_motion(&a,pose(0.0,0.0),None,1.0);
