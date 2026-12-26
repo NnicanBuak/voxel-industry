@@ -3,34 +3,42 @@
   "active": {
     "id": "EXCAVATOR-PERF",
     "goal": "Reduce exact wheel/core terrain-contact scan CPU work, preserving all excavation rules, canonical order, and collision/mass semantics. User screenshot during two-peer gameplay shows machines 10.4 ms/tick and 8 TPS.",
-    "status": "in_progress",
-    "revision": null,
-    "snapshot": null,
-    "blocker": null,
+    "status": "implemented",
+    "revision": "eb96e37329f508a14370c6d588b4dc5fc89d072f",
+    "snapshot": "38da88ca23dfac7e00bdf8b73566b0923196c3adbe55f0f720563d2bdaa0a70d",
+    "blocker": "Live two/four-client EOS gameplay TPS and excavator machine cost have not been measured on this candidate; LIVE remains pending. Pre-existing historical v7 meteor baseline failure remains documented in the suspended shared-world research evidence (reproduced on prior binary); no baseline changed.",
     "criteria": [
       {
         "id": "CONTACT",
         "requirement": "Avoid repeated per-voxel queries for known empty terrain; retain exact occupancy, shape bounds and canonical z/y/x contact order across procedural, dense and cold storage.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native vi_machines machines::rigs::tests::wheel_brick_broad_phase_matches_exact_old_contact_order_across_residency compares exact old iter_obb_cells predicate with new candidate lists over four rotations, large and mini sizes, procedural natural surface, dense resident edits and cold archive storage. Core collision and movement are still exact; contacts sorted world z/y/x before spending work. No hash-order or simulation-budget changes. Slab scan residency regression passed."
+        ]
       },
       {
         "id": "BEHAVIOR",
         "requirement": "Existing full-depth, rock resistance, mixed contact, slab, clearance, rendering and cargo regressions pass; source tests compare old and new contact sets.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Rebased candidate native EOS game test compile passed in 1m30s; cargo test -p vi_machines --locked --offline machines::rigs::tests -- --nocapture --test-threads=2: 35 passed, 0 failed including full scoop depth, slab height order, core and swept contact gates, mixed hardness, discharge, mass conservation, and interpolation. Actual native game test exe: tools::tests 56 passed/1 prior ignored, sim_worker::tests 22 passed, lobby_transfer::tests 21 passed, guest_research_and_shared_upgrade_survive_host_checkpoint_and_new_roster 1 passed, existing cost/refund test 1 passed, vi_core determinism_lint 2 passed = 138 passing. Source map and diff-check pass. Historical v7 baseline failure independently reproduced in inherited shared research evidence on both current-at-that-time and older binaries; not rerun here, no replay baseline changed."
+        ]
       },
       {
         "id": "DEMOLISH",
         "requirement": "Player can dismantle either excavator despite full bucket/storage; all dug output, active scoop and loaded/queued material moves to the existing persistent operator backpack once, even above ordinary intake capacity. No particles or mass loss; existing rail and unrelated cargo guards stay.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Native player_dismantles_loaded_excavator_and_salvages_every_scoop_once verifies both sizes with full scoop, queued mixed scoop and stored output, preserved paid cost, overflow rejection without mutation, no spawned grains, and duplicate removal rejected. player_salvage_does_not_remove_other_loaded_storage retains loaded Collector guard. Native game tools::tests::demolition_action_salvages_the_loaded_excavator_into_full_backpack mines actual rim, applies ToolInput::remove (F entry point), preserves material count despite overfull refund, normal intake remains capped; repeats without duplication. Rail detach preflight still precedes all changes and may reject occupied rail route. Existing refund test passes."
+        ]
       },
       {
         "id": "PERF",
         "requirement": "Record targeted before/after scan work or runtime on identical terrain and state, without changing simulation budget.",
-        "status": "pending",
-        "evidence": []
+        "status": "passed",
+        "evidence": [
+          "Rebased isolated real full-size mixed wheel rim scan retained exactly 1,988 sorted contacts with 263,008 -> 2,393 shape checks (approximately 110x fewer) in resident and archived cases. Latest single-pass measurements on host resident 35.63 -> 0.50 ms; cold mixed 38.40 -> 2.64 ms (machine activity affects wall time). Prior independent run before rebase resident 13.68 -> 0.46 ms, cold 17.96 -> 0.65 ms. Exact query counts are reproducible; neither these isolated timings nor native unit tests establish live gameplay TPS. Known block overhead: one classifier per intersecting 8-cube; direct indexed reads for dense/archive; mixed unclassified blocks retain exact per-cell get. No tick count, contact resolution, extraction budget or physics fidelity reduced."
+        ]
       },
       {
         "id": "LIVE",
@@ -39,7 +47,7 @@
         "evidence": []
       }
     ],
-    "scope_change": "User additionally says a full excavator bucket prevents removal; remove this gate for the player, keep the construction refund, preserve dug materials without launching expensive particles, and leave unrelated nonempty storage/collector protections intact."
+    "scope_change": "User additionally says a full excavator bucket prevents removal; remove this gate for the player, keep the construction refund, preserve dug materials without launching expensive particles, and leave unrelated nonempty storage/collector protections intact. Rebased onto published shared world campaign c691aeb, preserving its LIVE criterion and the earlier prediction LIVE criterion in suspended. Replay rules 31/network rules 35 are required for new authoritative demolition behavior; wire8 and compatible save schema/generation unchanged. No acceptance or integration authorized by this evidence commit."
   },
   "backlog": [
     {
