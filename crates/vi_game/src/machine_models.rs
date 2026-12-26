@@ -527,7 +527,7 @@ mod tests {
         let rotation = Quat::from_rotation_z(0.7);
         for (kind, scale) in [(MachineKind::Excavator, 0.5), (MachineKind::MiniExcavator, 0.25)] {
             let placement = Placement::new(kind, origin, rotation);
-            for (yaw, source_radius, source_depth) in [(0.0, 39.0, 0.0), (0.9, 30.5, -3.5), (-2.0, 23.75, 15.0)] {
+            for (yaw, source_radius, source_depth) in [(0.0, 39.0, 0.0), (0.9, 30.5, -3.5), (-2.0, 23.75, 15.0), (1.4, 39.0, -6.0)] {
                 let (radius_m, depth_m) = (source_radius * scale, source_depth * scale);
                 let rig = RigPose { id: 1, kind, origin, rotation, yaw, radius_m, depth_m, working: true, clock: 10, wheel_subtick: 0, bucket_fill: 0.0, bucket_visuals: [Default::default(); EXCAVATOR_BUCKET_COUNT] };
                 let model = registry.rig_instance(placement, Some(rig), None, 1.0).unwrap();
@@ -541,6 +541,15 @@ mod tests {
                 let axis = mesh.transform_vector3(Vec3::X).normalize();
                 let expected_axis = rotation * Quat::from_rotation_y(yaw) * Vec3::NEG_X;
                 assert!(axis.abs_diff_eq(expected_axis, 1e-4), "{kind:?}: wheel axle: {axis:?} vs {expected_axis:?}");
+                // The authoritative chute uses the real arm-pivot direction,
+                // projected onto the physical wheel plane. Check against the
+                // authored animated/extended model, not just another formula.
+                let pivot = model.transform.transform_point3(pose[registry.excavator.arm].w_axis.truncate());
+                let to_arm = pivot - mesh.w_axis.truncate();
+                let chute_dir = (to_arm - axis * to_arm.dot(axis)).normalize();
+                let theta = std::f32::consts::PI + SCOOP_ANGLE * 0.5 - rig.wheel_discharge_phase() * std::f32::consts::TAU;
+                let expected_chute = rotation * Quat::from_rotation_y(yaw + std::f32::consts::PI) * Vec3::new(0.0, theta.cos(), theta.sin());
+                assert!(chute_dir.abs_diff_eq(expected_chute, 1e-4), "{kind:?}: arm chute: {chute_dir:?} vs {expected_chute:?}");
                 let track = asset.node_index("Down_L").unwrap();
                 assert!(pose[track].abs_diff_eq(asset.pose(model.animation, model.time, false)[track], 1e-4));
             }

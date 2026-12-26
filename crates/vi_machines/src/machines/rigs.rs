@@ -48,11 +48,18 @@ const EXCAVATOR_TURN_STEP: f32 = std::f32::consts::TAU / EXCAVATOR_SWEEP_STEPS a
 /// The wheel's authored mesh has sixteen physical scoops, evenly spaced by 22.5 degrees.
 pub const EXCAVATOR_BUCKET_COUNT: usize = 16;
 const BUCKETS: u64 = EXCAVATOR_BUCKET_COUNT as u64;
-// A scoop leaves the cutting sector at the bottom, rises on the front, then reaches
-// the discharge chute in the upper rear quadrant (33.75 degrees behind vertical).
-const DISCHARGE_SECTORS: u64 = 9;
+// The old sixteen-sector save format scheduled fixed-phase discharge. Retain the
+// offset only to recover its physical slot when loading that save.
+const LEGACY_DISCHARGE_SECTORS: u64 = 9;
+// The two authored digging clips share this arm pivot and lateral wheel offset
+// (measured in source GLB metres). The model pose aligns the wheel centre to
+// the requested radius and height, so the chute follows the arm direction.
+const ARM_PIVOT_X: f64 = 2.705_534;
+const ARM_PIVOT_Y: f64 = 27.530_676;
+const ARM_PIVOT_Z: f64 = -0.158_976;
 const WHEEL_TICKS: u64 = 6 * vi_core::determinism::TICKS_PER_SECOND as u64;
 const WHEEL_SUBTICKS: u32 = 1024;
+const REVOLUTION_SUBTICKS: i128 = WHEEL_TICKS as i128 * WHEEL_SUBTICKS as i128;
 const SCAN_BRICK_LIMIT: u32 = 1024;
 const SCAN_REGION_BRICKS_PER_TICK: u32 = 32;
 const MOVE_INTERVAL: u8 = 3;
@@ -96,6 +103,12 @@ impl RigPose {
         ((self.clock % WHEEL_TICKS) as f32 + self.wheel_subtick as f32 / WHEEL_SUBTICKS as f32) / WHEEL_TICKS as f32
     }
 
+    /// The phase at which physical slot zero reaches the actual arm/chute
+    /// direction for this pose. Slots are spaced by 1/16 revolution.
+    pub fn wheel_discharge_phase(self) -> f32 {
+        chute_subtick(self.radius_m, self.depth_m, self.kind.excavator_scale()) as f32 / REVOLUTION_SUBTICKS as f32
+    }
+
     pub fn elapsed_s(self) -> f32 {
         (self.clock as f32 + self.wheel_subtick as f32 / WHEEL_SUBTICKS as f32)
             / vi_core::determinism::TICKS_PER_SECOND as f32
@@ -120,12 +133,20 @@ struct Excavation {
     /// sixteen sectors once; neither the active nor queued material is discarded.
     #[serde(default)]
     physical_buckets: bool,
+    /// Previous chute phase, in fixed wheel subticks. This lets a moving arm
+    /// pass the chute across a filled scoop even when its wheel rotates slowly.
+    #[serde(default)]
+    previous_chute_subtick: Option<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct BucketLoad {
+    // Legacy absolute release sector, retained for loading older saves.
     release_sector: u64,
     items: BTreeMap<MaterialId, u32>,
+    /// The physical scoop owning this cargo; independent of the moving chute.
+    #[serde(default)]
+    slot: Option<u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -368,6 +389,41 @@ impl Machine {
         if r.working && !p.kind.is_excavator() {
             r.clock = r.clock.wrapping_add(1);
         }
+    }
+}
+
+/// Authoritative fixed-point discharge phase for scoop zero. The visible
+/// wheel has its axle aligned to rig yaw, but the arm must be offset laterally
+/// to place the wheel centre exactly on the commanded reach. Undo that yaw
+/// correction to project the arm pivot into the wheel plane, then measure the
+/// chute angle behind vertical. The same geometry is verified against the
+/// actual sampled GLB transforms in the game model tests.
+fn chute_subtick(radius_m: f32, depth_m: f32, scale: f32) -> u32 {
+    let radius = (f64::from(radius_m) / f64::from(scale)).max(ARM_PIVOT_X);
+    let sin_offset = ARM_PIVOT_X / radius;
+    let cos_offset = (1.0 - sin_offset * sin_offset).max(0.0).sqrt();
+    let aligned_pivot_z = ARM_PIVOT_X * sin_offset + ARM_PIVOT_Z * cos_offset;
+    let behind = radius - aligned_pivot_z;
+    let up = ARM_PIVOT_Y - (6.0 - f64::from(depth_m) / f64::from(scale));
+    let angle = behind.atan2(up);
+    let phase = 0.5 + 0.5 / BUCKETS as f64 + angle / std::f64::consts::TAU;
+    (phase * REVOLUTION_SUBTICKS as f64).round() as u32
+}
+
+/// Continuous crossing of a periodic slot phase between two simulation ticks.
+/// Relative phase can advance or retreat as the arm moves, including across
+/// the revolution seam. Exact endpoints are counted on arrival, not again on
+/// departure. A stationary scoop directly at the chute may still discharge.
+fn crossed_chute(previous: i128, next: i128, slot: usize) -> bool {
+    let slot_phase = slot as i128 * REVOLUTION_SUBTICKS / BUCKETS as i128;
+    let a = previous - slot_phase;
+    let b = next - slot_phase;
+    if b > a {
+        a.div_euclid(REVOLUTION_SUBTICKS) != b.div_euclid(REVOLUTION_SUBTICKS)
+    } else if b < a {
+        (a - 1).div_euclid(REVOLUTION_SUBTICKS) != (b - 1).div_euclid(REVOLUTION_SUBTICKS)
+    } else {
+        a.rem_euclid(REVOLUTION_SUBTICKS) == 0
     }
 }
 
@@ -624,7 +680,7 @@ impl Rig {
             let Some(cell)=self.excavation.locate(world,occupied,x,voxel,scale) else {
                 // Searching is bounded and does not mine at an arbitrary
                 // lower elevation. Let the conveyor unload existing buckets.
-                self.advance_wheel(0.5, false);
+                self.advance_wheel(0.5, false, scale);
                 return;
             };
             let p=x.to_local(cell.as_vec3()+Vec3::splat(0.5));
@@ -752,25 +808,30 @@ impl Rig {
             self.excavation.cursor=self.excavation.cursor.saturating_add(1);
             self.excavation.had_target=true;
         }
-        self.advance_wheel(contact_hardness,self.working);
+        self.advance_wheel(contact_hardness,self.working,scale);
+    }
+
+    fn wheel_subticks(&self) -> i128 {
+        self.clock as i128 * WHEEL_SUBTICKS as i128 + self.excavation.wheel_subtick as i128
     }
 
     fn bucket_sector(&self) -> u64 {
-        ((self.clock as u128 * WHEEL_SUBTICKS as u128 + self.excavation.wheel_subtick as u128)
-            * BUCKETS as u128 / (WHEEL_TICKS as u128 * WHEEL_SUBTICKS as u128)) as u64
+        (self.wheel_subticks() * BUCKETS as i128 / REVOLUTION_SUBTICKS) as u64
     }
 
-    fn release_sector(&self, load: &BucketLoad) -> u64 {
-        if self.excavation.physical_buckets { load.release_sector } else { load.release_sector.saturating_mul(2) }
+    fn legacy_loaded_slot(release_sector: u64, physical_buckets: bool) -> usize {
+        let release_sector = if physical_buckets { release_sector } else { release_sector.saturating_mul(2) };
+        ((release_sector % BUCKETS + BUCKETS - (LEGACY_DISCHARGE_SECTORS + 1)) % BUCKETS) as usize
     }
 
-    fn loaded_slot(release_sector: u64) -> usize {
-        ((release_sector % BUCKETS + BUCKETS - (DISCHARGE_SECTORS + 1)) % BUCKETS) as usize
+    fn loaded_slot(&self, load: &BucketLoad) -> usize {
+        load.slot.filter(|&slot| (slot as usize) < EXCAVATOR_BUCKET_COUNT).map_or_else(
+            || Self::legacy_loaded_slot(load.release_sector, self.excavation.physical_buckets), usize::from)
     }
 
     fn active_bucket_available(&self) -> bool {
         let slot = (self.bucket_sector() % BUCKETS) as usize;
-        !self.excavation.loads.iter().any(|load| Self::loaded_slot(self.release_sector(load)) == slot)
+        !self.excavation.loads.iter().any(|load| self.loaded_slot(load) == slot)
     }
 
     fn bucket_visuals(&self, scale: f32) -> [BucketVisual; EXCAVATOR_BUCKET_COUNT] {
@@ -790,17 +851,26 @@ impl Rig {
         };
         add((self.bucket_sector() % BUCKETS) as usize, &self.excavation.bucket);
         for load in &self.excavation.loads {
-            add(Self::loaded_slot(self.release_sector(load)), &load.items);
+            add(self.loaded_slot(load), &load.items);
         }
         visuals
     }
 
-    fn advance_wheel(&mut self, hardness: f32, active: bool) {
+    fn advance_wheel(&mut self, hardness: f32, active: bool, scale: f32) {
         if !active && self.excavation.bucket.is_empty() && self.excavation.loads.is_empty() { return; }
-        if !self.excavation.physical_buckets {
-            for load in &mut self.excavation.loads { load.release_sector = load.release_sector.saturating_mul(2); }
-            self.excavation.physical_buckets = true;
+        let physical_buckets = self.excavation.physical_buckets;
+        // Convert both historical queue formats before changing the flag. Keep
+        // the contents with the slot they were already drawn in, never infer a
+        // different slot from the current arm's release angle.
+        for load in &mut self.excavation.loads {
+            if load.slot.is_none() {
+                load.slot = Some(Self::legacy_loaded_slot(load.release_sector, physical_buckets) as u8);
+            }
         }
+        self.excavation.physical_buckets = true;
+        let chute = chute_subtick(self.radius_m, self.depth_m, scale);
+        let prior_chute = self.excavation.previous_chute_subtick.replace(chute).unwrap_or(chute);
+        let before = self.wheel_subticks() - i128::from(prior_chute);
         self.working=true;
         let prior=self.bucket_sector();
         let rate=(WHEEL_SUBTICKS as f32*0.5/hardness.max(0.5)).round().max(1.0) as u32;
@@ -808,29 +878,26 @@ impl Rig {
         self.clock=self.clock.wrapping_add(u64::from(advance/WHEEL_SUBTICKS));
         self.excavation.wheel_subtick=(advance%WHEEL_SUBTICKS) as u16;
         let now=self.bucket_sector();
+        let after = self.wheel_subticks() - i128::from(chute);
         if now != prior && !self.excavation.bucket.is_empty() {
             // Exactly one physical scoop leaves the active loading sector.
-            self.excavation.loads.push_back(BucketLoad { release_sector:now+DISCHARGE_SECTORS,items:std::mem::take(&mut self.excavation.bucket) });
+            self.excavation.loads.push_back(BucketLoad { release_sector: now + LEGACY_DISCHARGE_SECTORS,
+                items: std::mem::take(&mut self.excavation.bucket), slot: Some((prior % BUCKETS) as u8) });
         }
-        // Unload only at the chute. A blocked output retains the remainder in
-        // that scoop until the next revolution, rather than losing cargo or
-        // teleporting it to a different scoop during the next loading pass.
+        // Release only when the centre of a loaded scoop crosses the actual
+        // chute direction. The arm may move it across a scoop forwards or
+        // backwards during a tick. If the output is full, the remainder rides
+        // that same scoop until a subsequent crossing.
         let pending = self.excavation.loads.len();
         for _ in 0..pending {
             let mut load = self.excavation.loads.pop_front().unwrap();
-            if load.release_sector <= now {
-                if load.release_sector == now {
-                    for (&mat,count) in &mut load.items {
-                        let output=self.items.entry(mat).or_default();
-                        let moved=(*count).min(u32::MAX-*output);
-                        *count-=moved; *output+=moved;
-                    }
-                    load.items.retain(|_,count|*count!=0);
+            if crossed_chute(before, after, self.loaded_slot(&load)) {
+                for (&mat,count) in &mut load.items {
+                    let output=self.items.entry(mat).or_default();
+                    let moved=(*count).min(u32::MAX-*output);
+                    *count-=moved; *output+=moved;
                 }
-                if !load.items.is_empty() {
-                    let revolutions = (now - load.release_sector) / BUCKETS + 1;
-                    load.release_sector = load.release_sector.saturating_add(revolutions.saturating_mul(BUCKETS));
-                }
+                load.items.retain(|_,count|*count!=0);
             }
             if !load.items.is_empty() { self.excavation.loads.push_back(load); }
         }

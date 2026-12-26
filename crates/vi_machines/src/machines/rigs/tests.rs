@@ -374,36 +374,48 @@ fn excavator_bucket_fills_then_unloads_and_rock_slows_the_wheel() {
     }
 }
 
+fn advance_wheel_to(rig: &mut Rig, scale: f32, wheel_subticks: i128) {
+    while rig.wheel_subticks() < wheel_subticks { rig.advance_wheel(0.5, true, scale); }
+}
+
+fn before_chute(rig: &mut Rig, scale: f32, target: i128) {
+    while rig.wheel_subticks() + (WHEEL_SUBTICKS as i128) < target { rig.advance_wheel(0.5, true, scale); }
+}
+
+fn set_wheel_subticks(rig: &mut Rig, subticks: i128) {
+    rig.clock = (subticks / WHEEL_SUBTICKS as i128) as u64;
+    rig.excavation.wheel_subtick = (subticks % WHEEL_SUBTICKS as i128) as u16;
+}
+
 #[test]
 fn excavator_visual_slots_preserve_actual_loads_through_the_chute() {
     let mut rig = Rig::new(MachineKind::Excavator);
     let scale = MachineKind::Excavator.excavator_scale();
     let capacity = bucket_capacity(scale, vi_core::units::WORLD_VOXEL_SIZE_M) as f32;
+    let sector = REVOLUTION_SUBTICKS / BUCKETS as i128;
+    let chute = i128::from(chute_subtick(rig.radius_m, rig.depth_m, scale));
     rig.excavation.bucket.insert(1, 3);
     rig.excavation.bucket.insert(2, 5);
     let before = rig.bucket_visuals(scale);
     assert_eq!(before[0].material, 2);
     assert!((before[0].fill - 8.0 / capacity).abs() < 1e-6);
     assert_eq!(before.iter().filter(|b| b.fill > 0.0).count(), 1);
-    let advance_to = |rig: &mut Rig, sector| {
-        while rig.bucket_sector() < sector { rig.advance_wheel(0.5, true); }
-    };
-    advance_to(&mut rig, 1);
+    advance_wheel_to(&mut rig, scale, sector);
     assert_eq!(rig.bucket_visuals(scale), before, "leaving the loading sector must not move cargo into a different scoop");
-    assert_eq!(rig.excavation.loads[0].release_sector, 1 + DISCHARGE_SECTORS);
+    assert_eq!(rig.excavation.loads[0].slot, Some(0));
     rig.excavation.bucket.insert(3, 5);
     let two = rig.bucket_visuals(scale);
     assert_eq!(two[1].material, 3);
     assert_eq!(two.iter().filter(|b| b.fill > 0.0).count(), 2);
-    advance_to(&mut rig, DISCHARGE_SECTORS);
+    before_chute(&mut rig, scale, chute);
     assert!(rig.items.is_empty());
     assert_eq!(rig.bucket_visuals(scale), two);
-    advance_to(&mut rig, DISCHARGE_SECTORS + 1);
+    advance_wheel_to(&mut rig, scale, chute);
     assert_eq!(rig.items.get(&1), Some(&3));
     assert_eq!(rig.items.get(&2), Some(&5));
     assert_eq!(rig.bucket_visuals(scale)[0].fill, 0.0);
     assert_eq!(rig.bucket_visuals(scale)[1], two[1]);
-    advance_to(&mut rig, DISCHARGE_SECTORS + 2);
+    advance_wheel_to(&mut rig, scale, chute + sector);
     assert_eq!(rig.items.get(&3), Some(&5));
     assert!(rig.bucket_visuals(scale).iter().all(|b| b.fill == 0.0));
 }
@@ -412,40 +424,107 @@ fn excavator_visual_slots_preserve_actual_loads_through_the_chute() {
 fn excavator_full_output_retains_scoop_until_next_chute_pass() {
     let mut rig = Rig::new(MachineKind::MiniExcavator);
     let scale = MachineKind::MiniExcavator.excavator_scale();
+    let chute = i128::from(chute_subtick(rig.radius_m, rig.depth_m, scale));
     rig.items.insert(1, u32::MAX);
     rig.excavation.bucket.insert(1, 3);
-    let advance_to = |rig: &mut Rig, sector| {
-        while rig.bucket_sector() < sector { rig.advance_wheel(0.5, true); }
-    };
-    advance_to(&mut rig, DISCHARGE_SECTORS + 1);
+    advance_wheel_to(&mut rig, scale, chute);
     assert_eq!(rig.items[&1], u32::MAX);
     let vis = rig.bucket_visuals(scale)[0];
     assert!(vis.fill > 0.0);
-    assert_eq!(rig.excavation.loads[0].release_sector, DISCHARGE_SECTORS + 1 + BUCKETS);
+    assert_eq!(rig.excavation.loads[0].slot, Some(0));
     rig.items.insert(1, 0);
-    advance_to(&mut rig, BUCKETS);
+    advance_wheel_to(&mut rig, scale, REVOLUTION_SUBTICKS);
     assert!(!rig.active_bucket_available(), "a retained load must prevent reloading the same scoop");
     assert_eq!(rig.items[&1], 0, "cargo cannot disappear away from the release chute");
     assert_eq!(rig.bucket_visuals(scale)[0], vis);
-    advance_to(&mut rig, DISCHARGE_SECTORS + 1 + BUCKETS);
+    before_chute(&mut rig, scale, chute + REVOLUTION_SUBTICKS);
+    assert_eq!(rig.items[&1], 0);
+    advance_wheel_to(&mut rig, scale, chute + REVOLUTION_SUBTICKS);
     assert_eq!(rig.items[&1], 3);
     assert_eq!(rig.bucket_visuals(scale)[0].fill, 0.0);
 }
 
 #[test]
-fn excavator_legacy_eight_sector_load_retimes_without_losing_material() {
-    let mut rig = Rig::new(MachineKind::Excavator);
-    rig.excavation.loads.push_back(BucketLoad { release_sector: 5, items: BTreeMap::from([(1, 11)]) });
-    let scale = MachineKind::Excavator.excavator_scale();
-    let prior = rig.bucket_visuals(scale);
-    assert!(prior.iter().any(|b| b.material == 1 && b.fill > 0.0));
-    rig.advance_wheel(0.5, true);
-    assert!(rig.excavation.physical_buckets);
-    assert_eq!(rig.excavation.loads[0].release_sector, 10);
-    assert_eq!(rig.bucket_visuals(scale), prior);
-    while rig.bucket_sector() < 10 { rig.advance_wheel(0.5, true); }
-    assert_eq!(rig.items[&1], 11);
-    assert!(rig.excavation.loads.is_empty());
+fn excavator_legacy_loads_recover_slots_without_losing_material() {
+    for (physical, old_release) in [(false, 5), (true, 10)] {
+        let mut rig = Rig::new(MachineKind::Excavator);
+        rig.excavation.physical_buckets = physical;
+        let load = ron::from_str::<BucketLoad>(&format!("(release_sector:{old_release},items:{{1:11}})")).unwrap();
+        assert_eq!(load.slot, None);
+        rig.excavation.loads.push_back(load);
+        let scale = MachineKind::Excavator.excavator_scale();
+        let prior = rig.bucket_visuals(scale);
+        assert!(prior[0].material == 1 && prior[0].fill > 0.0);
+        rig.advance_wheel(0.5, true, scale);
+        assert!(rig.excavation.physical_buckets);
+        assert_eq!(rig.excavation.loads[0].slot, Some(0));
+        assert_eq!(rig.bucket_visuals(scale), prior);
+        // The new explicit slot and preceding chute phase survive a save.
+        let encoded = ron::to_string(&rig).unwrap();
+        rig = ron::from_str(&encoded).unwrap();
+        assert_eq!(rig.bucket_visuals(scale), prior);
+        assert_eq!(rig.excavation.loads[0].slot, Some(0));
+        let chute = i128::from(chute_subtick(rig.radius_m, rig.depth_m, scale));
+        assert_eq!(rig.excavation.previous_chute_subtick, Some(chute as u32));
+        advance_wheel_to(&mut rig, scale, chute);
+        assert_eq!(rig.items[&1], 11);
+        assert!(rig.excavation.loads.is_empty());
+    }
+}
+
+#[test]
+fn excavator_chute_tracks_arm_and_crosses_held_scoops_in_both_directions() {
+    for kind in [MachineKind::Excavator, MachineKind::MiniExcavator] {
+        let scale = kind.excavator_scale();
+        let raised_reach = OUTER * scale;
+        let raised_depth = -EXCAVATOR_RAISE_M * scale;
+        let lowered_reach = INNER * scale;
+        let lowered_depth = EXCAVATOR_DEPTH_M * scale;
+        let raised = chute_subtick(raised_reach, raised_depth, scale);
+        let lowered = chute_subtick(lowered_reach, lowered_depth, scale);
+        assert!(raised > lowered + (REVOLUTION_SUBTICKS / 16) as u32, "chute must follow substantial articulation rather than a fixed sector");
+        for (old_reach, old_depth, new_reach, new_depth, old_chute, new_chute) in [
+            (raised_reach, raised_depth, lowered_reach, lowered_depth, raised, lowered),
+            (lowered_reach, lowered_depth, raised_reach, raised_depth, lowered, raised),
+        ] {
+            let mut rig = Rig::new(kind);
+            rig.radius_m = old_reach;
+            rig.depth_m = old_depth;
+            rig.excavation.physical_buckets = true;
+            rig.excavation.previous_chute_subtick = Some(old_chute);
+            let subticks = i128::from((raised + lowered) / 2);
+            set_wheel_subticks(&mut rig, subticks);
+            rig.excavation.loads.push_back(BucketLoad { release_sector: 10, items: BTreeMap::from([(1, 7)]), slot: Some(0) });
+            assert_eq!(rig.bucket_visuals(scale)[0].material, 1);
+            rig.radius_m = new_reach;
+            rig.depth_m = new_depth;
+            rig.advance_wheel(5.0, true, scale);
+            assert_eq!(rig.items.get(&1), Some(&7), "motion crossing must unload now, not a revolution later");
+            assert_eq!(rig.excavation.previous_chute_subtick, Some(new_chute));
+            assert!(rig.excavation.loads.is_empty());
+            assert_eq!(rig.bucket_visuals(scale)[0].fill, 0.0);
+        }
+        // A regular fixed arm path unloads at the different actual phase for
+        // each extreme pose, not at a fixed scheduled sector.
+        for (radius, depth, chute) in [(raised_reach, raised_depth, raised), (lowered_reach, lowered_depth, lowered)] {
+            let mut rig = Rig::new(kind);
+            rig.radius_m = radius; rig.depth_m = depth;
+            rig.excavation.bucket.insert(1, 4);
+            before_chute(&mut rig, scale, chute as i128);
+            assert!(rig.items.is_empty());
+            advance_wheel_to(&mut rig, scale, chute as i128);
+            assert_eq!(rig.items.get(&1), Some(&4));
+        }
+    }
+    let rev = REVOLUTION_SUBTICKS;
+    let slot_phase = 15 * rev / BUCKETS as i128;
+    assert!(crossed_chute(slot_phase - 1, slot_phase + 1, 15));
+    assert!(crossed_chute(slot_phase + 1, slot_phase - 1, 15));
+    assert!(crossed_chute(slot_phase + rev - 1, slot_phase + rev + 1, 15));
+    assert!(crossed_chute(-1, 0, 0));
+    assert!(crossed_chute(1, 0, 0));
+    assert!(!crossed_chute(0, 1, 0));
+    assert!(!crossed_chute(0, -1, 0));
 }
 
 #[test]
