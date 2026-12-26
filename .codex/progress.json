@@ -3912,6 +3912,57 @@
           ]
         }
       ]
+    },
+    {
+      "id": "AIRBORNE-INTAKE-PERF",
+      "goal": "Reduce redundant allocations, collision queries and renderer instance preparation during large airborne grain bursts, and allow vacuum collection of flying loose material. Preserve authoritative trajectories, mass and collision/settlement ordering.",
+      "scope_change": "User reports many flying particles, especially a vacuum/shovel sand ball bursting on impact and dynamite, heavily load FPS/TPS and occasionally crash; vacuum should suck flying particles midair. Ordinary vacuum currently only collects grid cells from a surface aim, no airborne path. DrillVacuum fragment path already catches grains and coherent sand balls; normal vacuum does not. Rigid fragments remain solid drill/pick targets. Authoritative grain/ball counts must not be reduced artificially; no broad physics changes, tool/renderer visual interpolation handled independently.",
+      "status": "implemented",
+      "revision": "7055b575d19effed4547f1d32f3d111efc039423",
+      "snapshot": "79aa3f82c0f710157513398fa3c2b04a93414ca03cb1f21373617eca2de3c6c6",
+      "blocker": "Native game test compilation reached linker, but shared target lost vi_eos_native.lib (LNK1181); target reassigned to coordinator for requested cold-shader build. Await native game test rerun and live actual GPU/network playtest.",
+      "criteria": [
+        {
+          "id": "INTAKE",
+          "requirement": "Vacuum and compatible loose-intake fallback collect flying grains and coherent portions inside visible muzzle cone/range even without surface hit. One shared rate, capacity/filter reservations and bounded visuals; blocked/out-of-range/full remain world matter; shovel/rigid fragments unaffected.",
+          "status": "pending",
+          "evidence": [
+            "World-level 100000-unit coherent portion intake test accepts seven units with one visibility check, preserves 99993 remaining; exact capacity rejection and occlusion. Native Toolbelt input and shared-air/surface rate tests compiled but game linking blocked; full entry-point criterion remains pending."
+          ]
+        },
+        {
+          "id": "CPU",
+          "requirement": "Burst avoids intermediate full grain/flight arrays, repeated immutable collision checks skipped exactly, ordered settlement and survivor storage reused; no dropped authoritative particles or changes in trajectories, impacts, mass, hash/save except requested intake.",
+          "status": "passed",
+          "evidence": [
+            "Native Windows vi_world debris 16/16 and sand_ball 11/11 pass. Exact 8192 grain CPU comparison: 47104→30720 occupancy queries, 1.08→0.86ms isolated serial kernel; positions, velocities, fate unchanged. 8192-unit burst matches exact lattice, exported grains, flight payloads/version and kinetics; avoids 622592 bytes temporary tuples, 1.14→1.01ms isolated. No live TPS claim."
+          ]
+        },
+        {
+          "id": "RENDER",
+          "requirement": "Static flight packing and batch sort cached per simulation update, per-frame culling and instance byte/order remain identical, no synthetic visual reduction. CPU comparison evidence on large mixed bursts.",
+          "status": "passed",
+          "evidence": [
+            "Native vi_render CPU-only comparison: 24000 mixed flights, 16 frames, all visibility/draw instance bytes/order identical. Old p50 0.673ms/p95 0.874ms vs cached p50 0.192ms/p95 0.485ms plus 0.691ms once per flight version. Amortized over multiple frames per tick; not necessarily faster at one frame/tick, no GPU triangle reduction or measured GPU gain."
+          ]
+        },
+        {
+          "id": "REGRESSION",
+          "requirement": "Native affected world, tool/worker/transport/renderer CPU checks pass; rule bump only for new intake behavior; no save/wire format change.",
+          "status": "pending",
+          "evidence": [
+            "Native world 27 and renderer 1 pass; source index and git diff check clean. Game compile reaches linker but fails LNK1181 (vi_eos_native.lib missing in shared target); native tool/worker/transport not run. Rule versions 35/39 for new intake, save/wire format unchanged."
+          ]
+        },
+        {
+          "id": "LIVE",
+          "requirement": "Actual many-particle and vacuum intake sessions verify FPS/TPS, CPU/GPU timings and no crash; pending real playtest.",
+          "status": "pending",
+          "evidence": [
+            "No game/GPU playtest launched; user burst/dynamite FPS/TPS and occasionally crash requires real post-change workload."
+          ]
+        }
+      ]
     }
   ],
   "active": {

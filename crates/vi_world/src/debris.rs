@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use vi_core::{MaterialId, OrientedCapsule, AIR};
 use vi_moon::{Cargo, MassProfile, Orbit};
 
-use crate::{BrickView, VoxelWorld, BRICK_SIZE};
+use crate::{BrickView, Flight, VoxelWorld, BRICK_SIZE};
 
 /// Largest displacement per collision check, voxels.
 const MAX_SUBSTEP: f32 = 0.5;
@@ -262,6 +262,7 @@ fn pack_grain_tile(world: &VoxelWorld, origin: IVec3, packed: &mut Vec<u32>) -> 
     true
 }
 
+#[derive(Debug, PartialEq)]
 enum Fate {
     Flying,
     SuitHit(f32),
@@ -269,6 +270,44 @@ enum Fate {
     Land,
     /// Left the world box.
     Escape,
+}
+
+/// Integrate one exact CPU trajectory against immutable terrain/colliders.
+/// Once a substep entered a clear cell, later substeps in that same cell
+/// cannot encounter new terrain or enter a suit collider. Keep repeated float
+/// additions exactly as before; only the redundant occupancy query is skipped.
+fn integrate_grain_cpu(world: &VoxelWorld, grain: &mut Grain, velocity_delta: Vec3, dt: f32,
+    voxel_m: f32, grain_obstacles: &[vi_core::CollisionShape], buildings: &[vi_core::CollisionShape],
+    mut blocked: impl FnMut(IVec3) -> bool) -> Fate {
+    grain.vel += velocity_delta;
+    let travel = grain.vel * dt;
+    let steps = (travel.length() / MAX_SUBSTEP).ceil().max(1.0) as u32;
+    let sub = travel / steps as f32;
+    let mut last_clear = None;
+    for _ in 0..steps {
+        let next = grain.pos + sub;
+        let cell = next.floor().as_ivec3();
+        if last_clear == Some(cell) {
+            grain.pos = next;
+            continue;
+        }
+        if !world.in_bounds(cell) { return Fate::Escape; }
+        if grain_obstacles.iter().any(|shape| shape.overlaps_cell(cell)
+            && !shape.overlaps_cell(grain.pos.floor().as_ivec3())) {
+            let mass = world.materials().get(grain.material).density * 1000.0 * voxel_m.powi(3);
+            let speed_squared = (grain.vel * voxel_m).length_squared();
+            // Slow soil from footsteps and digging is a rustle, not a suit strike.
+            let energy = if speed_squared >= 4.0 {
+                0.5 * mass * speed_squared * (1.0 - 0.25_f32.powi(2))
+            } else { 0.0 };
+            grain.vel *= -0.25;
+            return Fate::SuitHit(energy);
+        }
+        if blocked(cell) || buildings.iter().any(|s| s.overlaps_cell(cell)) { return Fate::Land; }
+        last_clear = Some(cell);
+        grain.pos = next;
+    }
+    Fate::Flying
 }
 
 impl VoxelWorld {
@@ -367,6 +406,56 @@ impl VoxelWorld {
             }
             !near
         });
+        self.debris_stats.flying = self.grain_count();
+        caught
+    }
+
+    /// Vacuum-specific airborne intake. Test visibility once per coherent
+    /// portion, then reserve actual material units before shrinking it. The
+    /// intake visuals can start at its centre; the physical lattice need not
+    /// be generated and sorted just to take a few units. Individual grains
+    /// retain their own exact positions. Solid rigid fragments are separate.
+    /// A reservation rejection must be monotonic within this operation.
+    pub fn catch_airborne_intake(&mut self, limit: usize,
+        mut visible: impl FnMut(&Self, Vec3) -> bool,
+        mut reserve: impl FnMut(MaterialId) -> bool) -> Vec<(Vec3, MaterialId)> {
+        if limit == 0 { return Vec::new(); }
+        let mut caught = Vec::new();
+        // Intake reservations only consume capacity, so once a material is
+        // refused it cannot become available later in the same operation.
+        // Skip expensive visibility rays for that material in a dense cloud.
+        let mut refused = [false; 256];
+        let mut balls = std::mem::take(&mut self.sand_balls);
+        for ball in &mut balls {
+            if caught.len() == limit { break; }
+            if ball.count == 0 || refused[ball.material as usize] || !self.materials.is_granular(ball.material) || !visible(self,ball.pos) { continue; }
+            let before = caught.len();
+            // No lattice expansion for intake: reserve each exact voxel of
+            // cargo, then change the count and radius once for the portion.
+            let room = (limit-caught.len()).min(ball.count as usize);
+            for _ in 0..room {
+                if !reserve(ball.material) { refused[ball.material as usize] = true; break; }
+                caught.push((ball.pos,ball.material));
+            }
+            let removed = (caught.len()-before) as u32;
+            if removed != 0 {
+                ball.count -= removed;
+                if ball.count != 0 { ball.retarget(); }
+            }
+        }
+        balls.retain(|b| b.count != 0);
+        self.sand_balls = balls;
+        if caught.len() < limit {
+            let mut grains = std::mem::take(&mut self.grains);
+            grains.retain(|grain| {
+                if caught.len() >= limit || refused[grain.material as usize] || !self.materials.is_granular(grain.material)
+                    || !visible(self,grain.pos) { return true; }
+                if !reserve(grain.material) { refused[grain.material as usize] = true; return true; }
+                caught.push((grain.pos,grain.material));
+                false
+            });
+            self.grains = grains;
+        }
         self.debris_stats.flying = self.grain_count();
         caught
     }
@@ -539,68 +628,49 @@ impl VoxelWorld {
         }
         // Integrate grains independently: collisions are against world/buildings only, never
         // against every other fragment, so the fragment pass stays linear in voxel count.
-        let results: Vec<(Grain, Fate)> = grains
+        let fates: Vec<Fate> = grains
             .par_iter_mut()
             .enumerate()
             .map(|(index,grain)| {
                 if let Some(Some(answer))=gpu_answers.get(index) {
                     grain.pos=answer.position; grain.vel=answer.velocity;
-                    return (*grain,match answer.fate { GrainFlightFate::Flying=>Fate::Flying, GrainFlightFate::Land=>Fate::Land, GrainFlightFate::Escape=>Fate::Escape });
+                    return match answer.fate { GrainFlightFate::Flying=>Fate::Flying, GrainFlightFate::Land=>Fate::Land, GrainFlightFate::Escape=>Fate::Escape };
                 }
                 let buildings = &building_cells[&key(grain.pos)];
-                // Semi-implicit Euler: stable for the ballistic arcs and slow orbits at 30 Hz.
-                grain.vel += gravity_delta(grain);
-                let travel = grain.vel * dt;
-                let steps = (travel.length() / MAX_SUBSTEP).ceil().max(1.0) as u32;
-                let sub = travel / steps as f32;
-                for _ in 0..steps {
-                    let next = grain.pos + sub;
-                    let cell = next.floor().as_ivec3();
-                    if !world.in_bounds(cell) {
-                        return (*grain, Fate::Escape);
-                    }
-                    if grain_obstacles.iter().any(|shape| shape.overlaps_cell(cell)
-                        && !shape.overlaps_cell(grain.pos.floor().as_ivec3())) {
-                        let mass = world.materials().get(grain.material).density * 1000.0 * voxel_m.powi(3);
-                        let speed_squared = (grain.vel * voxel_m).length_squared();
-                        // Slow soil from footsteps and digging is a rustle, not a suit strike.
-                        let energy = if speed_squared >= 4.0 {
-                            0.5 * mass * speed_squared * (1.0 - 0.25_f32.powi(2))
-                        } else { 0.0 };
-                        grain.vel *= -0.25;
-                        return (*grain, Fate::SuitHit(energy));
-                    }
-                    if blocks(world, cell) || buildings.iter().any(|s| s.overlaps_cell(cell)) {
-                        return (*grain, Fate::Land);
-                    }
-                    grain.pos = next;
-                }
-                (*grain, Fate::Flying)
+                let delta = gravity_delta(grain);
+                integrate_grain_cpu(world, grain, delta, dt, voxel_m, grain_obstacles, buildings,
+                    |cell| blocks(world, cell))
             })
             .collect();
 
         let mut impact_energy = 0.0_f32;
         let mut stats = self.debris_stats;
-        let mut flying = Vec::with_capacity(results.len());
-        let mut trail = Vec::with_capacity(results.len());
         let mut settling = HashMap::new();
         let mut space = SettleSpace { obstacles: buildings.to_vec(), ..Default::default() };
-        for ((grain, fate), before) in results.into_iter().zip(before) {
+        let flight_start = self.flights.len();
+        let mut outcomes = fates.into_iter().zip(before);
+        // The integration pass already mutates each grain independently. Reuse
+        // that very allocation, retaining survivors in the original order;
+        // no duplicate full Grain results array or extra flying array. Ordered
+        // settlement still sees precisely the prior grain's terrain writes.
+        grains.retain_mut(|grain| {
+            let (fate, before) = outcomes.next().expect("one fate per grain");
             match fate {
                 Fate::SuitHit(energy) => {
-                    // A shower of tiny grains must not become one explosion-sized sound.
                     impact_energy = impact_energy.max(energy);
-                    trail.push((before, grain.pos, grain.material, grain.source_normal));
-                    flying.push(grain);
+                    self.push_airborne_flight(before - Vec3::splat(0.5), grain.pos - Vec3::splat(0.5), grain.material, grain.source_normal);
+                    true
                 }
                 Fate::Flying => {
-                    trail.push((before, grain.pos, grain.material, grain.source_normal));
-                    flying.push(grain);
+                    self.push_airborne_flight(before - Vec3::splat(0.5), grain.pos - Vec3::splat(0.5), grain.material, grain.source_normal);
+                    true
                 }
                 // A waiting grain retries only every few ticks: the search is the costly part,
                 // and the pile needs a few automaton steps to make room anyway.
                 Fate::Land if grain.waited != 0 => {
-                    flying.push(Grain { vel: Vec3::ZERO, waited: (grain.waited + 1) % SETTLE_RETRY_TICKS, ..grain });
+                    grain.vel = Vec3::ZERO;
+                    grain.waited = (grain.waited + 1) % SETTLE_RETRY_TICKS;
+                    true
                 }
                 Fate::Land => {
                     let cell = grain.pos.floor().as_ivec3();
@@ -611,30 +681,58 @@ impl VoxelWorld {
                         && self.set(cell, grain.material) {
                         space.claim(cell);
                         stats.landed += 1;
-                        continue;
+                        return false;
                     }
                     let search = settling.entry(cell).or_insert_with(|| SettleSearch::new(cell));
                     if self.settle(grain.material, search, &mut space) {
                         stats.landed += 1;
+                        false
                     } else {
                         // Waiting material remains cargo until it can rejoin the pile.
-                        flying.push(Grain { vel: Vec3::ZERO, waited: 1, ..grain });
+                        grain.vel = Vec3::ZERO;
+                        grain.waited = 1;
+                        true
                     }
                 }
                 Fate::Escape => {
-                    self.escape(&grain, voxel_m);
+                    self.escape(grain, voxel_m);
                     stats.escaped += 1;
+                    false
                 }
             }
-        }
-        stats.flying = flying.len() + self.sand_balls.iter().map(|b| b.count as usize).sum::<usize>();
+        });
+        debug_assert!(outcomes.next().is_none());
+        stats.flying = grains.len() + self.sand_balls.iter().map(|b| b.count as usize).sum::<usize>();
         self.debris_stats = stats;
-        self.grains = flying;
-        // A grain's position is its centre; the cube is drawn from its corner.
-        self.record_flights(trail.into_iter().map(|(from, to, m, normal)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m, normal)));
+        self.grains = grains;
+        if self.flights.len() != flight_start { self.flights_version += 1; }
         self.step_sand_balls(dt, ball_obstacles, buildings);
         self.debris_stats.flying = self.grain_count();
         impact_energy
+    }
+
+    #[inline]
+    fn push_airborne_flight(&mut self, from: Vec3, to: Vec3, material: MaterialId, source_normal: Vec3) {
+        self.flights.push(Flight { from, to, material, age: 0, duration: 1,
+            hides_destination: false, tag: 0, radius: 0.0, source_normal });
+    }
+
+    /// Transfer a coherent portion's exact ordered lattice directly into the
+    /// grain and flight buffers. No intermediate fragments or import tuple
+    /// arrays are required at the moment a large portion bursts.
+    pub(crate) fn import_grain_burst(&mut self, material: MaterialId, count: usize, dt: f32,
+        samples: impl Iterator<Item=(Vec3,Vec3)>) {
+        self.grains.reserve(count);
+        self.flights.reserve(count);
+        let flight_start = self.flights.len();
+        for (pos, vel) in samples {
+            let corner = pos - Vec3::splat(0.5);
+            self.push_airborne_flight(corner, corner + vel * dt, material, Vec3::ZERO);
+            self.grains.push(Grain { pos, vel, material, waited: 0, source_normal: Vec3::ZERO });
+        }
+        debug_assert_eq!(self.flights.len() - flight_start,count);
+        if self.flights.len() != flight_start { self.flights_version += 1; }
+        self.debris_stats.flying = self.grain_count();
     }
 
     /// Grains in flight as (centre, velocity voxels/s, material), for a save file.
@@ -825,6 +923,70 @@ fn blocks(world: &VoxelWorld, cell: IVec3) -> bool {
 mod tests {
     use super::*;
     use crate::test_util::moon_world;
+
+    // Previous substep implementation; independent of the optimized clear-cell
+    // cache, including initial overlap, suit entry, and repeated float adds.
+    fn reference_grain_step(world:&VoxelWorld,grain:&mut Grain,dv:Vec3,dt:f32,voxel:f32,
+        obstacle:&[vi_core::CollisionShape],buildings:&[vi_core::CollisionShape],queries:&mut usize) -> Fate {
+        grain.vel += dv;
+        let travel=grain.vel*dt;
+        let steps=(travel.length()/MAX_SUBSTEP).ceil().max(1.0) as u32;
+        let sub=travel/steps as f32;
+        for _ in 0..steps {
+            let next=grain.pos+sub;let cell=next.floor().as_ivec3();
+            if !world.in_bounds(cell){return Fate::Escape;}
+            if obstacle.iter().any(|s|s.overlaps_cell(cell)&&!s.overlaps_cell(grain.pos.floor().as_ivec3())) {
+                let mass=world.materials().get(grain.material).density*1000.0*voxel.powi(3);
+                let speed_squared=(grain.vel*voxel).length_squared();
+                let energy=if speed_squared>=4.0{0.5*mass*speed_squared*(1.0-0.25_f32.powi(2))}else{0.0};
+                grain.vel*=-0.25;return Fate::SuitHit(energy);
+            }
+            *queries+=1;
+            if blocks(world,cell)||buildings.iter().any(|s|s.overlaps_cell(cell)){return Fate::Land;}
+            grain.pos=next;
+        }
+        Fate::Flying
+    }
+
+    #[test]
+    fn repeated_cell_sweep_is_bit_exact_and_reduces_queries_for_large_shower() {
+        let mut world=moon_world(96);
+        let center=(launch_cell(&world)+IVec3::Y*25).as_vec3()+Vec3::splat(0.5);
+        let sand=world.materials().require("regolith").unwrap();
+        let rock=world.materials().require("breccia").unwrap();
+        let wall=(center+Vec3::X*8.0).floor().as_ivec3();
+        world.set(wall,rock);
+        let collider=vi_core::CollisionShape::Box(vi_core::OrientedBox {center:center+Vec3::X*4.0,axes:[Vec3::X,Vec3::Y,Vec3::Z],half:Vec3::ONE});
+        let voxel=world.body().voxel_m();let dt=1.0/30.0;let dv=Vec3::new(0.003,-0.5,0.015);
+        let make=|pos,vel|Grain {pos,vel,material:sand,waited:0,source_normal:Vec3::Y};
+        let scenarios=[
+            (make(center,Vec3::X*40.0),false,false),
+            (make(center,Vec3::X*300.0),false,false),
+            (make(center,Vec3::X*300.0),true,false),
+            (make(center,Vec3::X*300.0),false,true),
+            (make(wall.as_vec3()+Vec3::splat(0.5),Vec3::ZERO),false,false),
+            (make(Vec3::splat(world.size_voxels() as f32-0.1),Vec3::X*40.0),false,false),
+            (make(center,-Vec3::X*300.0),false,false),
+        ];
+        let bits=|v:Vec3|v.to_array().map(f32::to_bits);
+        for (start,suit,building) in scenarios {
+            let mut a=start;let mut b=start;let mut old=0;let mut new=0;
+            let ob=if suit{std::slice::from_ref(&collider)}else{&[]};
+            let bu=if building{std::slice::from_ref(&collider)}else{&[]};
+            let f=reference_grain_step(&world,&mut a,dv,dt,voxel,ob,bu,&mut old);
+            let g=integrate_grain_cpu(&world,&mut b,dv,dt,voxel,ob,bu,|p|{new+=1;blocks(&world,p)});
+            assert_eq!(f,g);assert_eq!(bits(a.pos),bits(b.pos));assert_eq!(bits(a.vel),bits(b.vel));assert!(new<=old);
+        }
+        // Controlled airborne burst, no renderer or settlement. Use exact
+        // procedural reads too: repeated substeps cannot re-query the same cell.
+        let initial:Vec<_>=(0..8192).map(|i|make(center+Vec3::new(0.0,(i%7) as f32*0.1,((i/7)%7) as f32*0.1),Vec3::new(48.0+(i%4) as f32*20.0,1.0,0.3))).collect();
+        let mut a=initial.clone();let mut b=initial;let mut old=0;let mut new=0;
+        let begin=std::time::Instant::now();let f:Vec<_>=a.iter_mut().map(|g|reference_grain_step(&world,g,dv,dt,voxel,&[],&[],&mut old)).collect();let old_ms=begin.elapsed().as_secs_f64()*1000.0;
+        let begin=std::time::Instant::now();let g:Vec<_>=b.iter_mut().map(|g|integrate_grain_cpu(&world,g,dv,dt,voxel,&[],&[],|p|{new+=1;blocks(&world,p)})).collect();let new_ms=begin.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(f,g);for (a,b) in a.iter().zip(&b){assert_eq!(bits(a.pos),bits(b.pos));assert_eq!(bits(a.vel),bits(b.vel));}
+        assert!(new<old);
+        eprintln!("8192 airborne CPU sweeps: exact terrain queries {old}->{new}, {old_ms:.2}->{new_ms:.2} ms (isolated serial kernel, not live TPS)");
+    }
 
     #[test]
     fn failed_grain_acceleration_keeps_original_cpu_step() {
