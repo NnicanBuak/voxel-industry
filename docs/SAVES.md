@@ -89,3 +89,7 @@ SVDAG начинается с двух u32: количества корней и
 резервная копия, повреждение данных и несовместимые версии. После центрирования
 повторяется короткая проверка меню. Нативная визуальная проверка остановлена
 пользователем клавишей Escape. Стресс-тесты производительности не запускались.
+
+### World rules
+
+`WorldConfig.rules` stores the day/night switch, optional nominal lunar day duration in real seconds, and granular simulation radius in metres. Saves without this key retain the original celestial clock and default 50 m simulation radius. Client graphics no longer override these rules; local GPU grain acceleration and helmet visibility remain preferences. The host may configure creation and saved-world loading (the latter does not rewrite the source save), or change rules during a canonical tick. Guests restore the exact same host image and may query rules but cannot mutate them. `/gamerule` lists rules; `/gamerule doDaylightCycle false`, `/gamerule dayLength 1200`, and `/gamerule simulationRadius 50` change validated values. The saved configuration comes from the authoritative capture, not the speculative render copy.

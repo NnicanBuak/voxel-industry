@@ -16,7 +16,7 @@ use crate::sim_worker::{StateHashes, TickRequest};
 use crate::tools::{ControlsRecord, InventoryAction, Toolbelt, ToolInput, Tool};
 
 /// Bump on any incompatible change of the line layout.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// What the recording is for; decides which extra counters and events are written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +125,7 @@ pub struct TickCommand {
     pub foot_pressure: FootPressure,
     pub paused: bool,
     pub capsule_landed: bool,
-    pub day_night_cycle: bool,
+    pub world_rules: Option<vi_core::config::WorldRules>,
     pub ship_fraction: Option<f64>,
     pub send_rocket: bool,
     pub grant_progression: bool,
@@ -142,7 +142,7 @@ impl TickCommand {
             controls: r.controls.controls_record(), input: ToolInput { player_capsule: None, ..r.input }, target: r.target, eye: r.eye, look: r.look,
             focus: r.focus, player_capsule: r.player_capsule, player_noclip: r.player_noclip,
             player_mass_kg: r.player_mass_kg, foot_pressure: r.foot_pressure,
-            paused: r.paused, capsule_landed: r.capsule_landed, day_night_cycle: r.day_night_cycle,
+            paused: r.paused, capsule_landed: r.capsule_landed, world_rules: r.world_rules,
             ship_fraction: r.ship_fraction, send_rocket: r.send_rocket, grant_progression: r.grant_progression,
             reward_toggles: r.reward_toggles.clone(), reward_pickups: r.reward_pickups.clone(),
             inventory_actions: r.inventory_actions.clone(), budget_bricks: r.budget.map(|b| b.max_bricks),
@@ -173,7 +173,7 @@ impl TickCommand {
             eye: self.eye, look: self.look, focus: self.focus, player_capsule: self.player_capsule,
             player_noclip: self.player_noclip, player_mass_kg: self.player_mass_kg,
             foot_pressure: self.foot_pressure, paused: self.paused, capsule_landed: self.capsule_landed,
-            day_night_cycle: self.day_night_cycle, ship_fraction: self.ship_fraction, send_rocket: self.send_rocket,
+            world_rules: self.world_rules, ship_fraction: self.ship_fraction, send_rocket: self.send_rocket,
             grant_progression: self.grant_progression, reward_toggles: self.reward_toggles.clone(),
             reward_pickups: self.reward_pickups.clone(), inventory_actions: self.inventory_actions.clone(),
             network_observations: None, budget: self.budget_bricks.map(|max_bricks| SimBudget { max_bricks }),

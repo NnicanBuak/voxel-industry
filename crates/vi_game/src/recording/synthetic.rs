@@ -82,7 +82,7 @@ fn request(eye: Vec3, look: Vec3, tick: u64) -> TickRequest {
     TickRequest {
         controls, input: ToolInput::default(), target: None, eye, look, focus: eye, player_capsule: capsule,
         player_noclip: true, player_mass_kg: 100.0, foot_pressure: FootPressure::default(),
-        paused: false, capsule_landed: true, day_night_cycle: true, ship_fraction: None, send_rocket: false,
+        paused: false, capsule_landed: true, world_rules: None, ship_fraction: None, send_rocket: false,
         grant_progression: tick == 1, reward_toggles: Vec::new(), reward_pickups: Vec::new(),
         inventory_actions: Vec::new(), network_observations: None, budget: Some(vi_sim::SimBudget::default()),
     }

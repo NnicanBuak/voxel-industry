@@ -24,28 +24,14 @@ use crate::moon_step::{ship_fraction, step_body, step_body_for_actors};
 use crate::save::{capture_world, WorldCapture};
 use crate::tools::{InventoryAction, ToolInput, Toolbelt};
 
-/// Maximum player distance for granular activity, metres as `f32` bits; proximity never wakes
-/// terrain. Set from the graphics settings (`DrawRanges::simulation_radius_m`).
-static PLAYER_SIM_RADIUS_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(crate::graphics::DEFAULT_SIMULATION_RADIUS_M.to_bits());
-
-pub(crate) fn set_simulation_radius_m(radius: f32) {
-    PLAYER_SIM_RADIUS_BITS.store(radius.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Granular simulation radius around the player, metres.
-pub(crate) fn simulation_radius_m() -> f32 {
-    f32::from_bits(PLAYER_SIM_RADIUS_BITS.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-/// Shared by inline and worker ticks. Player area is independent of production wakes.
+/// Shared by inline and worker ticks. The world rule controls player radius; autonomous production wakes are separate.
 pub(crate) fn configure_simulation_area(
     sim: &mut GranularSim,
     world: &VoxelWorld,
     _machines: &MachineSystem,
     focus: Vec3,
 ) {
-    sim.set_simulation_area(world, focus, simulation_radius_m() * vi_core::units::VOXELS_PER_METRE);
+    sim.set_simulation_area(world, focus, world.rules().simulation_radius_m as f32 * vi_core::units::VOXELS_PER_METRE);
 }
 
 fn obstacle(bounds: vi_machines::Obb) -> CollisionShape {
@@ -93,7 +79,8 @@ pub struct TickRequest {
     pub foot_pressure: FootPressure,
     pub paused: bool,
     pub capsule_landed: bool,
-    pub day_night_cycle: bool,
+    /// An owner-requested atomic update at this tick, not an actor-local preference.
+    pub world_rules: Option<vi_core::config::WorldRules>,
     /// Fraction of the moon's mass to ship off (debug key).
     pub ship_fraction: Option<f64>,
     /// Launch the rocket now (debug key).
@@ -215,6 +202,9 @@ pub struct TickResult {
     pub fragments: Vec<Fragment>,
     /// The moon's field after this tick (gravity, spin, sky), without its mass ledger.
     pub body: MoonBody,
+    pub world_rules: vi_core::config::WorldRules,
+    /// Confirmed rules can differ from a reconciled speculative render branch.
+    pub confirmed_world_rules: vi_core::config::WorldRules,
     /// Grains of debris in flight.
     pub grains: usize,
     pub tick_ms: f32,
@@ -289,6 +279,7 @@ impl AuthoritativeSim {
     fn tick_with_grain_backend(&mut self,request:&TickRequest,wait_ms:f32,accelerator:Option<&mut dyn vi_world::debris::GrainFlightAccelerator>) -> TickResult {
         let Self { world, sim, machines, tools, meteors, generator_revision, tick } = self;
         *tick = tick.next();
+        if let Some(rules) = request.world_rules { world.set_rules(rules); }
         let started = Instant::now();
         let mut timings = SimTimings { wait_ms, ..Default::default() };
         tools.copy_controls_from(&request.controls);
@@ -365,7 +356,7 @@ impl AuthoritativeSim {
                 tools.suit_hit_count += 1;
                 tools.suit_hit_energy = hit_energy;
             }
-            step_body(world, machines, tools, request.focus, generator_revision, 1.0 / SIM_HZ, request.day_night_cycle);
+            step_body(world, machines, tools, request.focus, generator_revision, 1.0 / SIM_HZ);
         }
         let progression = machines.progression().clone();
         tools.sync_campaign(
@@ -389,7 +380,7 @@ impl AuthoritativeSim {
             active: sim.active_chunks().to_vec(),
             flights: world.flights().to_vec(),
             fragments: world.fragments().to_vec(),
-            body: world.body_query_copy(),
+            body: world.body_query_copy(), world_rules: world.rules(), confirmed_world_rules: world.rules(),
             grains: world.grain_count(),
             tick_ms: 0.0,
             timings,
@@ -429,6 +420,10 @@ impl AuthoritativeSim {
             "retained actor inventory is missing its last position");
         let Self { world, sim, machines, tools, meteors, generator_revision, tick } = self;
         *tick = tick.next();
+        // Stable actor zero is the world owner/host. Unauthorized proposals never mutate rules.
+        if let Some(rules) = requests.iter().find(|(actor, _)| *actor == 0).and_then(|(_, request)| request.world_rules) {
+            world.set_rules(rules);
+        }
         let started = Instant::now();
         let mut timings = SimTimings { wait_ms, ..Default::default() };
         let dt = 1.0 / SIM_HZ;
@@ -502,7 +497,7 @@ impl AuthoritativeSim {
 
         let focuses: Vec<_> = requests.iter().map(|(_, request)| request.focus).collect();
         sim.set_simulation_areas(world, &focuses,
-            crate::graphics::DEFAULT_SIMULATION_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
+            world.rules().simulation_radius_m as f32 * vi_core::units::VOXELS_PER_METRE);
         let obstacles = granular_obstacles(machines);
         let granular_started = Instant::now();
         sim.step_budgeted_with_focuses(world, &focuses, SimBudget::default(), &obstacles);
@@ -535,7 +530,7 @@ impl AuthoritativeSim {
         timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
         step_body_for_actors(world, machines,
             actor_tools.iter().map(|(actor, inventory)| (inventory, actor_positions[actor])),
-            generator_revision, dt, true);
+            generator_revision, dt);
 
         let progression = machines.progression().clone();
         for inventory in actor_tools.values_mut() {
@@ -563,7 +558,7 @@ impl AuthoritativeSim {
         let mut result = TickResult {
             tick: *tick, updates, machines: machines.clone(), tools: tools.clone(), meteors: meteors.clone(),
             stats: sim.stats, active: sim.active_chunks().to_vec(), flights: world.flights().to_vec(),
-            fragments: world.fragments().to_vec(), body: world.body_query_copy(), grains: world.grain_count(),
+            fragments: world.fragments().to_vec(), body: world.body_query_copy(), world_rules: world.rules(), confirmed_world_rules: world.rules(), grains: world.grain_count(),
             tick_ms: 0.0, timings, player_impulse_m_s: Vec3::ZERO, network_actors, confirmed: true, preserve_prediction: false,
         };
         result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
@@ -616,7 +611,9 @@ impl AuthoritativeSim {
         if rules_version >= 20 {
             self.world.hash_fragments(&mut grains);
         }
-        let body = serialized(bincode::serialize(&self.world.body().save_state()).unwrap_or_default());
+        let body = if rules_version >= 35 {
+            serialized(bincode::serialize(&(self.world.body().save_state(), self.world.rules())).unwrap_or_default())
+        } else { serialized(bincode::serialize(&self.world.body().save_state()).unwrap_or_default()) };
         let mut machines = StateHasher::new();
         machines.write_bytes(&bincode::serialize(&self.machines.save_state()).unwrap_or_default());
         let rails = self.machines.rails_save();
@@ -703,6 +700,7 @@ fn neutral_remote(request: &TickRequest) -> TickRequest {
     let mut r = request.clone();
     r.input = ToolInput { anchor: r.input.anchor, ..Default::default() };
     r.foot_pressure = FootPressure::default();
+    r.world_rules = None;
     r.inventory_actions.clear();
     r.reward_toggles.clear();
     r.reward_pickups.clear();
@@ -762,6 +760,7 @@ impl NetworkPrediction {
         // Discrete external sounds/VFX and physical impulses are delivered
         // only once, from the canonical result, never from replayed guesses.
         result.meteors = state.meteors.clone();
+        result.confirmed_world_rules = state.world.rules();
         let fallback = Toolbelt::new();
         let canonical = actors.get(&local).unwrap_or(if local == 0 { &state.tools } else { &fallback });
         if let Some(view) = result.network_actors.iter_mut().find(|r| r.actor == local) {
@@ -863,6 +862,7 @@ impl NetworkPrediction {
         let local_same = head.local_digest.is_some() && head.local_digest == Self::local_digest(&result,actor);
         let now = Instant::now();
         if !self.pending.is_empty() && head.signature.is_some() && head.mask == mask && command_same && local_same
+            && !canonical.iter().any(|(_, request)| request.world_rules.is_some())
             && self.deferred < MAX_DEFERRED_RECONCILIATIONS
             && self.deferred_since.is_none_or(|since| now.saturating_duration_since(since) < MAX_RECONCILIATION_AGE)
             && !Self::overlapping_conflict(&head,&self.pending,&result) {
@@ -1336,7 +1336,7 @@ pub(crate) mod tests {
             player_noclip: false,
             foot_pressure: FootPressure::default(),
             paused,
-            day_night_cycle: true,
+            world_rules: None,
             ship_fraction: None,
             send_rocket: false,
             grant_progression: false,
@@ -1762,16 +1762,43 @@ pub(crate) mod tests {
         let moving = finish(&mut worker).body;
         assert!(moving.spin().time() > 0.0);
         let mut frozen = request(focus, false);
-        frozen.day_night_cycle = false;
+        frozen.world_rules = Some(vi_core::config::WorldRules { day_night_cycle: false, ..Default::default() });
         worker.submit(frozen).unwrap();
         let stopped = finish(&mut worker).body;
         assert_eq!(stopped.spin().time(), moving.spin().time());
         assert_eq!(stopped.spin().orientation(), moving.spin().orientation());
         assert_eq!(stopped.sky_directions(), moving.sky_directions());
         worker.submit(request(focus, false)).unwrap();
+        assert_eq!(finish(&mut worker).body.spin().time(), stopped.spin().time(), "no command must keep frozen rules");
+        let mut resume = request(focus, false);
+        resume.world_rules = Some(vi_core::config::WorldRules { day_length_s: Some(60), ..Default::default() });
+        worker.submit(resume).unwrap();
         let resumed = finish(&mut worker).body;
         assert!(resumed.spin().time() > stopped.spin().time());
         assert_ne!(resumed.spin().orientation(), stopped.spin().orientation());
+    }
+
+    #[test]
+    fn world_rules_apply_only_from_host_and_persist_across_network_ticks() {
+        use vi_core::config::WorldRules;
+        let world = small_world(96);
+        let focus = world.center();
+        let mut state = AuthoritativeSim::new(world.simulation_snapshot(), GranularSim::new(&world),
+            MachineSystem::new(world.materials()).unwrap(), Toolbelt::new(), MeteorSystem::quiet(), 0);
+        let mut actors = BTreeMap::new(); let mut positions = BTreeMap::new();
+        let custom = WorldRules { day_night_cycle: false, day_length_s: Some(60), simulation_radius_m: 25 };
+        let mut guest = request(focus, false); guest.world_rules = Some(custom);
+        let guest_result = state.network_round(&[(0, request(focus, false)), (1, guest.clone())], &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(guest_result.confirmed_world_rules, WorldRules::default());
+        let mut host = request(focus, false); host.world_rules = Some(custom);
+        guest.world_rules = Some(WorldRules::default());
+        let frozen = state.network_round(&[(0, host), (1, guest.clone())], &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(frozen.confirmed_world_rules, custom);
+        assert_eq!(frozen.body.spin().time(), guest_result.body.spin().time());
+        let after = state.network_round(&[(0, request(focus, false)), (1, guest)], &mut actors, &mut positions, 0.0).unwrap();
+        assert_eq!(after.world_rules, custom);
+        assert_eq!(after.body.spin().time(), frozen.body.spin().time());
+        assert_eq!(state.fork_for_replay().world.rules(), custom);
     }
 
     #[test]

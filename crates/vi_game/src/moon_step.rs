@@ -18,9 +18,8 @@ pub(crate) fn step_body(
     position: Vec3,
     generator_revision: &mut u64,
     dt: f32,
-    day_night_cycle: bool,
 ) {
-    step_body_for_actors(world, machines, std::iter::once((tools, position)), generator_revision, dt, day_night_cycle);
+    step_body_for_actors(world, machines, std::iter::once((tools, position)), generator_revision, dt);
 }
 
 /// One shared body update with all players' conserved material at their
@@ -32,7 +31,6 @@ pub(crate) fn step_body_for_actors<'a>(
     actors: impl IntoIterator<Item = (&'a Toolbelt, Vec3)>,
     generator_revision: &mut u64,
     dt: f32,
-    day_night_cycle: bool,
 ) {
     if *generator_revision != machines.generator_revision() {
         *generator_revision = machines.generator_revision();
@@ -40,8 +38,10 @@ pub(crate) fn step_body_for_actors<'a>(
         world.body_mut().set_generators(new);
     }
     refresh_cargo(world, machines, actors);
-    if day_night_cycle {
-        world.body_mut().tick(dt);
+    let rules = world.rules();
+    if rules.day_night_cycle {
+        if let Some(seconds) = rules.day_length_s { world.body_mut().tick_with_day_length(dt, seconds); }
+        else { world.body_mut().tick(dt); }
     } else {
         world.body_mut().refresh();
     }

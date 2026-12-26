@@ -611,7 +611,7 @@ mod tests {
         let input = input_fixture();
         // Old JSON included the protocol version on every command.
         let mut old = serde_json::to_value(&input).unwrap();
-        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire10", "wire9"));
+        old["version"] = serde_json::Value::String(GAME_WIRE_VERSION.replace("wire11", "wire10"));
         let json = serde_json::to_vec(&old).unwrap();
         let encoded = input.encode().unwrap();
         let decoded = GameInput::decode(&encoded).unwrap();
@@ -799,6 +799,40 @@ mod tests {
     }
 
     #[test]
+    fn lobby_chat_scope_identity_and_rate_are_independent_of_world() {
+        let snapshot = crate::eos::LobbySnapshot {
+            running: false, local_id: "a".into(), owner_id: "a".into(),
+            members: vec!["a".into(), "b".into()], member_names: vec!["Local".into(), "Remote\nPlayer".into()],
+            member_shaders: [2; 4], save_name: None, save_revision: None, ready_ids: vec![],
+        };
+        let now = Instant::now();
+        let mut chat = LobbyChat::default();
+        chat.observe("immutable-lobby-1", &snapshot.members);
+        let scope = lobby_chat_scope("immutable-lobby-1");
+        let (packet, name) = chat.prepare(&snapshot, "  Привет!  ", now).unwrap();
+        assert_eq!(name, "Local");
+        assert_eq!(decode_text(LOBBY_CHAT_PREFIX, scope, &packet), Some("Привет!"));
+        assert!(decode_chat(scope, &packet).is_none());
+        assert!(chat.receive(&snapshot, "unknown", &packet, now).is_none());
+        assert_ne!(chat_nickname("Система", 1), "Система");
+        assert_eq!(chat_nickname("Foo: bar", 1), "Foo bar");
+        assert!(chat.receive(&snapshot, "a", &packet, now).is_none());
+        assert_eq!(chat.receive(&snapshot, "b", &packet, now), Some(("RemotePlayer".into(), "Привет!".into())));
+        assert!(chat.receive(&snapshot, "b", &encode_chat(scope, "world").unwrap(), now).is_none());
+        let forged = encode_text(LOBBY_CHAT_PREFIX, scope, "/gamerule doDaylightCycle false").unwrap();
+        for _ in 1..CHAT_RATE_BURST as usize {
+            assert!(chat.receive(&snapshot, "b", &forged, now).is_some());
+        }
+        assert!(chat.receive(&snapshot, "b", &forged, now).is_none());
+        assert!(chat.prepare(&snapshot, &"🚀".repeat(MAX_CHAT_CHARS + 1), now).is_err());
+        assert!(chat.prepare(&snapshot, "a\nb", now).is_err());
+        chat.observe("immutable-lobby-2", &snapshot.members);
+        assert!(chat.receive(&snapshot, "b", &packet, now).is_none());
+        let new_scope = lobby_chat_scope("immutable-lobby-2");
+        assert!(chat.receive(&snapshot, "b", &encode_text(LOBBY_CHAT_PREFIX, new_scope, "new lobby").unwrap(), now).is_some());
+    }
+
+    #[test]
     fn chat_rate_limit_refills_without_affecting_simulation() {
         let now = Instant::now();
         let mut rate = ChatRate::new(now);
@@ -859,50 +893,57 @@ use crate::recording::format::TickCommand;
 #[cfg(not(any(debug_assertions, test)))]
 use crate::network_tick::TickCommand;
 
-const GAME_PREFIX: &[u8; 3] = b"VG8";
-const GRANT_PREFIX: &[u8; 3] = b"VR8";
+const GAME_PREFIX: &[u8; 3] = b"VG9";
+const GRANT_PREFIX: &[u8; 3] = b"VR9";
 // Text is session-scoped, but never part of deterministic simulation input.
 const CHAT_PREFIX: &[u8; 3] = b"VC1";
+const LOBBY_CHAT_PREFIX: &[u8; 3] = b"VL1";
 const CHAT_HEADER: usize = 3 + 8;
-const MAX_CHAT_CHARS: usize = 256;
-const MAX_CHAT_BYTES: usize = 1024;
-const MAX_CHAT_PENDING: usize = 64;
+pub(crate) const MAX_CHAT_PENDING: usize = 64;
 const CHAT_RATE_PER_SECOND: f32 = 4.0;
 const CHAT_RATE_BURST: f32 = 16.0;
+use crate::debug_console::{chat_character, valid_chat_text, MAX_CHAT_BYTES};
+#[cfg(test)]
+use crate::debug_console::MAX_CHAT_CHARS;
 
-fn chat_character(ch: char) -> bool {
-    // No multiline/terminal controls or bidi formatting that can visually
-    // impersonate another sender. Natural RTL text itself remains allowed.
-    !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}'
-        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
-}
-
-fn valid_chat_text(text: &str) -> bool {
-    !text.is_empty() && text == text.trim() && text.len() <= MAX_CHAT_BYTES
-        && text.chars().count() <= MAX_CHAT_CHARS && text.chars().all(chat_character)
-}
-
-fn encode_chat(manifest_id: u64, text: &str) -> Option<Vec<u8>> {
+fn encode_text(prefix: &[u8; 3], scope: u64, text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
     if !valid_chat_text(text) { return None; }
-    let mut packet = CHAT_PREFIX.to_vec();
-    packet.extend_from_slice(&manifest_id.to_le_bytes());
+    let mut packet = prefix.to_vec();
+    packet.extend_from_slice(&scope.to_le_bytes());
     packet.extend_from_slice(text.as_bytes());
     Some(packet)
 }
 
-fn decode_chat(manifest_id: u64, packet: &[u8]) -> Option<&str> {
-    if !packet.starts_with(CHAT_PREFIX) || packet.len() <= CHAT_HEADER
+fn decode_text<'a>(prefix: &[u8; 3], scope: u64, packet: &'a [u8]) -> Option<&'a str> {
+    if !packet.starts_with(prefix) || packet.len() <= CHAT_HEADER
         || packet.len() > CHAT_HEADER + MAX_CHAT_BYTES { return None; }
-    if u64::from_le_bytes(packet[3..CHAT_HEADER].try_into().ok()?) != manifest_id { return None; }
+    if u64::from_le_bytes(packet[3..CHAT_HEADER].try_into().ok()?) != scope { return None; }
     let text = std::str::from_utf8(&packet[CHAT_HEADER..]).ok()?;
     valid_chat_text(text).then_some(text)
 }
 
+fn encode_chat(manifest_id: u64, text: &str) -> Option<Vec<u8>> {
+    encode_text(CHAT_PREFIX, manifest_id, text)
+}
+
+fn decode_chat(manifest_id: u64, packet: &[u8]) -> Option<&str> {
+    decode_text(CHAT_PREFIX, manifest_id, packet)
+}
+
+/// An EOS lobby ID is immutable while its short human code can be reused.
+/// Lobby and game scopes have distinct prefixes, even when numeric IDs collide.
+fn lobby_chat_scope(lobby_id: &str) -> u64 {
+    let digest = Sha256::digest(lobby_id.as_bytes());
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
 fn chat_nickname(name: &str, index: usize) -> String {
-    let cleaned: String = name.chars().filter(|ch| chat_character(*ch)).take(64).collect();
+    let cleaned: String = name.chars().filter(|ch| chat_character(*ch) && !matches!(ch, ':' | '[' | ']')).take(64).collect();
     let cleaned = cleaned.trim();
-    if cleaned.is_empty() { format!("Игрок {}", index + 1) } else { cleaned.to_owned() }
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("System") || matches!(cleaned, "Система" | "Вы") {
+        format!("Игрок {}", index + 1)
+    } else { cleaned.to_owned() }
 }
 
 struct ChatRate {
@@ -918,6 +959,44 @@ impl ChatRate {
         if self.tokens < 1.0 { return false; }
         self.tokens -= 1.0;
         true
+    }
+}
+
+/// Bounded per-lobby rate state. Names are looked up from the authenticated
+/// snapshot; the incoming packet contains only a scope and message bytes.
+#[derive(Default)]
+pub(crate) struct LobbyChat {
+    lobby_id: String,
+    rates: BTreeMap<String, ChatRate>,
+}
+
+impl LobbyChat {
+    pub fn observe(&mut self, lobby_id: &str, members: &[String]) {
+        if self.lobby_id != lobby_id {
+            self.lobby_id = lobby_id.to_owned();
+            self.rates.clear();
+        }
+        self.rates.retain(|id, _| members.contains(id));
+    }
+
+    pub fn prepare(&mut self, snapshot: &crate::eos::LobbySnapshot, text: &str, now: Instant)
+        -> Result<(Vec<u8>, String)> {
+        let packet = encode_text(LOBBY_CHAT_PREFIX, lobby_chat_scope(&self.lobby_id), text)
+            .context("Сообщение должно содержать 1–256 видимых символов в одной строке")?;
+        let index = snapshot.members.iter().position(|id| id == &snapshot.local_id)
+            .context("Вы не в лобби")?;
+        ensure!(self.rates.entry(snapshot.local_id.clone()).or_insert_with(|| ChatRate::new(now)).allow(now),
+            "Слишком много сообщений; попробуйте чуть позже");
+        Ok((packet, chat_nickname(snapshot.member_names.get(index).map_or("", String::as_str), index)))
+    }
+
+    pub fn receive(&mut self, snapshot: &crate::eos::LobbySnapshot, sender: &str, packet: &[u8], now: Instant)
+        -> Option<(String, String)> {
+        if sender == snapshot.local_id { return None; }
+        let index = snapshot.members.iter().position(|id| id == sender)?;
+        let text = decode_text(LOBBY_CHAT_PREFIX, lobby_chat_scope(&self.lobby_id), packet)?;
+        if !self.rates.entry(sender.to_owned()).or_insert_with(|| ChatRate::new(now)).allow(now) { return None; }
+        Some((chat_nickname(snapshot.member_names.get(index).map_or("", String::as_str), index), text.to_owned()))
     }
 }
 
@@ -1004,7 +1083,7 @@ fn resolve_player_index(names: &[String], query: &str) -> Result<u32, &'static s
     Ok(index as u32)
 }
 
-pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire10");
+pub(crate) const GAME_WIRE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wire11");
 const INPUT_HEADER: usize = 3 + 8 + 4 + 8 + 8 + 4 + 4;
 const MAX_INPUT: usize = 64 * 1024;
 const GAME_CHUNK: usize = MAX_PACKET - INPUT_HEADER;
@@ -1066,7 +1145,7 @@ impl PeerPose {
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GameInput {
-    // The VG8/VR8 packet prefixes and EOS bucket identify wire10;
+    // The VG9/VR9 packet prefixes and EOS bucket identify wire11;
     // no repeated version string is needed inside every input.
     /// Latest fully applied canonical checkpoint, independent of proposal sequence.
     confirmed_tick: u64,
@@ -1329,7 +1408,7 @@ impl SessionBridge {
             match self.chat_outgoing.try_recv() {
                 Ok(packet) => {
                     for peer in self.roster.iter().filter(|id| *id != &self.local_id && reachable(id)) {
-                        if let Err(error) = client.send(peer, &packet) {
+                        if let Err(error) = client.send_chat(peer, &packet) {
                             log::warn!("Could not send game chat: {error:#}");
                         }
                     }
@@ -1372,9 +1451,6 @@ impl SessionBridge {
                 traffic.received_packets += 1;
                 self.profile.incoming.push();
                 if self.incoming.send((sender, packet)).is_err() { self.profile.incoming.pop(); return Err(anyhow!("Game session ended")); }
-            } else if packet.starts_with(CHAT_PREFIX) && packet.len() <= CHAT_HEADER + MAX_CHAT_BYTES {
-                // A flooded or departed chat receiver must not block gameplay.
-                let _ = self.chat_incoming.try_send((sender, packet));
             } else {
                 // In release this independent debug wire has no receiver at all.
                 #[cfg(any(debug_assertions, test))]
@@ -1383,6 +1459,19 @@ impl SessionBridge {
                 {
                     let _ = self.control_incoming.try_send((sender, packet));
                 }
+            }
+        }
+        // A separate reliable text channel cannot consume the gameplay receive
+        // budget. Invalid or flooded chat never stops the world.
+        for _ in 0..16 {
+            let (sender, packet) = match client.receive_chat() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => { log::debug!("Game chat receive failed: {error:#}"); break; }
+            };
+            if sender != self.local_id && reachable(&sender)
+                && decode_chat(self.pose_manifest, &packet).is_some() {
+                let _ = self.chat_incoming.try_send((sender, packet));
             }
         }
         let report = traffic.report_if_due(&self.profile, retry_packets, retry_bytes);
@@ -1806,7 +1895,7 @@ impl GameSession {
             "Invalid tool or player geometry");
         request.paused = false;
         request.budget = Some(vi_sim::SimBudget::default());
-        request.day_night_cycle = true;
+        ensure!(request.world_rules.is_none_or(|rules| rules.valid()), "Invalid world rules");
         request.ship_fraction = None;
         request.send_rocket = false;
         request.grant_progression = false;

@@ -1,4 +1,4 @@
-//! Multiplayer text chat in every build; local diagnostic slash commands in debug builds only.
+//! Text chat and supported world-rule commands in every build; developer commands only in debug builds.
 use std::collections::VecDeque;
 
 #[cfg(any(debug_assertions, test))]
@@ -218,7 +218,9 @@ pub(crate) enum LocalCommand {
 enum ChatInput<'a> {
     Empty,
     Text(&'a str),
-    Command(&'a str),
+    WorldRule(&'a str),
+    ReleaseHelp,
+    DebugCommand(&'a str),
     CommandsUnavailable,
 }
 
@@ -227,9 +229,27 @@ enum ChatInput<'a> {
 fn classify_input(input: &str, debug_build: bool) -> ChatInput<'_> {
     let input = input.trim();
     if input.is_empty() { ChatInput::Empty }
+    else if input.starts_with("//") { ChatInput::Text(&input[1..]) }
     else if input.starts_with('/') {
-        if debug_build { ChatInput::Command(input) } else { ChatInput::CommandsUnavailable }
+        let verb = input.split_whitespace().next().unwrap_or_default();
+        if verb.eq_ignore_ascii_case("/gamerule") { ChatInput::WorldRule(input) }
+        else if debug_build { ChatInput::DebugCommand(input) }
+        else if input.eq_ignore_ascii_case("/help") { ChatInput::ReleaseHelp }
+        else { ChatInput::CommandsUnavailable }
     } else { ChatInput::Text(input) }
+}
+
+pub(crate) const MAX_CHAT_CHARS: usize = 256;
+pub(crate) const MAX_CHAT_BYTES: usize = MAX_CHAT_CHARS * 4;
+
+pub(crate) fn chat_character(ch: char) -> bool {
+    !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+}
+
+pub(crate) fn valid_chat_text(text: &str) -> bool {
+    !text.is_empty() && text == text.trim() && text.len() <= MAX_CHAT_BYTES
+        && text.chars().count() <= MAX_CHAT_CHARS && text.chars().all(chat_character)
 }
 
 impl Console {
@@ -261,6 +281,11 @@ impl Console {
 
     pub fn draw(&mut self, ctx: &egui::Context, game: &mut Game) -> Option<LocalCommand> {
         self.receive(game);
+        if !self.open && !game.menu_open() {
+            egui::Area::new(egui::Id::new("chat_hint"))
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+                .interactable(false).show(ctx, |ui| { ui.small("Enter — чат / команды"); });
+        }
         if !self.open && self.output.back().is_none_or(|(_, time)| time.elapsed().as_secs_f32() >= 10.0) {
             return None;
         }
@@ -325,8 +350,8 @@ impl Console {
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY)
                     .background_color(egui::Color32::from_black_alpha(190))
-                    .char_limit(256)
-                    .hint_text(if cfg!(debug_assertions) { "Сообщение или /help" } else { "Сообщение" }),
+                    .char_limit(MAX_CHAT_CHARS)
+                    .hint_text("Сообщение или /help"),
             );
             field.request_focus();
             if enter {
@@ -352,14 +377,37 @@ impl Console {
     }
 
     fn submit_input(&mut self, input: &str, game: &mut Game) -> Option<LocalCommand> {
+        let input = input.trim();
+        if !input.is_empty() && !valid_chat_text(input) {
+            self.say("Введите 1–256 видимых символов в одной строке");
+            return None;
+        }
         match classify_input(input, cfg!(debug_assertions)) {
             ChatInput::Empty => {}
             ChatInput::Text(text) => {
-                if let Err(error) = game.send_chat(text) { self.say(error.to_string()); }
-                else { self.receive(game); }
+                if !valid_chat_text(text) {
+                    self.say("Сообщение должно содержать 1–256 видимых символов в одной строке");
+                } else if game.is_multiplayer() {
+                    if let Err(error) = game.send_chat(text) { self.say(error.to_string()); }
+                    else { self.receive(game); }
+                } else {
+                    self.say(format!("Вы: {text}"));
+                }
             }
-            ChatInput::CommandsUnavailable => self.say("Команды доступны только в debug-сборке"),
-            ChatInput::Command(command) => {
+            ChatInput::WorldRule(command) => {
+                self.say(format!("> {command}"));
+                self.say(game.world_rule_command(command).unwrap_or_else(|| "Использование: /gamerule".into()));
+            }
+            ChatInput::ReleaseHelp => {
+                for line in [
+                    "/gamerule — доступные правила мира",
+                    "/gamerule <правило> — значение",
+                    "/gamerule <правило> <значение> — изменить (создатель сетевого мира)",
+                    "// — отправить сообщение, начинающееся с /",
+                ] { self.say(line); }
+            }
+            ChatInput::CommandsUnavailable => self.say("Команда недоступна. /help — доступные команды"),
+            ChatInput::DebugCommand(command) => {
                 #[cfg(debug_assertions)]
                 {
                     self.say(format!("> {command}"));
@@ -435,6 +483,7 @@ impl Console {
         let command = match args.as_slice() {
             ["help"] => {
                 for line in [
+                    "/gamerule [имя] [значение] — настройки мира",
                     "/upgrade <id|all>  ·  /research <id|all>",
                     "/spawn <building|light_cube> <x> <y> <z>  ·  /pos  ·  /list",
                     "/players  ·  /fly [игрок]  ·  /tp <игрок>",
@@ -574,15 +623,22 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_is_chat_and_slash_commands_require_debug_build() {
+    fn plain_text_world_rules_and_debug_commands_are_distinct() {
         for debug in [false, true] {
             assert_eq!(classify_input("  Hello   world!  ", debug), ChatInput::Text("Hello   world!"));
             assert_eq!(classify_input("help", debug), ChatInput::Text("help"));
             assert_eq!(classify_input("  ", debug), ChatInput::Empty);
         }
-        assert_eq!(classify_input("/help", false), ChatInput::CommandsUnavailable);
+        assert_eq!(classify_input("/help", false), ChatInput::ReleaseHelp);
         assert_eq!(classify_input("/UPGRADE all", false), ChatInput::CommandsUnavailable);
-        assert_eq!(classify_input(" /help ", true), ChatInput::Command("/help"));
+        assert_eq!(classify_input(" /help ", true), ChatInput::DebugCommand("/help"));
+        for debug in [false, true] {
+            assert_eq!(classify_input("/GAMERULE dayLength 90", debug), ChatInput::WorldRule("/GAMERULE dayLength 90"));
+            assert_eq!(classify_input("//grant all", debug), ChatInput::Text("/grant all"));
+            assert!(valid_chat_text("Привет!"));
+            assert!(!valid_chat_text("a\nb"));
+            assert!(!valid_chat_text("a\u{202e}b"));
+        }
     }
 
     #[test]

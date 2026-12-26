@@ -36,6 +36,9 @@ mod file;
 pub use file::{delete_save, list_saves, load_game, SaveEntry, SaveHeader, SaveId};
 #[cfg(vi_eos)]
 pub use file::prepare_lobby_game;
+pub(crate) use file::load_game_with_rules;
+#[cfg(vi_eos)]
+pub(crate) use file::rewrite_lobby_rules;
 pub(crate) fn file_time() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -346,6 +349,7 @@ pub struct SaveState {
 /// The part of a save taken where the world is simulated (the worker thread, or the game
 /// itself without one).
 pub struct WorldCapture {
+    rules: vi_core::config::WorldRules,
     meteors: crate::meteors::MeteorSystem,
     sand_balls: Vec<(Vec3, Vec3, MaterialId, u32)>,
     edits: Vec<(u32, Vec<MaterialId>)>,
@@ -384,6 +388,7 @@ pub(crate) fn capture_world(
     }
     tools.finish_intake_for_save();
     WorldCapture {
+        rules: world.rules(),
         meteors: meteors.clone(),
         sand_balls: world.export_sand_balls(),
         edits: world.export_edits(),
@@ -465,6 +470,7 @@ impl PendingSave {
         tools.shovel_load = capture.shovel_load.into_iter().collect();
         tools.drone = capture.drone;
         tools.light_cubes = capture.light_cubes;
+        if let Some(config) = meta.config.as_mut() { config.rules = capture.rules; }
         if !capture.rails.is_empty() {
             meta.version = RAIL_FORMAT_VERSION;
         }
@@ -1024,6 +1030,40 @@ mod tests {
         assert_eq!(restored.config, config);
         assert_eq!(restored.save_id, header.save_id);
         assert_eq!(restored.machines.cargo_capsule_placement(), placement);
+    }
+
+    #[test]
+    fn world_rules_round_trip_and_lobby_override_preserve_original() {
+        use vi_core::config::WorldRules;
+        let mut config = load_config(640);
+        let initial = WorldRules { day_night_cycle: false, day_length_s: Some(600), simulation_radius_m: 35 };
+        config.rules = initial;
+        let materials = load_materials();
+        let (mut game, bytes) = create_lobby_world(config, materials.clone()).unwrap();
+        assert_eq!(file::decode(&bytes).unwrap().0.config.unwrap().rules, initial);
+        let custom = WorldRules { day_night_cycle: true, day_length_s: Some(90), simulation_radius_m: 100 };
+        let override_bytes = file::rewrite_lobby_rules(&bytes, custom).unwrap();
+        assert_eq!(file::decode(&bytes).unwrap().0.config.unwrap().rules, initial);
+        let restored = file::prepare_lobby_game(&override_bytes, materials.clone()).unwrap();
+        assert_eq!(restored.world.rules(), custom);
+        assert_eq!(restored.config.rules, custom);
+        assert!(game.world_rule_command("/gamerule dayLength 90").unwrap().contains("90"));
+        game.world_rule_command("/gamerule doDaylightCycle true");
+        game.world_rule_command("/gamerule simulationRadius 100");
+        assert_eq!(game.world.rules(), custom);
+        assert!(game.world_rule_command("/gamerule dayLength 0").unwrap().contains("must be"));
+        assert_eq!(game.world.rules(), custom);
+        let (_, header, state) = game.begin_save(Path::new("")).unwrap().try_finish().unwrap().ok().unwrap();
+        assert_eq!(header.config.as_ref().unwrap().rules, custom);
+        assert_eq!(file::decode(&encode(&header, &state).unwrap()).unwrap().0.config.unwrap().rules, custom);
+        // Pre-rule modern save migrates to the old default behavior, not local preferences.
+        let mut doc = crate::save_container::decode(&bytes).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_slice(&doc.sections[0]).unwrap();
+        cfg.as_object_mut().unwrap().remove("rules");
+        doc.sections[0] = serde_json::to_vec(&cfg).unwrap();
+        let sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
+        let old = crate::save_container::encode(doc.version, &doc.header, &sections).unwrap();
+        assert_eq!(file::decode(&old).unwrap().0.config.unwrap().rules, WorldRules::default());
     }
 
     #[test]

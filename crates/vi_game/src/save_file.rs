@@ -120,6 +120,7 @@ impl SaveHeader {
             "Несовместимый размер вокселя"
         );
         if let Some(c) = &self.config {
+            anyhow::ensure!(c.rules.valid(), "Invalid saved world rules");
             anyhow::ensure!(
                 self.meta.matches(c),
                 "Параметры мира не совпадают с заголовком"
@@ -544,6 +545,11 @@ pub fn load_game(
     entry: &SaveEntry,
     materials: std::sync::Arc<vi_core::MaterialRegistry>,
 ) -> Result<Game> {
+    load_game_with_rules(entry, materials, None)
+}
+
+pub(crate) fn load_game_with_rules(entry: &SaveEntry, materials: std::sync::Arc<vi_core::MaterialRegistry>,
+    rules: Option<vi_core::config::WorldRules>) -> Result<Game> {
     anyhow::ensure!(
         entry.error.is_none(),
         "{}",
@@ -561,11 +567,23 @@ pub fn load_game(
     if entry.legacy {
         header.config = entry.config.clone();
     }
+    if let Some(rules) = rules {
+        header.config.as_mut().context("No world configuration")?.rules = rules;
+    }
     header.validate()?;
     // Re-check against the freshly read header: the catalog entry may be stale.
     check_generation(&header)?;
     let source = entry.legacy.then(|| entry.path.clone());
     restore_game(header, state, source, materials)
+}
+
+/// Change only the transferred copy of a selected modern save. The host and guests restore
+/// identical bytes; the original save on disk is untouched until normal saving/autosave.
+#[cfg(any(test, vi_eos))]
+pub(crate) fn rewrite_lobby_rules(bytes: &[u8], rules: vi_core::config::WorldRules) -> Result<Vec<u8>> {
+    let (mut header, state) = decode(bytes)?;
+    header.config.as_mut().context("No world configuration")?.rules = rules;
+    encode(&header, &state)
 }
 
 fn check_generation(header: &SaveHeader) -> Result<()> {

@@ -2068,6 +2068,46 @@
       "revision": "ed8cd47",
       "snapshot": null,
       "blocker": "Native target was removed for the owner's build. Grouped native regressions and live TPS/visual playtest are not yet run."
+    },
+    {
+      "id": "WORLD-RULES",
+      "goal": "Store configurable gameplay rules in each save; configure new or existing solo/host worlds, synchronize runtime owner changes and expose slash commands. Preserve client-local graphics/compute/cosmetics.",
+      "status": "pending",
+      "revision": null,
+      "snapshot": null,
+      "blocker": null,
+      "criteria": [
+        {
+          "id": "PERSIST",
+          "requirement": "Legacy saves default to prior behavior; new and edited rules survive save/reload and lobby image.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "AUTHORITY",
+          "requirement": "Only host/solo owner can change rules; canonical tick, prediction and world hashes include rules.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "UI",
+          "requirement": "Rules editable on new/loading solo and host lobby, plus running world; graphics no longer controls gameplay.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "COMMAND",
+          "requirement": "Release and debug /gamerule list/query/mutate; malformed and unauthorized commands rejected.",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "VERIFY",
+          "requirement": "Native focused tests and EOS visual/interaction verification distinguished.",
+          "status": "pending",
+          "evidence": []
+        }
+      ]
     }
   ],
   "model_baseline": {

@@ -1,8 +1,9 @@
 //! Main menu and explicit save selection. Creating a preview never writes a save.
 use crate::save::{self, SaveEntry};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use vi_core::config::WorldConfig;
+use vi_core::config::{WorldConfig, WorldRules, PhysicsConfig};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
@@ -10,6 +11,7 @@ enum Screen {
     Saves,
     New,
     Multiplayer,
+    WorldRules,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LobbyShaders {
@@ -87,7 +89,7 @@ impl ReconnectTicket {
 
 pub(crate) fn normalize_lobby_name(name: &str) -> String {
     name.chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| crate::debug_console::chat_character(*ch))
         .collect::<String>()
         .trim()
         .chars()
@@ -109,7 +111,8 @@ pub enum Action {
     Resume,
     Settings,
     Exit,
-    Load(SaveEntry),
+    Load(SaveEntry, Option<WorldRules>),
+    ChangeWorldRules(WorldRules),
     Delete { root: PathBuf, entry: SaveEntry },
     Create { name: String, config: WorldConfig },
     CreateLobby(String),
@@ -119,11 +122,12 @@ pub enum Action {
     ReturnToLobby,
     ResumeLobbyFromCheckpoint { path: PathBuf, name: String },
     SetLobbyName(String),
+    SendLobbyChat { lobby_id: String, text: String },
     LeaveLobby,
     ToggleLobbyReady(bool),
     KickLobbyMember(String),
-    SelectLobbySave(SaveEntry),
-    SelectLobbyNewWorld,
+    SelectLobbySave(SaveEntry, Option<WorldRules>),
+    SelectLobbyNewWorld(WorldRules),
     StartLobbyGame,
 }
 pub(crate) struct ShaderWarmup {
@@ -322,6 +326,16 @@ fn lobby_save_compatible(entry: &SaveEntry) -> bool {
     entry.error.is_none() && entry.version_block().is_none()
 }
 
+fn draw_world_rules(ui: &mut egui::Ui, rules: &mut WorldRules, physics: &PhysicsConfig) {
+    ui.checkbox(&mut rules.day_night_cycle, "Смена дня и ночи");
+    let mut seconds = rules.day_length(physics).round().clamp(10.0, 86400.0) as u32;
+    if ui.add(egui::Slider::new(&mut seconds, WorldRules::DAY_LENGTH_RANGE).logarithmic(true)
+        .text("Сутки, сек")).changed() { rules.day_length_s = Some(seconds); }
+    ui.add(egui::Slider::new(&mut rules.simulation_radius_m, WorldRules::SIMULATION_RADIUS_RANGE)
+        .text("Радиус симуляции, м")).on_hover_text("Большой радиус увеличивает нагрузку симуляции у всех игроков.");
+    ui.small("Правила сохраняются в мире и действуют для всех игроков.");
+}
+
 pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
@@ -342,9 +356,17 @@ pub struct MainMenu {
     delete_target: Option<PathBuf>,
     seed: String,
     radius_voxels: u32,
+    new_rules: WorldRules,
+    save_rules: Option<(PathBuf, WorldRules)>,
+    lobby_rules: Option<(Option<PathBuf>, WorldRules)>,
+    pub live_rules: WorldRules,
+    pub live_physics: PhysicsConfig,
+    running_rules: WorldRules,
     join_code: Option<String>,
     nickname: String,
     lobby: Option<LobbyView>,
+    lobby_chat_input: String,
+    lobby_chat_lines: VecDeque<(String, String)>,
     reconnect_ticket: Option<ReconnectTicket>,
     reconnect_confirmed: Option<Instant>,
     reconnect_next_probe: Instant,
@@ -384,9 +406,17 @@ impl MainMenu {
             delete_target: None,
             seed: config.seed.to_string(),
             radius_voxels: 2048,
+            new_rules: WorldRules::default(),
+            save_rules: None,
+            lobby_rules: None,
+            live_rules: config.rules,
+            live_physics: config.physics.clone(),
+            running_rules: config.rules,
             join_code: None,
             nickname,
             lobby: None,
+            lobby_chat_input: String::new(),
+            lobby_chat_lines: VecDeque::new(),
             reconnect_ticket,
             reconnect_confirmed: None,
             reconnect_next_probe: Instant::now(),
@@ -489,6 +519,7 @@ impl MainMenu {
             Ok(entries) => {
                 self.entries = entries;
                 self.selected = None;
+                self.save_rules = None;
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Не удалось прочитать сохранения: {e:#}")),
@@ -502,14 +533,29 @@ impl MainMenu {
         }
     }
 
+    fn reset_lobby_chat_if_changed(&mut self, next_lobby: Option<&str>) {
+        if self.lobby.as_ref().map(|view| view.lobby_id.as_str()) != next_lobby {
+            self.lobby_chat_input.clear();
+            self.lobby_chat_lines.clear();
+        }
+    }
+
+    pub(crate) fn receive_lobby_chat(&mut self, lobby_id: &str, name: String, text: String) {
+        if !self.lobby.as_ref().is_some_and(|view| view.lobby_id == lobby_id) { return; }
+        if self.lobby_chat_lines.len() >= 128 { self.lobby_chat_lines.pop_front(); }
+        self.lobby_chat_lines.push_back((name, text));
+    }
+
     #[cfg(vi_eos)]
     pub fn update_lobby(&mut self, lobby: Option<LobbyView>) {
+        self.reset_lobby_chat_if_changed(lobby.as_ref().map(|view| view.lobby_id.as_str()));
         let same_owner_lobby = self.lobby.as_ref().zip(lobby.as_ref()).is_some_and(|(previous, next)| {
             previous.code == next.code && previous.local_id == next.local_id
                 && previous.owner_id == next.owner_id && next.local_id == next.owner_id
         });
         if !same_owner_lobby {
             self.lobby_entries.clear();
+            self.lobby_rules = None;
             self.lobby_catalog_requested = false;
             self.lobby_save_catalog = None;
         }
@@ -574,6 +620,30 @@ impl MainMenu {
                 Err(TryRecvError::Empty) => {}
             }
         }
+    }
+
+    fn draw_lobby_chat(ui: &mut egui::Ui, lobby_id: &str, input: &mut String,
+        lines: &VecDeque<(String, String)>) -> Option<Action> {
+        ui.separator();
+        ui.heading("Чат лобби");
+        egui::ScrollArea::vertical().id_salt("lobby-chat-lines").max_height(100.0)
+            .stick_to_bottom(true).show(ui, |ui| {
+                if lines.is_empty() { ui.small("Сообщений пока нет"); }
+                for (name, text) in lines {
+                    ui.label(format!("{name}: {text}"));
+                }
+            });
+        let field = ui.add(egui::TextEdit::singleline(input)
+            .id(egui::Id::new("lobby-chat-input")).desired_width(f32::INFINITY)
+            .char_limit(crate::debug_console::MAX_CHAT_CHARS).hint_text("Сообщение"));
+        let enter = field.lost_focus() && ui.input(|events| events.key_pressed(egui::Key::Enter));
+        let valid = crate::debug_console::valid_chat_text(input.trim());
+        let send = ui.add_enabled(valid, egui::Button::new("Отправить")).clicked();
+        if valid && (enter || send) {
+            let text = std::mem::take(input).trim().to_owned();
+            field.request_focus();
+            Some(Action::SendLobbyChat { lobby_id: lobby_id.to_owned(), text })
+        } else { None }
     }
 
     fn draw_multiplayer(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -654,6 +724,9 @@ impl MainMenu {
                 return Some(Action::SetLobbyName(self.save_nickname()));
             }
 
+            if let Some(action) = Self::draw_lobby_chat(ui, &lobby.lobby_id, &mut self.lobby_chat_input, &self.lobby_chat_lines) {
+                return Some(action);
+            }
             ui.add_space(8.0);
             ui.separator();
             ui.heading("Мир");
@@ -689,7 +762,8 @@ impl MainMenu {
                         .selected(!has_save)
                         .min_size(egui::vec2(ui.available_width(), 38.0)),
                 ).clicked() && has_save {
-                    return Some(Action::SelectLobbyNewWorld);
+                    self.lobby_rules = Some((None, WorldRules::default()));
+                    return Some(Action::SelectLobbyNewWorld(WorldRules::default()));
                 }
 
                 if self.lobby_save_catalog.is_some() {
@@ -714,7 +788,25 @@ impl MainMenu {
                             None
                         }).inner;
                     if let Some(entry) = chosen {
-                        return Some(Action::SelectLobbySave(entry));
+                        let rules = entry.config.as_ref().map_or_else(WorldRules::default, |c| c.rules);
+                        self.lobby_rules = Some((Some(entry.path.clone()), rules));
+                        return Some(Action::SelectLobbySave(entry, None));
+                    }
+                }
+                let selected = lobby.selected_save_path.as_ref().and_then(|path| self.lobby_entries.iter().find(|entry| &entry.path == path)).cloned();
+                if !has_save || selected.is_some() {
+                    let key = selected.as_ref().map(|entry| entry.path.clone());
+                    let physics = selected.as_ref().and_then(|entry| entry.config.as_ref()).map_or_else(PhysicsConfig::default, |c| c.physics.clone());
+                    if self.lobby_rules.as_ref().is_none_or(|(path, _)| path != &key) {
+                        let rules = selected.as_ref().and_then(|entry| entry.config.as_ref()).map_or_else(WorldRules::default, |c| c.rules);
+                        self.lobby_rules = Some((key, rules));
+                    }
+                    ui.separator();
+                    ui.heading("Правила мира");
+                    let draft = &mut self.lobby_rules.as_mut().unwrap().1;
+                    ui.add_enabled_ui(can_select, |ui| draw_world_rules(ui, draft, &physics));
+                    if ui.add_enabled(can_select, egui::Button::new("Применить правила (сбросить готовность)")).clicked() {
+                        return Some(match selected { Some(entry) => Action::SelectLobbySave(entry, Some(*draft)), None => Action::SelectLobbyNewWorld(*draft) });
                     }
                 }
             }
@@ -804,7 +896,7 @@ impl MainMenu {
         let width = match self.screen {
             Screen::Main => 360.0_f32,
             Screen::Saves => 800.0,
-            Screen::New => 400.0,
+            Screen::New | Screen::WorldRules => 400.0,
             Screen::Multiplayer => 600.0,
         }
         .min((viewport.width() - 48.0).max(160.0));
@@ -877,6 +969,7 @@ impl MainMenu {
                                     if button(ui, "Новая игра") {
                                         self.screen = Screen::New;
                                         self.radius_voxels = 2048;
+                                        self.new_rules = WorldRules::default();
                                         self.seed = crate::worldgen::random_seed().to_string();
                                     }
                                     if button(ui, "Загрузить игру") {
@@ -890,12 +983,30 @@ impl MainMenu {
                                         self.reconnect_next_probe = Instant::now();
                                     }
                                 }
+                                if self.in_game && button(ui, "Правила мира") {
+                                    self.running_rules = self.live_rules;
+                                    self.screen = Screen::WorldRules;
+                                }
                                 if button(ui, "Настройки") {
                                     action = Some(Action::Settings);
                                 }
                                 if button(ui, "Выйти из игры") {
                                     action = Some(Action::Exit);
                                 }
+                            }
+                            Screen::WorldRules => {
+                                ui.heading("Правила мира");
+                                let can_edit = !self.network_active || self.network_host;
+                                if !can_edit {
+                                    self.running_rules = self.live_rules;
+                                    ui.label("Менять правила может только создатель мира.");
+                                }
+                                ui.add_enabled_ui(can_edit, |ui| draw_world_rules(ui, &mut self.running_rules, &self.live_physics));
+                                if ui.add_enabled(can_edit, egui::Button::new("Применить")).clicked() {
+                                    action = Some(Action::ChangeWorldRules(self.running_rules));
+                                    self.screen = Screen::Main;
+                                }
+                                if ui.button("Назад").clicked() { self.screen = Screen::Main; }
                             }
                             Screen::Multiplayer => {
                                 egui::Frame::new()
@@ -913,16 +1024,25 @@ impl MainMenu {
                                     ui.label("Сохранений пока нет. Создайте новую Луну.");
                                 }
                                 egui::ScrollArea::vertical()
-                                    .max_height((viewport.height() - 400.0).clamp(40.0, 640.0))
+                                    .max_height((viewport.height() - 540.0).clamp(40.0, 640.0))
                                     .show(ui, |ui| {
                                         for (i, entry) in self.entries.iter().enumerate() {
                                             if draw_save_card(ui, entry, self.selected == Some(i), true) {
                                                 self.selected = Some(i);
+                                                self.save_rules = entry.config.as_ref().map(|config| (entry.path.clone(), config.rules));
                                             }
                                         }
                                     });
                                 ui.add_space(10.0);
                                 let selected = self.selected.and_then(|i| self.entries.get(i));
+                                if let Some(entry) = selected {
+                                    if let Some(config) = &entry.config {
+                                        if self.save_rules.as_ref().is_none_or(|(path, _)| path != &entry.path) {
+                                            self.save_rules = Some((entry.path.clone(), config.rules));
+                                        }
+                                        egui::CollapsingHeader::new("Правила загружаемого мира").default_open(true).show(ui, |ui| draw_world_rules(ui, &mut self.save_rules.as_mut().unwrap().1, &config.physics));
+                                    }
+                                }
                                 if ui
                                     .add_enabled(
                                         !self.shader_failed && self.shader_wait.is_none()
@@ -934,7 +1054,7 @@ impl MainMenu {
                                     )
                                     .clicked()
                                 {
-                                    action = selected.cloned().map(Action::Load);
+                                    action = selected.cloned().map(|entry| { let rules = self.save_rules.as_ref().filter(|(path, rules)| path == &entry.path && entry.config.as_ref().is_some_and(|c| c.rules != *rules)).map(|(_, rules)| *rules); Action::Load(entry, rules) });
                                 }
                                 if ui
                                     .add_enabled(
@@ -1005,6 +1125,9 @@ impl MainMenu {
                                     ui.colored_label(egui::Color32::LIGHT_YELLOW,
                                         "Большой мир требует больше памяти и дольше создаётся.");
                                 }
+                                ui.separator();
+                                ui.heading("Правила нового мира");
+                                draw_world_rules(ui, &mut self.new_rules, &PhysicsConfig::default());
                                 ui.add_space(16.0);
                                 let seed = self.seed.parse::<u32>().ok();
                                 let valid = seed.is_some();
@@ -1023,6 +1146,7 @@ impl MainMenu {
                                             name: format!("Луна {seed}"),
                                             config: WorldConfig {
                                                 radius_voxels: self.radius_voxels,
+                                                rules: self.new_rules,
                                                 heightmap_resolution: Some(crate::worldgen::heightmap_for_radius(self.radius_voxels)),
                                                 ..crate::worldgen::config_for_seed(seed)
                                             },
@@ -1215,9 +1339,63 @@ mod tests {
         }).collect();
         assert!(texts.iter().any(|text| text.starts_with("Игра идёт.")), "{texts:?}");
         assert!(texts.contains(&"Покинуть лобби"));
+        assert!(texts.contains(&"Чат лобби"));
+        assert!(texts.contains(&"Отправить"));
         assert!(!texts.contains(&"Готов"));
         assert!(!texts.contains(&"Играть"));
         assert!(!texts.contains(&"Исключить"));
+    }
+
+    #[test]
+    fn lobby_chat_send_button_preserves_text_and_scope_once() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let mut input = "  /gamerule doDaylightCycle false  ".to_owned();
+        let lines = VecDeque::new();
+        let mut draw = |events| {
+            let mut action = None;
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                action = MainMenu::draw_lobby_chat(ui, "immutable-scope", &mut input, &lines);
+            });
+            (output, action)
+        };
+        draw(vec![]).0.textures_delta.clear();
+        let (output, action) = draw(vec![]);
+        assert!(action.is_none());
+        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Отправить" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).unwrap();
+        let (_, press) = draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default(),
+        }]);
+        assert!(press.is_none());
+        let (_, release) = draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default(),
+        }]);
+        assert!(matches!(release, Some(Action::SendLobbyChat { lobby_id, text })
+            if lobby_id == "immutable-scope" && text == "/gamerule doDaylightCycle false"));
+        assert!(draw(vec![]).1.is_none());
+    }
+
+    #[test]
+    fn lobby_chat_history_is_bounded_and_never_crosses_lobby_identity() {
+        let mut menu = MainMenu::new(std::env::temp_dir(), WorldConfig::default());
+        menu.lobby = Some(LobbyView {
+            code: "ABC123".into(), lobby_id: "first".into(), running: false,
+            local_id: "a".into(), owner_id: "a".into(), save_name: None,
+            selected_save_path: None, save_verified: false, members: vec![],
+        });
+        for i in 0..140 { menu.receive_lobby_chat("first", "a".into(), i.to_string()); }
+        menu.receive_lobby_chat("wrong", "b".into(), "foreign".into());
+        assert_eq!(menu.lobby_chat_lines.len(), 128);
+        assert_eq!(menu.lobby_chat_lines.front().unwrap().1, "12");
+        assert_eq!(menu.lobby_chat_lines.back().unwrap().1, "139");
+        menu.lobby_chat_input = "draft".into();
+        menu.reset_lobby_chat_if_changed(Some("first"));
+        assert_eq!(menu.lobby_chat_input, "draft");
+        menu.reset_lobby_chat_if_changed(Some("second"));
+        assert!(menu.lobby_chat_input.is_empty() && menu.lobby_chat_lines.is_empty());
     }
 
     #[test]
@@ -1476,6 +1654,7 @@ mod tests {
         assert_eq!(menu.radius_voxels, 2048);
         menu.screen = Screen::New;
         menu.seed = "123".into();
+        menu.new_rules = WorldRules { day_night_cycle: false, day_length_s: Some(360), simulation_radius_m: 70 };
         let ctx = egui::Context::default();
         for (requested, expected) in [(1, 2048), (4096, 4096), (20000, 16384)] {
             menu.radius_voxels = requested;
@@ -1500,6 +1679,7 @@ mod tests {
             }
             let Some(Action::Create { config, .. }) = action else { panic!("missing create action") };
             assert_eq!(config.seed, 123);
+            assert_eq!(config.rules, WorldRules { day_night_cycle: false, day_length_s: Some(360), simulation_radius_m: 70 });
             assert_eq!(config.radius_voxels, expected);
             assert_eq!(config.heightmap_resolution, Some(crate::worldgen::heightmap_for_radius(expected)));
         }
