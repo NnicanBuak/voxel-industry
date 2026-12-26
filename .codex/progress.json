@@ -1,53 +1,49 @@
 {
   "schema": 1,
   "active": {
-    "id": "CONTAINER-RAIL-CATALOG",
-    "goal": "Center new container rail sockets on the authored recessed opening; make connection aiming forgiving without selecting hidden endpoints; refresh container and four-legged foundation previews.",
-    "scope_change": "User requested container rail and catalog corrections after authorizing previous excavator integration. Preserve all earlier pending checks. Existing connected anchors retain their saved coordinates by the rail compatibility contract. User explicitly authorized merging and pushing into main on 2026-12-26 15:42 Moscow after disclosure that live in-game verification is pending. Preserve the pending VISUAL criterion.",
-    "status": "implemented",
-    "revision": "f875dc7317592951e8cb8fc260498b1e657cab0f",
-    "snapshot": "e5240bb577a516856c7c3f8de9c69cae8341ab0ca365be6f07f4ac59e823dc90",
-    "blocker": "Live rail placement and UI verification remain pending; user explicitly authorized integration before that verification.",
+    "id": "DEPOT-CART-SLOT",
+    "goal": "Manage the seven-cart line through a depot slot: add a cart directly to either depot and take an existing empty cart from that depot, with visible total/limit and wagon icon only when line is nonempty.",
+    "scope_change": "User requested this independent depot interface and simulation task while separate container rail/preview candidate was awaiting authorization. No automatic changes to cart costs/ownership or unrelated tasks.",
+    "status": "in_progress",
+    "revision": null,
+    "snapshot": null,
+    "blocker": null,
     "criteria": [
       {
-        "id": "ANCHOR",
-        "requirement": "New opposing container rail anchors align with the real recessed openings and a common axis compatible with horizontal rail routes.",
-        "status": "passed",
-        "evidence": [
-          "Actual GLB centreline ray intersections measured recessed front opening y 0.430–1.466 m at z -2.007 and rear y 0.298–1.460 m at z 2.079. Shared 0.915 m axis within 4 cm of both centres preserves horizontal rails. Native warehouse model/anchor test passed."
-        ]
+        "id": "SLOT",
+        "requirement": "Stable depot slot presents cart model only for nonzero total line count and displays count and limit, plus direct add/take controls.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "AIM",
-        "requirement": "Larger connection targets; exact aim preferred and own recessed model face can be selected while unrelated terrain/buildings still occlude.",
-        "status": "passed",
-        "evidence": [
-          "Connection snap radius 0.870→1.305 m; pick nearest to reticle instead of depth. Same-container model face permits reaching its recessed socket only from the facing side; unrelated opaque hits still limit selection. Native test passes both ends, identity and rotated warehouse, centre and ±0.94 m off-centre aim, and rock occlusion."
-        ]
+        "id": "ADD",
+        "requirement": "Add a parked empty cart at either appropriate terminal of a complete line, respecting global seven-cart and reservation limits without opposing traffic.",
+        "status": "pending",
+        "evidence": []
       },
       {
-        "id": "PREVIEW",
-        "requirement": "Both construction card and detail show the actual container model and foundation with four corner supports.",
-        "status": "passed",
-        "evidence": [
-          "Authored warehouse and platform GLBs rendered CPU with four corner supports at ±2 m. Changed only two of 16 atlas tiles, other tiles pixel-exact. Both card and details use same correct UV tiles tested at 960×620 and 1280×720. Preview composite visually inspected and delivered."
-        ]
+        "id": "TAKE",
+        "requirement": "Take only an empty cart actually in the selected depot; never delete loaded cargo or a different line/cart.",
+        "status": "pending",
+        "evidence": []
+      },
+      {
+        "id": "SYNC",
+        "requirement": "Actions go through authoritative tick and network observation guards; saves restore carts, count and cargo. Existing cart tool shares same cap.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "TEST",
-        "requirement": "Relevant native rail, gameplay and catalog tests and source index pass; existing connected routes remain compatible.",
-        "status": "passed",
-        "evidence": [
-          "28 rail/machine tests including old container anchor and cargo restore; 10 rail-build tests, 1 warehouse model/anchor test, 2 catalog UI tests, 3 rail model tests = 44 distinct passed, native Windows EOS test binary compiled and WGSL 30/200 prepared. Code map and diff-check passed, rules bumped 24/28."
-        ]
+        "requirement": "Native machine, game UI and command tests, compilation and index check pass.",
+        "status": "pending",
+        "evidence": []
       },
       {
         "id": "VISUAL",
-        "requirement": "Verify actual live placement, aiming and preview display in game, pending user session if necessary.",
+        "requirement": "Live depot use verified on newly built game, or clearly pending.",
         "status": "pending",
-        "evidence": [
-          "Actual native game UI and rail placement were not launched while user played. Rendered asset composite inspected and native paint, model and aiming tests passed. Existing rail routes intentionally keep their saved anchors and require reconnection for the new height."
-        ]
+        "evidence": []
       }
     ]
   },
@@ -2811,6 +2807,57 @@
           "status": "pending",
           "evidence": [
             "Actual gameplay screenshot revealed previous failure. Candidate tested via CPU simulation; no live game capture yet."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CONTAINER-RAIL-CATALOG",
+      "goal": "Center new container rail sockets on the authored recessed opening; make connection aiming forgiving without selecting hidden endpoints; refresh container and four-legged foundation previews.",
+      "scope_change": "User requested container rail and catalog corrections after authorizing previous excavator integration. Preserve all earlier pending checks. Existing connected anchors retain their saved coordinates by the rail compatibility contract. User explicitly authorized merging and pushing into main on 2026-12-26 15:42 Moscow after disclosure that live in-game verification is pending. Preserve the pending VISUAL criterion.",
+      "status": "implemented",
+      "revision": "f875dc7317592951e8cb8fc260498b1e657cab0f",
+      "snapshot": "e5240bb577a516856c7c3f8de9c69cae8341ab0ca365be6f07f4ac59e823dc90",
+      "blocker": "Live rail placement and UI verification remain pending; user explicitly authorized integration before that verification.",
+      "criteria": [
+        {
+          "id": "ANCHOR",
+          "requirement": "New opposing container rail anchors align with the real recessed openings and a common axis compatible with horizontal rail routes.",
+          "status": "passed",
+          "evidence": [
+            "Actual GLB centreline ray intersections measured recessed front opening y 0.430–1.466 m at z -2.007 and rear y 0.298–1.460 m at z 2.079. Shared 0.915 m axis within 4 cm of both centres preserves horizontal rails. Native warehouse model/anchor test passed."
+          ]
+        },
+        {
+          "id": "AIM",
+          "requirement": "Larger connection targets; exact aim preferred and own recessed model face can be selected while unrelated terrain/buildings still occlude.",
+          "status": "passed",
+          "evidence": [
+            "Connection snap radius 0.870→1.305 m; pick nearest to reticle instead of depth. Same-container model face permits reaching its recessed socket only from the facing side; unrelated opaque hits still limit selection. Native test passes both ends, identity and rotated warehouse, centre and ±0.94 m off-centre aim, and rock occlusion."
+          ]
+        },
+        {
+          "id": "PREVIEW",
+          "requirement": "Both construction card and detail show the actual container model and foundation with four corner supports.",
+          "status": "passed",
+          "evidence": [
+            "Authored warehouse and platform GLBs rendered CPU with four corner supports at ±2 m. Changed only two of 16 atlas tiles, other tiles pixel-exact. Both card and details use same correct UV tiles tested at 960×620 and 1280×720. Preview composite visually inspected and delivered."
+          ]
+        },
+        {
+          "id": "TEST",
+          "requirement": "Relevant native rail, gameplay and catalog tests and source index pass; existing connected routes remain compatible.",
+          "status": "passed",
+          "evidence": [
+            "28 rail/machine tests including old container anchor and cargo restore; 10 rail-build tests, 1 warehouse model/anchor test, 2 catalog UI tests, 3 rail model tests = 44 distinct passed, native Windows EOS test binary compiled and WGSL 30/200 prepared. Code map and diff-check passed, rules bumped 24/28."
+          ]
+        },
+        {
+          "id": "VISUAL",
+          "requirement": "Verify actual live placement, aiming and preview display in game, pending user session if necessary.",
+          "status": "pending",
+          "evidence": [
+            "Actual native game UI and rail placement were not launched while user played. Rendered asset composite inspected and native paint, model and aiming tests passed. Existing rail routes intentionally keep their saved anchors and require reconnection for the new height."
           ]
         }
       ]
