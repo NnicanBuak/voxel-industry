@@ -957,7 +957,9 @@ fn collector_picks_up_loose_material_and_unloads_into_carts() {
             RailBuild::Section {
                 from,
                 to,
-                mode: RailMode::Straight,
+                // Collector and recessed container sockets now have different
+                // authored heights; let Auto fit a continuous graded route.
+                mode: RailMode::Auto,
             },
         )
         .unwrap();
