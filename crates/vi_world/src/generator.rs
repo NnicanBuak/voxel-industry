@@ -2961,7 +2961,7 @@ mod generation_guard {
             actual, GENERATION_FINGERPRINT,
             "\nGenerator output changed (fingerprint {actual:#018x}, stored {GENERATION_FINGERPRINT:#018x}).\n\
              If this is intended, in the SAME commit: set GENERATION_VERSION in crates/vi_core/src/version.rs \
-             to the current game version ({GAME_VERSION}; currently {GENERATION_VERSION}) and set \
+             to the next generation version (currently {GENERATION_VERSION}; game {GAME_VERSION}) and set \
              GENERATION_FINGERPRINT = {actual:#018x}. Old worlds will then stop opening.\n\
              If it was NOT intended, fix the generator.\n"
         );

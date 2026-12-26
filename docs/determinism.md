@@ -62,9 +62,9 @@ Predicted inventory, construction, breaking and tool animations are presented fr
 ## Rules and world generation versions
 
 - Bump SIMULATION_RULES_VERSION when identical commands would produce different authoritative state, including phase order or tick constants. Old recordings must not replay under new rules without migration. Read actual version from source, not a copied number.
-- Before alpha, maintain a single generator without old implementations or migrations. GENERATION_VERSION is the game semver at the last generation change, not every release.
+- Before alpha, maintain a single generator without old implementations or migrations. GENERATION_VERSION is an independent semantic version for world generation, advanced only when generator output changes, not every game release.
 - Save headers record game_version and generation_version; load only matching generation. Legacy saves lacking generation_version fall back to x.y.0 from their game_version; saves lacking both cannot load. Menu shows both versions and the incompatibility reason.
-- When generation changes, in the same commit set GENERATION_VERSION to the current game version and update GENERATION_FINGERPRINT from the failing generation_guard test. Do not change these constants for unrelated work. Existing worlds of older generations become incompatible.
+- When generation changes, in the same commit increment GENERATION_VERSION independently and update GENERATION_FINGERPRINT from the failing generation_guard test. Do not change these constants for unrelated work. Existing worlds of older generations become incompatible.
 - After alpha/beta and 1.0, the existing design calls for an integer generator version and retained old generators; that is a future requirement, not current implementation.
 
 ## Evidence for authoritative changes

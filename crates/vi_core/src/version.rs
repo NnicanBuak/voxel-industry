@@ -10,10 +10,10 @@ pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Game version in which terrain generation last changed (full semver, may be a patch).
 ///
-/// MUST be set to the current game version in the same commit that changes generator output.
+/// MUST be advanced independently in the same commit that changes generator output.
 /// The guard test `generation_guard` in `vi_world` fails until [`GENERATION_FINGERPRINT`] is
 /// refreshed too; see `docs/determinism.md`.
-pub const GENERATION_VERSION: &str = "0.6.8";
+pub const GENERATION_VERSION: &str = "0.5.1";
 
 /// Hash of the generator output on the reference seed (computed by `generation_guard`).
 /// Update only together with [`GENERATION_VERSION`].
