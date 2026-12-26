@@ -3,11 +3,11 @@
   "active": {
     "id": "EXCAVATOR-FULL-DEPTH",
     "goal": "Excavator scoops must descend to actual local terrain/core contact rather than grazing the global slab height. Preserve complete top-down excavation, physical collision, machine and inventory semantics.",
-    "scope_change": "User reported that the previous authorized excavator patch still leaves the scoops shallow in live game. Preserve the prior F3 pending visual check and unrelated work.",
+    "scope_change": "User reported that the previous authorized excavator patch still leaves the scoops shallow in live game. Preserve the prior F3 pending visual check and unrelated work. User explicitly authorized merging and pushing into main on 2026-12-26 15:25 Moscow after disclosure that live in-game verification is pending. Preserve the pending VISUAL criterion.",
     "status": "implemented",
     "revision": "9875cd959327848df058a23e11235905445aca3e",
     "snapshot": "790f0b7c3cbbeba7781108dc8581441cd70901c096cb3cabfadc8c8dc04743fb",
-    "blocker": "Live gameplay observation on the user’s actual terrain is pending. No new playable executable or user save was modified.",
+    "blocker": "Live gameplay observation remains pending; user explicitly authorized integration before that verification.",
     "criteria": [
       {
         "id": "DEPTH",
